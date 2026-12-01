@@ -1,0 +1,18 @@
+{
+  "name": "脉络 KnowNexus",
+  "short_name": "脉络",
+  "description": "个人资料库、随记网络与 AI 伴读研读工作台",
+  "start_url": "/static/app/index.html",
+  "scope": "/static/app/",
+  "display": "standalone",
+  "background_color": "#f7f8fa",
+  "theme_color": "#1e56a0",
+  "icons": [
+    {
+      "src": "/static/app/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

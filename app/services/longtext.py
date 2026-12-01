@@ -1,0 +1,680 @@
+"""Map-Reduce long-text pipeline and book chapterization."""
+
+import re
+import uuid
+from contextvars import copy_context
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+from app.config import config
+from app.memory import repository
+from app.memory.embeddings import embed_texts, embed_texts_detailed
+from app.services.chunking import chunk_content, detect_chapters
+from app.services.llm import invoke_structured
+from app.services.jobs import ensure_job_active
+from app.services.knowledge_contract import (
+    break_hierarchy_cycles,
+    normalize_node_payloads,
+    relation_indices_with_blocking_issues,
+    validate_knowledge_contract,
+)
+
+_MAP_PROMPT = """你是知识脉络抽取器。请从下面文本中提取能回答主问题的概念和关系，只输出 JSON：
+{{
+  "main_question": "材料试图回答的问题",
+  "key_points": [{{"id": "kp-1", "kind": "conclusion|condition|evidence|method|example|counterexample|definition", "text": "独立完整的重点", "importance_reason": "它对理解主线的作用", "evidence": [{{"quote": "原文逐字连续摘录"}}]}}],
+  "concepts": [{{"label": "概念名", "note": "解释、条件或例子", "evidence": "原文短摘录", "node_type": "question|concept|method|case|formula|conclusion|source"}}],
+  "relations": [{{"from": "概念名", "to": "概念名", "relation_type": "contains|depends|prerequisite|cause|contrast|extends|example|supports|related", "evidence": ["原文逐字连续摘录"]}}]
+}}
+要求：key_points 是首要输出，不是节点标题集合；先保留主要对象/系统及其表示、核心结论/机制、决策条件和主要限制；未来建议和次要试验不能挤掉主对象。目录材料的唯一重点必须逐项复述目录主题与顺序，不能只写“这是目录/不可推断”。重点类型只能使用枚举。concepts.node_type 只能是 question|concept|method|case|formula|conclusion|source；其他重点类别不能用作节点类型。关系数量可以为零。分两遍提取关系：先逐句识别明确的谓词/结构，再将命题主语、宾语映射到节点；禁止先列节点再按同文、相邻段落或主题补边。每条 evidence.quote 只取同时含两个端点和关系词的最短完整子句，一个子句最多产生一条边，除非它包含不同的独立谓词；不得复用同一引文连接不同端点对。输出前把边改写为“A与B是X关系”，引用必须能直接推出该句，否则删边。contains 仅用于包括/构成/分为/明确表示组件，不用于目标、用途、试验、指标、限制；depends 用于取决于/依赖/需要，方向是依赖项→条件；prerequisite 用于先做后做的必要操作；cause 仅用于同一子句内明确的导致/使/造成/因为所以/因此，不可从先后顺序推断；contrast 用于明示的不同/不等于/不表示/不可互换；extends 用于基于基础的明确扩展；example 用于明确举例；supports 只用于原文明确指出的证据支持/验证/限制结论；related 只用于原文明说关联。不合任何类型时省略。列表用一个汇总节点，不将每个列项展开成重复边；流程只连明示的相邻操作。矛盾记录须以两个独立 evidence.quote 呈现两边再建 contrast；“后续研究”不自动成为因果。系统节点只连原文明示为其组件、输入、输出或约束的对象。所有证据须为原文逐字连续子串，节点类型与关系类型逐项核对枚举；不得输出 Markdown 或 JSON 以外内容。
+
+文本：
+{content}"""
+
+_REDUCE_PROMPT = """你是脉络图整合器。根据归并后的概念清单和关系，先还原主问题→结论→条件/方法→证据的阅读路径，再生成一份完整的 Mermaid
+流程/层级图与 Markdown 大纲。不要只按词频排序，也不要丢弃关系证据。只输出 JSON：
+{{"mermaid": "...", "markdown": "...", "title": "...", "main_question": "...", "key_points": [{{"id":"kp-1", "kind":"conclusion|condition|evidence|method|example|counterexample|definition", "text":"...", "importance_reason":"...", "evidence":[{{"quote":"原文逐字连续摘录"}}]}}]}}
+
+概念清单：
+{concepts}
+
+关系清单：
+{relations}
+
+跨块重点候选：
+{key_points}"""
+
+_RELATION_ALIASES = {
+    "depends": "depends_on",
+    "dependency": "depends_on",
+    "extends": "supports",
+    "cause": "causes",
+    "contrast": "contrasts",
+}
+
+
+def _fallback_extract(content: str) -> tuple[list[dict], list[dict]]:
+    concepts: list[dict] = []
+    relations: list[dict] = []
+    seen: set[str] = set()
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        label = re.sub(r"^#{1,6}\s+", "", line).strip("*-")
+        if not label or len(label) > 60 or label.endswith(("。", "；", "，", ",")):
+            continue
+        if label not in seen:
+            seen.add(label)
+            concepts.append({
+                "label": label,
+                "note": "",
+                "node_type": "concept",
+            })
+    # 只有原文明确出现关系触发词时才建立边；相邻标题不构成知识依据。
+    trigger = re.compile(r"([^。；，,\s]{2,30})\s*(依赖|导致|引起|包含|包括|属于|基于|区别于|对比)\s*([^。；，,\s]{2,30})")
+    for match in trigger.finditer(content):
+        for endpoint in (match.group(1).strip(), match.group(3).strip()):
+            if endpoint and endpoint not in seen and len(endpoint) <= 60:
+                seen.add(endpoint)
+                concepts.append({"label": endpoint, "note": "", "node_type": "concept"})
+        relation_type = {
+            "依赖": "depends_on", "导致": "causes", "引起": "causes",
+            "包含": "supports", "包括": "supports", "属于": "related",
+            "基于": "depends_on", "区别于": "contrasts", "对比": "contrasts",
+        }[match.group(2)]
+        relations.append({
+            "from": match.group(1).strip(),
+            "to": match.group(3).strip(),
+            "relation_type": relation_type,
+            "evidence": match.group(0).strip(),
+        })
+    return concepts[:80], relations[:80]
+
+
+def _extract_chunk(content: str, llm=None) -> tuple[list[dict], list[dict]]:
+    concepts, relations, _, _ = _extract_chunk_payload(content, llm)
+    return concepts, relations
+
+
+def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dict], str, list[dict]]:
+    ensure_job_active()
+    if llm is None:
+        concepts, relations = _fallback_extract(content)
+        ensure_job_active()
+        return concepts, relations, "", []
+    data = invoke_structured(
+        _MAP_PROMPT.format(content=content[:config.SINGLE_LLM_CHUNK_LIMIT]),
+        llm=llm,
+        retries=1,
+    )
+    ensure_job_active()
+    if not data:
+        concepts, relations = _fallback_extract(content)
+        return concepts, relations, "", []
+    concepts = []
+    seen = set()
+    for item in data.get("concepts", []) if isinstance(data, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        if not label or label in seen:
+            continue
+        seen.add(label)
+        concepts.append({
+            "label": label,
+            "note": str(item.get("note") or "").strip(),
+            "evidence": _evidence_values(item.get("evidence")),
+            "node_type": str(item.get("node_type") or "concept"),
+        })
+    relations = []
+    seen_relations = set()
+    for item in data.get("relations", []) if isinstance(data, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        key = (item.get("from"), item.get("to"), item.get("relation_type"))
+        if key in seen_relations:
+            continue
+        seen_relations.add(key)
+        raw_type = str(item.get("relation_type") or "related").strip().lower()
+        relations.append({
+            "from": str(item.get("from") or ""),
+            "to": str(item.get("to") or ""),
+            "relation_type": _RELATION_ALIASES.get(raw_type, raw_type),
+            "evidence": _evidence_values(item.get("evidence")),
+        })
+    key_points = []
+    for item in data.get("key_points", []) if isinstance(data, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or item.get("statement") or "").strip()
+        if text:
+            key_points.append({
+                "id": str(item.get("id") or "").strip(),
+                "kind": str(item.get("kind") or item.get("type") or "conclusion").strip().lower(),
+                "text": text,
+                "importance_reason": str(item.get("importance_reason") or "").strip(),
+                "evidence": item.get("evidence") or [],
+            })
+    question = str(data.get("main_question") or "").strip() if isinstance(data, dict) else ""
+    return concepts or _fallback_extract(content)[0], relations, question, key_points
+
+
+def _parallel_extract(texts: list[str], llm=None) -> list[tuple[list[dict], list[dict]]]:
+    return _parallel_extract_with_context(texts, llm, _extract_chunk)
+
+
+def _run_extraction_with_job_checks(extractor, text: str, llm):
+    ensure_job_active()
+    result = extractor(text, llm=llm)
+    ensure_job_active()
+    return result
+
+
+def _parallel_extract_with_context(texts: list[str], llm, extractor):
+    ensure_job_active()
+    if llm is None or len(texts) <= 1:
+        results = [_run_extraction_with_job_checks(extractor, text, llm) for text in texts]
+        ensure_job_active()
+        return results
+    max_pending = min(4, len(texts))
+    results = [None] * len(texts)
+    pending = {}
+    next_index = 0
+    pool = ThreadPoolExecutor(max_workers=max_pending)
+
+    def run(context, text):
+        return context.run(_run_extraction_with_job_checks, extractor, text, llm)
+
+    try:
+        while next_index < len(texts) or pending:
+            ensure_job_active()
+            while next_index < len(texts) and len(pending) < max_pending:
+                ensure_job_active()
+                index = next_index
+                context = copy_context()
+                future = pool.submit(run, context, texts[index])
+                pending[future] = index
+                next_index += 1
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                index = pending.pop(future)
+                results[index] = future.result()
+            ensure_job_active()
+    except BaseException:
+        for future in pending:
+            future.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    ensure_job_active()
+    return results
+
+
+def _parallel_extract_payloads(texts: list[str], llm=None) -> list[tuple[list[dict], list[dict], str, list[dict]]]:
+    return _parallel_extract_with_context(texts, llm, _extract_chunk_payload)
+
+
+def _merge_extractions(results: list[tuple[list[dict], list[dict]]]) -> tuple[list[dict], list[dict]]:
+    concepts: dict[str, dict] = {}
+    relations: dict[tuple[str, str, str], dict] = {}
+    for chunk_concepts, chunk_relations in results:
+        for concept in chunk_concepts:
+            label = (concept.get("label") or "").strip()
+            if not label:
+                continue
+            normalized = re.sub(r"\s+", "", label.lower())
+            if normalized in concepts:
+                note = concept.get("note") or ""
+                if note and note not in concepts[normalized].get("note", ""):
+                    concepts[normalized]["note"] = (
+                        f"{concepts[normalized].get('note', '')} {note}".strip()
+                    )
+                evidence = _evidence_values(concept.get("evidence"))
+                existing_evidence = _evidence_values(concepts[normalized].get("evidence"))
+                concepts[normalized]["evidence"] = list(dict.fromkeys([*existing_evidence, *evidence]))
+            else:
+                cloned = dict(concept)
+                if concept.get("evidence"):
+                    cloned["evidence"] = _evidence_values(concept.get("evidence"))
+                concepts[normalized] = cloned
+        for relation in chunk_relations:
+            relation_type = _RELATION_ALIASES.get(
+                str(relation.get("relation_type") or "related").strip().lower(),
+                str(relation.get("relation_type") or "related").strip().lower(),
+            )
+            source = relation.get("from", "").strip()
+            target = relation.get("to", "").strip()
+            if relation_type in {"contrasts", "related"} and target < source:
+                source, target = target, source
+            key = (
+                source,
+                target,
+                relation_type,
+            )
+            if not key[0] or not key[1]:
+                continue
+            stored = relations.setdefault(key, {
+                "from": key[0],
+                "to": key[1],
+                "relation_type": key[2],
+                "evidence": [],
+            })
+            stored["evidence"] = list(dict.fromkeys([
+                *stored["evidence"], *_evidence_values(relation.get("evidence")),
+            ]))
+    return list(concepts.values()), list(relations.values())
+
+
+def _evidence_values(value) -> list[str]:
+    if isinstance(value, list):
+        values = [
+            str(item.get("quote") or item.get("text") or "").strip()
+            if isinstance(item, dict) else str(item).strip()
+            for item in value
+        ]
+    else:
+        values = [str(value or "").strip()]
+    return [item for item in values if item]
+
+
+def _merge_key_points(chunks: list[list[dict]]) -> list[dict]:
+    merged: dict[str, dict] = {}
+    for points in chunks:
+        for point in points:
+            text = str(point.get("text") or "").strip()
+            if not text:
+                continue
+            key = re.sub(r"\s+", "", text.lower())
+            evidence = _evidence_values(point.get("evidence"))
+            existing = merged.get(key)
+            if existing is None:
+                merged[key] = {
+                    **point,
+                    "id": str(point.get("id") or f"kp-{len(merged) + 1}"),
+                    "evidence": list(dict.fromkeys(evidence)),
+                }
+                continue
+            existing["evidence"] = list(dict.fromkeys([*existing["evidence"], *evidence]))
+            reason = str(point.get("importance_reason") or "").strip()
+            if reason and reason not in existing.get("importance_reason", ""):
+                existing["importance_reason"] = (existing.get("importance_reason", "") + "；" + reason).strip("；")
+    return list(merged.values())
+
+
+def _fallback_mermaid(concepts: list[dict], relations: list[dict]) -> tuple[str, str]:
+    lines = ["graph TD"]
+    index = 0
+    for concept in concepts[:60]:
+        lines.append(f'    N{index}["{concept["label"][:30]}"]')
+        index += 1
+    by_label = {c["label"]: f"N{i}" for i, c in enumerate(concepts[:60])}
+    for relation in relations[:80]:
+        source = by_label.get(relation.get("from"))
+        target = by_label.get(relation.get("to"))
+        if source and target and source != target:
+            lines.append(f"    {source} --> {target}")
+    markdown = "\n".join(
+        f"- {c['label']}" + (f"：{c['note']}" if c.get("note") else "")
+        for c in concepts[:80]
+    )
+    return "\n".join(lines), f"# 长文本脉络\n{markdown}"
+
+
+def map_reduce(content: str, llm=None, directives: str = "") -> dict:
+    ensure_job_active()
+    chunks = chunk_content(content)
+    ensure_job_active()
+    extracted = _parallel_extract_payloads([c["text"] for c in chunks], llm=llm)
+    ensure_job_active()
+    concepts, relations = _merge_extractions([(item[0], item[1]) for item in extracted])
+    ensure_job_active()
+    key_points = _merge_key_points([item[3] for item in extracted])
+    ensure_job_active()
+    questions = list(dict.fromkeys(item[2] for item in extracted if item[2]))
+    quality_issues = []
+    if len(questions) > 1:
+        quality_issues.append({
+            "code": "conflicting_chunk_main_questions",
+            "path": "main_question",
+            "message": "不同文本块返回了不同主问题，已保留候选并交由整篇归并核对",
+            "severity": "warning",
+        })
+    main_question = questions[0] if questions else ""
+    mermaid = ""
+    markdown = ""
+    title = ""
+    if llm is not None:
+        concept_text = "\n".join(
+            f"- {c['label']}: {c.get('note', '')[:120]}"
+            for c in concepts[:80]
+        )
+        relation_text = "\n".join(
+            f"- {r['from']} --{r['relation_type']}--> {r['to']}"
+            for r in relations[:80]
+        )
+        key_point_text = "\n".join(
+            f"- {point['text']}（重点类型：{point['kind']}；依据：{' / '.join(_evidence_values(point.get('evidence')))[:240]}）"
+            for point in key_points[:80]
+        )
+        reduce_prompt = _REDUCE_PROMPT.format(
+            concepts=concept_text, relations=relation_text, key_points=key_point_text,
+        )
+        if directives:
+            reduce_prompt += f"\n\n生成约束：{directives}"
+        ensure_job_active()
+        data = invoke_structured(
+            reduce_prompt,
+            llm=llm,
+            retries=1,
+        )
+        ensure_job_active()
+        if isinstance(data, dict):
+            mermaid = str(data.get("mermaid") or "").strip()
+            markdown = str(data.get("markdown") or "").strip()
+            title = str(data.get("title") or "").strip()
+            main_question = str(data.get("main_question") or main_question).strip()
+            reduced_points = _merge_key_points([key_points, data.get("key_points") or []])
+            if reduced_points:
+                key_points = reduced_points
+    if not mermaid:
+        mermaid, markdown = _fallback_mermaid(concepts, relations)
+    node_payloads = []
+    node_ids = {
+        re.sub(r"\s+", "", concept["label"].lower()): f"N{index}"
+        for index, concept in enumerate(concepts[:120])
+    }
+    relation_by_source: dict[str, list[dict]] = {}
+    for relation in relations:
+        source_id = node_ids.get(re.sub(r"\s+", "", relation.get("from", "").lower()))
+        target_id = node_ids.get(re.sub(r"\s+", "", relation.get("to", "").lower()))
+        if not source_id or not target_id or source_id == target_id:
+            continue
+        relation_by_source.setdefault(source_id, []).append({"id": target_id, **relation})
+    for index, concept in enumerate(concepts[:120]):
+        node_id = f"N{index}"
+        outgoing = relation_by_source.get(node_id, [])
+        node_payloads.append({
+            "id": node_id,
+            "label": concept["label"],
+            "note": concept.get("note", "") or "；".join(_evidence_values(concept.get("evidence"))) or (
+                "；".join(_evidence_values(outgoing[0].get("evidence"))) if outgoing else ""
+            ),
+            "node_type": concept.get("node_type", "concept"),
+            "parent_id": "",
+            "related_nodes": [item["id"] for item in outgoing],
+            "evidence": "；".join(dict.fromkeys([
+                *_evidence_values(concept.get("evidence")),
+                *(quote for item in outgoing for quote in _evidence_values(item.get("evidence"))),
+            ])),
+            "relation_type": outgoing[0].get("relation_type", "related") if outgoing else "related",
+            "order_index": index,
+        })
+    contract_relations = []
+    for index, relation in enumerate(relations):
+        source_id = node_ids.get(re.sub(r"\s+", "", relation.get("from", "").lower()))
+        target_id = node_ids.get(re.sub(r"\s+", "", relation.get("to", "").lower()))
+        if not source_id or not target_id or source_id == target_id:
+            continue
+        relation_type = relation.get("relation_type", "related")
+        contract_relations.append({
+            "id": f"rel-{index + 1}",
+            "from": source_id,
+            "to": target_id,
+            "relation_type": relation_type,
+            "directed": relation_type not in {"contrasts", "related", "contrast"},
+            "review_status": "pending",
+            "evidence": [{"quote": quote} for quote in _evidence_values(relation.get("evidence"))],
+        })
+    contract_nodes = []
+    for index, concept in enumerate(concepts[:120]):
+        contract_nodes.append({
+            "id": f"N{index}",
+            "label": concept["label"],
+            "note": concept.get("note", ""),
+            "node_type": concept.get("node_type", "concept"),
+            "evidence": [{"quote": quote} for quote in _evidence_values(concept.get("evidence"))],
+        })
+    knowledge_contract = {
+        "schema_version": "knowledge-contract/v1",
+        "main_question": main_question,
+        "key_points": key_points,
+        "nodes": contract_nodes,
+        "relations": contract_relations,
+        "sources": [],
+        "quality_issues": quality_issues,
+    }
+    knowledge_contract, contract_issues = validate_knowledge_contract(knowledge_contract, content)
+    for issue in contract_issues:
+        if issue not in knowledge_contract["quality_issues"]:
+            knowledge_contract["quality_issues"].append(issue)
+    ensure_job_active()
+    detail = embed_texts_detailed([c["text"] for c in chunks], semantic_only=True)
+    ensure_job_active()
+    embeddings = detail["vectors"] if detail["semantic_available"] else []
+    for index, chunk in enumerate(chunks):
+        chunk["embedding"] = embeddings[index] if embeddings else []
+        if detail["semantic_available"]:
+            chunk["embedding_space"] = detail["space"]
+    return {
+        "mermaid": mermaid,
+        "markdown": markdown,
+        "title": title,
+        "node_payloads": node_payloads,
+        "knowledge_contract": knowledge_contract,
+        "chunks": chunks,
+        "embedding_space": detail["space"] if detail["semantic_available"] else None,
+        "embedding_status": detail["backend"],
+        "concepts": concepts,
+        "relations": relations,
+        "report": {
+            "tier": "M",
+            "chunks": len(chunks),
+            "concepts": len(concepts),
+            "relations": len(relations),
+            "quality_issues": len(knowledge_contract["quality_issues"]),
+        },
+    }
+
+
+def prepare_book_payload(
+    content: str,
+    llm=None,
+    selected_indices: list[int] | None = None,
+    directives: str = "",
+) -> dict:
+    ensure_job_active()
+    chapters = detect_chapters(content)
+    ensure_job_active()
+    selected = (
+        [chapters[i] for i in selected_indices if 0 <= i < len(chapters)]
+        if selected_indices
+        else chapters
+    )
+    chapter_payloads = []
+    for chapter in selected:
+        ensure_job_active()
+        result = map_reduce(chapter["text"], llm=llm, directives=directives)
+        ensure_job_active()
+        chapter_payloads.append({
+            "title": chapter["title"],
+            "text": chapter["text"],
+            "char_start": chapter["char_start"],
+            "char_end": chapter["char_end"],
+            **result,
+        })
+    lines = ["graph TD"]
+    for index, chapter in enumerate(chapter_payloads):
+        safe = chapter["title"].replace('"', "'")[:40]
+        lines.append(f'    C{index}["{safe}"]')
+        if index:
+            lines.append(f"    C{index - 1} --> C{index}")
+    markdown = "\n".join(f"## {c['title']}" for c in chapter_payloads)
+    chapter_contracts = [chapter.get("knowledge_contract") or {} for chapter in chapter_payloads]
+    questions = list(dict.fromkeys(
+        str(contract.get("main_question") or "").strip()
+        for contract in chapter_contracts
+        if str(contract.get("main_question") or "").strip()
+    ))
+    book_key_points = []
+    for chapter_index, contract in enumerate(chapter_contracts):
+        for point_index, point in enumerate(contract.get("key_points") or []):
+            if isinstance(point, dict):
+                book_key_points.append({**point, "id": f"ch{chapter_index + 1}-{point.get('id') or point_index + 1}"})
+    knowledge_contract = {
+        "schema_version": "knowledge-contract/v1",
+        "main_question": questions[0] if len(questions) == 1 else "",
+        "key_points": book_key_points,
+        "nodes": [],
+        "relations": [],
+        "sources": [],
+        "quality_issues": [
+            issue
+            for contract in chapter_contracts
+            for issue in contract.get("quality_issues", [])
+            if isinstance(issue, dict)
+        ],
+    }
+    if len(questions) > 1:
+        knowledge_contract["quality_issues"].append({
+            "code": "conflicting_chapter_main_questions",
+            "path": "main_question",
+            "message": "章节的主问题不一致，母图保留空值并要求人工审核",
+            "severity": "warning",
+        })
+    return {
+        "mermaid": "\n".join(lines),
+        "markdown": markdown,
+        "title": "全书章节脉络",
+        "chapter_payloads": chapter_payloads,
+        "knowledge_contract": knowledge_contract,
+        "report": {
+            "tier": "L",
+            "chapters": len(chapter_payloads),
+            "total_chapters": len(chapters),
+            "chunks": sum(len(c["chunks"]) for c in chapter_payloads),
+        },
+    }
+
+
+def create_book_subgraphs(mother_graph_id: str, chapter_payloads: list[dict]) -> list[dict]:
+    from app.memory.repos.source_span_repo import bind_chapter_source
+    created = []
+    for payload in chapter_payloads:
+        chapter_text = payload.get("text", "")
+        raw_contract = dict(payload.get("knowledge_contract") or {})
+        raw_nodes = raw_contract.get("nodes") or payload.get("node_payloads", [])
+        raw_nodes = raw_nodes if isinstance(raw_nodes, list) else []
+        raw_contract["nodes"] = raw_nodes
+        raw_contract.setdefault("main_question", "")
+        raw_contract.setdefault("key_points", [])
+        raw_contract.setdefault("relations", [])
+        raw_contract.setdefault("sources", [])
+        raw_contract.setdefault("schema_version", "knowledge-contract/v1")
+        validated_contract, issues = validate_knowledge_contract(raw_contract, chapter_text)
+        seen_node_ids: set[str] = set()
+        duplicate_node_ids: set[str] = set()
+        for node in raw_nodes:
+            if not isinstance(node, dict):
+                continue
+            node_id = str(node.get("id") or node.get("mentionId") or "").strip()
+            if node_id in seen_node_ids:
+                duplicate_node_ids.add(node_id)
+            if node_id:
+                seen_node_ids.add(node_id)
+        candidates = []
+        for node in raw_nodes:
+            if not isinstance(node, dict) or str(node.get("id") or node.get("mentionId") or "").strip() in duplicate_node_ids:
+                continue
+            candidates.append({
+                **node,
+                "evidence": "；".join(_evidence_values(node.get("evidence"))),
+            })
+        normalized_nodes = normalize_node_payloads(break_hierarchy_cycles(candidates))
+        graph_id = repository.create_graph(
+            title=payload["title"],
+            description="长文档章节子图",
+            graph_type="auto",
+            mermaid_code=payload.get("mermaid", ""),
+            markdown_outline=payload.get("markdown", ""),
+            raw_content=chapter_text,
+            source_type="long_text",
+            source_name=payload["title"],
+            parent_graph_id=mother_graph_id,
+        )
+        bound = bind_chapter_source(graph_id, payload.get("char_start"), payload.get("char_end"))
+        if not bound:
+            from app.services.jobs import current_job
+
+            job = current_job()
+            if isinstance(job, dict) and job.get("_persisted") is True:
+                raise ValueError("章节原文范围无法绑定到固定资料版本，已保留未完成图谱供核对")
+        assigned_ids = [uuid.uuid4().hex[:12] for _ in normalized_nodes]
+        id_map = {
+            str(node.get("id") or "").strip(): assigned_ids[index]
+            for index, node in enumerate(normalized_nodes)
+            if str(node.get("id") or "").strip()
+        }
+        stored_nodes = []
+        for index, node in enumerate(normalized_nodes):
+            parent = str(node.get("parent_id") or "").strip()
+            stored_nodes.append({
+                "id": assigned_ids[index],
+                "label": node.get("label", ""),
+                "note": node.get("note", ""),
+                "node_type": node.get("node_type", "concept"),
+                "parent_id": id_map.get(parent) if parent else None,
+                "related_nodes": [],
+                "order_index": int(node.get("order_index", index)),
+                "created_by": "agent",
+                "relation_type": node.get("relation_type", "related"),
+                "relation_status": node.get("relation_status", "pending"),
+                "evidence": node.get("evidence", ""),
+            })
+        invalid_relation_indices = relation_indices_with_blocking_issues(issues)
+        stored_relations = []
+        for relation_index, relation in enumerate(validated_contract.get("relations", [])):
+            if int(relation.get("contract_index", relation_index)) in invalid_relation_indices:
+                continue
+            source_id = str(relation.get("from") or "")
+            target_id = str(relation.get("to") or "")
+            if source_id in duplicate_node_ids or target_id in duplicate_node_ids:
+                continue
+            from_id = id_map.get(source_id)
+            to_id = id_map.get(target_id)
+            evidence = relation.get("evidence") or []
+            if not from_id or not to_id or from_id == to_id or any(not item.get("valid") for item in evidence):
+                continue
+            stored_relations.append({
+                "from_node_id": from_id,
+                "to_node_id": to_id,
+                "relation_type": relation.get("relation_type", "related"),
+                "directed": bool(relation.get("directed", True)),
+                "evidence": evidence,
+                "review_status": relation.get("review_status", "pending"),
+            })
+        # related_nodes is a legacy neighbor index, not an independent source
+        # of graph facts. Keep it aligned with only the typed edges that passed
+        # source and endpoint validation above.
+        adjacency: dict[str, set[str]] = {}
+        for relation in stored_relations:
+            source_node = relation["from_node_id"]
+            target_node = relation["to_node_id"]
+            adjacency.setdefault(source_node, set()).add(target_node)
+            adjacency.setdefault(target_node, set()).add(source_node)
+        for node in stored_nodes:
+            node["related_nodes"] = sorted(adjacency.get(node["id"], set()))
+        chapter_graph = repository.get_graph(graph_id) or {}
+        validated_contract["sources"] = [{
+            "source_id": chapter_graph.get("source_id"),
+            "source_version_id": chapter_graph.get("source_version_id"),
+        }]
+        repository.save_graph_structure(graph_id, stored_nodes, stored_relations, validated_contract)
+        if payload.get("chunks"):
+            repository.save_content_chunks(graph_id, payload["chunks"])
+        created.append({
+            "graph_id": graph_id,
+            "title": payload["title"],
+            "chunks": len(payload.get("chunks", [])),
+            "concepts": len(payload.get("node_payloads", [])),
+        })
+    return created

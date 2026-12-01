@@ -1,0 +1,252 @@
+﻿"""SQLite 数据库连接管理与初始化。"""
+
+import sqlite3
+import logging
+from pathlib import Path
+from app.config import config
+from app.memory.models import CONCEPT_REVIEW_DECISIONS_DDL, DDL_STATEMENTS
+
+logger = logging.getLogger(__name__)
+
+
+def _load_vector_extension(conn: sqlite3.Connection) -> bool:
+    """Load sqlite-vec when available; returns whether it was enabled."""
+    try:
+        import sqlite_vec
+    except ImportError:
+        return False
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        return True
+    except Exception:
+        return False
+
+
+def get_connection(database_path: str | Path | None = None) -> sqlite3.Connection:
+    """Open the configured SQLite DB, or an explicit isolated DB path.
+
+    The optional path lets persistent job workers stay bound to the database
+    captured when they were submitted, even if tests or a local runtime switch
+    ``DATABASE_PATH`` while that work is still queued.
+    """
+    target_path = str(database_path or config.DATABASE_PATH)
+    Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(target_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    _load_vector_extension(conn)
+    return conn
+
+
+def init_db() -> None:
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for stmt in DDL_STATEMENTS:
+            conn.execute(stmt)
+        _ensure_concept_identity_schema(conn)
+        _ensure_concept_review_decisions_schema(conn)
+        _ensure_source_index_fts(conn)
+        _ensure_model_profiles_schema(conn)
+        _ensure_column(conn, "graph_nodes", "node_type", "TEXT DEFAULT 'concept'")
+        _ensure_column(conn, "graph_nodes", "concept_id", "TEXT")
+        _ensure_column(conn, "graph_nodes", "relation_type", "TEXT DEFAULT 'related'")
+        _ensure_column(conn, "graph_nodes", "relation_status", "TEXT DEFAULT 'pending'")
+        _ensure_column(conn, "graph_nodes", "evidence", "TEXT")
+        _ensure_column(conn, "concepts", "embedding_space", "TEXT")
+        _ensure_column(conn, "concepts", "embedding_text_sha256", "TEXT")
+        _ensure_column(conn, "knowledge_graphs", "parent_graph_id", "TEXT")
+        _ensure_column(conn, "knowledge_graphs", "source_id", "TEXT")
+        _ensure_column(conn, "knowledge_graphs", "source_version_id", "TEXT")
+        _ensure_column(conn, "knowledge_graphs", "archived_at", "TIMESTAMP")
+        _ensure_column(conn, "generation_jobs", "metrics_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "source_documents", "archived_at", "TIMESTAMP")
+        _ensure_column(conn, "quiz_questions", "concept_id", "TEXT")
+        _ensure_column(conn, "review_progress", "cycle_id", "TEXT")
+        _ensure_column(conn, "review_history", "cycle_id", "TEXT")
+        _ensure_column(conn, "review_progress", "difficulty", "REAL DEFAULT 5.0")
+        _ensure_column(conn, "review_progress", "stability", "REAL DEFAULT 1.0")
+        _ensure_column(conn, "review_progress", "retrievability", "REAL DEFAULT 1.0")
+        _ensure_column(conn, "knowledge_graphs", "structure_version", "TEXT DEFAULT 'knowledge-structure/v1'")
+        _ensure_column(conn, "concept_merges", "state", "TEXT NOT NULL DEFAULT 'legacy'")
+        _ensure_column(conn, "concept_merges", "preview_sha256", "TEXT")
+        _ensure_column(conn, "concept_merges", "before_snapshot_json", "TEXT")
+        _ensure_column(conn, "concept_merges", "after_sha256", "TEXT")
+        _ensure_column(conn, "concept_merges", "undone_at", "TIMESTAMP")
+        conn.execute(
+            """UPDATE review_progress
+               SET cycle_id = lower(hex(randomblob(16)))
+               WHERE cycle_id IS NULL OR cycle_id = ''"""
+        )
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_review_history_cycle
+               ON review_history(review_progress_id, cycle_id)
+               WHERE cycle_id IS NOT NULL"""
+        )
+        from app.memory.repos.galaxy_snapshot_repo import ensure_schema as _ensure_galaxy_snapshot_schema
+
+        _ensure_galaxy_snapshot_schema(conn)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _ensure_concept_identity_schema(conn: sqlite3.Connection) -> None:
+    """Replace name uniqueness inside the caller's schema transaction.
+
+    IDs remain the identity. Existing labels, aliases, bindings and references
+    are never rewritten to manufacture uniqueness or a code-only downgrade.
+    """
+    if not conn.in_transaction:
+        raise ValueError("concept identity migration requires an active transaction")
+    legacy = conn.execute(
+        "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?",
+        ("idx_concepts_canonical",),
+    ).fetchone()
+    if legacy is not None:
+        columns = [row["name"] for row in conn.execute("PRAGMA index_info(idx_concepts_canonical)")]
+        if legacy["tbl_name"] != "concepts" or columns != ["canonical_label"]:
+            raise RuntimeError("unexpected legacy concept-name index; migration refused")
+        conn.execute("DROP INDEX idx_concepts_canonical")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_concepts_canonical_lookup "
+        "ON concepts(canonical_label COLLATE NOCASE, id)"
+    )
+    lookup = next((
+        row for row in conn.execute("PRAGMA index_list(concepts)")
+        if row["name"] == "idx_concepts_canonical_lookup"
+    ), None)
+    keys = [
+        (row["name"], row["coll"])
+        for row in conn.execute("PRAGMA index_xinfo(idx_concepts_canonical_lookup)")
+        if row["key"]
+    ]
+    if (
+        lookup is None or lookup["unique"] or lookup["partial"]
+        or keys != [("canonical_label", "NOCASE"), ("id", "BINARY")]
+    ):
+        raise RuntimeError("unexpected concept-name lookup index; migration refused")
+
+
+def _ensure_concept_review_decisions_schema(conn: sqlite3.Connection) -> None:
+    """Upgrade only the known decision layout, preserving the original audit."""
+    if not conn.in_transaction:
+        raise ValueError("concept review migration requires an active transaction")
+    table = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        ("concept_alignment_review_decisions",),
+    ).fetchone()
+    if table is None:
+        raise RuntimeError("concept review decision table is missing")
+
+    def body(sql: str) -> str:
+        compact = "".join(sql.lower().split()).rstrip(";")
+        return compact[compact.index("("):]
+
+    if body(table["sql"]) == body(CONCEPT_REVIEW_DECISIONS_DDL):
+        return
+    legacy_body = """(
+        review_id TEXT PRIMARY KEY REFERENCES concept_alignment_reviews(id) ON DELETE CASCADE,
+        decision_action TEXT NOT NULL CHECK(decision_action IN ('confirm', 'reject')),
+        candidate_concept_id TEXT,
+        preview_token TEXT NOT NULL CHECK(length(preview_token) = 64 AND preview_token NOT GLOB '*[^0-9a-f]*'),
+        decided_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CHECK (
+            (decision_action = 'confirm' AND candidate_concept_id IS NOT NULL)
+            OR (decision_action = 'reject' AND candidate_concept_id IS NULL)
+        )
+    )"""
+    if body(table["sql"]) != body(legacy_body):
+        raise RuntimeError("unknown concept review decision layout; migration refused")
+    custom_objects = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE tbl_name = ? "
+        "AND type IN ('index', 'trigger') AND sql IS NOT NULL LIMIT 1",
+        ("concept_alignment_review_decisions",),
+    ).fetchone()
+    if custom_objects is not None:
+        raise RuntimeError("custom concept review objects require an explicit migration")
+    for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+        quoted_name = row["name"].replace('"', '""')
+        if any(
+            str(foreign_key["table"]).lower() == "concept_alignment_review_decisions"
+            for foreign_key in conn.execute(f'PRAGMA foreign_key_list("{quoted_name}")')
+        ):
+            raise RuntimeError("dependent concept review tables require an explicit migration")
+    replacement = "concept_alignment_review_decisions_v2"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (replacement,)).fetchone():
+        raise RuntimeError("concept review migration target already exists")
+    conn.execute(CONCEPT_REVIEW_DECISIONS_DDL.replace(
+        "concept_alignment_review_decisions (", f"{replacement} (", 1,
+    ))
+    columns = "review_id, decision_action, candidate_concept_id, preview_token, decided_at"
+    conn.execute(f"INSERT INTO {replacement} ({columns}) SELECT {columns} FROM concept_alignment_review_decisions")
+    conn.execute("DROP TABLE concept_alignment_review_decisions")
+    conn.execute(f"ALTER TABLE {replacement} RENAME TO concept_alignment_review_decisions")
+
+
+def _ensure_source_index_fts(conn: sqlite3.Connection) -> bool:
+    """Create the optional lexical accelerator; callers retain a full-scan fallback."""
+    try:
+        conn.execute(
+            """CREATE VIRTUAL TABLE IF NOT EXISTS source_index_fts USING fts5(
+                   chunk_id UNINDEXED,
+                   source_version_id UNINDEXED,
+                   generation_id UNINDEXED,
+                   terms,
+                   tokenize='unicode61'
+               )"""
+        )
+        return True
+    except sqlite3.OperationalError as exc:
+        if "no such module: fts5" not in str(exc).lower():
+            raise
+        logger.warning(
+            "SQLite FTS5 is unavailable; source-index search will scan all active lexical candidates"
+        )
+        return False
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    columns = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
+    if column not in columns:
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        except sqlite3.OperationalError as exc:
+            # 多个首屏 API 可能并发触发初始化；另一个请求已完成迁移时，
+            # 这里的重复列错误表示目标状态已经达成，应保持幂等而不是让请求失败。
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
+
+def _ensure_model_profiles_schema(conn: sqlite3.Connection) -> None:
+    """Allow user-defined OpenAI-compatible endpoints without touching learning data."""
+    table = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'model_profiles'"
+    ).fetchone()
+    if not table:
+        return
+    sql = (table["sql"] or "").lower()
+    if "check(provider in ('moonshot', 'deepseek'))" in sql:
+        conn.execute("ALTER TABLE model_profiles RENAME TO model_profiles_legacy")
+        conn.execute(
+            "CREATE TABLE model_profiles ("
+            "id TEXT PRIMARY KEY, label TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, "
+            "endpoint_url TEXT, encrypted_key TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+        )
+        conn.execute(
+            "INSERT INTO model_profiles (id, label, provider, model, encrypted_key, created_at) "
+            "SELECT id, label, provider, model, encrypted_key, created_at FROM model_profiles_legacy"
+        )
+        conn.execute("DROP TABLE model_profiles_legacy")
+    else:
+        _ensure_column(conn, "model_profiles", "endpoint_url", "TEXT")
+
+
+def get_checkpointer():
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    return SqliteSaver(get_connection())

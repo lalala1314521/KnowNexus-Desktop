@@ -1,0 +1,115 @@
+# Preserve upstream-generated ELK worker bytes emitted by the Vite build.
+app/web/static/app/assets/elk-worker.min-*.js whitespace=-blank-at-eol
+
+# Preserve byte-exact Stage 6 evidence archives.
+docs/evidence/stage6-n05-dataset-provenance-2026-10-09.json -text
+docs/evidence/stage6-rollback-joint-2026-10-09.json -text
+docs/evidence/raw/stage6-n05-dataset-provenance-2026-10-09/** -text
+docs/evidence/raw/stage6-rollback-joint-2026-10-09/** -text
+docs/evidence/stage6-n05-offline-comparison-2026-10-21.json -text
+docs/evidence/raw/stage6-n05-offline-comparison-2026-10-21/** -text
+docs/evidence/learning-path-resolution-2026-10-23.json -text
+docs/evidence/raw/learning-path-resolution-2026-10-23/** -text
+docs/evidence/concept-embedding-dedup-2026-10-23.json -text
+docs/evidence/raw/concept-embedding-dedup-2026-10-23/** -text
+
+docs/evidence/concept-identity-2026-10-23.json -text
+docs/evidence/raw/concept-identity-2026-10-23/** -text
+docs/evidence/concept-merge-identity-2026-10-23.json -text
+docs/evidence/raw/concept-merge-identity-2026-10-23/** -text
+docs/evidence/concept-review-creation-2026-10-23.json -text
+docs/evidence/raw/concept-review-creation-2026-10-23/** -text
+docs/evidence/concept-review-create-ui-2026-10-23.json -text
+docs/evidence/raw/concept-review-create-ui-2026-10-23/** -text
+docs/evidence/concept-review-create-resume-preparation-2026-10-23.json -text
+docs/evidence/raw/concept-review-create-resume-preparation-2026-10-23/** -text
+
+# Preserve byte-exact current-state history and bounded consumer evidence.
+docs/evidence/current-state-history-2026-10-24.md -text
+docs/evidence/raw/current-state-history-2026-10-24/** -text
+docs/evidence/current-state-history-draft-amendment-2026-10-24.json -text
+docs/evidence/raw/current-state-history-draft-amendment-2026-10-24/** -text
+docs/evidence/concept-consumer-identity-2026-10-24.json -text
+docs/evidence/raw/concept-consumer-identity-2026-10-24/** -text
+docs/evidence/concept-review-create-http-2026-10-24.json -text
+docs/evidence/raw/concept-review-create-http-2026-10-24/** -text
+docs/evidence/concept-link-representation-2026-10-24.json -text
+docs/evidence/raw/concept-link-representation-2026-10-24/** -text
+docs/evidence/knowledge-node-identity-2026-10-24.json -text
+docs/evidence/raw/knowledge-node-identity-2026-10-24/** -text
+
+# Preserve byte-exact UI build attempts and the separately authorized Vite-only retry.
+docs/evidence/concept-review-create-ui-build-2026-10-24.json -text
+docs/evidence/raw/concept-review-create-ui-build-2026-10-24/** -text
+docs/evidence/concept-review-create-ui-vite-only-2026-10-24.json -text
+docs/evidence/raw/concept-review-create-ui-vite-only-2026-10-24/** -text
+
+# Preserve byte-exact cross-document identity result and its raw archive.
+docs/evidence/cross-doc-identity-2026-10-24.json -text
+docs/evidence/raw/cross-doc-identity-2026-10-24/** -text
+
+# Preserve byte-exact numeric-vector consumer result and raw archive.
+docs/evidence/concept-candidate-numeric-2026-10-24.json -text
+docs/evidence/raw/concept-candidate-numeric-2026-10-24/** -text
+
+# Preserve byte-exact diagnostic retry preparation result and raw archive.
+docs/evidence/concept-review-create-ui-retry-preparation-2026-10-25.json -text
+docs/evidence/raw/concept-review-create-ui-retry-preparation-2026-10-25/** -text
+docs/evidence/concept-review-create-ui-vite-preflight-2026-10-25.json -text
+docs/evidence/raw/concept-review-create-ui-vite-preflight-2026-10-25/** -text
+docs/evidence/domain-refresh-http-identity-2026-10-25.json -text
+docs/evidence/raw/domain-refresh-http-identity-2026-10-25/** -text
+# Preserve byte-exact next-attempt preparation evidence and raw inputs.
+docs/evidence/concept-review-create-ui-next-attempt-preparation-2026-10-25.json -text
+docs/evidence/raw/concept-review-create-ui-next-attempt-preparation-2026-10-25/** -text
+# Preserve byte-exact one-shot Vite result and raw execution evidence.
+docs/evidence/concept-review-create-ui-vite-attempt-2-2026-10-25.json -text
+docs/evidence/raw/concept-review-create-ui-vite-attempt-2-2026-10-25/** -text
+# Preserve byte-exact Vite sourcemap configuration evidence and attempt-3 preparation.
+docs/evidence/vite-intermediate-sourcemap-config-2026-10-25.json -text
+docs/evidence/raw/vite-intermediate-sourcemap-config-2026-10-25/** -text
+# Preserve byte-exact attempt-3 Vite result and raw execution evidence.
+docs/evidence/concept-review-create-ui-vite-attempt-3-2026-10-26.json -text
+docs/evidence/raw/concept-review-create-ui-vite-attempt-3-2026-10-26/** -text
+docs/evidence/concept-review-create-ui-browser-2026-10-26.json -text
+docs/evidence/raw/concept-review-create-ui-browser-2026-10-26/** -text
+docs/evidence/concept-review-create-ui-browser-cft-2026-10-26.json -text
+docs/evidence/concept-review-create-ui-browser-continuation-2026-10-27.json -text
+
+# Preserve byte-exact UI and evaluation evidence.
+docs/evidence/concept-review-ui-completion-2026-10-28.json -text
+docs/evidence/raw/concept-review-ui-completion-2026-10-28/** -text
+docs/evidence/quality-evaluation-tooling-2026-10-28.json -text
+docs/evidence/raw/quality-evaluation-tooling-2026-10-28/** -text
+
+# Preserve byte-exact N05 production evaluation evidence.
+docs/evidence/n05-production-quality-2026-10-28.json -text
+docs/evidence/raw/n05-production-quality-2026-10-28/** -text
+
+# Preserve byte-exact human gold adjudication.
+docs/evidence/n05-content-review-2026-10-28/human-gold-adjudication-2026-10-28.json -text
+
+# Preserve byte-exact content review evidence.
+docs/evidence/n05-content-review-2026-10-28/** -text
+
+# Preserve byte-exact default quality archive.
+docs/evidence/raw/n05-default-quality-2026-10-28/** -text
+
+# Preserve byte-exact default review evidence.
+docs/evidence/n05-default-review-2026-10-28/** -text
+
+# Preserve byte-exact collector check archive.
+docs/evidence/raw/n05-default-collector-checks-2026-10-28/** -text
+
+# Preserve byte-exact ke05 interruption evidence.
+docs/evidence/raw/n05-default-ke05-interruption-2026-10-28/** -text
+docs/evidence/raw/n05-default-step-collection-2026-10-28/** -text
+# Preserve byte-exact manual recovery check evidence.
+docs/evidence/raw/n05-manual-recovery-checks-2026-10-28/** -text
+docs/evidence/raw/n05-default-recovery-2026-10-29/** -text
+
+# Preserve byte-exact ke10 logical3 evidence.
+docs/evidence/raw/n05-ke10-logical3-2026-11-04/** -text
+
+# Preserve immutable raw evidence bytes across checkouts.
+docs/evidence/raw/** -text

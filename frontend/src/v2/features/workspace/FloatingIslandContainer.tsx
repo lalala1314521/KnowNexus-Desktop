@@ -1,0 +1,255 @@
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
+import { GripHorizontal, PanelRight, PictureInPicture2, X } from "lucide-react";
+import { cn } from "../../lib/cn";
+import { isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
+import { useIslandStore, type IslandPluginId } from "../../stores/islandStore";
+
+/**
+ * Translucent Frosted-Glass Floating Plugin Island Host.
+ * Renders a plugin either as a freely draggable/resizable floating glass window
+ * (`floating`) OR seamlessly docked to the right split pane (`docked-right`).
+ */
+export function FloatingIslandContainer({
+  id,
+  title,
+  icon,
+  headerExtra,
+  children,
+}: {
+  id: IslandPluginId;
+  title: string;
+  icon?: ReactNode;
+  headerExtra?: ReactNode;
+  children: ReactNode;
+}) {
+  const island = useIslandStore((s) => s.islands[id]);
+  const closeIsland = useIslandStore((s) => s.closeIsland);
+  const setIslandMode = useIslandStore((s) => s.setIslandMode);
+  const moveIsland = useIslandStore((s) => s.moveIsland);
+  const resizeIsland = useIslandStore((s) => s.resizeIsland);
+  const bringToFront = useIslandStore((s) => s.bringToFront);
+
+  const activeCleanupRef = useRef<(() => void) | null>(null);
+
+  const [isMobile, setIsMobile] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 1024,
+  );
+
+  useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 1024);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      activeCleanupRef.current?.();
+      activeCleanupRef.current = null;
+    };
+  }, []);
+
+  if (island.mode === "closed") return null;
+
+  const isDocked = island.mode === "docked-right";
+
+  // Compute viewport-clamped position once so both rendering and drag start share identical origin.
+  const clampedLeft = Math.max(
+    12,
+    Math.min(Math.max(12, window.innerWidth - island.width - 12), island.x),
+  );
+  const clampedTop = Math.max(
+    64,
+    Math.min(Math.max(64, window.innerHeight - 120), island.y),
+  );
+
+  const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (isDocked || isMobile) return;
+    if ((event.target as HTMLElement | null)?.closest("button, input, select")) return;
+    event.preventDefault();
+    bringToFront(id);
+    activeCleanupRef.current?.();
+
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const origX = clampedLeft;
+    const origY = clampedTop;
+
+    const onMove = (e: PointerEvent) => {
+      const maxX = Math.max(12, window.innerWidth - island.width - 12);
+      const maxY = Math.max(64, window.innerHeight - 80);
+      const nx = Math.max(12, Math.min(maxX, origX + (e.clientX - startX)));
+      const ny = Math.max(64, Math.min(maxY, origY + (e.clientY - startY)));
+      moveIsland(id, nx, ny);
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      if (activeCleanupRef.current === cleanup) activeCleanupRef.current = null;
+    };
+    activeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+
+  const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (isDocked || isMobile) return;
+    event.preventDefault();
+    event.stopPropagation();
+    bringToFront(id);
+    activeCleanupRef.current?.();
+
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const origW = island.width;
+    const origH = island.height;
+
+    const onMove = (e: PointerEvent) => {
+      resizeIsland(id, origW + (e.clientX - startX), origH + (e.clientY - startY));
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      if (activeCleanupRef.current === cleanup) activeCleanupRef.current = null;
+    };
+    activeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+
+  // Docked Right Split Panel
+  if (isDocked && !isMobile) {
+    return (
+      <section
+        aria-label={title}
+        className="flex flex-col h-full min-h-0 flex-1 min-w-0 bg-[var(--bg-surface)] border-l border-[var(--border-default)] overflow-hidden"
+      >
+        <div
+          data-tauri-drag-region=""
+          className="h-10 px-3 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0"
+          style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 124 : undefined }}
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            {icon}
+            <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">{title}</span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {headerExtra}
+            <button
+              type="button"
+              title="切换为雾化玻璃浮空岛"
+              aria-label="切换为浮空岛"
+              onClick={() => setIslandMode(id, "floating")}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            >
+              <PictureInPicture2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title="收起插件"
+              aria-label="收起插件"
+              onClick={() => closeIsland(id)}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
+      </section>
+    );
+  }
+
+  // Responsive Mobile Sheet Fallback (< 1024px)
+  if (isMobile) {
+    return (
+      <div className="fixed inset-0 z-40 flex flex-col justify-end bg-black/25 v2-backdrop-blur">
+        <div
+          aria-label={title}
+          style={{ height: "78dvh" }}
+          className="v2-glass-island rounded-t-2xl flex flex-col overflow-hidden v2-spotlight-enter"
+        >
+          <div className="h-11 px-4 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              {icon}
+              <span className="text-sm font-semibold text-[var(--ink-primary)] truncate">{title}</span>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭"
+              onClick={() => closeIsland(id)}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-label={title}
+      onPointerDown={() => bringToFront(id)}
+      style={{
+        left: `${clampedLeft}px`,
+        top: `${clampedTop}px`,
+        width: `${island.width}px`,
+        height: `${island.height}px`,
+        zIndex: island.zIndex,
+      }}
+      className={cn("v2-glass-island v2-island-window v2-spotlight-enter")}
+    >
+      <div onPointerDown={startDrag} className="v2-island-header">
+        <div className="flex items-center gap-2 min-w-0">
+          <GripHorizontal className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+          {icon}
+          <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">{title}</span>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          {headerExtra}
+          <button
+            type="button"
+            title="停靠到右侧分屏"
+            aria-label="停靠到右侧分屏"
+            onClick={() => setIslandMode(id, "docked-right")}
+            className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+          >
+            <PanelRight className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="收起浮空岛"
+            aria-label="收起浮空岛"
+            onClick={() => closeIsland(id)}
+            className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
+
+      {/* Bottom-right resize handle */}
+      <div
+        role="separator"
+        aria-label="拖动调整浮空岛大小"
+        onPointerDown={startResize}
+        className="v2-island-resize-grip"
+      >
+        <svg viewBox="0 0 14 14" className="h-3.5 w-3.5 text-[var(--ink-muted)]" fill="none">
+          <path d="M5 12L12 5M9 12L12 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        </svg>
+      </div>
+    </section>
+  );
+}

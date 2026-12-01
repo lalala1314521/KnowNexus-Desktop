@@ -1,0 +1,60 @@
+# Local environment and secrets
+.env
+.venv/
+frontend/node_modules/
+frontend/.tmp/
+
+# IDE / editor
+.idea/
+.vscode/
+
+# Runtime data and generated files
+data/*.db
+data/*.db-*
+data/uploads/
+data/source_objects/
+data/.vault-import-locks/
+data/dev-sandbox*/
+data/edge-diag-profile/
+data/desktop-data/
+data/desktop-webview2*/
+data/preview-*/
+data/verify-*/
+models/
+.workbuddy/
+review-runtime/
+knownexus_v2_preview_*/
+stage4-*/
+stage6-*/
+tmp*.db
+tmp*.db-*
+
+# Python cache and build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/dist/*
+!src-tauri/dist/.gitkeep
+
+# Logs
+*.log
+webui.err.log
+webui.out.log
+
+# Local-only archived docs (kept on disk, not tracked by Git)
+AGENT_DESIGN.md
+FEATURE_DESIGN_GRAPH_REVIEW.md
+IMPLEMENTATION_PLAN.md
+PROJECT_REVIEW_REPORT.md
+REVIEW_IMPROVEMENT_PLAN.md
+WEBUI_PLAN.md
+WEBUI_V2_UPDATE.md
+design/webui-v3-design.html
+sample.ipynb

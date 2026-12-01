@@ -1,0 +1,312 @@
+"""Shared LLM helpers with structured JSON output, retry, concurrency gate and logging."""
+
+import asyncio
+import json
+import re
+import threading
+import time
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
+
+from app.config import config
+from app.logging_config import get_logger
+
+logger = get_logger("services.llm")
+
+_llm_semaphore = threading.Semaphore(config.LLM_MAX_CONCURRENCY)
+_last_llm_error_local = threading.local()
+
+
+def clear_last_llm_error() -> None:
+    _last_llm_error_local.message = ""
+    from app.services.jobs import current_job
+
+    job = current_job()
+    if isinstance(job, dict):
+        job.pop("_last_llm_error", None)
+
+
+def record_last_llm_error(message: str) -> None:
+    clean = " ".join(str(message or "").split())[:320]
+    if not clean:
+        return
+    _last_llm_error_local.message = clean
+    from app.services.jobs import current_job
+
+    job = current_job()
+    if isinstance(job, dict):
+        job["_last_llm_error"] = clean
+
+
+def get_last_llm_error() -> str:
+    from app.services.jobs import current_job
+
+    job = current_job()
+    if isinstance(job, dict) and job.get("_last_llm_error"):
+        return str(job["_last_llm_error"])
+    return str(getattr(_last_llm_error_local, "message", "") or "")
+
+
+def get_llm(model: str | None = None, *, thinking_mode: str | None = None):
+    """统一的 LLM 工厂：所有调用点都应从这里获取模型实例。"""
+    if model is None:
+        from app.services.model_profiles import active_model_configuration
+
+        provider, selected_model, api_key, endpoint_url = active_model_configuration()
+    elif model == config.MOONSHOT_MODEL:
+        provider, selected_model, api_key, endpoint_url = "moonshot", model, config.MOONSHOT_API_KEY, None
+    else:
+        provider, selected_model, api_key, endpoint_url = "deepseek", model, config.DEEPSEEK_API_KEY, None
+    if provider == "moonshot":
+        if thinking_mode is not None:
+            raise ValueError("thinking_mode is only supported for DeepSeek")
+        from app.services.moonshot_responses import MoonshotResponses
+
+        return MoonshotResponses(selected_model, api_key)
+    if provider == "openai_compatible":
+        is_deepseek_endpoint = "deepseek" in str(endpoint_url or "").lower()
+        if thinking_mode is not None and not (is_deepseek_endpoint and thinking_mode == "disabled"):
+            raise ValueError("thinking_mode is only supported for DeepSeek")
+        from langchain_openai import ChatOpenAI
+
+        extra_kwargs = (
+            {"extra_body": {"thinking": {"type": "disabled"}}}
+            if (is_deepseek_endpoint and thinking_mode == "disabled")
+            else {}
+        )
+        return ChatOpenAI(
+            model=selected_model,
+            api_key=api_key,
+            base_url=endpoint_url,
+            temperature=0.2,
+            max_retries=1,
+            timeout=config.LLM_REQUEST_TIMEOUT,
+            **extra_kwargs,
+        )
+    from langchain_deepseek import ChatDeepSeek
+
+    if thinking_mode not in (None, "disabled", "low"):
+        raise ValueError("thinking_mode must be disabled, low or None")
+    effective_model = (
+        config.DEEPSEEK_CHAT_MODEL
+        if thinking_mode == "disabled" and str(selected_model or "").strip().lower() == "deepseek-reasoner"
+        else selected_model
+    )
+    thinking_options = (
+        {"extra_body": {"thinking": {"type": "disabled"}}}
+        if thinking_mode == "disabled" else
+        {"extra_body": {"thinking": {"type": "enabled"}}, "reasoning_effort": "low"}
+        if thinking_mode == "low" else {}
+    )
+    return ChatDeepSeek(
+        model=effective_model,
+        api_key=api_key,
+        base_url=config.DEEPSEEK_BASE_URL,
+        temperature=0.2,
+        max_retries=1,
+        timeout=config.LLM_REQUEST_TIMEOUT,
+        **thinking_options,
+    )
+
+
+def get_fast_llm():
+    """获取低延迟/省 Token 的结构化提取模型：DeepSeek 显式关闭思考链，其余提供商复用默认配置。"""
+    try:
+        from app.services.model_profiles import active_model_configuration
+
+        provider, _selected_model, _api_key, endpoint_url = active_model_configuration()
+    except Exception:
+        return get_llm()
+    if provider == "deepseek" or (
+        provider == "openai_compatible" and "deepseek" in str(endpoint_url or "").lower()
+    ):
+        return get_llm(thinking_mode="disabled")
+    return get_llm()
+
+
+def estimate_tokens(*texts: str) -> int:
+    """粗粒度 token 估算：中文约 1.5 字符/token。"""
+    total = sum(len(t or "") for t in texts)
+    return max(1, round(total / 1.5))
+
+
+@contextmanager
+def llm_concurrency(check_active: Callable[[], None] | None = None):
+    """并发闸门：限制同一时刻的 LLM 调用数，防止触发限流。"""
+    if check_active is None:
+        _llm_semaphore.acquire()
+    else:
+        while not _llm_semaphore.acquire(timeout=0.1):
+            check_active()
+    try:
+        if check_active is not None:
+            check_active()
+        yield
+    finally:
+        _llm_semaphore.release()
+
+
+def invoke_safe(llm, messages, *, context: str = ""):
+    """在并发闸门内调用 LLM 并打日志。返回 AIMessage 对象。"""
+    prompt_text = " ".join(
+        getattr(m, "content", "") or ""
+        for m in (messages if isinstance(messages, (list, tuple)) else [messages])
+    )
+    logger.info("llm.invoke context=%s ~%dtok", context or "-", estimate_tokens(prompt_text))
+    from app.services.jobs import current_job, ensure_job_active, report_job_progress
+
+    _ctx_labels = {
+        "graph_gen": "正在生成知识脉络结构…",
+        "structured": "正在提取概念与结构化要点…",
+        "relation_claims": "正在抽取原文关系证据…",
+        "relation_audit": "正在核验关系方向与引文…",
+        "react_agent": "正在规划处理步骤…",
+    }
+    stage_hint = _ctx_labels.get(context, "正在调用模型处理…")
+
+    active_check = ensure_job_active if current_job() is not None else None
+    with llm_concurrency(check_active=active_check):
+        from app.services.generation_observability import (
+            record_model_call_finished,
+            record_model_call_started,
+        )
+
+        job = current_job()
+        if job is not None:
+            report_job_progress(stage_hint, progress_step=2, job=job)
+        call_context = record_model_call_started(job)
+        started_ns = time.monotonic_ns()
+        response = None
+        error = None
+        try:
+            response = llm.invoke(messages)
+            return response
+        except BaseException as exc:
+            error = exc
+            if isinstance(exc, Exception):
+                record_last_llm_error(f"{type(exc).__name__}: {exc}")
+            raise
+        finally:
+            elapsed_ms = max(0, round((time.monotonic_ns() - started_ns) / 1_000_000))
+            record_model_call_finished(
+                call_context,
+                elapsed_ms=elapsed_ms,
+                response=response,
+                error=error,
+            )
+            if job is not None:
+                usage = getattr(response, "usage_metadata", None) if response is not None else None
+                tok = 0
+                if isinstance(usage, dict):
+                    tok = int(usage.get("total_tokens") or 0)
+                if error is None:
+                    report_job_progress(
+                        stage_hint,
+                        progress_step=6,
+                        trace_text=f"模型阶段完成（{context or 'llm'}）",
+                        trace_detail=f"单次耗时 {(elapsed_ms / 1000):.1f}s" + (f"，{tok} tok" if tok else ""),
+                        tokens_delta=tok,
+                        job=job,
+                    )
+                elif isinstance(error, Exception):
+                    report_job_progress(
+                        stage_hint,
+                        trace_text=f"模型调用异常（{context or 'llm'}）",
+                        trace_detail=f"{type(error).__name__}: {str(error)[:120]}",
+                        job=job,
+                    )
+
+
+def invoke_cancellable(
+    llm,
+    messages,
+    *,
+    check_active: Callable[[], None],
+    context: str = "",
+):
+    """Invoke an async-capable model and cancel its in-flight request cooperatively.
+
+    The synchronous job runner owns a worker thread, so running the provider's
+    async client here gives the job's cancellation flag a chance to cancel the
+    underlying HTTP operation instead of waiting for its full provider timeout.
+    """
+    async_invoke = getattr(llm, "ainvoke", None)
+    if not callable(async_invoke):
+        raise TypeError("可取消问答要求模型实现 ainvoke")
+
+    prompt_text = " ".join(
+        getattr(message, "content", "") or ""
+        for message in (messages if isinstance(messages, (list, tuple)) else [messages])
+    )
+    logger.info("llm.ainvoke context=%s ~%dtok", context or "-", estimate_tokens(prompt_text))
+
+    async def run() -> object:
+        task = asyncio.create_task(async_invoke(messages))
+        try:
+            while not task.done():
+                check_active()
+                await asyncio.wait({task}, timeout=0.1)
+            check_active()
+            return task.result()
+        except BaseException:
+            task.cancel()
+            with suppress(BaseException):
+                await task
+            raise
+
+    with llm_concurrency(check_active=check_active):
+        return asyncio.run(run())
+
+
+def _extract_json_object(text: str) -> dict | None:
+    text = (text or "").strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    for pattern in (
+        r"```(?:json)?\s*\n(\{.*?\})\s*```",
+        r"(\{.*\})",
+    ):
+        match = re.search(pattern, text, re.DOTALL)
+        if not match:
+            continue
+        try:
+            parsed = json.loads(match.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
+def invoke_structured(
+    prompt: str,
+    llm=None,
+    retries: int = 1,
+) -> dict | None:
+    """Invoke an LLM and coerce the response into a JSON object."""
+    from langchain_core.messages import HumanMessage
+    from app.services.jobs import JobCancelled, JobTimeout
+
+    current = llm
+    for _ in range(max(1, retries)):
+        if current is None:
+            current = get_llm()
+        try:
+            response = invoke_safe(current, [HumanMessage(content=prompt)], context="structured")
+            text = response.content if hasattr(response, "content") else str(response)
+            data = _extract_json_object(text)
+            if data is not None:
+                return data
+            if text:
+                record_last_llm_error(f"模型未返回有效 JSON（返回片段：{text[:120]!r}）")
+        except (JobCancelled, JobTimeout):
+            raise
+        except Exception as exc:
+            record_last_llm_error(f"{type(exc).__name__}: {exc}")
+            logger.warning("invoke_structured failed (attempt %d): %s", _, exc)
+            continue
+    return None

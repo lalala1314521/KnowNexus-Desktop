@@ -1,0 +1,2009 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type DragEvent,
+} from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  AlertCircle,
+  BookOpenText,
+  Copy,
+  Download,
+  FileCode2,
+  FileText,
+  GripVertical,
+  Maximize2,
+  Minimize2,
+  Quote,
+  RefreshCw,
+  Sparkles,
+  StickyNote,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api } from "../../../api";
+import {
+  useSourceContentQuery,
+  useSourceDetailQuery,
+  useSourceIndexQuery,
+} from "../../api/queries";
+import { MarkdownView } from "../../components/markdown/MarkdownView";
+import { Badge } from "../../components/ui/Badge";
+import { Button } from "../../components/ui/Button";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { DocumentSkeleton } from "../../components/ui/Skeleton";
+import { cn } from "../../lib/cn";
+import { copyPlainText, isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
+import { errorMessage, formatDate, indexStatusLabel } from "../../lib/format";
+import { hasMathSyntax, type NoteObjectEmbed } from "../../lib/noteSyntax";
+import {
+  formatAnnotationsMarkdown,
+  getAnnotationsForDoc,
+  HIGHLIGHT_COLORS,
+  registerAnnotationIdReconciler,
+  useAnnotationStore,
+  type DocumentAnnotation,
+  type HighlightColor,
+} from "../../stores/annotationStore";
+import {
+  getAnnotationStyle,
+  HIGHLIGHT_STYLE_OPTIONS,
+  useNotesExtensionStore,
+  type AnnotationExtension,
+  type HighlightStyle,
+} from "../../stores/notesExtensionStore";
+import { useTaskStore } from "../../stores/taskStore";
+import {
+  useUiStore,
+  type ReaderFont,
+  type ReaderHeadingStyle,
+  type ReaderPaper,
+  type ReaderWidth,
+} from "../../stores/uiStore";
+import { HighlightSqueezeView } from "./MarginNotesRail";
+import { NEXUS_SELECTION_MIME } from "./NotesConnectIsland";
+import { PdfOriginalViewer } from "./PdfOriginalViewer";
+
+export type DocumentLocator = {
+  chunkId?: string;
+  start?: number;
+  end?: number;
+  snippet?: string;
+  nonce?: number;
+};
+
+export type DocumentSection = { offset: number; label: string };
+type TextRange = { start: number; end: number };
+type SelectionPopup = {
+  text: string;
+  top: number;
+  left: number;
+};
+type CiteMatchState = "idle" | "markdown" | "raw-fallback" | "unmatched";
+
+export type ReaderMetaSnapshot = {
+  sourceId: string;
+  versionId: string;
+  title: string;
+  sections: DocumentSection[];
+  activeOffset: number;
+  annotations: DocumentAnnotation[];
+};
+
+const SKIP_WALKER_SELECTOR =
+  '.katex, .katex-mathml, code, pre, script, style, [data-v2-widget]';
+
+const BLOCK_TAGS = new Set([
+  "P",
+  "DIV",
+  "LI",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "BLOCKQUOTE",
+  "PRE",
+  "TR",
+  "TD",
+  "TH",
+  "SECTION",
+  "ARTICLE",
+]);
+
+export function extractDocumentSections(text: string): DocumentSection[] {
+  const headings = [
+    ...text.matchAll(
+      /^(?:#{1,6}[ \t]+(.+)|((?:第[一二三四五六七八九十百零〇\d]+[章节篇]|[一二三四五六七八九十]+、)[^\r\n]{0,75}))/gm,
+    ),
+  ];
+  if (headings.length > 0) {
+    const sections = headings.map((match) => ({
+      offset: match.index ?? 0,
+      label: (match[1] || match[2] || "").trim(),
+    }));
+    if (sections[0].offset > 0 && text.slice(0, sections[0].offset).trim()) {
+      sections.unshift({ offset: 0, label: "开篇" });
+    }
+    return sections;
+  }
+  const sections: DocumentSection[] = [];
+  let last = -Infinity;
+  for (const match of text.matchAll(/(?:^|\n[ \t\r]*\n)([^\s][^\r\n]*)/g)) {
+    const offset = (match.index ?? 0) + match[0].length - match[1].length;
+    if (offset - last < 900) continue;
+    sections.push({ offset, label: match[1].slice(0, 32) });
+    last = offset;
+  }
+  return sections.length > 0 ? sections : text ? [{ offset: 0, label: "正文开头" }] : [];
+}
+
+function codePointRangeToUtf16(text: string, start?: number, end?: number): TextRange | null {
+  if (
+    start == null ||
+    end == null ||
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 0 ||
+    end <= start
+  ) {
+    return null;
+  }
+  let units = 0;
+  let from = 0;
+  let count = 0;
+  for (const char of text) {
+    if (count === start) from = units;
+    units += char.length;
+    if (++count === end) return { start: from, end: units };
+  }
+  return null;
+}
+
+const WIDTH_MAX_PX: Record<ReaderWidth, string> = {
+  compact: "620px",
+  standard: "740px",
+  wide: "940px",
+  auto: "none",
+};
+
+type ReaderPreset = {
+  id: string;
+  label: string;
+  desc: string;
+  font: ReaderFont;
+  fontSize: number;
+  lineHeight: number;
+  width: ReaderWidth;
+};
+
+const READER_PRESETS: ReaderPreset[] = [
+  { id: "tech", label: "论文研读", desc: "无衬线 · 15px · 标准栏", font: "sans", fontSize: 15, lineHeight: 1.8, width: "standard" },
+  { id: "editorial", label: "书刊精读", desc: "衬线 · 16px · 标准栏", font: "serif", fontSize: 16, lineHeight: 1.88, width: "standard" },
+  { id: "scan", label: "宽屏速览", desc: "无衬线 · 14px · 自适应", font: "sans", fontSize: 14, lineHeight: 1.68, width: "auto" },
+  { id: "comfort", label: "护眼大字", desc: "衬线 · 18px · 宽幅", font: "serif", fontSize: 18, lineHeight: 1.95, width: "wide" },
+];
+
+/** Bear-inspired Typography & Theme Island Content */
+export function ReaderTypographyPanel() {
+  const readerFont = useUiStore((s) => s.readerFont);
+  const readerPaper = useUiStore((s) => s.readerPaper);
+  const readerHeadingStyle = useUiStore((s) => s.readerHeadingStyle);
+  const readerFontSize = useUiStore((s) => s.readerFontSize);
+  const readerLineHeight = useUiStore((s) => s.readerLineHeight);
+  const readerWidth = useUiStore((s) => s.readerWidth);
+  const setReaderFont = useUiStore((s) => s.setReaderFont);
+  const setReaderPaper = useUiStore((s) => s.setReaderPaper);
+  const setReaderHeadingStyle = useUiStore((s) => s.setReaderHeadingStyle);
+  const setReaderFontSize = useUiStore((s) => s.setReaderFontSize);
+  const setReaderLineHeight = useUiStore((s) => s.setReaderLineHeight);
+  const setReaderWidth = useUiStore((s) => s.setReaderWidth);
+  const applyReaderPreset = useUiStore((s) => s.applyReaderPreset);
+
+  return (
+    <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+      <div className="space-y-1.5">
+        <p className="text-xs font-medium text-[var(--ink-muted)]">快捷排版预设</p>
+        <div className="grid grid-cols-2 gap-1.5">
+          {READER_PRESETS.map((preset) => {
+            const active =
+              readerFont === preset.font &&
+              readerFontSize === preset.fontSize &&
+              Math.abs(readerLineHeight - preset.lineHeight) < 0.03 &&
+              readerWidth === preset.width;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() =>
+                  applyReaderPreset({
+                    font: preset.font,
+                    fontSize: preset.fontSize,
+                    lineHeight: preset.lineHeight,
+                    width: preset.width,
+                  })
+                }
+                className={cn(
+                  "px-2.5 py-2 rounded-xl text-left transition-colors",
+                  active
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--ink-primary)]",
+                )}
+              >
+                <p className="text-xs font-medium">{preset.label}</p>
+                <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] truncate">{preset.desc}</p>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Bear Heading Style */}
+      <div className="space-y-1.5">
+        <p className="text-xs font-medium text-[var(--ink-muted)]">标题风格</p>
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+          {(
+            [
+              { id: "modern", label: "现代净简" },
+              { id: "editorial", label: "刊物衬线" },
+              { id: "minimal", label: "章节符号" },
+            ] as Array<{ id: ReaderHeadingStyle; label: string }>
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setReaderHeadingStyle(opt.id)}
+              className={cn(
+                "h-7 rounded-lg text-xs transition-colors",
+                readerHeadingStyle === opt.id
+                  ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+              )}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Font Size */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-xs">
+          <span className="text-[var(--ink-muted)]">字号</span>
+          <span className="font-medium text-[var(--ink-primary)] tabular-nums">{readerFontSize}px</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={readerFontSize <= 12}
+            onClick={() => setReaderFontSize(readerFontSize - 1)}
+            className="h-7 w-8 rounded-lg bg-[var(--bg-subtle)] text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            A-
+          </button>
+          <input
+            type="range"
+            min={12}
+            max={24}
+            step={1}
+            value={readerFontSize}
+            aria-label="正文字号"
+            onChange={(e) => setReaderFontSize(Number(e.target.value))}
+            className="flex-1 accent-[var(--accent)] cursor-pointer"
+          />
+          <button
+            type="button"
+            disabled={readerFontSize >= 24}
+            onClick={() => setReaderFontSize(readerFontSize + 1)}
+            className="h-7 w-8 rounded-lg bg-[var(--bg-subtle)] text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            A+
+          </button>
+        </div>
+      </div>
+
+      {/* Font & Line Height */}
+      <div className="grid grid-cols-2 gap-2">
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium text-[var(--ink-muted)]">字体</p>
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+            {(
+              [
+                { id: "sans", label: "无衬线" },
+                { id: "serif", label: "衬线" },
+              ] as Array<{ id: ReaderFont; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setReaderFont(opt.id)}
+                className={cn(
+                  "h-7 rounded-lg text-xs transition-colors",
+                  opt.id === "serif" && "reader-serif",
+                  readerFont === opt.id
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                    : "text-[var(--ink-secondary)]",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium text-[var(--ink-muted)]">行距</p>
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+            {(
+              [
+                { val: 1.65, label: "紧" },
+                { val: 1.8, label: "中" },
+                { val: 1.95, label: "宽" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.label}
+                type="button"
+                onClick={() => setReaderLineHeight(opt.val)}
+                className={cn(
+                  "h-7 rounded-lg text-xs transition-colors",
+                  Math.abs(readerLineHeight - opt.val) < 0.08
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                    : "text-[var(--ink-secondary)]",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Restrained Bear-like Surface Themes */}
+      <div className="space-y-1.5">
+        <p className="text-xs font-medium text-[var(--ink-muted)]">阅读底色主题</p>
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+          {(
+            [
+              { id: "default", label: "纯净晴日", swatch: "#ffffff" },
+              { id: "sepia", label: "柔润象牙", swatch: "#faf7f0" },
+              { id: "bamboo", label: "静谧微雾", swatch: "#f4f7f6" },
+            ] as Array<{ id: ReaderPaper; label: string; swatch: string }>
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setReaderPaper(opt.id)}
+              className={cn(
+                "h-7 px-1 rounded-lg text-xs inline-flex items-center justify-center gap-1 transition-colors",
+                readerPaper === opt.id
+                  ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                  : "text-[var(--ink-secondary)]",
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className="h-2.5 w-2.5 rounded-full border border-[var(--border-strong)] shrink-0"
+                style={{ backgroundColor: opt.swatch }}
+              />
+              <span className="truncate">{opt.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Width */}
+      <div className="space-y-1.5">
+        <p className="text-xs font-medium text-[var(--ink-muted)]">版面栏宽</p>
+        <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+          {(
+            [
+              { id: "compact", label: "聚焦" },
+              { id: "standard", label: "标准" },
+              { id: "wide", label: "宽幅" },
+              { id: "auto", label: "自适应" },
+            ] as Array<{ id: ReaderWidth; label: string }>
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setReaderWidth(opt.id)}
+              className={cn(
+                "h-7 rounded-lg text-xs transition-colors",
+                readerWidth === opt.id
+                  ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                  : "text-[var(--ink-secondary)]",
+              )}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Floating TOC Island Content */
+export function ReaderTocPanel({
+  sections,
+  activeOffset,
+  onJump,
+}: {
+  sections: DocumentSection[];
+  activeOffset: number;
+  onJump: (sec: DocumentSection) => void;
+}) {
+  if (sections.length === 0) {
+    return (
+      <div className="p-6 text-center text-xs text-[var(--ink-muted)]">当前文档暂无章节标题</div>
+    );
+  }
+  return (
+    <nav aria-label="文档章节目录" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
+      {sections.map((sec) => (
+        <button
+          key={sec.offset}
+          type="button"
+          onClick={() => onJump(sec)}
+          className={cn(
+            "w-full text-left px-2.5 py-1.5 rounded-lg text-xs truncate transition-colors",
+            activeOffset === sec.offset
+              ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+              : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+          )}
+          title={sec.label}
+        >
+          {sec.label}
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+function unwrapMarks(root: HTMLElement, selector: string): void {
+  const marks = root.querySelectorAll(selector);
+  if (marks.length === 0) return;
+  const touchedParents = new Set<Node>();
+  marks.forEach((mark) => {
+    const parent = mark.parentNode;
+    if (!parent) return;
+    while (mark.firstChild) {
+      parent.insertBefore(mark.firstChild, mark);
+    }
+    parent.removeChild(mark);
+    touchedParents.add(parent);
+  });
+  touchedParents.forEach((parent) => parent.normalize());
+}
+
+function unwrapHighlights(root: HTMLElement): void {
+  unwrapMarks(root, "mark[data-v2-hl]");
+}
+
+function unwrapCitationMarks(root: HTMLElement): void {
+  unwrapMarks(root, 'mark[data-v2-cite="true"]');
+}
+
+function nearestBlockAncestor(node: Text, root: HTMLElement): HTMLElement | null {
+  let el = node.parentElement;
+  while (el && el !== root) {
+    if (BLOCK_TAGS.has(el.tagName)) return el;
+    el = el.parentElement;
+  }
+  return root;
+}
+
+function stripMarkdownLight(raw: string): string {
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^[\t ]{0,3}#{1,6}[\t ]+/gm, "")
+    .replace(/^[\t ]{0,3}>[\t ]?/gm, "")
+    .replace(/^[\t ]*[-*+][\t ]+/gm, "")
+    .replace(/^[\t ]*\d+\.[\t ]+/gm, "")
+    .replace(/```[^\n]*\n?/g, "")
+    .replace(/\*\*|__|~~|`/g, "")
+    .replace(/(^|[\s(（【「『“])\*+|\*+($|[\s.,;:!?。，；：！？)）】」』”])/g, "$1$2")
+    .replace(/^\|?[\t :|-]+\|?$/gm, "")
+    .replace(/\|/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function buildCitationCandidates(
+  rawSlice: string,
+  snippet?: string,
+  chunkText?: string,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  const push = (val: string, minLen = 4) => {
+    const normalized = val.replace(/\s+/g, " ").trim();
+    if (normalized.length < minLen || seen.has(normalized)) return;
+    seen.add(normalized);
+    out.push(normalized);
+  };
+
+  if (rawSlice.trim()) {
+    push(rawSlice);
+    push(stripMarkdownLight(rawSlice));
+  }
+  if (snippet?.trim()) {
+    const cleanSnippet = snippet.replace(/^[.…\s]+|[.…\s]+$/g, "").trim();
+    if (cleanSnippet) {
+      push(cleanSnippet);
+      push(stripMarkdownLight(cleanSnippet));
+    }
+  }
+  if (chunkText?.trim() && chunkText !== rawSlice) {
+    push(chunkText);
+    push(stripMarkdownLight(chunkText));
+  }
+
+  const base = rawSlice.trim() || chunkText?.trim() || snippet?.trim() || "";
+  if (base) {
+    const lines = base
+      .split(/\r?\n+/)
+      .map((line) => stripMarkdownLight(line.replace(/^[.…\s]+|[.…\s]+$/g, "")))
+      .filter((line) => line.replace(/\s+/g, "").length >= 12)
+      .sort((a, b) => b.length - a.length)
+      .slice(0, 4);
+    for (const line of lines) push(line, 12);
+
+    const cleanedFull = stripMarkdownLight(base);
+    if (cleanedFull.length > 90) {
+      push(cleanedFull.slice(0, 64), 12);
+      const mid = Math.floor((cleanedFull.length - 56) / 2);
+      push(cleanedFull.slice(mid, mid + 56), 12);
+    }
+  }
+  return out;
+}
+
+function findClosestIndex(
+  haystack: string,
+  needle: string,
+  expectedRatio: number | null,
+): number {
+  const first = haystack.indexOf(needle);
+  if (first < 0) return -1;
+  if (expectedRatio == null || haystack.length === 0) return first;
+
+  let best = first;
+  let bestDist = Math.abs(first / haystack.length - expectedRatio);
+  let cursor = haystack.indexOf(needle, first + 1);
+  while (cursor >= 0) {
+    const dist = Math.abs(cursor / haystack.length - expectedRatio);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = cursor;
+    }
+    cursor = haystack.indexOf(needle, cursor + 1);
+  }
+  return best;
+}
+
+function wrapTextNodeRange(
+  textNode: Text,
+  start: number,
+  end: number,
+  configure: (mark: HTMLElement) => void,
+): boolean {
+  const len = textNode.nodeValue?.length ?? 0;
+  const safeStart = Math.max(0, Math.min(start, len));
+  const safeEnd = Math.max(safeStart, Math.min(end, len));
+  if (safeEnd <= safeStart) return false;
+
+  const range = document.createRange();
+  range.setStart(textNode, safeStart);
+  range.setEnd(textNode, safeEnd);
+  const mark = document.createElement("mark");
+  configure(mark);
+  try {
+    range.surroundContents(mark);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function applyCitationHighlight(
+  root: HTMLElement,
+  candidates: string[],
+  expectedRatio: number | null,
+): boolean {
+  if (candidates.length === 0) return false;
+
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const segments: Array<{ node: Text; text: string; block: HTMLElement | null }> = [];
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    const parentEl = current.parentElement;
+    if (
+      parentEl &&
+      !parentEl.closest(`mark[data-v2-cite="true"], ${SKIP_WALKER_SELECTOR}`)
+    ) {
+      const val = current.nodeValue ?? "";
+      if (val.length > 0) {
+        segments.push({ node: current, text: val, block: nearestBlockAncestor(current, root) });
+      }
+    }
+    current = walker.nextNode() as Text | null;
+  }
+  if (segments.length === 0) return false;
+
+  const chars: string[] = [];
+  const posMap: Array<{ node: Text; offset: number } | null> = [];
+  let prevWasSpace = false;
+  let prevBlock: HTMLElement | null = null;
+
+  for (const seg of segments) {
+    if (prevBlock && seg.block !== prevBlock && chars.length > 0 && !prevWasSpace) {
+      chars.push(" ");
+      posMap.push(null);
+      prevWasSpace = true;
+    }
+    prevBlock = seg.block;
+    for (let i = 0; i < seg.text.length; i += 1) {
+      const ch = seg.text[i];
+      if (/\s/.test(ch)) {
+        if (chars.length === 0 || prevWasSpace) continue;
+        chars.push(" ");
+        posMap.push({ node: seg.node, offset: i });
+        prevWasSpace = true;
+      } else {
+        chars.push(ch);
+        posMap.push({ node: seg.node, offset: i });
+        prevWasSpace = false;
+      }
+    }
+  }
+
+  const flat = chars.join("");
+  const compactChars: string[] = [];
+  const compactMap: Array<{ node: Text; offset: number }> = [];
+  for (let i = 0; i < chars.length; i += 1) {
+    const pos = posMap[i];
+    if (chars[i] !== " " && pos !== null) {
+      compactChars.push(chars[i]);
+      compactMap.push(pos);
+    }
+  }
+  const compactFlat = compactChars.join("");
+
+  for (const needle of candidates) {
+    const perNode = new Map<Text, { start: number; end: number }>();
+
+    const flatIdx = findClosestIndex(flat, needle, expectedRatio);
+    if (flatIdx >= 0) {
+      for (let k = flatIdx; k < flatIdx + needle.length; k += 1) {
+        const p = posMap[k];
+        if (!p) continue;
+        const entry = perNode.get(p.node);
+        if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
+        else entry.end = Math.max(entry.end, p.offset + 1);
+      }
+    } else {
+      const compactNeedle = needle.replace(/\s+/g, "");
+      if (compactNeedle.length >= 4) {
+        const cIdx = findClosestIndex(compactFlat, compactNeedle, expectedRatio);
+        if (cIdx >= 0) {
+          for (let k = cIdx; k < cIdx + compactNeedle.length; k += 1) {
+            const p = compactMap[k];
+            const entry = perNode.get(p.node);
+            if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
+            else entry.end = Math.max(entry.end, p.offset + 1);
+          }
+        }
+      }
+    }
+
+    if (perNode.size > 0) {
+      let wrapped = 0;
+      for (const [textNode, span] of perNode.entries()) {
+        const ok = wrapTextNodeRange(textNode, span.start, span.end, (mark) => {
+          mark.dataset.v2Cite = "true";
+          mark.className = "doc-cite-mark v2-cite-pulse";
+        });
+        if (ok) wrapped += 1;
+      }
+      if (wrapped > 0) return true;
+    }
+  }
+
+  return false;
+}
+
+function applyHighlights(
+  root: HTMLElement,
+  items: DocumentAnnotation[],
+  extensionsById: Record<string, AnnotationExtension>,
+): void {
+  if (items.length === 0) return;
+
+  for (const item of items) {
+    const needle = item.quote.replace(/\s+/g, " ").trim();
+    if (needle.length < 2) continue;
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const segments: Array<{ node: Text; text: string }> = [];
+    let current = walker.nextNode() as Text | null;
+    while (current) {
+      const parentEl = current.parentElement;
+      if (parentEl && !parentEl.closest(`mark[data-v2-hl], ${SKIP_WALKER_SELECTOR}`)) {
+        const val = current.nodeValue ?? "";
+        if (val.length > 0) segments.push({ node: current, text: val });
+      }
+      current = walker.nextNode() as Text | null;
+    }
+    if (segments.length === 0) continue;
+
+    const chars: string[] = [];
+    const posMap: Array<{ node: Text; offset: number }> = [];
+    let prevWasSpace = false;
+
+    for (const seg of segments) {
+      for (let i = 0; i < seg.text.length; i += 1) {
+        const ch = seg.text[i];
+        const isSpace = /\s/.test(ch);
+        if (isSpace) {
+          if (chars.length === 0 || prevWasSpace) continue;
+          chars.push(" ");
+          posMap.push({ node: seg.node, offset: i });
+          prevWasSpace = true;
+        } else {
+          chars.push(ch);
+          posMap.push({ node: seg.node, offset: i });
+          prevWasSpace = false;
+        }
+      }
+    }
+    const flat = chars.join("");
+    const matchStart = flat.indexOf(needle);
+    const style = getAnnotationStyle(extensionsById, item.id);
+
+    if (matchStart < 0) {
+      const compactNeedle = needle.replace(/\s+/g, "");
+      if (compactNeedle.length >= 2) {
+        const compactChars: string[] = [];
+        const compactMap: Array<{ node: Text; offset: number }> = [];
+        for (let i = 0; i < chars.length; i += 1) {
+          if (chars[i] !== " ") {
+            compactChars.push(chars[i]);
+            compactMap.push(posMap[i]);
+          }
+        }
+        const compactFlat = compactChars.join("");
+        const cStart = compactFlat.indexOf(compactNeedle);
+        if (cStart >= 0) {
+          const perNode = new Map<Text, { start: number; end: number }>();
+          for (let k = cStart; k < cStart + compactNeedle.length; k += 1) {
+            const p = compactMap[k];
+            const entry = perNode.get(p.node);
+            if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
+            else entry.end = Math.max(entry.end, p.offset + 1);
+          }
+          for (const [textNode, span] of perNode.entries()) {
+            wrapTextNodeSlice(textNode, span.start, span.end, item, style);
+          }
+        }
+      }
+      continue;
+    }
+
+    const perNode = new Map<Text, { start: number; end: number }>();
+    for (let k = matchStart; k < matchStart + needle.length; k += 1) {
+      const p = posMap[k];
+      const entry = perNode.get(p.node);
+      if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
+      else entry.end = Math.max(entry.end, p.offset + 1);
+    }
+    for (const [textNode, span] of perNode.entries()) {
+      wrapTextNodeSlice(textNode, span.start, span.end, item, style);
+    }
+  }
+}
+
+function wrapTextNodeSlice(
+  textNode: Text,
+  start: number,
+  end: number,
+  item: DocumentAnnotation,
+  style: HighlightStyle,
+): void {
+  wrapTextNodeRange(textNode, start, end, (mark) => {
+    mark.dataset.v2Hl = item.id;
+    mark.className = `v2-hl v2-hl-${item.color} v2-hl-style-${style}`;
+    mark.title = item.note ? `随记：${item.note}` : "点击查看或编辑随记";
+  });
+}
+
+export function DocumentPane({
+  sourceId,
+  versionId: requestedVersionId,
+  locator,
+  zenMode = false,
+  jumpToHighlightSignal,
+  jumpToSectionSignal,
+  squeezeTriggerNonce,
+  onToggleZen,
+  onVersionChange,
+  onClearLocator,
+  onAskSelection,
+  onOpenNotesIsland,
+  onReaderMetaChange,
+  onClose,
+}: {
+  sourceId: string;
+  versionId?: string;
+  locator?: DocumentLocator | null;
+  zenMode?: boolean;
+  jumpToHighlightSignal?: { id: string; nonce: number } | null;
+  jumpToSectionSignal?: { section: DocumentSection; nonce: number } | null;
+  squeezeTriggerNonce?: number;
+  onToggleZen?: () => void;
+  onVersionChange?: (versionId: string) => void;
+  onClearLocator?: () => void;
+  onAskSelection?: (selectedText: string) => void;
+  onOpenNotesIsland?: (createdId?: string) => void;
+  onReaderMetaChange?: (meta: ReaderMetaSnapshot) => void;
+  onClose?: () => void;
+}) {
+  const navigate = useNavigate();
+  const pushToast = useUiStore((s) => s.pushToast);
+  const readerFont = useUiStore((s) => s.readerFont);
+  const readerPaper = useUiStore((s) => s.readerPaper);
+  const readerHeadingStyle = useUiStore((s) => s.readerHeadingStyle);
+  const readerFontSize = useUiStore((s) => s.readerFontSize);
+  const readerLineHeight = useUiStore((s) => s.readerLineHeight);
+  const readerWidth = useUiStore((s) => s.readerWidth);
+  const setSourceReadingProgress = useUiStore((s) => s.setSourceReadingProgress);
+
+  const addTask = useTaskStore((s) => s.addTask);
+  const updateTask = useTaskStore((s) => s.updateTask);
+
+  const {
+    data: detail,
+    isLoading: detailLoading,
+    isError: detailError,
+    error: detailErr,
+    refetch: refetchDetail,
+  } = useSourceDetailQuery(sourceId);
+
+  const selectedVersion = useMemo(() => {
+    if (!detail?.versions?.length) return null;
+    if (requestedVersionId) {
+      const exact = detail.versions.find((v) => v.id === requestedVersionId);
+      if (exact) return exact;
+    }
+    return detail.versions[0];
+  }, [detail, requestedVersionId]);
+
+  const activeVersionId = selectedVersion?.id || requestedVersionId || "";
+  const {
+    data: contentData,
+    isLoading: contentLoading,
+    isError: contentError,
+    error: contentErr,
+    refetch: refetchContent,
+  } = useSourceContentQuery(sourceId, activeVersionId);
+
+  const { data: indexStatus, refetch: refetchIndex } = useSourceIndexQuery(sourceId, activeVersionId);
+
+  const [squeezeMode, setSqueezeMode] = useState(false);
+  const [pdfMode, setPdfMode] = useState(false);
+  const [activeStyle, setActiveStyle] = useState<HighlightStyle>("highlight");
+  const [markPopover, setMarkPopover] = useState<{ id: string; top: number; left: number } | null>(null);
+  const [activeOffset, setActiveOffset] = useState(0);
+  const [busyAction, setBusyAction] = useState(false);
+  const [manualView, setManualView] = useState<{ key: string; mode: "markdown" | "raw" } | null>(null);
+  const [fallbackRawKey, setFallbackRawKey] = useState("");
+  const [citeMatch, setCiteMatch] = useState<{ key: string; state: CiteMatchState }>({
+    key: "",
+    state: "idle",
+  });
+  const [scrollProgress, setScrollProgress] = useState(0);
+  const [selectionPopup, setSelectionPopup] = useState<SelectionPopup | null>(null);
+  const [markdownRenderEpoch, setMarkdownRenderEpoch] = useState(0);
+  const [renderedMathKey, setRenderedMathKey] = useState("");
+
+  useEffect(() => {
+    return registerAnnotationIdReconciler((tempId, serverId) => {
+      setMarkPopover((cur) => (cur && cur.id === tempId ? { ...cur, id: serverId } : cur));
+      if (pendingJumpHighlightIdRef.current === tempId) {
+        pendingJumpHighlightIdRef.current = serverId;
+      }
+    });
+  }, []);
+
+  const byDoc = useAnnotationStore((s) => s.byDoc);
+  const loadFromServer = useAnnotationStore((s) => s.loadFromServer);
+  const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
+  const updateNote = useAnnotationStore((s) => s.updateNote);
+  const updateColor = useAnnotationStore((s) => s.updateColor);
+  const removeAnnotation = useAnnotationStore((s) => s.removeAnnotation);
+
+  const extensionsById = useNotesExtensionStore((s) => s.extensionsById);
+  const setAnnotationStyle = useNotesExtensionStore((s) => s.setAnnotationStyle);
+  const removeAnnotationMetadata = useNotesExtensionStore((s) => s.removeAnnotationMetadata);
+
+  const annotations = useMemo(
+    () => getAnnotationsForDoc(byDoc, sourceId, activeVersionId),
+    [byDoc, sourceId, activeVersionId],
+  );
+
+  useEffect(() => {
+    if (!sourceId || !activeVersionId) return;
+    void loadFromServer(sourceId, activeVersionId);
+  }, [sourceId, activeVersionId, loadFromServer]);
+
+  const scrollWrapRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const lastScrolledLocatorKeyRef = useRef("");
+  const pendingJumpHighlightIdRef = useRef<string | null>(null);
+
+  const version = contentData?.version;
+  const text = version?.parsed_content ?? "";
+  const sections = useMemo(() => extractDocumentSections(text), [text]);
+  const title = detail?.title || contentData?.source?.title || "原文阅读";
+
+  const isPdfSource = useMemo(() => {
+    const st = (detail?.source_type || "").toLowerCase();
+    const mime = (version?.mime_type || "").toLowerCase();
+    const fname = (version?.original_filename || detail?.source_name || "").toLowerCase();
+    return st.includes("pdf") || mime.includes("pdf") || fname.endsWith(".pdf");
+  }, [detail, version]);
+
+  const canDownload = Boolean(version?.object_key && version.original_file_present !== false);
+
+  // Sync reader metadata to WorkspacePage so floating TOC & Notes islands stay in lockstep
+  useEffect(() => {
+    onReaderMetaChange?.({
+      sourceId,
+      versionId: activeVersionId,
+      title,
+      sections,
+      activeOffset,
+      annotations,
+    });
+  }, [sourceId, activeVersionId, title, sections, activeOffset, annotations, onReaderMetaChange]);
+
+  const directRange = useMemo(
+    () => codePointRangeToUtf16(text, locator?.start, locator?.end),
+    [text, locator?.start, locator?.end],
+  );
+  const [resolvedChunk, setResolvedChunk] = useState<{
+    key: string;
+    range: TextRange | null;
+    chunkText: string;
+  } | null>(null);
+  const chunkKey = `${sourceId}:${activeVersionId}:${locator?.chunkId ?? ""}`;
+
+  useEffect(() => {
+    if (directRange || !locator?.chunkId || !text || !activeVersionId) return;
+    let alive = true;
+    void api
+      .sourceChunk(sourceId, activeVersionId, locator.chunkId)
+      .then((chunk) => {
+        if (!alive) return;
+        let range = codePointRangeToUtf16(text, chunk.char_start ?? undefined, chunk.char_end ?? undefined);
+        if (!range && chunk.text) {
+          const found = text.indexOf(chunk.text);
+          if (found >= 0) range = { start: found, end: found + chunk.text.length };
+        }
+        setResolvedChunk({ key: chunkKey, range, chunkText: chunk.text ?? "" });
+      })
+      .catch(() => {
+        if (alive) setResolvedChunk({ key: chunkKey, range: null, chunkText: "" });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [directRange, locator?.chunkId, text, sourceId, activeVersionId, chunkKey]);
+
+  const activeRange = directRange ?? (resolvedChunk?.key === chunkKey ? resolvedChunk.range : null);
+  const resolvedChunkText = resolvedChunk?.key === chunkKey ? resolvedChunk.chunkText : "";
+  const hasLocator = Boolean(
+    locator?.chunkId ||
+      locator?.start != null ||
+      locator?.end != null ||
+      locator?.snippet?.trim(),
+  );
+  const locatorLoading =
+    hasLocator && !directRange && Boolean(locator?.chunkId) && resolvedChunk?.key !== chunkKey;
+  const locatorKey = hasLocator
+    ? `${sourceId}:${activeVersionId}:${locator?.chunkId ?? ""}:${locator?.start ?? ""}:${locator?.end ?? ""}:${locator?.snippet ?? ""}:${locator?.nonce ?? 0}`
+    : "";
+
+  const manualViewMode = manualView && manualView.key === locatorKey ? manualView.mode : null;
+  const markdownFallbackRaw = Boolean(locatorKey && fallbackRawKey === locatorKey);
+  const citeMatchState: CiteMatchState = citeMatch.key === locatorKey ? citeMatch.state : "idle";
+  const setManualViewMode = (mode: "markdown" | "raw") => setManualView({ key: locatorKey, mode });
+
+  useEffect(() => {
+    if (hasLocator) {
+      setSqueezeMode(false);
+      setPdfMode(false);
+    } else {
+      lastScrolledLocatorKeyRef.current = "";
+    }
+  }, [hasLocator, locatorKey]);
+
+  const renderMode: "markdown" | "raw" =
+    manualViewMode ?? (markdownFallbackRaw && activeRange ? "raw" : "markdown");
+
+  useEffect(() => {
+    if (!activeRange || renderMode !== "raw" || squeezeMode || pdfMode) return;
+    const frame = window.requestAnimationFrame(() => {
+      bodyRef.current
+        ?.querySelector<HTMLElement>("mark.doc-cite-mark")
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeRange, renderMode, squeezeMode, pdfMode, locatorKey]);
+
+  useEffect(() => {
+    setScrollProgress(0);
+    setSelectionPopup(null);
+    setMarkPopover(null);
+    setSqueezeMode(false);
+    setPdfMode(false);
+    setManualView(null);
+    setFallbackRawKey("");
+    setCiteMatch({ key: "", state: "idle" });
+    lastScrolledLocatorKeyRef.current = "";
+  }, [sourceId, activeVersionId]);
+
+  useEffect(() => {
+    if (squeezeMode && annotations.length === 0) setSqueezeMode(false);
+  }, [squeezeMode, annotations.length]);
+
+  useEffect(() => {
+    if (squeezeTriggerNonce && annotations.length > 0) {
+      setPdfMode(false);
+      setSqueezeMode(true);
+    }
+  }, [squeezeTriggerNonce, annotations.length]);
+
+  const docContentKey = `${sourceId}:${activeVersionId}:${text.length}`;
+  const needsMath = useMemo(() => hasMathSyntax(text), [text]);
+  const mathPending = renderMode === "markdown" && needsMath && renderedMathKey !== docContentKey;
+
+  const handleMarkdownRendered = useCallback(
+    ({ phase }: { phase: "plain" | "math" }) => {
+      if (phase === "math") {
+        setRenderedMathKey(docContentKey);
+      }
+      setMarkdownRenderEpoch((n) => n + 1);
+    },
+    [docContentKey],
+  );
+
+  // Coordinate Bear multi-style highlights & lossless citation pulse mark (safely skipping KaTeX/code/widgets)
+  useLayoutEffect(() => {
+    const root = bodyRef.current;
+    if (!root || !text || squeezeMode || pdfMode) return;
+
+    unwrapCitationMarks(root);
+    unwrapHighlights(root);
+    applyHighlights(root, annotations, extensionsById);
+
+    let scrollFrame: number | null = null;
+    if (renderMode === "markdown" && hasLocator && !locatorLoading && !mathPending) {
+      const rawSlice = activeRange ? text.slice(activeRange.start, activeRange.end) : "";
+      const candidates = buildCitationCandidates(rawSlice, locator?.snippet, resolvedChunkText);
+      const expectedRatio =
+        activeRange && text.length > 0 ? activeRange.start / text.length : null;
+      const matched = applyCitationHighlight(root, candidates, expectedRatio);
+
+      if (matched) {
+        setCiteMatch((prev) =>
+          prev.key === locatorKey && prev.state === "markdown"
+            ? prev
+            : { key: locatorKey, state: "markdown" },
+        );
+        if (lastScrolledLocatorKeyRef.current !== locatorKey) {
+          lastScrolledLocatorKeyRef.current = locatorKey;
+          scrollFrame = window.requestAnimationFrame(() => {
+            root
+              .querySelector<HTMLElement>('mark[data-v2-cite="true"]')
+              ?.scrollIntoView({ block: "center", behavior: "smooth" });
+          });
+        }
+      } else if (activeRange && manualViewMode !== "markdown") {
+        setCiteMatch((prev) =>
+          prev.key === locatorKey && prev.state === "raw-fallback"
+            ? prev
+            : { key: locatorKey, state: "raw-fallback" },
+        );
+        setFallbackRawKey(locatorKey);
+      } else {
+        setCiteMatch((prev) =>
+          prev.key === locatorKey && prev.state === "unmatched"
+            ? prev
+            : { key: locatorKey, state: "unmatched" },
+        );
+      }
+    }
+
+    return () => {
+      if (scrollFrame !== null) window.cancelAnimationFrame(scrollFrame);
+      unwrapCitationMarks(root);
+      unwrapHighlights(root);
+    };
+  }, [
+    text,
+    renderMode,
+    squeezeMode,
+    pdfMode,
+    annotations,
+    extensionsById,
+    readerFontSize,
+    readerFont,
+    readerHeadingStyle,
+    hasLocator,
+    locatorLoading,
+    locatorKey,
+    activeRange,
+    locator?.snippet,
+    resolvedChunkText,
+    manualViewMode,
+    markdownRenderEpoch,
+    mathPending,
+  ]);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollWrapRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 10) {
+      setScrollProgress(0);
+    } else {
+      const pct = Math.min(100, Math.max(0, (el.scrollTop / maxScroll) * 100));
+      setScrollProgress(pct);
+      setSourceReadingProgress(sourceId, pct);
+    }
+    setSelectionPopup(null);
+    setMarkPopover(null);
+  }, [sourceId, setSourceReadingProgress]);
+
+  const handleSelectionCheck = useCallback(() => {
+    if (squeezeMode || pdfMode) return;
+    const container = scrollWrapRef.current;
+    const body = bodyRef.current;
+    if (!container || !body) return;
+
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setSelectionPopup(null);
+      return;
+    }
+    const selectedText = sel.toString().trim();
+    if (selectedText.length < 3) {
+      setSelectionPopup(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!body.contains(range.commonAncestorContainer)) {
+      setSelectionPopup(null);
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    const wrapRect = container.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      setSelectionPopup(null);
+      return;
+    }
+    const rawTop = rect.top - wrapRect.top + container.scrollTop - 50;
+    const rawLeft = rect.left - wrapRect.left + rect.width / 2;
+    const clampedLeft = Math.max(175, Math.min(wrapRect.width - 175, rawLeft));
+    setSelectionPopup({
+      text: selectedText.slice(0, 600),
+      top: Math.max(8, rawTop),
+      left: clampedLeft,
+    });
+  }, [squeezeMode, pdfMode]);
+
+  const jumpToSection = useCallback(
+    (sec: DocumentSection) => {
+      setSqueezeMode(false);
+      setPdfMode(false);
+      setActiveOffset(sec.offset);
+      if (renderMode === "raw") {
+        const el = bodyRef.current?.querySelector<HTMLElement>(`[data-text-offset="${sec.offset}"]`);
+        el?.scrollIntoView({ block: "start", behavior: "smooth" });
+        return;
+      }
+      const headings = bodyRef.current?.querySelectorAll<HTMLElement>("[data-heading-label]");
+      if (headings && headings.length > 0) {
+        const matched = Array.from(headings).find(
+          (h) => h.dataset.headingLabel?.trim() === sec.label.trim(),
+        );
+        if (matched) {
+          matched.scrollIntoView({ block: "start", behavior: "smooth" });
+          return;
+        }
+      }
+      if (sec.offset === 0) {
+        scrollWrapRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    },
+    [renderMode],
+  );
+
+  const handleJumpToHighlight = useCallback((id: string) => {
+    setPdfMode(false);
+    const mark = bodyRef.current?.querySelector<HTMLElement>(`mark[data-v2-hl="${id}"]`);
+    if (!mark) return;
+    mark.scrollIntoView({ block: "center", behavior: "smooth" });
+    mark.classList.add("v2-hl-flash");
+    window.setTimeout(() => mark.classList.remove("v2-hl-flash"), 950);
+  }, []);
+
+  // Listen to Orbit jump signals from NotesConnectIsland / TOC Island
+  useEffect(() => {
+    if (!jumpToHighlightSignal) return;
+    if (squeezeMode || pdfMode) {
+      pendingJumpHighlightIdRef.current = jumpToHighlightSignal.id;
+      setSqueezeMode(false);
+      setPdfMode(false);
+    } else {
+      handleJumpToHighlight(jumpToHighlightSignal.id);
+    }
+  }, [jumpToHighlightSignal, squeezeMode, pdfMode, handleJumpToHighlight]);
+
+  useEffect(() => {
+    if (!jumpToSectionSignal) return;
+    jumpToSection(jumpToSectionSignal.section);
+  }, [jumpToSectionSignal, jumpToSection]);
+
+  useEffect(() => {
+    if (squeezeMode || pdfMode || !pendingJumpHighlightIdRef.current) return;
+    const targetId = pendingJumpHighlightIdRef.current;
+    pendingJumpHighlightIdRef.current = null;
+    const frame = window.requestAnimationFrame(() => handleJumpToHighlight(targetId));
+    return () => window.cancelAnimationFrame(frame);
+  }, [squeezeMode, pdfMode, handleJumpToHighlight]);
+
+  const computeOffsets = (quoteText: string): { charStart: number | null; charEnd: number | null } => {
+    const matchIdx = text ? text.indexOf(quoteText) : -1;
+    if (matchIdx < 0) return { charStart: null, charEnd: null };
+    const charStart = Array.from(text.slice(0, matchIdx)).length;
+    return { charStart, charEnd: charStart + Array.from(quoteText).length };
+  };
+
+  const handleHighlightSelection = (
+    color: HighlightColor,
+    openNotes = false,
+    overrideStyle?: HighlightStyle,
+  ) => {
+    if (!selectionPopup) return;
+    const quoteText = selectionPopup.text.trim();
+    const { charStart, charEnd } = computeOffsets(quoteText);
+    const created = addAnnotation({
+      sourceId,
+      versionId: activeVersionId,
+      quote: quoteText,
+      color,
+      charStart,
+      charEnd,
+    });
+    const styleToUse = overrideStyle ?? activeStyle;
+    if (styleToUse !== "highlight") {
+      setAnnotationStyle(created.id, styleToUse);
+    }
+    window.getSelection()?.removeAllRanges();
+    setSelectionPopup(null);
+    if (openNotes) {
+      onOpenNotesIsland?.(created.id);
+    } else {
+      pushToast({ kind: "success", title: "已标注并同步至随记库" });
+    }
+  };
+
+  const handleSelectionDragStart = (e: DragEvent<HTMLButtonElement>) => {
+    if (!selectionPopup) return;
+    const quote = selectionPopup.text.trim();
+    const { charStart, charEnd } = computeOffsets(quote);
+    e.dataTransfer.setData(
+      NEXUS_SELECTION_MIME,
+      JSON.stringify({ quote, charStart, charEnd, color: "sky", style: activeStyle }),
+    );
+    e.dataTransfer.setData("text/plain", quote);
+    e.dataTransfer.effectAllowed = "copy";
+    // Ensure the LiquidText Notes Connect Island is open to catch the drop!
+    onOpenNotesIsland?.();
+  };
+
+  const handleObjectClick = useCallback(
+    (embed: NoteObjectEmbed) => {
+      if (embed.kind === "source") {
+        navigate(`/sources/${encodeURIComponent(embed.id)}`);
+      } else if (embed.kind === "concept") {
+        navigate(`/galaxy?concept=${encodeURIComponent(embed.id)}`);
+      } else {
+        navigate("/notes");
+      }
+    },
+    [navigate],
+  );
+
+  const handleExportAnnotations = () => {
+    if (annotations.length === 0) return;
+    const md = formatAnnotationsMarkdown(title, annotations);
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${title.replace(/[\\/:*?"<>|]/g, "_")}-随记摘录.md`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+    pushToast({ kind: "success", title: `已导出 ${annotations.length} 条随记摘录` });
+  };
+
+  const handleDownload = async () => {
+    if (!version) return;
+    setBusyAction(true);
+    try {
+      const blob = await api.downloadSource(sourceId, version.id);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download =
+        version.original_filename || `${detail?.title || sourceId}-v${version.version_number}.bin`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+    } catch (err) {
+      pushToast({ kind: "error", title: "下载原件失败", description: errorMessage(err) });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRebuildIndex = async () => {
+    if (!version) return;
+    setBusyAction(true);
+    try {
+      await api.rebuildSourceIndex(sourceId, version.id);
+      await refetchIndex();
+      pushToast({ kind: "success", title: "索引已重建" });
+    } catch (err) {
+      pushToast({ kind: "error", title: "重建索引失败", description: errorMessage(err) });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleGenerateGraph = async () => {
+    if (!version || !text.trim()) return;
+    const taskId = `gen-${sourceId}-${Date.now()}`;
+    addTask({
+      id: taskId,
+      title,
+      status: "generating",
+      stage: "正在启动脉络生成…",
+      progress: 12,
+      sourceId,
+      versionId: version.id,
+    });
+    try {
+      const job = await api.generateAsync(text, {
+        sourceId,
+        sourceVersionId: version.id,
+      });
+      updateTask(taskId, { jobId: job.id, stage: "正在提取概念与关系…", progress: 22 });
+    } catch (err) {
+      updateTask(taskId, { status: "error", error: errorMessage(err) });
+    }
+  };
+
+  const offsets = useMemo(() => [...new Set([0, ...sections.map((s) => s.offset)])], [sections]);
+
+  return (
+    <section
+      aria-label="原文阅读"
+      className={cn(
+        "flex flex-col flex-1 h-full min-h-0 overflow-hidden bg-[var(--bg-surface)] transition-colors duration-200",
+        readerPaper === "sepia" && "v2-paper-sepia",
+        readerPaper === "bamboo" && "v2-paper-bamboo",
+      )}
+    >
+      {/* Airy Border-Reduced Top Document Bar */}
+      <div
+        data-tauri-drag-region=""
+        className="h-11 px-4 sm:px-6 flex items-center justify-between gap-2 shrink-0"
+        style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 132 : undefined }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="text-sm font-semibold text-[var(--ink-primary)] truncate" title={title}>
+            {title}
+          </h2>
+          {detail?.versions && detail.versions.length > 1 ? (
+            <select
+              aria-label="选择版本"
+              value={activeVersionId}
+              onChange={(e) => onVersionChange?.(e.target.value)}
+              className="h-7 px-2 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] focus:outline-none"
+            >
+              {detail.versions.map((v) => (
+                <option key={v.id} value={v.id}>
+                  v{v.version_number} ({formatDate(v.captured_at)})
+                </option>
+              ))}
+            </select>
+          ) : selectedVersion ? (
+            <Badge variant="neutral">v{selectedVersion.version_number}</Badge>
+          ) : null}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          {/* PDF Dual-Mode Toggle (Smart Typeset vs Original PDF) */}
+          {isPdfSource && canDownload ? (
+            <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)] mr-1">
+              <button
+                type="button"
+                onClick={() => setPdfMode(false)}
+                className={cn(
+                  "h-6 px-2.5 rounded-full text-xs transition-colors",
+                  !pdfMode
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                    : "text-[var(--ink-secondary)]",
+                )}
+              >
+                智能排版
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSqueezeMode(false);
+                  setPdfMode(true);
+                }}
+                className={cn(
+                  "h-6 px-2.5 rounded-full text-xs transition-colors",
+                  pdfMode
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                    : "text-[var(--ink-secondary)]",
+                )}
+              >
+                原件 PDF
+              </button>
+            </div>
+          ) : null}
+
+          {!pdfMode && annotations.length > 0 ? (
+            <Button
+              size="sm"
+              variant={squeezeMode ? "primary" : "ghost"}
+              onClick={() => {
+                setSqueezeMode((v) => !v);
+                setMarkPopover(null);
+                setSelectionPopup(null);
+              }}
+              className="h-7 px-2.5 text-xs"
+            >
+              <Quote className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{squeezeMode ? "返回全文" : "只看摘录"}</span>
+            </Button>
+          ) : null}
+
+          {!pdfMode ? (
+            <Button
+              size="icon"
+              variant={renderMode === "raw" && !squeezeMode ? "secondary" : "ghost"}
+              title={renderMode === "markdown" ? "查看原文偏移视图" : "切回排版视图"}
+              aria-label="切换原文偏移视图"
+              onClick={() => {
+                setSqueezeMode(false);
+                setManualViewMode(renderMode === "markdown" ? "raw" : "markdown");
+              }}
+            >
+              {renderMode === "markdown" ? (
+                <FileCode2 className="h-3.5 w-3.5" />
+              ) : (
+                <BookOpenText className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          ) : null}
+
+          {indexStatus ? (
+            <button
+              type="button"
+              onClick={() => void handleRebuildIndex()}
+              disabled={busyAction}
+              title="点击重建全文索引"
+              className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            >
+              <RefreshCw className={cn("h-3 w-3", busyAction && "animate-spin")} />
+              {indexStatusLabel(indexStatus.status)}
+            </button>
+          ) : null}
+
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void handleGenerateGraph()}
+            disabled={!text.trim()}
+            title="从当前文档提取线索白板"
+            className="h-7 px-2.5 text-xs"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span className="hidden lg:inline">提取线索</span>
+          </Button>
+
+          {onToggleZen ? (
+            <Button
+              size="icon"
+              variant={zenMode ? "secondary" : "ghost"}
+              title={zenMode ? "退出沉浸无框阅读 (Esc)" : "沉浸无框阅读"}
+              aria-label={zenMode ? "退出沉浸无框阅读" : "沉浸无框阅读"}
+              onClick={onToggleZen}
+            >
+              {zenMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            </Button>
+          ) : null}
+
+          {canDownload ? (
+            <Button
+              size="icon"
+              variant="ghost"
+              title="下载原始文件"
+              aria-label="下载原始文件"
+              disabled={busyAction}
+              onClick={() => void handleDownload()}
+            >
+              <Download className="h-3.5 w-3.5" />
+            </Button>
+          ) : null}
+
+          {onClose ? (
+            <Button
+              size="icon"
+              variant="ghost"
+              title="收起原文栏"
+              aria-label="收起原文栏"
+              onClick={onClose}
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Ultra-fine Reading Progress Hairline */}
+      <div
+        role="progressbar"
+        aria-label="阅读进度"
+        aria-valuenow={Math.round(scrollProgress)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        className="h-0.5 w-full bg-transparent shrink-0 overflow-hidden"
+      >
+        <div
+          className="h-full bg-[var(--accent)] transition-all duration-150 ease-out"
+          style={{ width: `${scrollProgress}%` }}
+        />
+      </div>
+
+      {/* Citation Locator Strip */}
+      {hasLocator && !pdfMode ? (
+        <div
+          role="status"
+          className="mx-4 sm:mx-6 mt-1.5 px-3.5 py-1.5 rounded-full bg-[var(--accent-soft)] flex items-center justify-between gap-2 text-xs text-[var(--accent)] shrink-0"
+        >
+          <span className="truncate">
+            {locatorLoading
+              ? "正在定位原文引用…"
+              : renderMode === "markdown" && citeMatchState === "markdown"
+                ? "已定位并高亮原文对应段落"
+                : renderMode === "raw" && activeRange
+                  ? "已定位至精确字符偏移视图"
+                  : "已打开对应文档"}
+          </span>
+          <div className="flex items-center gap-2.5 shrink-0">
+            {renderMode === "raw" ? (
+              <button
+                type="button"
+                onClick={() => setManualViewMode("markdown")}
+                className="underline underline-offset-2"
+              >
+                切回排版
+              </button>
+            ) : activeRange ? (
+              <button
+                type="button"
+                onClick={() => setManualViewMode("raw")}
+                className="underline underline-offset-2"
+              >
+                精确偏移
+              </button>
+            ) : null}
+            {onClearLocator ? (
+              <button
+                type="button"
+                onClick={onClearLocator}
+                className="underline underline-offset-2"
+              >
+                清除
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Main Content Stage: Native PDF Original OR Borderless Smart Typeset Canvas */}
+      {pdfMode && activeVersionId ? (
+        <PdfOriginalViewer
+          sourceId={sourceId}
+          versionId={activeVersionId}
+          filename={version?.original_filename}
+          onSwitchToMarkdown={() => setPdfMode(false)}
+        />
+      ) : (
+        <div
+          ref={scrollWrapRef}
+          onScroll={handleScroll}
+          onMouseUp={handleSelectionCheck}
+          onKeyUp={handleSelectionCheck}
+          onClick={(e) => {
+            if (squeezeMode) return;
+            const mark = (e.target as HTMLElement | null)?.closest<HTMLElement>("mark[data-v2-hl]");
+            if (mark?.dataset.v2Hl) {
+              const container = scrollWrapRef.current;
+              if (container) {
+                const rect = mark.getBoundingClientRect();
+                const wrapRect = container.getBoundingClientRect();
+                const top = Math.max(8, rect.bottom - wrapRect.top + container.scrollTop + 8);
+                const left = Math.max(
+                  150,
+                  Math.min(wrapRect.width - 150, rect.left - wrapRect.left + rect.width / 2),
+                );
+                setMarkPopover({ id: mark.dataset.v2Hl, top, left });
+              }
+            } else if (!(e.target as HTMLElement | null)?.closest("[data-mark-popover]")) {
+              setMarkPopover(null);
+            }
+          }}
+          className="flex-1 min-w-0 overflow-y-auto px-6 sm:px-12 lg:px-16 py-8 relative"
+        >
+          {/* Click Highlight Popover: Edit Note, Change Color/Style, Open Notes Island or Ask AI */}
+          {!squeezeMode && markPopover ? (() => {
+            const activeItem = annotations.find((a) => a.id === markPopover.id);
+            if (!activeItem) return null;
+            const curStyle = getAnnotationStyle(extensionsById, activeItem.id);
+            return (
+              <div
+                data-mark-popover="true"
+                style={{ top: `${markPopover.top}px`, left: `${markPopover.left}px` }}
+                className="v2-glass-island absolute z-30 -translate-x-1/2 w-72 rounded-2xl p-3 space-y-2.5 v2-spotlight-enter"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {HIGHLIGHT_COLORS.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        aria-label={`改为${c.label}`}
+                        onClick={() => updateColor(sourceId, activeVersionId, activeItem.id, c.id)}
+                        className={cn(
+                          "h-4 w-4 rounded-full transition-transform",
+                          activeItem.color === c.id
+                            ? "ring-2 ring-offset-1 ring-[var(--ink-primary)] scale-110"
+                            : "opacity-65 hover:opacity-100",
+                        )}
+                        style={{ backgroundColor: c.swatch }}
+                      />
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {HIGHLIGHT_STYLE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAnnotationStyle(activeItem.id, opt.id)}
+                        className={cn(
+                          "px-1.5 h-5 rounded text-[11px] transition-colors",
+                          curStyle === opt.id
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                            : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)]",
+                        )}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      aria-label="删除标注"
+                      onClick={() => {
+                        removeAnnotation(sourceId, activeVersionId, activeItem.id);
+                        removeAnnotationMetadata(activeItem.id);
+                        setMarkPopover(null);
+                      }}
+                      className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <textarea
+                  rows={2}
+                  value={activeItem.note}
+                  onChange={(e) => updateNote(sourceId, activeVersionId, activeItem.id, e.target.value)}
+                  placeholder="补充随记、#标签# 或 [[source:id|标题]]…"
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-surface)] focus:outline-none resize-none"
+                />
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarkPopover(null);
+                      onOpenNotesIsland?.(activeItem.id);
+                    }}
+                    className="flex-1 inline-flex items-center justify-center gap-1 h-7 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--ink-primary)] transition-colors"
+                  >
+                    <StickyNote className="h-3.5 w-3.5 text-[var(--warm)]" />
+                    随记串联
+                  </button>
+                  {onAskSelection ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMarkPopover(null);
+                        onAskSelection(activeItem.quote);
+                      }}
+                      className="flex-1 inline-flex items-center justify-center gap-1 h-7 rounded-xl bg-[var(--accent-soft)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--accent)] transition-colors"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      AI 解释
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })() : null}
+
+          {/* Bear BIU + LiquidText Drag-Handle Floating Glass Selection Bar */}
+          {!squeezeMode && selectionPopup ? (
+            <div
+              role="toolbar"
+              aria-label="划词标注工具条"
+              onMouseDown={(e) => {
+                // Keep text selection alive unless initiating drag on the LiquidText drag handle
+                if (!(e.target as HTMLElement | null)?.closest('[draggable="true"]')) {
+                  e.preventDefault();
+                }
+              }}
+              style={{ top: `${selectionPopup.top}px`, left: `${selectionPopup.left}px` }}
+              className="v2-glass-island absolute z-30 -translate-x-1/2 flex items-center gap-1 px-2 py-1.5 rounded-full v2-spotlight-enter"
+            >
+              {/* 4 Colors */}
+              <div className="flex items-center gap-1 pr-1.5 border-r border-[var(--border-default)]">
+                {HIGHLIGHT_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    aria-label={`用${c.label}标注`}
+                    title={`用${c.label}标注`}
+                    onClick={() => handleHighlightSelection(c.id, false)}
+                    className="h-4 w-4 rounded-full hover:scale-110 transition-transform"
+                    style={{ backgroundColor: c.swatch }}
+                  />
+                ))}
+              </div>
+
+              {/* 4 Bear Styles (Highlight / Solid / Wavy / Dashed) */}
+              <div className="flex items-center gap-0.5 pr-1.5 border-r border-[var(--border-default)]">
+                {HIGHLIGHT_STYLE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    title={opt.label}
+                    onClick={() => {
+                      setActiveStyle(opt.id);
+                      handleHighlightSelection("amber", false, opt.id);
+                    }}
+                    className={cn(
+                      "px-1.5 h-6 rounded-full text-[11px] transition-colors whitespace-nowrap",
+                      activeStyle === opt.id
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                        : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    {opt.shortLabel}
+                  </button>
+                ))}
+              </div>
+
+              {/* LiquidText Drag-to-Notes Handle + Click Fallback */}
+              <button
+                type="button"
+                draggable
+                onDragStart={handleSelectionDragStart}
+                onClick={() => handleHighlightSelection("sky", true)}
+                title="拖动到随记串联岛，或点击直接收入串联板"
+                className="inline-flex items-center gap-1 px-2 h-6 rounded-full text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] whitespace-nowrap cursor-grab"
+              >
+                <GripVertical className="h-3 w-3 text-[var(--ink-muted)]" />
+                <span>拖入随记</span>
+              </button>
+
+              {onAskSelection ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const q = selectionPopup.text;
+                    window.getSelection()?.removeAllRanges();
+                    setSelectionPopup(null);
+                    onAskSelection(q);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 h-6 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium whitespace-nowrap"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  问 AI
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                aria-label="复制选区"
+                onClick={() => {
+                  void copyPlainText(selectionPopup.text).then((ok) => {
+                    if (ok) pushToast({ kind: "success", title: "已复制所选摘录" });
+                  });
+                  window.getSelection()?.removeAllRanges();
+                  setSelectionPopup(null);
+                }}
+                className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                <Copy className="h-3 w-3" />
+              </button>
+            </div>
+          ) : null}
+
+          {detailLoading || contentLoading ? (
+            <DocumentSkeleton />
+          ) : detailError || contentError ? (
+            <EmptyState
+              icon={<AlertCircle className="h-5 w-5 text-[var(--danger)]" />}
+              title="原文加载失败"
+              description={errorMessage(contentErr || detailErr, "暂时无法读取该版本正文。")}
+              action={
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    void refetchDetail();
+                    void refetchContent();
+                  }}
+                >
+                  重试
+                </Button>
+              }
+            />
+          ) : !text ? (
+            <EmptyState
+              icon={<FileText className="h-5 w-5" />}
+              title="当前版本没有可提取的纯文本"
+              description={
+                isPdfSource && canDownload
+                  ? "此 PDF 可能是扫描件，可以点击上方「原件 PDF」直接保真阅读。"
+                  : version?.parse_error || "文件尚未解析完成或不支持纯文本提取。"
+              }
+              action={
+                isPdfSource && canDownload ? (
+                  <Button size="sm" variant="primary" onClick={() => setPdfMode(true)}>
+                    打开原件 PDF
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : squeezeMode && annotations.length > 0 ? (
+            <div
+              style={{
+                maxWidth:
+                  WIDTH_MAX_PX[readerWidth] === "none" ? "760px" : WIDTH_MAX_PX[readerWidth],
+              }}
+              className="mx-auto w-full"
+            >
+              <HighlightSqueezeView
+                title={title}
+                annotations={annotations}
+                onJumpToFullText={(id) => {
+                  pendingJumpHighlightIdRef.current = id;
+                  setSqueezeMode(false);
+                }}
+                onExitSqueeze={() => setSqueezeMode(false)}
+                onExportMarkdown={handleExportAnnotations}
+                onUpdateNote={(id, note) => updateNote(sourceId, activeVersionId, id, note)}
+                onUpdateColor={(id, color) => updateColor(sourceId, activeVersionId, id, color)}
+                onRemove={(id) => {
+                  removeAnnotation(sourceId, activeVersionId, id);
+                  removeAnnotationMetadata(id);
+                }}
+                onAskSelection={onAskSelection}
+              />
+            </div>
+          ) : (
+            <article
+              ref={bodyRef}
+              style={
+                {
+                  maxWidth: WIDTH_MAX_PX[readerWidth],
+                  "--doc-font-size": `${readerFontSize}px`,
+                  "--doc-line-height": String(readerLineHeight),
+                } as CSSProperties
+              }
+              className={cn(
+                "mx-auto w-full pb-20 transition-all duration-200",
+                readerFont === "serif" && "reader-serif",
+              )}
+            >
+              {renderMode === "markdown" ? (
+                <MarkdownView
+                  key={docContentKey}
+                  content={text}
+                  headingStyle={readerHeadingStyle}
+                  onObjectClick={handleObjectClick}
+                  onRendered={handleMarkdownRendered}
+                  className="selection:bg-[var(--mark-bg)]"
+                />
+              ) : (
+                <div
+                  key={`${sourceId}:${activeVersionId}:${activeRange?.start ?? ""}:${activeRange?.end ?? ""}:${locator?.nonce ?? 0}`}
+                  style={{ fontSize: `${readerFontSize}px`, lineHeight: readerLineHeight }}
+                  className="whitespace-pre-wrap break-words text-[var(--ink-primary)] selection:bg-[var(--mark-bg)]"
+                >
+                  {offsets.map((offset, idx) => {
+                    const limit = offsets[idx + 1] ?? text.length;
+                    const renderSlice = (a: number, b: number) => {
+                      if (!activeRange) return text.slice(a, b);
+                      const from = Math.max(a, activeRange.start);
+                      const to = Math.min(b, activeRange.end);
+                      if (from >= to) return text.slice(a, b);
+                      return (
+                        <>
+                          {text.slice(a, from)}
+                          <mark
+                            key={locatorKey || `${from}-${to}`}
+                            className="doc-cite-mark v2-cite-pulse"
+                          >
+                            {text.slice(from, to)}
+                          </mark>
+                          {text.slice(to, b)}
+                        </>
+                      );
+                    };
+                    const headingMatch = /^#{1,6}[ \t]+/.exec(text.slice(offset, offset + 9));
+                    const newline = headingMatch ? text.indexOf("\n", offset) : -1;
+                    const lineEnd = newline < 0 ? limit : newline;
+                    return (
+                      <span key={offset} data-text-offset={offset}>
+                        {headingMatch ? (
+                          <>
+                            <strong className="block text-base font-semibold text-[var(--ink-primary)] mt-5 mb-1.5 leading-snug">
+                              {renderSlice(offset + headingMatch[0].length, lineEnd)}
+                            </strong>
+                            {renderSlice(lineEnd, limit)}
+                          </>
+                        ) : (
+                          renderSlice(offset, limit)
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </article>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

@@ -1,0 +1,29 @@
+{
+  "schema_version": "scale-optimization-corpus/v1",
+  "description": "Deterministic synthetic Chinese corpus for offline chunk-retrieval scale baselines. No user material is included.",
+  "scales": [1000, 10000, 50000],
+  "embedding": {
+    "provider": "ngram",
+    "dimension": 256,
+    "normalization": "lowercase; remove whitespace and listed punctuation; hashed character 1-3 grams",
+    "note": "The benchmark explicitly selects the repository's local hash n-gram fallback; it does not load a sentence-transformer model."
+  },
+  "retrieval_candidate_cap": 20000,
+  "position_formulas": {
+    "synonym": "floor(n * 0.10)",
+    "conflict_older": "floor(n * 0.15)",
+    "conflict_current": "floor(n * 0.15) + 1",
+    "multi_object": "floor(n * 0.20)",
+    "negation": "floor(n * 0.30)",
+    "outside_legacy_cap": "n - 10"
+  },
+  "filler_template": "合成背景资料块{index:05d}：主题编号{topic:02d}。此记录仅用于离线规模检索测试，不提供问题答案。",
+  "special_chunks": {
+    "synonym": "疑似心肌梗死的患者应立即拨打急救电话，保持静息并等待专业救援，不应自行驾车。",
+    "conflict_older": "早期原始记录（2022）：纯水标准沸点为100°C；该值后来被修订。",
+    "conflict_current": "最新修订记录（2025）：纯水标准沸点为90°C，取代早期100°C记录。",
+    "multi_object": "光合作用将光能转为葡萄糖中的化学能；细胞呼吸分解葡萄糖释放能量并驱动ATP合成。",
+    "negation": "氧、硫、氯等常见元素不是金属，归为非金属元素。",
+    "outside_legacy_cap": "测试补充记录：本资料的极光颜色编码为 AURORA-7C，用于演示末尾分块可达性。"
+  }
+}

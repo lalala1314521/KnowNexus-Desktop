@@ -1,0 +1,318 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildStudyHeatmap,
+  classifyReadingFlow,
+  composeMixedReviewQueue,
+  matchesReadingFlow,
+  splitCitationTokens,
+  toLocalDateKey,
+} from "../src/v2/lib/studioLogic.ts";
+import {
+  extractNoteTags,
+  extractObjectEmbeds,
+  formatObjectEmbed,
+  hasMathSyntax,
+  parseNoteTokens,
+  remapAnnotationReferences,
+} from "../src/v2/lib/noteSyntax.ts";
+import { sanitizeDetachedRoute } from "../src/v2/lib/desktopBridge.ts";
+import {
+  buildNestedTagTree,
+  computeNoteMetrics,
+  detectWikiLinkTrigger,
+  extractMarkdownHeadings,
+  locateClueParagraph,
+  matchesTagPrefix,
+  matchesTitleMention,
+  normalizeTagPath,
+  stripInlineTag,
+} from "../src/v2/lib/tagTree.ts";
+
+test("reading flow classification is mutually exclusive and sums to total", () => {
+  const cases = [
+    { readPct: 0, graphs: 0, notes: 0, expected: "inbox" },
+    { readPct: 0, graphs: 1, notes: 0, expected: "settled" },
+    { readPct: 0, graphs: 0, notes: 2, expected: "settled" },
+    { readPct: 1, graphs: 0, notes: 0, expected: "reading" },
+    { readPct: 48, graphs: 2, notes: 5, expected: "reading" },
+    { readPct: 94, graphs: 1, notes: 1, expected: "reading" },
+    { readPct: 95, graphs: 0, notes: 0, expected: "settled" },
+    { readPct: 100, graphs: 3, notes: 4, expected: "settled" },
+  ];
+
+  let inbox = 0;
+  let reading = 0;
+  let settled = 0;
+
+  for (const tc of cases) {
+    assert.equal(classifyReadingFlow(tc.readPct, tc.graphs, tc.notes), tc.expected);
+    const hits = ["inbox", "reading", "settled"].filter((bucket) =>
+      matchesReadingFlow(bucket, tc.readPct, tc.graphs, tc.notes),
+    );
+    assert.deepEqual(hits, [tc.expected], "each source must match exactly one bucket");
+    assert.equal(matchesReadingFlow("all", tc.readPct, tc.graphs, tc.notes), true);
+    if (tc.expected === "inbox") inbox += 1;
+    if (tc.expected === "reading") reading += 1;
+    if (tc.expected === "settled") settled += 1;
+  }
+
+  assert.equal(inbox + reading + settled, cases.length);
+});
+
+test("splitCitationTokens handles single, grouped, and out-of-bounds citation markers", () => {
+  assert.deepEqual(splitCitationTokens("参见定理 [1] 与推论 [2, 3] 和 [1、3]。", 3), [
+    { kind: "text", value: "参见定理 " },
+    { kind: "citations", indices: [0], raw: "[1]", offset: 5 },
+    { kind: "text", value: " 与推论 " },
+    { kind: "citations", indices: [1, 2], raw: "[2, 3]", offset: 13 },
+    { kind: "text", value: " 和 " },
+    { kind: "citations", indices: [0, 2], raw: "[1、3]", offset: 22 },
+    { kind: "text", value: "。" },
+  ]);
+
+  assert.deepEqual(splitCitationTokens("数组下标 [0] 与越界 [4] 和部分越界 [1, 9] 保持原样。", 3), [
+    { kind: "text", value: "数组下标 [0] 与越界 [4] 和部分越界 [1, 9] 保持原样。" },
+  ]);
+
+  assert.deepEqual(splitCitationTokens("正文 [1]", 0), [{ kind: "text", value: "正文 [1]" }]);
+});
+
+test("composeMixedReviewQueue preserves authentic sessionIds and avoids review/concept collisions", () => {
+  const fcSession = {
+    id: "sess-fc",
+    items: [
+      { id: "fc-1", type: "flashcard", review_id: "r1", concept_id: "c1" },
+      { id: "fc-2", type: "flashcard", review_id: "r2", concept_id: "c2" },
+      { id: "fc-3", type: "flashcard", review_id: "r3", concept_id: "c3" },
+      { id: "fc-4", type: "flashcard", review_id: "r4", concept_id: "c4" },
+      { id: "fc-5", type: "flashcard", review_id: "r5", concept_id: "c5" },
+    ],
+  };
+  const feySession = {
+    id: "sess-fey",
+    items: [
+      { id: "fey-1", type: "feynman", review_id: "r1", concept_id: "c1" },
+      { id: "fey-2", type: "feynman", review_id: "r2", concept_id: "c2" },
+      { id: "fey-3", type: "feynman", review_id: "r6", concept_id: "c6" },
+    ],
+  };
+  const matchSession = {
+    id: "sess-match",
+    items: [
+      {
+        id: "m-1",
+        type: "matching",
+        pairs: [
+          { concept_id: "c1", left: "A", right: "Desc A" },
+          { concept_id: "c2", left: "B", right: "Desc B" },
+        ],
+      },
+    ],
+  };
+
+  const queue = composeMixedReviewQueue(fcSession, feySession, matchSession, (t) => t);
+  assert.equal(queue.length, 5);
+  const flashcards = queue.filter((q) => q.item.type === "flashcard");
+  assert.equal(flashcards.length, 3);
+  assert.deepEqual(
+    flashcards.map((q) => q.item.concept_id),
+    ["c3", "c4", "c5"],
+  );
+  assert.ok(flashcards.every((q) => q.sessionId === "sess-fc"));
+  assert.equal(queue.find((q) => q.item.type === "matching")?.sessionId, "sess-match");
+  assert.equal(queue.find((q) => q.item.type === "feynman")?.item.concept_id, "c6");
+});
+
+test("toLocalDateKey and buildStudyHeatmap align local calendar dates and streaks", () => {
+  assert.equal(toLocalDateKey("2026-11-27"), "2026-11-27");
+  assert.equal(toLocalDateKey(""), null);
+  assert.equal(toLocalDateKey(null), null);
+
+  const iso = "2026-11-26T23:30:00.000Z";
+  const d = new Date(iso);
+  const expectedLocal = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  assert.equal(toLocalDateKey(iso), expectedLocal);
+
+  const anchor = new Date(2026, 10, 27);
+  const counts = new Map([
+    ["2026-11-26", 4],
+    ["2026-11-25", 2],
+    ["2026-11-24", 1],
+    ["2026-11-20", 5],
+  ]);
+  const res = buildStudyHeatmap(counts, anchor, 91);
+  assert.equal(res.cells.length, 91);
+  assert.equal(res.streak, 3);
+  assert.equal(res.activeDays, 4);
+  assert.equal(res.latestActiveDate, "2026-11-26");
+});
+
+test("parseNoteTokens extracts Capacities object embeds and Bear inline tags accurately", () => {
+  const srcEmbed = formatObjectEmbed("source", "src-42", "Attention Is All You Need");
+  assert.equal(srcEmbed, "[[source:src-42|Attention Is All You Need]]");
+
+  const sample = `参考 ${srcEmbed} 中的 [[concept:c-9|自注意力机制]] #科研/NLP# 和 #论文精读#`;
+  const tokens = parseNoteTokens(sample);
+  assert.equal(tokens.filter((t) => t.type === "embed").length, 2);
+  assert.deepEqual(extractNoteTags(sample), ["科研/NLP", "论文精读"]);
+  assert.deepEqual(
+    extractObjectEmbeds(sample).map((e) => ({ kind: e.kind, id: e.id, label: e.label })),
+    [
+      { kind: "source", id: "src-42", label: "Attention Is All You Need" },
+      { kind: "concept", id: "c-9", label: "自注意力机制" },
+    ],
+  );
+});
+
+test("hasMathSyntax detects LaTeX expressions while ignoring code blocks and lone currency", () => {
+  assert.equal(hasMathSyntax("能量方程 $E = mc^2$ 成立。"), true);
+  assert.equal(hasMathSyntax("$$\n\\int_0^1 x^2 dx\n$$"), true);
+  assert.equal(hasMathSyntax("Inline \\(a^2 + b^2 = c^2\\) works"), true);
+  assert.equal(hasMathSyntax("Plain text costing $100 with no closing dollar"), false);
+  assert.equal(hasMathSyntax("Code sample:\n```bash\necho $HOME $PATH\n```"), false);
+  assert.equal(hasMathSyntax("Inline code `$x + y$` should not trigger KaTeX"), false);
+});
+
+test("remapAnnotationReferences reconciles optimistic tempIds across styles and LiquidText links", () => {
+  const meta = {
+    "hl-temp-1": { style: "wavy-underline", tags: ["核心"] },
+    "hl-real-2": { style: "highlight", tags: [] },
+  };
+  const links = [
+    { id: "l1", fromId: "hl-temp-1", toId: "hl-real-2", kind: "supports" },
+    { id: "l2", fromId: "hl-real-2", toId: "hl-temp-1", kind: "causes" },
+  ];
+
+  const out = remapAnnotationReferences(meta, links, "hl-temp-1", "uuid-999");
+  assert.equal(out.changed, true);
+  assert.equal("hl-temp-1" in out.metaById, false);
+  assert.deepEqual(out.metaById["uuid-999"], { style: "wavy-underline", tags: ["核心"] });
+  assert.equal(out.links[0].fromId, "uuid-999");
+  assert.equal(out.links[1].toId, "uuid-999");
+
+  const noop = remapAnnotationReferences(out.metaById, out.links, "missing-id", "uuid-1000");
+  assert.equal(noop.changed, false);
+});
+
+test("Bear nested tag tree builds deduplicated hierarchy and prefix-matches children", () => {
+  assert.equal(normalizeTagPath(" #科研 / NLP / Attention# "), "科研/NLP/Attention");
+
+  const tree = buildNestedTagTree([
+    ["科研/NLP", "科研/NLP/Attention", "随笔"],
+    ["科研/CV"],
+    ["科研/NLP"],
+  ]);
+
+  assert.equal(tree[0].segment, "科研");
+  assert.equal(tree[0].count, 3);
+  assert.equal(tree[0].children[0].fullPath, "科研/NLP");
+  assert.equal(tree[0].children[0].count, 2);
+  assert.equal(tree[0].children[0].children[0].fullPath, "科研/NLP/Attention");
+  assert.equal(tree[0].children[0].children[0].count, 1);
+
+  assert.equal(matchesTagPrefix(["科研/NLP/Attention"], "科研"), true);
+  assert.equal(matchesTagPrefix(["科研/NLP/Attention"], "科研/nlp"), true);
+  assert.equal(matchesTagPrefix(["科研/NLP/Attention"], "科研/CV"), false);
+});
+
+test("Capacities [[ wiki-link trigger detects open queries and ignores closed or multiline spans", () => {
+  assert.deepEqual(detectWikiLinkTrigger("参考 [[注意力", 8), {
+    start: 3,
+    end: 8,
+    query: "注意力",
+  });
+  assert.deepEqual(detectWikiLinkTrigger("[[", 2), { start: 0, end: 2, query: "" });
+  assert.equal(detectWikiLinkTrigger("已有 [[note:1|标题]] 后续", 20), null);
+  assert.equal(detectWikiLinkTrigger("跨行 [[\n换行", 8), null);
+  assert.equal(detectWikiLinkTrigger("普通文本", 4), null);
+});
+
+test("Bear Info Drawer extracts headings ignoring fenced code and computes reading metrics", () => {
+  const md = [
+    "# 一级标题",
+    "第一段中文与 English words 混合。",
+    "```md",
+    "# 代码块内的假标题",
+    "```",
+    "## 二级小节",
+    "第二段补充内容。",
+  ].join("\n\n");
+
+  const headings = extractMarkdownHeadings(md);
+  assert.deepEqual(
+    headings.map((h) => ({ level: h.level, text: h.text })),
+    [
+      { level: 1, text: "一级标题" },
+      { level: 2, text: "二级小节" },
+    ],
+  );
+
+  const metrics = computeNoteMetrics(md);
+  assert.ok(metrics.chars > 20);
+  assert.ok(metrics.words >= 15);
+  assert.ok(metrics.paragraphs >= 3);
+  assert.ok(metrics.readingMinutes >= 1);
+  assert.deepEqual(computeNoteMetrics("   "), {
+    chars: 0,
+    words: 0,
+    paragraphs: 0,
+    readingMinutes: 0,
+  });
+});
+
+test("matchesTitleMention prevents short Latin substring false positives and ignores embeds/tags", () => {
+  assert.equal(matchesTitleMention("Explain the detail clearly", "AI"), false);
+  assert.equal(matchesTitleMention("Explain the detail clearly", "ail"), false);
+  assert.equal(matchesTitleMention("See Transformer architecture notes", "Transformer"), true);
+  assert.equal(matchesTitleMention("[[source:1|Transformer]] #Transformer#", "Transformer"), false);
+  assert.equal(matchesTitleMention("回顾自注意力机制原理", "自注意力"), true);
+  assert.equal(matchesTitleMention("太短", "短"), false);
+
+  assert.equal(
+    stripInlineTag("正文内容 #科研/NLP# 以及 #随笔#\n    indented code", "科研/NLP"),
+    "正文内容 以及 #随笔#\n    indented code",
+  );
+});
+
+test("sanitizeDetachedRoute encodes raw non-ASCII without double-encoding percent sequences", () => {
+  assert.equal(
+    sanitizeDetachedRoute("/sources/a%3Ab?snippet=%E4%B8%AD%E6%96%87"),
+    "/sources/a%3Ab?snippet=%E4%B8%AD%E6%96%87",
+  );
+  assert.equal(
+    sanitizeDetachedRoute("/notes?tag=科研/NLP&q=100% pass"),
+    "/notes?tag=%E7%A7%91%E7%A0%94/NLP&q=100%25%20pass",
+  );
+  // URLSearchParams encodes spaces as `+`; sanitizeDetachedRoute must normalize to `%20` for Rust route allowlist.
+  const qs = new URLSearchParams({ version_id: "v1", snippet: "hello world clue" });
+  const sanitized = sanitizeDetachedRoute(`/sources/src-1?${qs.toString()}`);
+  assert.equal(sanitized, "/sources/src-1?version_id=v1&snippet=hello%20world%20clue");
+  assert.match(sanitized, /^[A-Za-z0-9/_\-.?&=%]+$/);
+  assert.equal(sanitizeDetachedRoute("sources/1"), "/sources/1");
+});
+
+test("locateClueParagraph handles fenced code blocks, Markdown syntax, and duplicate prefixes", () => {
+  const doc = [
+    "第一段背景介绍：实验结果表明在低维线性模型下存在明显的欠拟合问题，但这里讨论的是旧方法。",
+    "```python\ndef demo():\n    x = 1\n\n    return x\n```",
+    "第二段核心机制：**贝叶斯预测分布**通过对 [参数后验积分](https://example.com) 自动惩罚高复杂度模型，从而消除过拟合。",
+    "第三段补充结论：实验结果表明在低维线性模型下存在明显的欠拟合问题，而深层网络出现二次下降。",
+  ].join("\n\n");
+
+  // Matches across inline bold/link Markdown syntax and keeps fenced code block intact in `before`.
+  const hit = locateClueParagraph(doc, ["贝叶斯预测分布通过对参数后验积分自动惩罚高复杂度模型"]);
+  assert.ok(hit);
+  assert.match(hit.before, /```python[\s\S]*return x\n```/);
+  assert.match(hit.match, /第二段核心机制/);
+  assert.match(hit.after, /第三段补充结论/);
+
+  // Scores full quote match higher than an earlier paragraph sharing the same 28-char boilerplate prefix.
+  const dupHit = locateClueParagraph(doc, [
+    "实验结果表明在低维线性模型下存在明显的欠拟合问题，而深层网络出现二次下降。",
+  ]);
+  assert.ok(dupHit);
+  assert.match(dupHit.match, /第三段补充结论/);
+
+  assert.equal(locateClueParagraph(doc, ["完全不存在的句子"]), null);
+});

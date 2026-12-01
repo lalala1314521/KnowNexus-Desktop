@@ -1,0 +1,1 @@
+.v2-card-perspective{perspective:1200px}.v2-card-inner{transform-style:preserve-3d;transition:transform .44s var(--ease-silk)}.v2-card-flipped{transform:rotateY(180deg)}.v2-card-face{backface-visibility:hidden;-webkit-backface-visibility:hidden}.v2-card-back{transform:rotateY(180deg)}

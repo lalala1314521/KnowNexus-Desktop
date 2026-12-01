@@ -1,0 +1,215 @@
+/* Workspace, Borderless Reader, Multi-Style Highlights & Floating Glass Islands (code-split with WorkspacePage) */
+
+/* Citation highlight mark in DocumentPane + gentle arrival pulse */
+.doc-cite-mark {
+  background-color: var(--mark-bg);
+  color: var(--ink-primary);
+  border-bottom: 2px solid var(--mark-border);
+  border-radius: 4px;
+  padding: 1px 3px;
+}
+
+@keyframes v2-cite-pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  45% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+.v2-cite-pulse {
+  animation: v2-cite-pulse-ring 1.35s var(--ease-out-expo) 2;
+}
+
+/* Bear-Inspired 4 Colors × 4 Styles User Highlights */
+.v2-hl {
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+  cursor: pointer;
+  transition: filter 140ms ease, box-shadow 140ms ease;
+}
+.v2-hl:hover { filter: brightness(0.95); }
+
+.v2-hl-amber { --hl-bg: rgba(245, 158, 11, 0.24); --hl-line: #d97706; }
+.v2-hl-emerald { --hl-bg: rgba(16, 185, 129, 0.22); --hl-line: #059669; }
+.v2-hl-sky { --hl-bg: rgba(56, 189, 248, 0.22); --hl-line: #0284c7; }
+.v2-hl-rose { --hl-bg: rgba(244, 63, 94, 0.2); --hl-line: #e11d48; }
+
+.v2-hl-style-highlight,
+.v2-hl:not([class*="v2-hl-style-"]) {
+  background-color: var(--hl-bg);
+  border-bottom: 2px solid color-mix(in srgb, var(--hl-line) 50%, transparent);
+}
+.v2-hl-style-solid-underline {
+  background-color: transparent;
+  text-decoration-line: underline;
+  text-decoration-style: solid;
+  text-decoration-color: var(--hl-line);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+.v2-hl-style-wavy-underline {
+  background-color: transparent;
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-color: var(--hl-line);
+  text-decoration-thickness: 1.6px;
+  text-underline-offset: 3px;
+}
+.v2-hl-style-dashed-underline {
+  background-color: transparent;
+  border-bottom: 2px dashed var(--hl-line);
+  border-radius: 0;
+}
+
+.v2-hl-flash { box-shadow: 0 0 0 3px var(--accent); }
+
+/* Restrained Reading Surface Themes (Backward compatible with ReaderPaper values) */
+.v2-paper-sepia {
+  background-color: #faf7f0;
+  --bg-surface: #faf7f0;
+  --bg-subtle: #f2ece0;
+  --border-default: rgba(68, 56, 40, 0.08);
+  --ink-primary: #1f1b16;
+  --ink-secondary: #574e42;
+}
+[data-theme="dark"] .v2-paper-sepia {
+  background-color: #181715;
+  --bg-surface: #181715;
+  --bg-subtle: #22201d;
+  --border-default: rgba(255, 248, 238, 0.08);
+  --ink-primary: #efebe3;
+  --ink-secondary: #aba294;
+}
+
+.v2-paper-bamboo {
+  background-color: #f4f7f6;
+  --bg-surface: #f4f7f6;
+  --bg-subtle: #e9efed;
+  --border-default: rgba(24, 52, 46, 0.08);
+  --ink-primary: #162320;
+  --ink-secondary: #485e58;
+}
+[data-theme="dark"] .v2-paper-bamboo {
+  background-color: #131817;
+  --bg-surface: #131817;
+  --bg-subtle: #1c2422;
+  --border-default: rgba(220, 240, 235, 0.08);
+  --ink-primary: #e6efec;
+  --ink-secondary: #98aea8;
+}
+
+/* Native PDF Dual-Mode Preview Frame */
+.v2-pdf-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background-color: var(--bg-app);
+}
+
+/* Floating Frosted-Glass Plugin Island Window */
+.v2-island-window {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  border-radius: 20px;
+  overflow: hidden;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 84px);
+}
+.v2-island-header {
+  height: 40px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: grab;
+  user-select: none;
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+.v2-island-header:active {
+  cursor: grabbing;
+}
+.v2-island-resize-grip {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  border-bottom-right-radius: 14px;
+  opacity: 0.45;
+}
+.v2-island-resize-grip:hover {
+  opacity: 0.9;
+}
+
+/* Subtle Floating Right-Edge Glass Plugin Dock */
+.v2-plugin-dock {
+  position: fixed;
+  right: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 28;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 999px;
+}
+.v2-plugin-dock-btn {
+  position: relative;
+  height: 36px;
+  width: 36px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-secondary);
+  transition: background-color 150ms ease, color 150ms ease, transform 180ms var(--ease-spring);
+}
+.v2-plugin-dock-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--ink-primary);
+  transform: scale(1.06);
+}
+.v2-plugin-dock-btn[data-active="true"] {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* LiquidText Drop Zone Active Glow */
+.v2-drop-zone-active {
+  border-color: var(--accent) !important;
+  background-color: var(--accent-soft) !important;
+}
+
+/* Split Pane */
+@media (min-width: 1024px) {
+  .v2-split-left { width: var(--split-w, 58%); }
+}
+
+.v2-split-handle {
+  width: 8px;
+  cursor: col-resize;
+  position: relative;
+  flex-shrink: 0;
+}
+.v2-split-handle::before {
+  content: "";
+  position: absolute;
+  inset: 0 3.5px;
+  background: var(--border-default);
+  transition: background-color 150ms ease;
+}
+.v2-split-handle:hover::before,
+.v2-split-handle[data-dragging="true"]::before {
+  inset: 0 2.5px;
+  background: var(--accent);
+}

@@ -1,0 +1,305 @@
+"""SQLite 工作台 9 张扩展表 CRUD、并发版本锁、幂等迁移与联合备份恢复一致性测试。"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from app.config import config
+from app.memory import repository
+from app.memory.database import get_connection, init_db
+from app.memory.repos.workspace_repo import BoardVersionConflictError
+from app.services import source_backup, source_storage
+from app.web.routers.common import ApiError
+from app.web.routers.workspace import (
+    workspace_create_note,
+    workspace_create_space,
+    workspace_migrate_local,
+    workspace_snapshot,
+    workspace_upsert_annotation_extension,
+    workspace_upsert_board_overlay,
+)
+from app.web.schemas import (
+    AnnotationExtensionUpsertRequest,
+    BoardOverlayUpsertRequest,
+    SpaceCreateRequest,
+    StandaloneNoteCreateRequest,
+    WorkspaceMigrateLocalRequest,
+)
+
+
+class WorkspacePersistenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_db = config.DATABASE_PATH
+        self._orig_data_dir = os.environ.get("KNOWNEXUS_DATA_DIR")
+        self.db_path = Path(self._tmp.name) / "workspace_test.db"
+        config.DATABASE_PATH = str(self.db_path)
+        os.environ.pop("KNOWNEXUS_DATA_DIR", None)
+        init_db()
+        # Verify init_db is idempotent
+        init_db()
+
+    def tearDown(self) -> None:
+        config.DATABASE_PATH = self._orig_db
+        if self._orig_data_dir is None:
+            os.environ.pop("KNOWNEXUS_DATA_DIR", None)
+        else:
+            os.environ["KNOWNEXUS_DATA_DIR"] = self._orig_data_dir
+        self._tmp.cleanup()
+
+    def test_all_workspace_tables_crud_and_cascades(self) -> None:
+        # Persist a real source + annotation to verify FK cascade on annotation_extensions
+        persisted = source_storage.persist_source(
+            title="Test Source",
+            source_name="test.txt",
+            source_type="text",
+            raw=b"hello world content",
+            content="hello world content",
+            original_filename="test.txt",
+        )
+        source_id = persisted["source"]["id"]
+        version_id = persisted["version"]["id"]
+        ann = repository.create_source_annotation(
+            source_id,
+            version_id,
+            "hello world",
+            note="first note",
+            color="amber",
+            char_start=0,
+            char_end=11,
+        )
+
+        # Spaces + Space Items + Cascade delete
+        space = repository.create_space("研究空间", icon="book", color="#1e56a0")
+        updated_space = repository.replace_space_items(
+            space["id"],
+            [
+                {"item_type": "source", "item_id": source_id},
+                {"item_type": "source", "item_id": source_id},  # dedup
+            ],
+        )
+        self.assertEqual(len(updated_space["items"]), 1)
+
+        # Standalone note
+        note = repository.create_standalone_note(
+            "关于 [[概念A]] 的独立思考",
+            title="核心洞察",
+            color="emerald",
+            tags=["研究/AI", "研究/AI", "#重点#"],
+            pinned=True,
+            source_id=source_id,
+        )
+        self.assertEqual(note["tags"], ["研究/AI", "重点"])
+        self.assertTrue(note["pinned"])
+
+        # Annotation extension (style + tags + pinned)
+        ext = repository.upsert_annotation_extension(
+            ann["id"],
+            style="wavy-underline",
+            tags=["核心", "引用"],
+            pinned=True,
+        )
+        self.assertEqual(ext["style"], "wavy-underline")
+        self.assertEqual(ext["tags"], ["核心", "引用"])
+        self.assertTrue(ext["pinned"])
+
+        # Bidirectional Note Links (unique dedup)
+        link1 = repository.create_note_link("note", note["id"], "annotation", ann["id"], relation_label="支撑")
+        link2 = repository.create_note_link("note", note["id"], "annotation", ann["id"], relation_label="强支撑")
+        self.assertEqual(link1["id"], link2["id"])
+        self.assertEqual(link2["relation_label"], "强支撑")
+
+        # Window Layouts, Ask UI Sessions, Watched Vaults
+        repository.upsert_window_layout("reader-islands", {"ask": {"mode": "floating", "x": 100}})
+        repository.upsert_ask_ui_session(
+            "ask-thread-1",
+            title="主线提问",
+            scope={"kind": "all"},
+            messages=[{"id": "u1", "role": "user", "text": "什么是注意力机制？"}],
+        )
+        vault = repository.upsert_watched_vault("D:/Notes/Vault")
+        self.assertTrue(vault["enabled"])
+
+        snap = repository.get_workspace_snapshot()
+        self.assertEqual(len(snap["spaces"]), 1)
+        self.assertEqual(len(snap["standalone_notes"]), 1)
+        self.assertIn(ann["id"], snap["annotation_extensions"])
+        self.assertEqual(len(snap["note_links"]), 1)
+        self.assertIn("reader-islands", snap["window_layouts"])
+        self.assertEqual(len(snap["ask_ui_sessions"]), 1)
+        self.assertEqual(len(snap["watched_vaults"]), 1)
+
+        # Deleting parent annotation cascades to annotation_extensions and polymorphic note_links
+        self.assertTrue(repository.delete_source_annotation(ann["id"]))
+        self.assertNotIn(ann["id"], repository.list_annotation_extensions())
+        self.assertEqual(repository.list_note_links(), [])
+
+        # update_standalone_note rejects clearing both title and content
+        with self.assertRaises(ValueError):
+            repository.update_standalone_note(note["id"], title="  ", content="  ")
+
+        # Deleting standalone_note cleans polymorphic space_items & note_links
+        repository.replace_space_items(
+            space["id"],
+            [{"item_type": "note", "item_id": note["id"]}],
+        )
+        self.assertTrue(repository.delete_standalone_note(note["id"]))
+        conn = get_connection()
+        try:
+            note_items = conn.execute(
+                "SELECT COUNT(*) FROM space_items WHERE item_type = 'note'"
+            ).fetchone()[0]
+            self.assertEqual(note_items, 0)
+        finally:
+            conn.close()
+
+        # Deleting parent space cascades to space_items
+        self.assertTrue(repository.delete_space(space["id"]))
+        conn = get_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM space_items").fetchone()[0]
+            self.assertEqual(count, 0)
+        finally:
+            conn.close()
+
+    def test_board_overlay_optimistic_concurrency_returns_409(self) -> None:
+        v1 = repository.upsert_board_overlay("graph-42", {"positions": {"n1": {"x": 10, "y": 20}}}, expected_version=0)
+        self.assertEqual(v1["version"], 1)
+
+        v2 = repository.upsert_board_overlay("graph-42", {"positions": {"n1": {"x": 50, "y": 60}}}, expected_version=1)
+        self.assertEqual(v2["version"], 2)
+
+        with self.assertRaises(BoardVersionConflictError) as ctx:
+            repository.upsert_board_overlay("graph-42", {"positions": {}}, expected_version=1)
+        self.assertEqual(ctx.exception.current_version, 2)
+
+        # Router surfaces 409 ApiError
+        with self.assertRaises(ApiError) as api_err:
+            workspace_upsert_board_overlay(
+                "graph-42",
+                BoardOverlayUpsertRequest(payload={"positions": {}}, expected_version=1),
+            )
+        self.assertEqual(api_err.exception.status, 409)
+
+    def test_migrate_local_payload_is_idempotent_and_skips_orphans(self) -> None:
+        persisted = source_storage.persist_source(
+            title="Migrate Source",
+            source_name="m.txt",
+            source_type="text",
+            raw=b"migration sample",
+            content="migration sample",
+            original_filename="m.txt",
+        )
+        source_id = persisted["source"]["id"]
+        version_id = persisted["version"]["id"]
+        ann = repository.create_source_annotation(
+            source_id,
+            version_id,
+            "migration",
+        )
+
+        payload = WorkspaceMigrateLocalRequest(
+            spaces=[{
+                "id": "col-1",
+                "name": "默认专题",
+                "color": "#1e56a0",
+                "items": [{"item_type": "source", "item_id": source_id}],
+            }],
+            standalone_notes=[{
+                "id": "note-legacy-1",
+                "title": "旧笔记",
+                "content": "来自 localStorage",
+                "color": "sky",
+                "tags": ["旧标签"],
+                "source_id": "non-existent-source",
+            }],
+            annotation_extensions={
+                ann["id"]: {"style": "solid-underline", "tags": ["重要"], "pinned": True},
+                "orphan-ann-id": {"style": "highlight", "tags": ["孤儿"], "pinned": False},
+            },
+            note_links=[{
+                "id": "nlink-1",
+                "from_type": "note",
+                "from_id": "note-legacy-1",
+                "to_type": "annotation",
+                "to_id": ann["id"],
+                "relation_label": "supports",
+            }],
+            board_overlays={"global": {"positions": {"a": {"x": 1, "y": 2}}, "stages": [], "customEdges": [], "pinnedNotes": []}},
+            window_layouts={"reader-islands": {"ask": {"mode": "docked-right"}}},
+            ask_ui_sessions=[{"thread_id": "ask-old-1", "title": "旧会话", "scope": {"kind": "all"}, "messages": []}],
+        )
+
+        first = workspace_migrate_local(payload)
+        stats1 = first["data"]["stats"]
+        self.assertEqual(stats1["spaces_imported"], 1)
+        self.assertEqual(stats1["notes_imported"], 1)
+        self.assertEqual(stats1["extensions_imported"], 1)
+        self.assertEqual(stats1["extensions_skipped_orphan"], 1)
+        self.assertEqual(stats1["links_imported"], 1)
+        self.assertEqual(stats1["boards_imported"], 1)
+        self.assertEqual(stats1["layouts_imported"], 1)
+        self.assertEqual(stats1["ask_sessions_imported"], 1)
+
+        # Running migration a second time must be a complete no-op
+        second = workspace_migrate_local(payload)
+        stats2 = second["data"]["stats"]
+        self.assertEqual(stats2["spaces_imported"], 0)
+        self.assertEqual(stats2["notes_imported"], 0)
+        self.assertEqual(stats2["extensions_imported"], 0)
+        self.assertEqual(stats2["links_imported"], 0)
+        self.assertEqual(stats2["boards_imported"], 0)
+        self.assertEqual(stats2["layouts_imported"], 0)
+        self.assertEqual(stats2["ask_sessions_imported"], 0)
+
+        snap = workspace_snapshot()["data"]
+        self.assertEqual(snap["annotation_extensions"][ann["id"]]["style"], "solid-underline")
+
+    def test_joint_backup_and_restore_preserves_all_workspace_tables(self) -> None:
+        persisted = source_storage.persist_source(
+            title="Backup Source",
+            source_name="backup.txt",
+            source_type="text",
+            raw=b"backup test body",
+            content="backup test body",
+            original_filename="backup.txt",
+        )
+        ann = repository.create_source_annotation(
+            persisted["source"]["id"],
+            persisted["version"]["id"],
+            "backup test",
+        )
+        workspace_create_space(SpaceCreateRequest(name="备份专题"))
+        workspace_create_note(StandaloneNoteCreateRequest(title="备份笔记", content="正文"))
+        workspace_upsert_annotation_extension(
+            ann["id"],
+            AnnotationExtensionUpsertRequest(style="dashed-underline", tags=["备份"], pinned=True),
+        )
+        workspace_upsert_board_overlay(
+            "global",
+            BoardOverlayUpsertRequest(payload={"positions": {"k1": {"x": 8, "y": 9}}}),
+        )
+
+        backup_dir = Path(self._tmp.name) / "joint_backup"
+        restore_dir = Path(self._tmp.name) / "restored_env"
+
+        source_backup.create_backup(backup_dir, database_path=self.db_path)
+        restored = source_backup.restore_backup(backup_dir, restore_dir)
+        restored_db = Path(restored["database_path"])
+
+        with closing(sqlite3.connect(restored_db)) as conn:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM spaces").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM standalone_notes").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM annotation_extensions").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM board_overlays").fetchone()[0], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

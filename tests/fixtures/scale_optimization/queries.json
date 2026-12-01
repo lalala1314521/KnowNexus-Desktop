@@ -1,0 +1,44 @@
+{
+  "schema_version": "scale-optimization-queries/v1",
+  "top_k": 5,
+  "cases": [
+    {
+      "id": "zh-synonym-heart-attack",
+      "category": "Chinese synonym",
+      "query": "心梗急救时首先应做什么？",
+      "gold_role": "synonym"
+    },
+    {
+      "id": "multi-object-energy",
+      "category": "multi-object",
+      "query": "比较光合作用与细胞呼吸的能量去向。",
+      "gold_role": "multi_object"
+    },
+    {
+      "id": "negation-nonmetals",
+      "category": "negation",
+      "query": "哪些常见元素不是金属？",
+      "gold_role": "negation"
+    },
+    {
+      "id": "conflicting-revision",
+      "category": "conflicting records and recency",
+      "query": "最新修订记录中，纯水的标准沸点是多少？",
+      "gold_role": "conflict_current",
+      "decoy_role": "conflict_older"
+    },
+    {
+      "id": "unsupported-no-answer",
+      "category": "no answer",
+      "query": "这份资料里木星的轨道周期是多少？",
+      "gold_role": null
+    },
+    {
+      "id": "target-after-legacy-cap",
+      "category": "target beyond legacy 20000 candidate range",
+      "query": "归档末尾的极光颜色编码是什么？",
+      "gold_role": "outside_legacy_cap",
+      "required_scale_check": 50000
+    }
+  ]
+}

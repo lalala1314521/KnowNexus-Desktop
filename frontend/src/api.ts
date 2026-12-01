@@ -1,0 +1,681 @@
+import type { Achievement, AskResult, AskScope, AskScopePreview, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, MemorySnapshot, ModelProfile, ModelProfileInput, ModelProfileState, NewModelProfileInput, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, ReviewAnswerResult, ReviewSession, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemRuntimeInfo, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
+
+export const SIDECAR_TOKEN_HEADER = "X-KnowNexus-Token";
+
+let apiRoot = "/api/v1";
+let sidecarAuthToken = "";
+
+export function configureApiConnection(options: { apiBaseUrl?: string; authToken?: string }): void {
+  if (typeof options.apiBaseUrl === "string") {
+    const trimmed = options.apiBaseUrl.trim().replace(/\/+$/, "");
+    if (!trimmed) {
+      apiRoot = "/api/v1";
+    } else {
+      apiRoot = trimmed.endsWith("/api/v1") ? trimmed : `${trimmed}/api/v1`;
+    }
+  }
+  if (typeof options.authToken === "string") {
+    sidecarAuthToken = options.authToken.trim();
+  }
+}
+
+export function getApiConnection(): { apiRoot: string; hasAuthToken: boolean } {
+  return { apiRoot, hasAuthToken: Boolean(sidecarAuthToken) };
+}
+
+export function buildApiUrl(path: string): string {
+  return `${apiRoot}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
+function withAuthHeaders(headers?: HeadersInit, includeJson = false): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (includeJson) merged["Content-Type"] = "application/json";
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      merged[key] = value;
+    });
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) {
+      merged[key] = value;
+    }
+  } else if (headers) {
+    Object.assign(merged, headers);
+  }
+  if (sidecarAuthToken) {
+    merged[SIDECAR_TOKEN_HEADER] = sidecarAuthToken;
+  }
+  return merged;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const includeJson = !(init?.body instanceof URLSearchParams || init?.body instanceof FormData);
+  const response = await fetch(`${apiRoot}${path}`, {
+    ...init,
+    headers: withAuthHeaders(init?.headers, includeJson),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.ok === false) {
+    throw new ApiHttpError(
+      typeof payload.error === "string" && payload.error ? payload.error : `请求失败（${response.status}）`,
+      response.status,
+    );
+  }
+  return payload.data as T;
+}
+
+export class ApiHttpError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+    this.name = "ApiHttpError";
+  }
+}
+
+export class MutationOutcomeUnknownError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MutationOutcomeUnknownError";
+  }
+}
+
+function reviewErrorDetails(value: unknown, status: number): { message: string; code?: string } {
+  if (typeof value === "string" && value.trim()) return { message: value };
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const error = value as { message?: unknown; code?: unknown };
+    const message = typeof error.message === "string" && error.message.trim() ? error.message : undefined;
+    const code = typeof error.code === "string" && error.code.trim() ? error.code : undefined;
+    if (message) return { message, ...(code ? { code } : {}) };
+  }
+  return { message: `审核请求失败（${status}）` };
+}
+
+async function requestConceptAlignmentReview<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method ?? "GET").toUpperCase();
+  const response = await fetch(`${apiRoot}${path}`, {
+    ...init,
+    cache: method === "GET" ? "no-store" : init.cache,
+    headers: withAuthHeaders(init.headers, true),
+  });
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    if (!response.ok) throw new ApiHttpError(`审核请求失败（${response.status}）`, response.status);
+    if (method !== "GET") {
+      throw new MutationOutcomeUnknownError("审核请求已发送，但响应无法解析；正在重新读取状态，请勿盲目重复提交。");
+    }
+    throw new Error(`审核记录响应无法解析（${response.status}）`);
+  }
+
+  const envelope = payload && typeof payload === "object" && !Array.isArray(payload)
+    ? payload as { ok?: unknown; data?: unknown; error?: unknown }
+    : null;
+  if (!response.ok || envelope?.ok === false) {
+    const error = reviewErrorDetails(envelope?.error, response.status);
+    throw new ApiHttpError(error.message, response.status, error.code);
+  }
+  if (envelope?.ok !== true || !Object.prototype.hasOwnProperty.call(envelope, "data")) {
+    if (method !== "GET") {
+      throw new MutationOutcomeUnknownError("审核请求响应缺少可确认的结果；正在重新读取状态，请勿盲目重复提交。");
+    }
+    throw new Error(`审核记录响应格式无效（${response.status}）`);
+  }
+  return envelope.data as T;
+}
+
+export type ResumeJobInput = { graph_id: string; request_id: string };
+
+async function requestResumeJob(jobId: string, input: ResumeJobInput, signal?: AbortSignal): Promise<JobSnapshot> {
+  const controller = new AbortController();
+  let rejectCallerAbort: (reason: unknown) => void = () => undefined;
+  const callerAbort = new Promise<never>((_, reject) => { rejectCallerAbort = reject; });
+  const abortFromCaller = () => {
+    controller.abort();
+    rejectCallerAbort(new MutationOutcomeUnknownError("续跑等待已停止；服务端结果尚未确认，请先重新读取任务状态。"));
+  };
+  if (signal?.aborted) abortFromCaller();
+  else signal?.addEventListener("abort", abortFromCaller, { once: true });
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    deadlineTimer = setTimeout(() => {
+      controller.abort();
+      reject(new MutationOutcomeUnknownError("续跑等待超时；服务端结果尚未确认，请先重新读取任务状态。"));
+    }, MODEL_REQUEST_TIMEOUT_MS);
+  });
+  const withinDeadline = <T,>(promise: Promise<T>) => Promise.race([promise, deadline, callerAbort]);
+  try {
+    const response = await withinDeadline(fetch(`${apiRoot}/jobs/${encodeURIComponent(jobId)}/resume`, {
+      method: "POST",
+      headers: withAuthHeaders(undefined, true),
+      body: JSON.stringify(input),
+      signal: controller.signal,
+    }));
+
+    let payload: unknown;
+    try {
+      payload = await withinDeadline(response.json());
+    } catch {
+      if (response.status >= 500 || response.ok) {
+        throw new MutationOutcomeUnknownError("续跑响应尚未确认；请先重新读取任务状态，不要换请求编号重复提交。");
+      }
+      throw new ApiHttpError(`请求失败（${response.status}）`, response.status);
+    }
+
+    if (!response.ok) {
+      const error = payload && typeof payload === "object" && !Array.isArray(payload)
+        ? (payload as { error?: unknown }).error
+        : undefined;
+      if (response.status >= 500) {
+        throw new MutationOutcomeUnknownError("续跑服务暂时无法确认结果；请先重新读取任务状态，不要换请求编号重复提交。");
+      }
+      throw new ApiHttpError(typeof error === "string" ? error : `请求失败（${response.status}）`, response.status);
+    }
+
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new MutationOutcomeUnknownError("续跑响应格式无法确认；请先重新读取任务状态，不要重复提交。");
+    }
+    const envelope = payload as { ok?: unknown; data?: unknown; error?: unknown };
+    if (envelope.ok === false) {
+      throw new ApiHttpError(typeof envelope.error === "string" ? envelope.error : "续跑请求未被接受。", response.status);
+    }
+    if (envelope.ok !== true || !envelope.data || typeof envelope.data !== "object" || Array.isArray(envelope.data)) {
+      throw new MutationOutcomeUnknownError("续跑响应缺少可确认的任务状态；请先重新读取任务状态，不要重复提交。");
+    }
+    const snapshot = envelope.data as Partial<JobSnapshot>;
+    if (snapshot.id !== jobId || typeof snapshot.status !== "string") {
+      throw new MutationOutcomeUnknownError("续跑响应中的任务身份无法确认；请先重新读取任务状态。");
+    }
+    return snapshot as JobSnapshot;
+  } catch (error) {
+    if (error instanceof ApiHttpError || error instanceof MutationOutcomeUnknownError) throw error;
+    throw new MutationOutcomeUnknownError("续跑响应尚未确认；请先重新读取任务状态，不要换请求编号重复提交。");
+  } finally {
+    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+    signal?.removeEventListener("abort", abortFromCaller);
+  }
+}
+
+const MODEL_REQUEST_TIMEOUT_MS = 20_000;
+
+export type GalaxySnapshotTransportRequest = {
+  kind: string;
+  path: string;
+  query: object;
+};
+
+async function galaxySnapshotTransport(
+  request: GalaxySnapshotTransportRequest,
+  signal: AbortSignal,
+): Promise<{ status: number; body: unknown }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(request.query)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  const suffix = query.size ? `?${query.toString()}` : "";
+  const response = await fetch(`${apiRoot}${request.path}${suffix}`, {
+    method: "GET",
+    cache: "no-store",
+    headers: withAuthHeaders(),
+    signal,
+  });
+  const body = await response.json().catch(() => null);
+  return { status: response.status, body };
+}
+
+export class ModelMutationOutcomeUnknownError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModelMutationOutcomeUnknownError";
+  }
+}
+
+async function requestModel<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const isMutation = method !== "GET";
+  const controller = new AbortController();
+  const timeoutError = () => isMutation
+    ? new ModelMutationOutcomeUnknownError("模型操作超时，结果尚未确认。请先刷新读取模型列表，确认状态后再操作；不要重复提交。")
+    : new Error("读取模型配置超时，请重试读取。");
+
+  const responsePromise = (async () => {
+    let response: Response;
+    try {
+      response = await fetch(`${apiRoot}${path}`, {
+        ...init,
+        cache: method === "GET" ? "no-store" : init?.cache,
+        headers: withAuthHeaders(init?.headers, true),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (controller.signal.aborted) throw timeoutError();
+      if (isMutation) {
+        throw new ModelMutationOutcomeUnknownError("模型操作未收到可确认的响应，结果尚未确认。请先刷新读取模型列表，不要重复提交。");
+      }
+      throw error;
+    }
+
+    if (controller.signal.aborted) throw timeoutError();
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      if (controller.signal.aborted) throw timeoutError();
+      if (isMutation) {
+        throw new ModelMutationOutcomeUnknownError("模型操作已发送，但响应无法解析，结果尚未确认。请先刷新读取模型列表，不要重复提交。");
+      }
+      throw new Error(`模型配置响应无法解析（${response.status}）`);
+    }
+    if (controller.signal.aborted) throw timeoutError();
+
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      if (isMutation) {
+        throw new ModelMutationOutcomeUnknownError("模型操作返回了无法确认的响应，结果尚未确认。请先刷新读取模型列表，不要重复提交。");
+      }
+      throw new Error(`模型配置响应格式无效（${response.status}）`);
+    }
+
+    const envelope = payload as { ok?: unknown; data?: T; error?: unknown };
+    if (!response.ok || envelope.ok === false) {
+      const message = typeof envelope.error === "string" ? envelope.error : `请求失败（${response.status}）`;
+      if (isMutation && response.status >= 500) {
+        throw new ModelMutationOutcomeUnknownError(`模型服务返回错误，操作结果尚未确认。请先刷新读取模型列表，不要重复提交。${message ? ` ${message}` : ""}`);
+      }
+      throw new Error(message);
+    }
+
+    if (envelope.ok !== true || !Object.prototype.hasOwnProperty.call(payload, "data")) {
+      if (isMutation) {
+        throw new ModelMutationOutcomeUnknownError("模型操作返回了无法确认的响应，结果尚未确认。请先刷新读取模型列表，不要重复提交。");
+      }
+      throw new Error(`模型配置响应格式无效（${response.status}）`);
+    }
+    return envelope.data as T;
+  })();
+
+  return new Promise<T>((resolve, reject) => {
+    const timeoutHandle = setTimeout(() => {
+      controller.abort();
+      reject(timeoutError());
+    }, MODEL_REQUEST_TIMEOUT_MS);
+    responsePromise.then(
+      (value) => { clearTimeout(timeoutHandle); resolve(value); },
+      (error: unknown) => { clearTimeout(timeoutHandle); reject(error); },
+    );
+  });
+}
+
+export function createAskRequestId(): string {
+  return globalThis.crypto?.randomUUID?.()
+    ?? `ask_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export function createJobResumeRequestId(): string {
+  return globalThis.crypto?.randomUUID?.()
+    ?? `resume_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export const api = {
+  conceptAlignmentReviews: (options: { limit?: number; afterId?: string; graphId?: string; state?: ConceptAlignmentReviewState } = {}, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    query.set("limit", String(Math.max(1, Math.min(50, options.limit ?? 50))));
+    if (options.afterId) query.set("after_id", options.afterId);
+    if (options.graphId) query.set("graph_id", options.graphId);
+    if (options.state) query.set("state", options.state);
+    return requestConceptAlignmentReview<ConceptAlignmentReviewPage>(`/concept-alignment-reviews?${query.toString()}`, { signal });
+  },
+  conceptAlignmentReview: (reviewId: string, signal?: AbortSignal) => requestConceptAlignmentReview<ConceptAlignmentReviewDetail>(
+    `/concept-alignment-reviews/${encodeURIComponent(reviewId)}`, { signal },
+  ),
+  resolveConceptAlignmentReview: (reviewId: string, input: ResolveConceptAlignmentReviewInput) => requestConceptAlignmentReview<ResolveConceptAlignmentReviewResult>(
+    `/concept-alignment-reviews/${encodeURIComponent(reviewId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  ),
+  modelProfiles: () => requestModel<ModelProfileState>("/models"),
+  addModelProfile: (value: NewModelProfileInput) =>
+    requestModel<ModelProfile>("/models", { method: "POST", body: JSON.stringify(value) }),
+  updateModelProfile: (id: string, value: ModelProfileInput) => requestModel<ModelProfile>(
+    `/models/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(value) },
+  ),
+  replaceModelKey: (id: string, apiKey: string) => requestModel<{ id: string; configured: boolean }>(
+    `/models/${encodeURIComponent(id)}/key`, { method: "PUT", body: JSON.stringify({ api_key: apiKey }) },
+  ),
+  selectModelProfile: (id: string) => requestModel<{ active_id: string }>(
+    `/models/${encodeURIComponent(id)}/select`, { method: "POST" },
+  ),
+  deleteModelProfile: (id: string) => requestModel<{ id: string; deleted: boolean; active_id?: string }>(
+    `/models/${encodeURIComponent(id)}`, { method: "DELETE" },
+  ),
+  weatherLocations: (query: string, signal?: AbortSignal) => request<{ results: WeatherLocation[]; provider: string; location_attribution: string }>(
+    `/environment/locations?q=${encodeURIComponent(query)}`, { signal },
+  ),
+  currentWeather: (place: Pick<WeatherLocation, "latitude" | "longitude" | "timezone">, signal?: AbortSignal) =>
+    request<CurrentWeather>("/environment/weather", {
+      method: "POST",
+      signal,
+      body: JSON.stringify({ latitude: place.latitude, longitude: place.longitude, timezone: place.timezone || "auto" }),
+    }),
+  graphs: (includeArchived = false, signal?: AbortSignal) => request<Graph[]>(`/graphs${includeArchived ? "?include_archived=true" : ""}`, { signal }),
+  archiveGraph: (id: string) => request<{ id: string; archived: boolean }>(`/graphs/${encodeURIComponent(id)}/archive`, { method: "POST" }),
+  restoreGraph: (id: string) => request<{ id: string; archived: boolean }>(`/graphs/${encodeURIComponent(id)}/restore`, { method: "POST" }),
+  memories: (limit = 50) => request<MemorySnapshot[]>(`/memories?limit=${Math.max(1, Math.min(limit, 100))}`),
+  graph: (id: string) => request<GraphDetail>(`/graphs/${encodeURIComponent(id)}`),
+  concept: (id: string, signal?: AbortSignal) => request<ConceptDetail>(`/concepts/${encodeURIComponent(id)}`, { signal }),
+  conceptLinkSourceEvidence: (id: string, signal?: AbortSignal) => request<ConceptLinkSourceEvidenceResult>(`/concept-links/${encodeURIComponent(id)}/source-evidence`, { signal }),
+  auditGraphRelations: (id: string) => request<RelationAuditResult>(`/graphs/${encodeURIComponent(id)}/relation-audit`, {
+    method: "POST",
+  }),
+  reviewGraphRelation: (id: string, reviewStatus: "pending" | "confirmed" | "rejected") => request<{ id: string; review_status: "pending" | "confirmed" | "rejected" }>(`/relations/${encodeURIComponent(id)}`, {
+    method: "PATCH", body: JSON.stringify({ review_status: reviewStatus }),
+  }),
+  reviewGraphContentContract: (id: string, reviewStatus: "pending" | "confirmed" | "rejected") => request<GraphDetail["content_contract"]>(`/graphs/${encodeURIComponent(id)}/content-contract`, {
+    method: "PATCH", body: JSON.stringify({ review_status: reviewStatus }),
+  }),
+  chunks: (graphId: string, limit = 1000, signal?: AbortSignal) => request<ContentChunk[]>(`/chunks?graph_id=${encodeURIComponent(graphId)}&limit=${limit}`, { signal }),
+  sources: (query = "", limit = 200, includeArchived = false, signal?: AbortSignal) => {
+    const safeLimit = Math.max(1, Math.min(limit, 1000));
+    return request<SourceSummary[]>(`/sources?limit=${safeLimit}${query ? `&q=${encodeURIComponent(query)}` : ""}${includeArchived ? "&include_archived=true" : ""}`, { signal });
+  },
+  archiveSource: (id: string) => request<{ id: string; archived: boolean }>(`/sources/${encodeURIComponent(id)}/archive`, { method: "POST" }),
+  restoreSource: (id: string) => request<{ id: string; archived: boolean }>(`/sources/${encodeURIComponent(id)}/restore`, { method: "POST" }),
+  importVault: (path: string, limit?: number) => request<{ imported: number; duplicate_skipped: number; files_found: number; errors: string[] }>("/sources/import-vault", {
+    method: "POST",
+    body: JSON.stringify({ path, ...(limit ? { limit } : {}) }),
+  }),
+  downloadAnki: async () => {
+    const response = await fetch(`${apiRoot}/export/anki.apkg`, { headers: withAuthHeaders() });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || `导出失败（${response.status}）`);
+    }
+    return response.blob();
+  },
+  downloadSource: async (sourceId: string, versionId: string) => {
+    const response = await fetch(
+      `${apiRoot}/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/download`,
+      { headers: withAuthHeaders() },
+    );
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || `下载失败（${response.status}）`);
+    }
+    return response.blob();
+  },
+  videoSubtitle: (url: string) => request<{ content: string; preview: Record<string, unknown>; source_name?: string }>("/sources/video-subtitle", {
+    method: "POST",
+    body: JSON.stringify({ url }),
+  }),
+  source: (id: string) => request<SourceDetail>(`/sources/${encodeURIComponent(id)}`),
+  sourceIndexStatus: (sourceId: string, versionId: string) => request<SourceIndexStatus>(
+    `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/index`,
+  ),
+  rebuildSourceIndex: (sourceId: string, versionId: string) => request<SourceIndexStatus>(
+    `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/index/rebuild`,
+    { method: "POST" },
+  ),
+  sourceChunk: (sourceId: string, versionId: string, chunkId: string) => request<SourceVersionChunk>(`/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/chunks/${encodeURIComponent(chunkId)}`),
+  sourceVersionChunks: (sourceId: string, versionId: string, limit = 500, afterId = "", signal?: AbortSignal) => request<SourceVersionChunkPage>(
+    `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/chunks?limit=${Math.max(1, Math.min(limit, 500))}${afterId ? `&after_id=${encodeURIComponent(afterId)}` : ""}`,
+    { signal },
+  ),
+  sourceContent: (sourceId: string, versionId: string, signal?: AbortSignal) => request<{ source: SourceSummary; version: SourceDetail["versions"][number] }>(`/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/content`, { signal }),
+  sourceAnnotations: (sourceId: string, versionId?: string, signal?: AbortSignal) =>
+    request<SourceAnnotation[]>(
+      `/sources/${encodeURIComponent(sourceId)}/annotations${versionId ? `?version_id=${encodeURIComponent(versionId)}` : ""}`,
+      { signal },
+    ),
+  createSourceAnnotation: (
+    sourceId: string,
+    payload: {
+      source_version_id: string;
+      quote: string;
+      note?: string;
+      color?: SourceAnnotationColor;
+      char_start?: number | null;
+      char_end?: number | null;
+    },
+  ) =>
+    request<SourceAnnotation>(`/sources/${encodeURIComponent(sourceId)}/annotations`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateSourceAnnotation: (
+    sourceId: string,
+    annotationId: string,
+    payload: { note?: string; color?: SourceAnnotationColor },
+  ) =>
+    request<SourceAnnotation>(
+      `/sources/${encodeURIComponent(sourceId)}/annotations/${encodeURIComponent(annotationId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
+  deleteSourceAnnotation: (sourceId: string, annotationId: string) =>
+    request<{ id: string; deleted: boolean }>(
+      `/sources/${encodeURIComponent(sourceId)}/annotations/${encodeURIComponent(annotationId)}`,
+      { method: "DELETE" },
+    ),
+  galaxy: (signal?: AbortSignal) => request<GalaxyData>("/galaxy", { signal }),
+  galaxySnapshotTransport,
+  galaxyDomainRefresh: (timeoutSeconds = 180, signal?: AbortSignal) => request<GalaxyDomainRefreshRun>(
+    `/galaxy/domains/refresh?timeout_seconds=${Math.max(1, Math.min(1800, Math.floor(timeoutSeconds)))}`,
+    { method: "POST", signal },
+  ),
+  galaxyDomainRefreshRun: (runId: string, signal?: AbortSignal) => request<GalaxyDomainRefreshRun>(
+    `/galaxy/domains/refresh/${encodeURIComponent(runId)}`, { signal },
+  ),
+  conceptPath: (startId: string, endId: string) => request<ConceptPath>(`/concepts/${encodeURIComponent(startId)}/path/${encodeURIComponent(endId)}`),
+  weeklyReport: () => request<WeeklyReport>("/weekly-report"),
+  achievements: () => request<Achievement[]>("/achievements"),
+  recordLearningTime: (durationSeconds: number, route = "") => request<{ id: string; duration_seconds: number }>("/activity/learning-time", {
+    method: "POST",
+    keepalive: true,
+    body: JSON.stringify({ duration_seconds: durationSeconds, route }),
+  }),
+  askScopePreview: () => request<AskScopePreview>("/ask/scopes/preview"),
+  createAskScope: (mode: AskScope["mode"] = "all_latest") => request<AskScope>("/ask/scopes", {
+    method: "POST",
+    body: JSON.stringify({ mode }),
+  }),
+  getAskScope: (sourceScopeId: string) => request<AskScope>(`/ask/scopes/${encodeURIComponent(sourceScopeId)}`),
+  askScopeMembers: (scopeId: string, offset: number, signal?: AbortSignal) =>
+    request<{ items: { source_id: string; source_version_id: string; version_number: number; title: string }[]; total: number }>(
+      `/ask/scopes/${encodeURIComponent(scopeId)}/members?offset=${offset}`, { signal },
+    ),
+  ask: (question: string, useDatabase = true, webSearchEnabled = false, sourceVersionIds?: string[], sourceScopeId?: string) =>
+    request<AskResult>("/ask", { method: "POST", body: JSON.stringify({ question, use_database: useDatabase, web_search_enabled: webSearchEnabled, ...(sourceScopeId ? { source_scope_id: sourceScopeId } : sourceVersionIds !== undefined ? { source_version_ids: sourceVersionIds } : {}) }) }),
+  askAsync: (question: string, useDatabase = true, signal?: AbortSignal, threadId?: string, webSearchEnabled = false, sourceVersionIds?: string[], requestId = createAskRequestId(), sourceScopeId?: string) =>
+    request<{ id: string; request_id: string }>("/ask/async", { method: "POST", body: JSON.stringify({ question, use_database: useDatabase, web_search_enabled: webSearchEnabled, request_id: requestId, ...(threadId ? { thread_id: threadId } : {}), ...(sourceScopeId ? { source_scope_id: sourceScopeId } : sourceVersionIds !== undefined ? { source_version_ids: sourceVersionIds } : {}) }), signal }),
+  cancelAskRequest: (requestId: string) => request<{ request_id: string; cancelled: boolean; job_id?: string | null; job_status?: string | null }>(`/ask/requests/${encodeURIComponent(requestId)}/cancel`, { method: "POST" }),
+  clearAskThread: (threadId: string) => request<{ thread_id: string; cleared: boolean }>(`/ask/thread/${encodeURIComponent(threadId)}`, { method: "DELETE" }),
+  parse: (text: string) => request<{ content: string; preview: Record<string, unknown>; source_name?: string; source_id?: string; version_id?: string; index_state?: SourceIndexStatus }>("/graphs/parse", {
+    method: "POST",
+    headers: {},
+    body: new URLSearchParams({ text }),
+  }),
+  parseSource: (source: { file?: File; url?: string; text?: string }) => {
+    const form = new FormData();
+    if (source.file) form.append("file", source.file);
+    if (source.url) form.append("url", source.url);
+    if (source.text) form.append("text", source.text);
+    return request<{ content: string; preview: Record<string, unknown>; source_name?: string; source_id?: string; version_id?: string; parse_status?: string; parse_error?: string; index_state?: SourceIndexStatus }>("/graphs/parse", {
+      method: "POST", headers: {}, body: form,
+    });
+  },
+  generate: (content: string, options: { webSearchEnabled?: boolean; learningGoal?: string; generationDepth?: string; sourceId?: string; sourceVersionId?: string } = {}) =>
+    request<{ id: string; title?: string; nodes: unknown[] }>("/graphs/generate", {
+      method: "POST", body: JSON.stringify({ content, output_format: "both", web_search_enabled: options.webSearchEnabled ?? false, auto_link: true, learning_goal: options.learningGoal || "理解主线", generation_depth: options.generationDepth || "standard", ...(options.sourceId ? { source_id: options.sourceId } : {}), ...(options.sourceVersionId ? { source_version_id: options.sourceVersionId } : {}) }),
+    }),
+  generateAsync: (content: string, options: { webSearchEnabled?: boolean; learningGoal?: string; generationDepth?: string; sourceId?: string; sourceVersionId?: string } = {}) =>
+    request<{ id: string }>("/graphs/generate/async", {
+      method: "POST", body: JSON.stringify({ content, output_format: "both", web_search_enabled: options.webSearchEnabled ?? false, auto_link: true, learning_goal: options.learningGoal || "理解主线", generation_depth: options.generationDepth || "standard", ...(options.sourceId ? { source_id: options.sourceId } : {}), ...(options.sourceVersionId ? { source_version_id: options.sourceVersionId } : {}) }),
+    }),
+  job: (id: string, signal?: AbortSignal) => request<JobSnapshot>(`/jobs/${encodeURIComponent(id)}`, { signal }),
+  cancelJob: (id: string) => request<Pick<JobSnapshot, "id" | "status" | "stage" | "cancellation_blocked">>(`/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  retryJob: (id: string) => request<{ id: string }>(`/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
+  resumeJob: (id: string, input: ResumeJobInput, signal?: AbortSignal) => requestResumeJob(id, input, signal),
+  reviewSession: (mode = "feynman", count = 6) => request<ReviewSession>("/review/session", {
+    method: "POST", body: JSON.stringify({ mode, count }),
+  }),
+  reviewSessionGet: (sessionId: string) => request<ReviewSession>(`/review/session/${encodeURIComponent(sessionId)}`),
+  reviewBrief: () => request<{ date: string; narrative: string; concepts: Array<{ label?: string; id?: string; mastery?: string }> }>("/review/brief"),
+  answerReview: (sessionId: string, response: Record<string, unknown>) => request<ReviewAnswerResult>(`/review/session/${sessionId}/answer`, {
+    method: "POST", body: JSON.stringify({ response: { ...response, semantic_evaluate: true } }),
+  }),
+  systemInfo: () => request<SystemRuntimeInfo>("/system/info"),
+  systemSourceObjectPath: (sourceId: string, versionId?: string) =>
+    request<{ source_id: string; version_id: string; path: string; filename: string }>(
+      `/system/source-object-path?source_id=${encodeURIComponent(sourceId)}${versionId ? `&version_id=${encodeURIComponent(versionId)}` : ""}`,
+    ),
+  workspaceSnapshot: () => request<WorkspaceSnapshot>("/workspace/snapshot"),
+  workspaceMigrateLocal: (payload: WorkspaceMigrateLocalPayload) =>
+    request<{ stats: Record<string, number>; snapshot: WorkspaceSnapshot }>(
+      "/workspace/migrate-local",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  workspaceCreateSpace: (input: {
+    id?: string;
+    name: string;
+    icon?: string;
+    color?: string;
+    description?: string;
+    sort_order?: number;
+  }) =>
+    request<WorkspaceSpaceRecord>("/workspace/spaces", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  workspaceUpdateSpace: (
+    spaceId: string,
+    patch: {
+      name?: string;
+      icon?: string;
+      color?: string;
+      description?: string;
+      sort_order?: number;
+    },
+  ) =>
+    request<WorkspaceSpaceRecord>(`/workspace/spaces/${encodeURIComponent(spaceId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  workspaceDeleteSpace: (spaceId: string) =>
+    request<{ deleted: boolean; id: string }>(`/workspace/spaces/${encodeURIComponent(spaceId)}`, {
+      method: "DELETE",
+    }),
+  workspaceReplaceSpaceItems: (spaceId: string, items: WorkspaceSpaceItem[]) =>
+    request<WorkspaceSpaceRecord>(`/workspace/spaces/${encodeURIComponent(spaceId)}/items`, {
+      method: "PUT",
+      body: JSON.stringify({ items }),
+    }),
+  workspaceCreateNote: (input: {
+    id?: string;
+    title?: string;
+    content: string;
+    color?: SourceAnnotationColor;
+    tags?: string[];
+    pinned?: boolean;
+    source_id?: string | null;
+  }) =>
+    request<WorkspaceStandaloneNoteRecord>("/workspace/notes", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  workspaceUpdateNote: (
+    noteId: string,
+    patch: {
+      title?: string;
+      content?: string;
+      color?: SourceAnnotationColor;
+      tags?: string[];
+      pinned?: boolean;
+    },
+  ) =>
+    request<WorkspaceStandaloneNoteRecord>(`/workspace/notes/${encodeURIComponent(noteId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  workspaceDeleteNote: (noteId: string) =>
+    request<{ deleted: boolean; id: string }>(`/workspace/notes/${encodeURIComponent(noteId)}`, {
+      method: "DELETE",
+    }),
+  workspaceUpsertAnnotationExtension: (
+    annotationId: string,
+    payload: {
+      style?: WorkspaceAnnotationExtensionRecord["style"];
+      tags?: string[];
+      pinned?: boolean;
+    },
+  ) =>
+    request<WorkspaceAnnotationExtensionRecord>(
+      `/workspace/annotation-extensions/${encodeURIComponent(annotationId)}`,
+      { method: "PUT", body: JSON.stringify(payload) },
+    ),
+  workspaceDeleteAnnotationExtension: (annotationId: string) =>
+    request<{ deleted: boolean }>(
+      `/workspace/annotation-extensions/${encodeURIComponent(annotationId)}`,
+      { method: "DELETE" },
+    ),
+  workspaceCreateNoteLink: (input: {
+    from_type: WorkspaceNoteLinkRecord["from_type"];
+    from_id: string;
+    to_type: WorkspaceNoteLinkRecord["to_type"];
+    to_id: string;
+    relation_label?: string;
+  }) =>
+    request<WorkspaceNoteLinkRecord>("/workspace/note-links", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  workspaceDeleteNoteLink: (linkId: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/workspace/note-links/${encodeURIComponent(linkId)}`,
+      { method: "DELETE" },
+    ),
+  workspaceGetBoardOverlay: (graphId: string) =>
+    request<WorkspaceBoardOverlayRecord>(`/workspace/boards/${encodeURIComponent(graphId)}`),
+  workspaceUpsertBoardOverlay: (
+    graphId: string,
+    payload: Record<string, unknown>,
+    expectedVersion?: number,
+  ) =>
+    request<WorkspaceBoardOverlayRecord>(`/workspace/boards/${encodeURIComponent(graphId)}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        payload,
+        ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+      }),
+    }),
+  workspaceUpsertWindowLayout: (layoutKey: string, payload: Record<string, unknown>) =>
+    request<WorkspaceWindowLayoutRecord>(`/workspace/layouts/${encodeURIComponent(layoutKey)}`, {
+      method: "PUT",
+      body: JSON.stringify({ payload }),
+    }),
+  workspaceUpsertAskSession: (
+    threadId: string,
+    payload: {
+      title?: string;
+      scope?: Record<string, unknown>;
+      messages?: Array<Record<string, unknown>>;
+    },
+  ) =>
+    request<WorkspaceAskSessionRecord>(
+      `/workspace/ask-sessions/${encodeURIComponent(threadId)}`,
+      { method: "PUT", body: JSON.stringify(payload) },
+    ),
+  workspaceDeleteAskSession: (threadId: string) =>
+    request<{ deleted: boolean }>(`/workspace/ask-sessions/${encodeURIComponent(threadId)}`, {
+      method: "DELETE",
+    }),
+  workspaceWatchedVaults: () =>
+    request<{ vaults: WorkspaceWatchedVaultRecord[] }>("/workspace/watched-vaults"),
+  workspaceAddWatchedVault: (folderPath: string, enabled = true) =>
+    request<WorkspaceWatchedVaultRecord>("/workspace/watched-vaults", {
+      method: "POST",
+      body: JSON.stringify({ folder_path: folderPath, enabled }),
+    }),
+  workspaceDeleteWatchedVault: (vaultId: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/workspace/watched-vaults/${encodeURIComponent(vaultId)}`,
+      { method: "DELETE" },
+    ),
+};

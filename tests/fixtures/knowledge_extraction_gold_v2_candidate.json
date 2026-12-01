@@ -1,0 +1,1252 @@
+{
+  "dataset_id": "knowledge-extraction-gold-v2-candidate",
+  "annotation_policy": "候选版本：只标注明确原文支持的关系，类型/方向服从统一合同，证据为原文逐字连续片段；待独立复核后才可作为正式验收金标。",
+  "samples": [
+    {
+      "id": "ke-01",
+      "material_type": "short_explanation",
+      "source_text": "间隔复习把学习安排在逐渐拉长的时间间隔中。每次复习前先尝试从记忆中提取，再查看反馈。成功提取且保持稳定后，可以延长下一次间隔；遗忘或回答不完整时，应缩短间隔。重复阅读会带来熟悉感，但熟悉不等于能够独立回忆。",
+      "main_question": "如何安排复习才能检验并巩固可独立提取的记忆？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "method",
+          "text": "先从记忆中尝试提取，再查看反馈，以检验是否能独立回忆。",
+          "importance_reason": "它定义每次复习的有效顺序。",
+          "evidence": [
+            {
+              "quote": "每次复习前先尝试从记忆中提取，再查看反馈。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "condition",
+          "text": "成功提取且保持稳定时延长间隔；遗忘或回答不完整时缩短间隔。",
+          "importance_reason": "复习间隔取决于提取表现，不是固定拉长。",
+          "evidence": [
+            {
+              "quote": "成功提取且保持稳定后，可以延长下一次间隔；遗忘或回答不完整时，应缩短间隔。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "counterexample",
+          "text": "熟悉感不能证明能够独立回忆。",
+          "importance_reason": "它区分重复阅读与真正提取。",
+          "evidence": [
+            {
+              "quote": "重复阅读会带来熟悉感，但熟悉不等于能够独立回忆。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "retrieval",
+          "label": "独立回忆与提取结果"
+        },
+        {
+          "id": "interval",
+          "label": "复习间隔"
+        },
+        {
+          "id": "familiarity",
+          "label": "熟悉感"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "interval",
+          "to": "retrieval",
+          "relation_type": "depends",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "成功提取且保持稳定后，可以延长下一次间隔；遗忘或回答不完整时，应缩短间隔。"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "familiarity",
+          "to": "retrieval",
+          "relation_type": "contrast",
+          "directed": false,
+          "evidence": [
+            {
+              "quote": "重复阅读会带来熟悉感，但熟悉不等于能够独立回忆。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "间隔复习保证永久记忆",
+        "任何复习计划都必须使用固定倍增间隔"
+      ],
+      "question_types": [
+        "explain",
+        "schedule_decision",
+        "counterexample"
+      ],
+      "source_sha256": "c73997b425a5f4fb7365919737f709e7dab1e5930a4b6066fa416d20fb67cb5e"
+    },
+    {
+      "id": "ke-02",
+      "material_type": "causal_principle",
+      "source_text": "金属受热时，晶格中的原子振动幅度增大。平均原子间距随温度上升而略微增加，所以金属整体长度通常增加。升温并不表示单个原子本身变大。对于某些材料或温度范围，热膨胀系数可能改变，关系不一定保持线性。",
+      "main_question": "金属受热后为什么通常会膨胀，结论有哪些限制？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "conclusion",
+          "text": "金属受热时原子振动幅度增大，平均原子间距增加，整体长度通常增加。",
+          "importance_reason": "这是材料给出的因果解释主线。",
+          "evidence": [
+            {
+              "quote": "金属受热时，晶格中的原子振动幅度增大。平均原子间距随温度上升而略微增加，所以金属整体长度通常增加。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "counterexample",
+          "text": "膨胀不应解释为单个原子本身变大。",
+          "importance_reason": "排除把宏观尺寸变化误解为微观粒子尺寸变化。",
+          "evidence": [
+            {
+              "quote": "升温并不表示单个原子本身变大。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "condition",
+          "text": "某些材料或温度范围内热膨胀系数会改变，因此关系未必线性。",
+          "importance_reason": "限制简单线性外推。",
+          "evidence": [
+            {
+              "quote": "对于某些材料或温度范围，热膨胀系数可能改变，关系不一定保持线性。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "vibration",
+          "label": "原子振动"
+        },
+        {
+          "id": "spacing",
+          "label": "平均原子间距"
+        },
+        {
+          "id": "expansion",
+          "label": "整体膨胀"
+        },
+        {
+          "id": "limit",
+          "label": "非线性限制"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "spacing",
+          "to": "expansion",
+          "relation_type": "cause",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "平均原子间距随温度上升而略微增加，所以金属整体长度通常增加。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "所有材料在所有温度下都线性膨胀",
+        "原子受热后半径变大"
+      ],
+      "question_types": [
+        "explain_cause",
+        "correct_misconception",
+        "condition_transfer"
+      ],
+      "source_sha256": "8fe544f8c1226e4a5bad27ced5245da17d08e3d704d2dbc6447bd872d6374304"
+    },
+    {
+      "id": "ke-03",
+      "material_type": "process_steps",
+      "source_text": "处理传感器数据时，先检查时间戳与缺失值；然后按采样窗口聚合；再用训练集估计缩放参数并应用到训练集与验证集；最后记录每步配置和异常行数。不得先用全量数据估计缩放参数，否则验证集信息会泄漏到训练过程。",
+      "main_question": "如何处理传感器数据并避免验证信息泄漏？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "method",
+          "text": "按检查、窗口聚合、训练集拟合缩放参数、应用到两组数据、记录配置的顺序处理。",
+          "importance_reason": "顺序和训练/验证边界决定流程是否可复现。",
+          "evidence": [
+            {
+              "quote": "先检查时间戳与缺失值；然后按采样窗口聚合；再用训练集估计缩放参数并应用到训练集与验证集；最后记录每步配置和异常行数。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "condition",
+          "text": "缩放参数只用训练集估计，再应用于验证集。",
+          "importance_reason": "避免验证集信息参与训练。",
+          "evidence": [
+            {
+              "quote": "再用训练集估计缩放参数并应用到训练集与验证集"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "counterexample",
+          "text": "不能用全量数据拟合缩放参数，否则会发生验证信息泄漏。",
+          "importance_reason": "指出常见的数据边界错误及后果。",
+          "evidence": [
+            {
+              "quote": "不得先用全量数据估计缩放参数，否则验证集信息会泄漏到训练过程。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "check",
+          "label": "检查输入"
+        },
+        {
+          "id": "aggregate",
+          "label": "窗口聚合"
+        },
+        {
+          "id": "fit",
+          "label": "训练集拟合"
+        },
+        {
+          "id": "apply",
+          "label": "缩放应用"
+        },
+        {
+          "id": "leak",
+          "label": "信息泄漏"
+        },
+        {
+          "id": "full_fit",
+          "label": "全量数据拟合"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "check",
+          "to": "aggregate",
+          "relation_type": "prerequisite",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "先检查时间戳与缺失值；然后按采样窗口聚合"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "fit",
+          "to": "apply",
+          "relation_type": "prerequisite",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "再用训练集估计缩放参数并应用到训练集与验证集"
+            }
+          ]
+        },
+        {
+          "id": "r-3",
+          "from": "full_fit",
+          "to": "leak",
+          "relation_type": "cause",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "不得先用全量数据估计缩放参数，否则验证集信息会泄漏到训练过程。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "训练集与验证集应分别估计缩放参数",
+        "记录配置可以消除数据泄漏"
+      ],
+      "question_types": [
+        "sequence_reconstruction",
+        "debug_data_leakage",
+        "apply_to_new_pipeline"
+      ],
+      "source_sha256": "dd594407ea6c1ee1be31e375d52ce011071676b7e375b93f392db44203222d8b"
+    },
+    {
+      "id": "ke-04",
+      "material_type": "comparison_decision",
+      "source_text": "监督学习使用成对的输入和目标标签，目标是从标注样本学习映射。无监督学习没有给出目标标签，通常用于发现数据结构。若业务已有可靠标签且要预测目标值，可先考虑监督学习；若目标是探索分组或潜在表示，可考虑无监督方法。两类方法的优劣依赖任务目标与数据质量。",
+      "main_question": "何时应优先考虑监督学习或无监督学习？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "definition",
+          "text": "监督学习从带目标标签的样本学习输入到目标的映射。",
+          "importance_reason": "标签与预测目标定义其适用任务。",
+          "evidence": [
+            {
+              "quote": "监督学习使用成对的输入和目标标签，目标是从标注样本学习映射。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "definition",
+          "text": "无监督学习没有目标标签，常用于发现数据结构。",
+          "importance_reason": "明确与监督学习的标签条件差别。",
+          "evidence": [
+            {
+              "quote": "无监督学习没有给出目标标签，通常用于发现数据结构。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "condition",
+          "text": "可靠标签和目标值预测支持优先考虑监督学习；探索分组或潜在表示支持考虑无监督学习。",
+          "importance_reason": "选择依赖目标与数据条件，而非方法的普遍优劣。",
+          "evidence": [
+            {
+              "quote": "若业务已有可靠标签且要预测目标值，可先考虑监督学习；若目标是探索分组或潜在表示，可考虑无监督方法。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "supervised",
+          "label": "监督学习"
+        },
+        {
+          "id": "unsupervised",
+          "label": "无监督学习"
+        },
+        {
+          "id": "task",
+          "label": "可靠标签且预测目标"
+        },
+        {
+          "id": "explore",
+          "label": "探索分组或潜在表示"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "supervised",
+          "to": "unsupervised",
+          "relation_type": "contrast",
+          "directed": false,
+          "evidence": [
+            {
+              "quote": "监督学习使用成对的输入和目标标签，目标是从标注样本学习映射。无监督学习没有给出目标标签，通常用于发现数据结构。"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "task",
+          "to": "supervised",
+          "relation_type": "supports",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "若业务已有可靠标签且要预测目标值，可先考虑监督学习"
+            }
+          ]
+        },
+        {
+          "id": "r-3",
+          "from": "explore",
+          "to": "unsupervised",
+          "relation_type": "supports",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "若目标是探索分组或潜在表示，可考虑无监督方法。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "监督学习在所有任务上都优于无监督学习",
+        "无监督学习完全不使用任何数据特征"
+      ],
+      "question_types": [
+        "compare",
+        "choose_method_for_scenario",
+        "justify_choice"
+      ],
+      "source_sha256": "cca683111dd8a86f1923d95e7b24b18a6e1b655f222b83b0b476777b6f3bb9ac"
+    },
+    {
+      "id": "ke-05",
+      "material_type": "formula_derivation",
+      "source_text": "梯度下降从参数θ开始，沿损失函数L(θ)负梯度方向更新：θ_{t+1}=θ_t−η∇L(θ_t)。η>0是学习率，控制每一步长度。该更新在局部使用一阶信息；非凸问题中它不保证找到全局最优。",
+      "main_question": "梯度下降如何更新参数，学习率与最优性保证是什么关系？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "method",
+          "text": "梯度下降按 θ_{t+1}=θ_t−η∇L(θ_t) 沿负梯度更新。",
+          "importance_reason": "更新方向和公式是方法核心。",
+          "evidence": [
+            {
+              "quote": "沿损失函数L(θ)负梯度方向更新：θ_{t+1}=θ_t−η∇L(θ_t)。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "definition",
+          "text": "正学习率 η 控制每一步更新长度。",
+          "importance_reason": "解释公式参数的作用。",
+          "evidence": [
+            {
+              "quote": "η>0是学习率，控制每一步长度。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "condition",
+          "text": "非凸问题中，该更新不保证找到全局最优。",
+          "importance_reason": "避免把局部一阶更新误说成全局保证。",
+          "evidence": [
+            {
+              "quote": "非凸问题中它不保证找到全局最优。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "gradient",
+          "label": "负梯度"
+        },
+        {
+          "id": "learning_rate",
+          "label": "学习率"
+        },
+        {
+          "id": "update",
+          "label": "参数更新"
+        },
+        {
+          "id": "nonconvex",
+          "label": "非凸限制"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "update",
+          "to": "gradient",
+          "relation_type": "depends",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "沿损失函数L(θ)负梯度方向更新：θ_{t+1}=θ_t−η∇L(θ_t)。"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "update",
+          "to": "learning_rate",
+          "relation_type": "depends",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "θ_{t+1}=θ_t−η∇L(θ_t)。η>0是学习率，控制每一步长度。"
+            }
+          ]
+        },
+        {
+          "id": "r-3",
+          "from": "nonconvex",
+          "to": "update",
+          "relation_type": "related",
+          "directed": false,
+          "evidence": [
+            {
+              "quote": "该更新在局部使用一阶信息；非凸问题中它不保证找到全局最优。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "任何学习率都能收敛",
+        "梯度下降总能找到全局最优"
+      ],
+      "question_types": [
+        "explain_formula",
+        "parameter_effect",
+        "identify_invalid_guarantee"
+      ],
+      "source_sha256": "3cb2713c5a5d593968363f0bb4e102df66d45a42d07ae7885339c60382727d51"
+    },
+    {
+      "id": "ke-06",
+      "material_type": "case_analysis",
+      "source_text": "某团队把首页改版前后的七日留存分别测得为31%与35%。改版后，用户同时收到新手引导；两段时间的投放渠道也不同。记录只说明两个观察期留存存在差异，不能单凭这组对比断言差异由首页改版导致。",
+      "main_question": "这组前后对比支持什么结论，不能支持什么因果判断？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "evidence",
+          "text": "记录到改版前后七日留存分别为31%和35%。",
+          "importance_reason": "区分观察数据与解释。",
+          "evidence": [
+            {
+              "quote": "某团队把首页改版前后的七日留存分别测得为31%与35%。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "condition",
+          "text": "新手引导和投放渠道同时变化，构成替代解释或混杂因素。",
+          "importance_reason": "观察对比无法隔离首页改版的影响。",
+          "evidence": [
+            {
+              "quote": "改版后，用户同时收到新手引导；两段时间的投放渠道也不同。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "counterexample",
+          "text": "不能仅凭这组前后对比断言首页改版导致留存差异。",
+          "importance_reason": "界定案例数据可支持的因果结论边界。",
+          "evidence": [
+            {
+              "quote": "不能单凭这组对比断言差异由首页改版导致。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "redesign",
+          "label": "首页改版"
+        },
+        {
+          "id": "retention",
+          "label": "留存差异"
+        },
+        {
+          "id": "confounder",
+          "label": "同期变化"
+        },
+        {
+          "id": "no_causal",
+          "label": "不能单凭前后对比归因"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "confounder",
+          "to": "no_causal",
+          "relation_type": "supports",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "改版后，用户同时收到新手引导；两段时间的投放渠道也不同。记录只说明两个观察期留存存在差异，不能单凭这组对比断言差异由首页改版导致。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "首页改版造成留存提升4个百分点",
+        "新手引导必然造成留存提升"
+      ],
+      "question_types": [
+        "causal_critique",
+        "identify_confounders",
+        "design_followup_test"
+      ],
+      "source_sha256": "7ca94db1c16f058b1d0cc00ef7caa46587fddf50865d6eb447a02f1b54f6253c"
+    },
+    {
+      "id": "ke-07",
+      "material_type": "pure_directory",
+      "source_text": "目录\n一、数据采集\n二、清洗与校验\n三、特征构造\n四、模型评估\n附录：字段说明",
+      "main_question": "这份目录列出了哪些数据建模主题？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "definition",
+          "text": "目录依次列出数据采集、清洗校验、特征构造和模型评估，并附字段说明。",
+          "importance_reason": "材料仅提供章节结构，应保留结构而不扩写内容。",
+          "evidence": [
+            {
+              "quote": "一、数据采集\n二、清洗与校验\n三、特征构造\n四、模型评估\n附录：字段说明"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "collect",
+          "label": "数据采集"
+        },
+        {
+          "id": "clean",
+          "label": "清洗与校验"
+        },
+        {
+          "id": "feature",
+          "label": "特征构造"
+        },
+        {
+          "id": "evaluate",
+          "label": "模型评估"
+        },
+        {
+          "id": "appendix",
+          "label": "字段说明"
+        }
+      ],
+      "relations": [],
+      "forbidden_inferences": [
+        "目录章节之间存在因果关系",
+        "目录已经说明具体清洗算法或模型优劣"
+      ],
+      "question_types": [
+        "outline_recall",
+        "identify_missing_detail"
+      ],
+      "source_sha256": "3c4f2a4d7853e093864cd30c220706e5bd61e7bfe5055fe5bbf9ac1a74f9251c"
+    },
+    {
+      "id": "ke-08",
+      "material_type": "chinese_concept_distinction",
+      "source_text": "相关描述两个变量共同变化的统计关系，不表示干预其中一个变量会改变另一个。因果主张需要时间顺序、机制或可识别的比较设计支持。混杂变量可能同时影响处理和结果，形成非因果关联。随机分配可在期望上平衡已知和未知混杂，但仍需检查失访与执行偏差。",
+      "main_question": "如何区分相关与因果，并审慎解释观察关系？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "definition",
+          "text": "相关表示共同变化，不等同于干预造成变化。",
+          "importance_reason": "这是相关与因果的基本边界。",
+          "evidence": [
+            {
+              "quote": "相关描述两个变量共同变化的统计关系，不表示干预其中一个变量会改变另一个。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "condition",
+          "text": "因果主张需要时间顺序、机制或可识别的比较设计支持。",
+          "importance_reason": "指出支持因果判断所需的证据类型。",
+          "evidence": [
+            {
+              "quote": "因果主张需要时间顺序、机制或可识别的比较设计支持。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "condition",
+          "text": "随机分配在期望上平衡混杂，但仍要检查失访和执行偏差。",
+          "importance_reason": "随机化有助于控制混杂，但不免除设计质量检查。",
+          "evidence": [
+            {
+              "quote": "随机分配可在期望上平衡已知和未知混杂，但仍需检查失访与执行偏差。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "correlation",
+          "label": "相关或非因果关联"
+        },
+        {
+          "id": "causation",
+          "label": "因果"
+        },
+        {
+          "id": "confounder",
+          "label": "混杂变量"
+        },
+        {
+          "id": "randomization",
+          "label": "随机分配"
+        },
+        {
+          "id": "balance",
+          "label": "期望上平衡混杂"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "correlation",
+          "to": "causation",
+          "relation_type": "contrast",
+          "directed": false,
+          "evidence": [
+            {
+              "quote": "相关描述两个变量共同变化的统计关系，不表示干预其中一个变量会改变另一个。"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "confounder",
+          "to": "correlation",
+          "relation_type": "cause",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "混杂变量可能同时影响处理和结果，形成非因果关联。"
+            }
+          ]
+        },
+        {
+          "id": "r-3",
+          "from": "randomization",
+          "to": "balance",
+          "relation_type": "cause",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "随机分配可在期望上平衡已知和未知混杂"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "只要两个变量相关，一个就导致另一个",
+        "随机分配可以消除失访或执行偏差"
+      ],
+      "question_types": [
+        "distinguish_concepts",
+        "critique_claim",
+        "evaluate_study_design"
+      ],
+      "source_sha256": "b47aaee4ecf6ae786f4e3c24d3e28e4436c9f8df6f204e1e554382de40194d0b"
+    },
+    {
+      "id": "ke-09",
+      "material_type": "bilingual_terminology",
+      "source_text": "In statistics, bias is a systematic difference between an estimator's expected value and its target. In machine learning, inductive bias means assumptions that guide generalization from observed examples. In social analysis, bias can describe systematic unfairness in decisions. The Chinese translation “偏差” or “偏置” depends on the technical context; the three usages are related by a broad idea of systematic tendency but are not interchangeable definitions.",
+      "main_question": "英文 bias 在不同学科语境下分别指什么，翻译时应注意什么？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "definition",
+          "text": "统计学 bias 指估计量期望值与目标之间的系统差异。",
+          "importance_reason": "语境决定术语具体定义。",
+          "evidence": [
+            {
+              "quote": "In statistics, bias is a systematic difference between an estimator's expected value and its target."
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "definition",
+          "text": "机器学习中的 inductive bias 指引导从观察样例泛化的假设。",
+          "importance_reason": "不能与统计估计偏差或社会不公定义混为一谈。",
+          "evidence": [
+            {
+              "quote": "In machine learning, inductive bias means assumptions that guide generalization from observed examples."
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "condition",
+          "text": "偏差或偏置等译法需按技术语境选择，相关用法不是可互换定义。",
+          "importance_reason": "支持双语材料中的语境消歧。",
+          "evidence": [
+            {
+              "quote": "The Chinese translation “偏差” or “偏置” depends on the technical context; the three usages are related by a broad idea of systematic tendency but are not interchangeable definitions."
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "statistical",
+          "label": "统计偏差"
+        },
+        {
+          "id": "inductive",
+          "label": "归纳偏置"
+        },
+        {
+          "id": "social",
+          "label": "社会偏差"
+        },
+        {
+          "id": "translation",
+          "label": "中文译名"
+        },
+        {
+          "id": "context",
+          "label": "技术语境"
+        },
+        {
+          "id": "usages",
+          "label": "三种bias用法"
+        },
+        {
+          "id": "tendency",
+          "label": "系统性倾向"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "translation",
+          "to": "context",
+          "relation_type": "depends",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "The Chinese translation “偏差” or “偏置” depends on the technical context"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "usages",
+          "to": "tendency",
+          "relation_type": "related",
+          "directed": false,
+          "evidence": [
+            {
+              "quote": "the three usages are related by a broad idea of systematic tendency"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "bias 在三个学科中的定义完全相同",
+        "偏置在机器学习中必然代表不公平"
+      ],
+      "question_types": [
+        "contextual_translation",
+        "disambiguate_term",
+        "compare_definitions"
+      ],
+      "source_sha256": "c50481b8ead612ff5f9c5a725827160c803f30977ff06de6c83271e570656496"
+    },
+    {
+      "id": "ke-10",
+      "material_type": "long_article",
+      "source_text": "研究团队评估一套面向城市步行的路线推荐系统。系统将路网表示为交叉口节点和街道边，并把坡度、路面类型与人行道宽度作为路线成本。\n\n第一轮试验邀请了二十四名参与者在晴天完成三条路线。参与者在每个路口记录是否能找到下一段路线，并在终点报告主观负担。研究人员发现，增加转弯次数通常伴随更多停顿，但样本规模较小，且参与者都熟悉所在城市。\n\n团队随后加入坡度惩罚。对体力受限的参与者而言，较缓路线更容易完成；然而，为所有人统一增加坡度权重会让路线变长，也可能增加过街次数。系统因此允许参与者选择“少爬坡”或“少绕行”偏好，并将这个偏好写入每次查询。\n\n路线质量不能只按距离衡量。研究人员分别记录总距离、转弯数、坡度暴露、过街位置和完成时间，并让参与者解释路线选择。不同指标有时相互冲突，所以界面应展示取舍，而不是给一个看似客观的总分。\n\n第二轮试验发现，熟悉城市的参与者更快找到路线。这不能证明新系统造成更好的导航表现，因为熟悉度没有随机分配。后续计划在不同城市招募新参与者，并比较系统推荐与参与者自选路线。\n\n该系统仍有边界：路面与施工数据可能过期，夜间照明信息尚未覆盖，路线成本也不能替代个人对安全的判断。推荐结果应标出数据更新时间，并允许用户报告临时障碍。",
+      "main_question": "如何评估步行路线推荐系统的多目标效果、证据限制和数据边界？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "method",
+          "text": "系统将路网建模为节点与边，并结合坡度、路面和人行道宽度计算路线成本。",
+          "importance_reason": "描述系统决策所依据的数据和结构。",
+          "evidence": [
+            {
+              "quote": "系统将路网表示为交叉口节点和街道边，并把坡度、路面类型与人行道宽度作为路线成本。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "condition",
+          "text": "路线偏好存在取舍，应让参与者选择偏好并记录在查询中。",
+          "importance_reason": "统一偏好可能对不同用户造成相反代价。",
+          "evidence": [
+            {
+              "quote": "系统因此允许参与者选择“少爬坡”或“少绕行”偏好，并将这个偏好写入每次查询。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "conclusion",
+          "text": "路线质量要展示多个可能冲突的指标，不能只用距离或单一总分。",
+          "importance_reason": "保留多目标决策的核心限制。",
+          "evidence": [
+            {
+              "quote": "不同指标有时相互冲突，所以界面应展示取舍，而不是给一个看似客观的总分。"
+            }
+          ]
+        },
+        {
+          "id": "kp-4",
+          "kind": "counterexample",
+          "text": "熟悉城市者导航更快不能证明新系统造成改善，因为熟悉度没有随机分配。",
+          "importance_reason": "辨别观察关联与干预因果。",
+          "evidence": [
+            {
+              "quote": "这不能证明新系统造成更好的导航表现，因为熟悉度没有随机分配。"
+            }
+          ]
+        },
+        {
+          "id": "kp-5",
+          "kind": "condition",
+          "text": "过期施工/路面数据与未覆盖的夜间照明会限制建议，路线推荐不能替代个人安全判断。",
+          "importance_reason": "结果需要显示数据时效与系统边界。",
+          "evidence": [
+            {
+              "quote": "路面与施工数据可能过期，夜间照明信息尚未覆盖，路线成本也不能替代个人对安全的判断。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "network",
+          "label": "路网模型"
+        },
+        {
+          "id": "preferences",
+          "label": "个人偏好"
+        },
+        {
+          "id": "metrics",
+          "label": "多目标指标"
+        },
+        {
+          "id": "familiarity",
+          "label": "城市熟悉度"
+        },
+        {
+          "id": "freshness",
+          "label": "数据时效"
+        },
+        {
+          "id": "turns",
+          "label": "转弯次数增加"
+        },
+        {
+          "id": "stops",
+          "label": "停顿增多"
+        },
+        {
+          "id": "uniform_slope",
+          "label": "统一增加坡度权重"
+        },
+        {
+          "id": "longer",
+          "label": "路线变长或增加过街"
+        },
+        {
+          "id": "metric_conflict",
+          "label": "指标冲突"
+        },
+        {
+          "id": "tradeoff",
+          "label": "界面展示取舍"
+        },
+        {
+          "id": "unrandomized",
+          "label": "熟悉度未随机分配"
+        },
+        {
+          "id": "no_attrib",
+          "label": "不能归因系统改进"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "turns",
+          "to": "stops",
+          "relation_type": "related",
+          "directed": false,
+          "evidence": [
+            {
+              "quote": "增加转弯次数通常伴随更多停顿"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "uniform_slope",
+          "to": "longer",
+          "relation_type": "cause",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "为所有人统一增加坡度权重会让路线变长，也可能增加过街次数。"
+            }
+          ]
+        },
+        {
+          "id": "r-3",
+          "from": "metric_conflict",
+          "to": "tradeoff",
+          "relation_type": "cause",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "不同指标有时相互冲突，所以界面应展示取舍，而不是给一个看似客观的总分。"
+            }
+          ]
+        },
+        {
+          "id": "r-4",
+          "from": "unrandomized",
+          "to": "no_attrib",
+          "relation_type": "supports",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "这不能证明新系统造成更好的导航表现，因为熟悉度没有随机分配。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "该推荐系统已被证明普遍提升导航能力",
+        "距离最短路线对每位参与者都最好",
+        "路线成本已覆盖夜间安全"
+      ],
+      "question_types": [
+        "synthesize_article",
+        "evaluate_evidence",
+        "transfer_multiobjective_tradeoff"
+      ],
+      "source_sha256": "061bb4102bf96ae3d3b7bd6a2b16fbf58f6ed6c76e1628841e2daad8dd507ac2"
+    },
+    {
+      "id": "ke-11",
+      "material_type": "multi_chapter",
+      "source_text": "第一章 版本与来源\n导入资料时保存原始字节、提取正文和解析状态。正文修订后创建新版本，不覆盖旧版本。\n\n第二章 分块与引用\n长文按章节和段落建立片段，每个片段记录所属版本及字符范围。回答引用应定位到实际送入回答上下文的片段。\n\n第三章 生成与审核\n脉络节点和关系引用固定版本。机器生成的关系默认待确认；审核者核对原文后可确认或拒绝。缺少原件时可以保留提取正文，但不能伪称保存了原始文件。",
+      "main_question": "资料版本、分块引用和脉络审核如何共同保证学习内容可追溯？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "condition",
+          "text": "正文修订应创建新版本并保留旧版本。",
+          "importance_reason": "使历史图谱和引用不被后续编辑改写。",
+          "evidence": [
+            {
+              "quote": "正文修订后创建新版本，不覆盖旧版本。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "method",
+          "text": "分块引用需要记录固定版本和字符范围，并指向实际进入回答上下文的片段。",
+          "importance_reason": "保证回答引用可定位且来源真实。",
+          "evidence": [
+            {
+              "quote": "每个片段记录所属版本及字符范围。回答引用应定位到实际送入回答上下文的片段。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "condition",
+          "text": "机器生成的关系默认待确认，审核者核对原文后再确认或拒绝。",
+          "importance_reason": "区分模型候选与已审核知识。",
+          "evidence": [
+            {
+              "quote": "机器生成的关系默认待确认；审核者核对原文后可确认或拒绝。"
+            }
+          ]
+        },
+        {
+          "id": "kp-4",
+          "kind": "counterexample",
+          "text": "保留提取正文不等于保留原始文件，不能伪称原件已保存。",
+          "importance_reason": "区分原件与派生内容。",
+          "evidence": [
+            {
+              "quote": "缺少原件时可以保留提取正文，但不能伪称保存了原始文件。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "version",
+          "label": "资料版本"
+        },
+        {
+          "id": "chunk",
+          "label": "固定版本片段"
+        },
+        {
+          "id": "review",
+          "label": "关系审核"
+        },
+        {
+          "id": "original",
+          "label": "原始文件"
+        },
+        {
+          "id": "answer_citation",
+          "label": "回答引用"
+        },
+        {
+          "id": "check_original",
+          "label": "核对原文"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "answer_citation",
+          "to": "chunk",
+          "relation_type": "depends",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "回答引用应定位到实际送入回答上下文的片段。"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "check_original",
+          "to": "review",
+          "relation_type": "prerequisite",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "审核者核对原文后可确认或拒绝。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "版本修订会自动更新旧引用",
+        "提取正文可以代替缺失原件",
+        "模型生成关系默认已确认"
+      ],
+      "question_types": [
+        "cross_chapter_synthesis",
+        "trace_citation",
+        "classify_candidate_vs_reviewed"
+      ],
+      "source_sha256": "145a6dc76460b25e4d99a4ec614de79afa3b31268f35fd36b4d92fccbd14995d"
+    },
+    {
+      "id": "ke-12",
+      "material_type": "contradictory_statements",
+      "source_text": "实验记录甲：在本次装置和测量范围内，样本受热后长度增加。\n实验记录乙：在同一装置、同一温度范围内，样本受热后长度减少。\n记录没有说明两次样本批次是否相同，也没有附校准日志。现有材料内部矛盾，不能据此断定普遍规律或确认哪条记录正确。",
+      "main_question": "材料内部说法冲突时，现有证据允许得出什么结论？",
+      "key_points": [
+        {
+          "id": "kp-1",
+          "kind": "evidence",
+          "text": "两份实验记录对受热后的长度变化给出了相反描述。",
+          "importance_reason": "先明确记录之间的冲突，而不是擅自择一。",
+          "evidence": [
+            {
+              "quote": "实验记录甲：在本次装置和测量范围内，样本受热后长度增加。\n实验记录乙：在同一装置、同一温度范围内，样本受热后长度减少。"
+            }
+          ]
+        },
+        {
+          "id": "kp-2",
+          "kind": "condition",
+          "text": "样本批次是否相同及校准日志缺失，限制冲突排查。",
+          "importance_reason": "指出可用于核对但尚未提供的信息。",
+          "evidence": [
+            {
+              "quote": "记录没有说明两次样本批次是否相同，也没有附校准日志。"
+            }
+          ]
+        },
+        {
+          "id": "kp-3",
+          "kind": "conclusion",
+          "text": "现有矛盾材料不足以断定普遍规律或确认哪条记录正确。",
+          "importance_reason": "保留未知与证据边界。",
+          "evidence": [
+            {
+              "quote": "现有材料内部矛盾，不能据此断定普遍规律或确认哪条记录正确。"
+            }
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "record_a",
+          "label": "记录甲"
+        },
+        {
+          "id": "record_b",
+          "label": "记录乙"
+        },
+        {
+          "id": "uncertain",
+          "label": "不能断定规律或记录正误"
+        },
+        {
+          "id": "missing_info",
+          "label": "批次与校准信息缺失"
+        }
+      ],
+      "relations": [
+        {
+          "id": "r-1",
+          "from": "record_a",
+          "to": "record_b",
+          "relation_type": "contrast",
+          "directed": false,
+          "evidence": [
+            {
+              "quote": "实验记录甲：在本次装置和测量范围内，样本受热后长度增加。\n实验记录乙：在同一装置、同一温度范围内，样本受热后长度减少。"
+            }
+          ]
+        },
+        {
+          "id": "r-2",
+          "from": "missing_info",
+          "to": "uncertain",
+          "relation_type": "supports",
+          "directed": true,
+          "evidence": [
+            {
+              "quote": "记录没有说明两次样本批次是否相同，也没有附校准日志。现有材料内部矛盾，不能据此断定普遍规律或确认哪条记录正确。"
+            }
+          ]
+        }
+      ],
+      "forbidden_inferences": [
+        "记录甲一定正确",
+        "记录乙一定正确",
+        "所有样本受热必定增加或减少"
+      ],
+      "question_types": [
+        "identify_conflict",
+        "state_evidence_boundary",
+        "propose_verification"
+      ],
+      "source_sha256": "aac382806c2c903beb4d640d362f6a0f8df91e5337cf43290b061b0c6adde931"
+    }
+  ],
+  "based_on_dataset_sha256": "bc05617a7eb09e5beec5a56f3631b8ca44a52bc4053f5389a1dd150f8769e7ae",
+  "annotation_status": "candidate_needs_independent_review"
+}

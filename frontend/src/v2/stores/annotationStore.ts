@@ -1,0 +1,423 @@
+import { create } from "zustand";
+import { api } from "../../api";
+import type { SourceAnnotation, SourceAnnotationColor } from "../../types";
+
+export type HighlightColor = SourceAnnotationColor;
+
+export type DocumentAnnotation = {
+  id: string;
+  /** Stable React reconciliation key across optimistic tempId -> serverId promotion. */
+  clientKey?: string;
+  sourceId: string;
+  versionId: string;
+  quote: string;
+  note: string;
+  color: HighlightColor;
+  charStart?: number | null;
+  charEnd?: number | null;
+  createdAt: string;
+  updatedAt: string;
+  synced?: boolean;
+};
+
+type IdReconciler = (tempId: string, serverId: string) => void;
+
+const STORAGE_KEY = "nexus-v2-doc-annotations";
+const noteTimers = new Map<string, number>();
+const pendingNoteEdits = new Set<string>();
+const pendingColorEdits = new Set<string>();
+const idReconcilers = new Set<IdReconciler>();
+const deletedDraftIds = new Set<string>();
+
+export function registerAnnotationIdReconciler(listener: IdReconciler): () => void {
+  idReconcilers.add(listener);
+  return () => {
+    idReconcilers.delete(listener);
+  };
+}
+
+function docKey(sourceId: string, versionId: string): string {
+  return `${sourceId}:${versionId || "latest"}`;
+}
+
+function fromServer(raw: SourceAnnotation): DocumentAnnotation {
+  return {
+    id: raw.id,
+    sourceId: raw.source_id,
+    versionId: raw.source_version_id,
+    quote: raw.quote,
+    note: raw.note ?? "",
+    color: raw.color,
+    charStart: raw.char_start ?? null,
+    charEnd: raw.char_end ?? null,
+    createdAt: raw.created_at,
+    updatedAt: raw.updated_at,
+    synced: true,
+  };
+}
+
+function loadAll(): Record<string, DocumentAnnotation[]> {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    return parsed as Record<string, DocumentAnnotation[]>;
+  } catch {
+    return {};
+  }
+}
+
+function saveAll(map: Record<string, DocumentAnnotation[]>): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors cleanly.
+  }
+}
+
+export const HIGHLIGHT_COLORS: Array<{
+  id: HighlightColor;
+  label: string;
+  swatch: string;
+  border: string;
+}> = [
+  { id: "amber", label: "琥珀黄", swatch: "#f59e0b", border: "#d97706" },
+  { id: "emerald", label: "薄荷绿", swatch: "#10b981", border: "#059669" },
+  { id: "sky", label: "钴蓝", swatch: "#3b82f6", border: "#2563eb" },
+  { id: "rose", label: "珊瑚粉", swatch: "#f43f5e", border: "#e11d48" },
+];
+
+type AnnotationState = {
+  byDoc: Record<string, DocumentAnnotation[]>;
+  syncingDocs: Record<string, boolean>;
+  loadFromServer: (sourceId: string, versionId: string) => Promise<void>;
+  hydrateMultipleFromServer: (
+    targets: Array<{ sourceId: string; versionId: string }>,
+    concurrency?: number,
+  ) => Promise<void>;
+  addAnnotation: (input: {
+    sourceId: string;
+    versionId: string;
+    quote: string;
+    color: HighlightColor;
+    note?: string;
+    charStart?: number | null;
+    charEnd?: number | null;
+  }) => DocumentAnnotation;
+  updateNote: (sourceId: string, versionId: string, id: string, note: string) => void;
+  updateColor: (sourceId: string, versionId: string, id: string, color: HighlightColor) => void;
+  removeAnnotation: (sourceId: string, versionId: string, id: string) => void;
+};
+
+export const useAnnotationStore = create<AnnotationState>((set, get) => ({
+  byDoc: typeof window !== "undefined" ? loadAll() : {},
+  syncingDocs: {},
+
+  loadFromServer: async (sourceId, versionId) => {
+    if (!sourceId || !versionId) return;
+    const key = docKey(sourceId, versionId);
+    set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: true } }));
+    try {
+      const remote = await api.sourceAnnotations(sourceId, versionId);
+      if (!Array.isArray(remote)) return;
+      const mapped = remote.map(fromServer);
+      set((state) => {
+        const existingList = state.byDoc[key] ?? [];
+        const existingById = new Map(existingList.map((item) => [item.id, item]));
+        const unsyncedLocal = existingList.filter((item) => item.synced === false);
+        const remoteIds = new Set(mapped.map((m) => m.id));
+        // Preserve in-flight or debounced local edits so refreshes never clobber unsaved typing.
+        const protectedMapped = mapped.map((m) => {
+          const timerKey = `${key}:${m.id}`;
+          const local = existingById.get(m.id);
+          if (!local) return m;
+          const keepNote = pendingNoteEdits.has(timerKey);
+          const keepColor = pendingColorEdits.has(timerKey);
+          if (!keepNote && !keepColor) return m;
+          return {
+            ...m,
+            ...(keepNote ? { note: local.note, updatedAt: local.updatedAt } : {}),
+            ...(keepColor ? { color: local.color, updatedAt: local.updatedAt } : {}),
+          };
+        });
+        const merged = [
+          ...unsyncedLocal.filter((u) => !remoteIds.has(u.id)),
+          ...protectedMapped,
+        ];
+        const next = { ...state.byDoc, [key]: merged };
+        saveAll(next);
+        return { byDoc: next };
+      });
+    } catch {
+      // Keep local cache silently if backend is unreachable.
+    } finally {
+      set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: false } }));
+    }
+  },
+
+  hydrateMultipleFromServer: async (targets, concurrency = 4) => {
+    const queue = targets.filter((t) => t.sourceId && t.versionId);
+    if (queue.length === 0) return;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+      while (cursor < queue.length) {
+        const idx = cursor;
+        cursor += 1;
+        const target = queue[idx];
+        await get().loadFromServer(target.sourceId, target.versionId);
+      }
+    });
+    await Promise.all(workers);
+  },
+
+  addAnnotation: ({ sourceId, versionId, quote, color, note = "", charStart = null, charEnd = null }) => {
+    const now = new Date().toISOString();
+    const tempId = `hl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const item: DocumentAnnotation = {
+      id: tempId,
+      clientKey: tempId,
+      sourceId,
+      versionId,
+      quote: quote.trim(),
+      note: note.trim(),
+      color,
+      charStart,
+      charEnd,
+      createdAt: now,
+      updatedAt: now,
+      synced: false,
+    };
+    const key = docKey(sourceId, versionId);
+    set((state) => {
+      const existing = state.byDoc[key] ?? [];
+      const next = { ...state.byDoc, [key]: [item, ...existing] };
+      saveAll(next);
+      return { byDoc: next };
+    });
+
+    if (sourceId && versionId) {
+      void api
+        .createSourceAnnotation(sourceId, {
+          source_version_id: versionId,
+          quote: item.quote,
+          note: item.note,
+          color: item.color,
+          char_start: charStart,
+          char_end: charEnd,
+        })
+        .then((created) => {
+          if (!created?.id) return;
+
+          // If user deleted the optimistic draft while POST was in flight, delete the created server record cleanly.
+          if (deletedDraftIds.has(tempId)) {
+            deletedDraftIds.delete(tempId);
+            void api.deleteSourceAnnotation(sourceId, created.id).catch(() => {});
+            return;
+          }
+
+          let deletedBeforeSettle = false;
+          let pendingPatch: { note?: string; color?: HighlightColor } | null = null;
+
+          set((state) => {
+            const list = state.byDoc[key];
+            if (!list) {
+              deletedBeforeSettle = true;
+              return state;
+            }
+            const currentDraft = list.find((x) => x.id === tempId);
+            if (!currentDraft) {
+              deletedBeforeSettle = true;
+              return state;
+            }
+            const serverItem = fromServer(created);
+            const latestNote = currentDraft.note;
+            const latestColor = currentDraft.color;
+            const promoted: DocumentAnnotation = {
+              ...serverItem,
+              clientKey: currentDraft.clientKey ?? tempId,
+              note: latestNote,
+              color: latestColor,
+            };
+            const nextList = list.map((x) => (x.id === tempId ? promoted : x));
+            const next = { ...state.byDoc, [key]: nextList };
+            saveAll(next);
+
+            if (latestNote !== serverItem.note || latestColor !== serverItem.color) {
+              pendingPatch = {
+                ...(latestNote !== serverItem.note ? { note: latestNote } : {}),
+                ...(latestColor !== serverItem.color ? { color: latestColor } : {}),
+              };
+            }
+            return { byDoc: next };
+          });
+
+          const tempTimerKey = `${key}:${tempId}`;
+          const prevTempTimer = noteTimers.get(tempTimerKey);
+          if (prevTempTimer) {
+            window.clearTimeout(prevTempTimer);
+            noteTimers.delete(tempTimerKey);
+          }
+
+          if (deletedBeforeSettle) {
+            void api.deleteSourceAnnotation(sourceId, created.id).catch(() => {});
+            return;
+          }
+
+          if (pendingPatch) {
+            void api.updateSourceAnnotation(sourceId, created.id, pendingPatch).catch(() => {});
+          }
+
+          if (created.id !== tempId) {
+            for (const listener of idReconcilers) {
+              listener(tempId, created.id);
+            }
+          }
+        })
+        .catch(() => {
+          // Remain usable locally if offline.
+        });
+    }
+
+    return item;
+  },
+
+  updateNote: (sourceId, versionId, id, note) => {
+    const key = docKey(sourceId, versionId);
+    set((state) => {
+      const list = state.byDoc[key];
+      if (!list) return state;
+      const nextList = list.map((item) =>
+        item.id === id ? { ...item, note, updatedAt: new Date().toISOString() } : item,
+      );
+      const next = { ...state.byDoc, [key]: nextList };
+      saveAll(next);
+      return { byDoc: next };
+    });
+
+    const timerKey = `${key}:${id}`;
+    pendingNoteEdits.add(timerKey);
+    const prevTimer = noteTimers.get(timerKey);
+    if (prevTimer) window.clearTimeout(prevTimer);
+    const timer = window.setTimeout(() => {
+      noteTimers.delete(timerKey);
+      const cur = (get().byDoc[key] ?? []).find((x) => x.id === id);
+      if (!cur || !cur.synced) {
+        pendingNoteEdits.delete(timerKey);
+        return;
+      }
+      const sentNote = cur.note;
+      void api
+        .updateSourceAnnotation(sourceId, id, { note: sentNote })
+        .then(() => {
+          const latest = (get().byDoc[key] ?? []).find((x) => x.id === id);
+          if (!latest || latest.note === sentNote) {
+            pendingNoteEdits.delete(timerKey);
+          }
+        })
+        .catch(() => {
+          // Keep dirty protection until a subsequent edit or reload reconciles.
+        });
+    }, 450);
+    noteTimers.set(timerKey, timer);
+  },
+
+  updateColor: (sourceId, versionId, id, color) => {
+    const key = docKey(sourceId, versionId);
+    const timerKey = `${key}:${id}`;
+    const cur = (get().byDoc[key] ?? []).find((x) => x.id === id);
+    if (cur?.synced) {
+      pendingColorEdits.add(timerKey);
+    }
+    set((state) => {
+      const list = state.byDoc[key];
+      if (!list) return state;
+      const nextList = list.map((item) =>
+        item.id === id ? { ...item, color, updatedAt: new Date().toISOString() } : item,
+      );
+      const next = { ...state.byDoc, [key]: nextList };
+      saveAll(next);
+      return { byDoc: next };
+    });
+    if (cur?.synced) {
+      void api
+        .updateSourceAnnotation(sourceId, id, { color })
+        .then(() => {
+          const latest = (get().byDoc[key] ?? []).find((x) => x.id === id);
+          if (!latest || latest.color === color) {
+            pendingColorEdits.delete(timerKey);
+          }
+        })
+        .catch(() => {});
+    }
+  },
+
+  removeAnnotation: (sourceId, versionId, id) => {
+    const key = docKey(sourceId, versionId);
+    const cur = (get().byDoc[key] ?? []).find((x) => x.id === id);
+    if (cur && cur.synced === false) {
+      deletedDraftIds.add(id);
+    }
+    const timerKey = `${key}:${id}`;
+    pendingNoteEdits.delete(timerKey);
+    pendingColorEdits.delete(timerKey);
+    const prevTimer = noteTimers.get(timerKey);
+    if (prevTimer) {
+      window.clearTimeout(prevTimer);
+      noteTimers.delete(timerKey);
+    }
+    set((state) => {
+      const list = state.byDoc[key];
+      if (!list) return state;
+      const nextList = list.filter((item) => item.id !== id);
+      const next = { ...state.byDoc, [key]: nextList };
+      saveAll(next);
+      return { byDoc: next };
+    });
+    if (cur?.synced) {
+      void api.deleteSourceAnnotation(sourceId, id).catch(() => {});
+    }
+  },
+}));
+
+export function getAnnotationsForDoc(
+  byDoc: Record<string, DocumentAnnotation[]>,
+  sourceId: string,
+  versionId: string,
+): DocumentAnnotation[] {
+  return byDoc[docKey(sourceId, versionId)] ?? [];
+}
+
+export function getAllAnnotations(
+  byDoc: Record<string, DocumentAnnotation[]>,
+): DocumentAnnotation[] {
+  const seen = new Map<string, DocumentAnnotation>();
+  for (const list of Object.values(byDoc)) {
+    for (const item of list) {
+      const prev = seen.get(item.id);
+      if (!prev || item.updatedAt > prev.updatedAt) {
+        seen.set(item.id, item);
+      }
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export function formatAnnotationsMarkdown(title: string, items: DocumentAnnotation[]): string {
+  const lines = [
+    `# ${title} — 划线与随记笔记`,
+    "",
+    `> 共 ${items.length} 条摘录 · 导出时间：${new Date().toLocaleString("zh-CN")}`,
+    "",
+  ];
+  for (const item of items) {
+    const colorLabel =
+      HIGHLIGHT_COLORS.find((c) => c.id === item.color)?.label ?? item.color;
+    lines.push(`- **[${colorLabel}]** ${item.quote}`);
+    if (item.note.trim()) {
+      lines.push(`  - 随记：${item.note.trim()}`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}

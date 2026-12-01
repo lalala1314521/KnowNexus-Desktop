@@ -1,0 +1,1174 @@
+"""知识库问答 service：混合 RAG（关键词 LIKE + 向量检索）+ 覆盖率不足时联网兜底。
+
+Web /ask 端点与 ReAct tool_ask_knowledge 共用。
+"""
+
+import json
+import re
+from collections.abc import Callable
+from threading import RLock
+
+from app.config import config
+from app.logging_config import get_logger
+from app.memory.database import get_connection
+from app.memory import repository
+from app.memory.repos.source_scope_repo import (
+    ScopeError,
+    ask_scope_fingerprint,
+    bind_ask_thread_scope,
+    clear_ask_thread_scope,
+    create_all_latest_scope,
+    explicit_scope_fingerprint,
+    validate_source_scope,
+    validate_source_version_ids,
+)
+from app.services import source_index
+from app.services.llm import estimate_tokens, get_llm, invoke_cancellable, invoke_safe
+
+logger = get_logger("services.knowledge")
+
+_QUESTION_NOISE = re.compile(
+    r"(什么是|怎么|如何|为什么|吗|呢|请|解释|介绍|有哪些|什么|介绍一下|"
+    r"的区别|的用途|的原理|好不好|行不行)",
+)
+
+_ASK_SYSTEM = (
+    "你是学习脉络智能体的知识问答助手。优先使用「已收录知识」，并与联网搜索结果区分；只有本轮上下文实际提供联网结果时，才能引用它们或表示已经搜索。\n"
+    "回答必须帮助用户理解，而不是把问题改写成填空题或只列关键词。围绕用户实际询问作答，先给直接结论，再按需解释条件、证据边界和对象差异。结构与篇幅取决于问题复杂度和可用证据：简单问题简洁回答；证据充分的复杂问题可以分节并充分解释。不要固定章节、要点数量或字数，也不要把回答压成关键词或重复引用。\n"
+    "只写回答本题所需且本轮上下文支持的内容。每个具体事实、背景、方法、案例和术语/译词对应都须有上下文依据；不补未询问或材料未支持的内容。清楚区分材料明示事实、推论和未知。推论或假设只能由材料明确给出的关系、条件或数值直接推出，并标明前提；不得用材料外常识包装推论，或从标题、未提及事项和证据缺口猜测方法、因果、时序、人群差异或术语映射。\n"
+    "材料未提及或本轮未检索到，只表示当前上下文缺少证据，不能断言事实不存在或整个资料库都没有证据。不得擅自强化原文明示的支持条件，也不得把必要条件或可能支持改写成充分保证。\n"
+    "引用只能指向本轮实际进入上下文的来源、固定版本及其支持的片段（仅在上下文提供这些信息时），并与相应主张准确对应；来源不支持的补充不能一并归给它。涉及多个对象或比较时，逐项回答各对象并给出各自依据，再解释材料支持的关系和限制。\n"
+    "若本轮没有可用于回答问题的证据，用两三句话指出当前检索缺口后停止，不补背景或泛论；若只能部分回答，先答有依据的部分，再明确其余缺口。目录或列表本身可以支持复述其中标题和明示顺序，但不能据此推断标题之外的正文、流程依赖、编写意图、结果或评价标准。例子或继续学习方向只在用户要求或确有助于理解且有材料直接支持时提供。\n"
+)
+
+# 覆盖率低于该字符数时触发联网兜底
+_KB_COVERAGE_THRESHOLD = 300
+_ASK_CONTEXT_CHARS = 8000
+_ASK_SUBQUERY_RESERVE_CHARS = 720
+_ASK_ANSWER_CONTEXT_CHARS = 14000
+_ASK_THREAD_LIMIT = 64
+_ASK_TURN_LIMIT = 6
+_ASK_HISTORY_CHARS = 6000
+_ask_threads_lock = RLock()
+
+
+def _normalize_thread_id(thread_id: str | None) -> str | None:
+    if thread_id is None:
+        return None
+    if (
+        not isinstance(thread_id, str)
+        or len(thread_id) > 80
+        or re.fullmatch(r"[a-zA-Z0-9._:-]+", thread_id) is None
+    ):
+        raise ScopeError("问答会话标识无效。", code="invalid_thread_id", status=400)
+    return thread_id
+
+
+def _conversation_context(thread_id: str | None) -> str:
+    key = _normalize_thread_id(thread_id)
+    if not key:
+        return ""
+    turns: list[dict[str, str]] = []
+    with _ask_threads_lock:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT turns FROM ask_threads WHERE thread_id = ?", (key,)
+            ).fetchone()
+            if row:
+                try:
+                    loaded = json.loads(row["turns"] or "[]")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    loaded = []
+                if isinstance(loaded, list):
+                    turns = [
+                        item for item in loaded[-_ASK_TURN_LIMIT:]
+                        if isinstance(item, dict)
+                        and isinstance(item.get("question"), str)
+                        and isinstance(item.get("answer"), str)
+                    ]
+                if turns:
+                    conn.execute(
+                        "UPDATE ask_threads SET updated_at = CURRENT_TIMESTAMP WHERE thread_id = ?",
+                        (key,),
+                    )
+                    conn.commit()
+        finally:
+            conn.close()
+    if not turns:
+        return ""
+    sections = [
+        f"第 {index} 轮问题：{turn['question']}\n第 {index} 轮回答：{turn['answer']}"
+        for index, turn in enumerate(turns, start=1)
+    ]
+    return "\n\n".join(sections)[-_ASK_HISTORY_CHARS:]
+
+
+def _remember_ask_turn(thread_id: str | None, question: str, answer: str) -> int:
+    key = _normalize_thread_id(thread_id)
+    if not key:
+        return 0
+    with _ask_threads_lock:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT turns FROM ask_threads WHERE thread_id = ?", (key,)
+            ).fetchone()
+            try:
+                loaded = json.loads(row["turns"] or "[]") if row else []
+            except (TypeError, ValueError, json.JSONDecodeError):
+                loaded = []
+            turns = loaded if isinstance(loaded, list) else []
+            turns = [item for item in turns if isinstance(item, dict)][-_ASK_TURN_LIMIT:]
+            turns.append({"question": question[:2000], "answer": answer[:4000]})
+            turns = turns[-_ASK_TURN_LIMIT:]
+            conn.execute(
+                """INSERT INTO ask_threads(thread_id, turns, updated_at)
+                   VALUES (?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(thread_id) DO UPDATE SET
+                     turns = excluded.turns,
+                     updated_at = CURRENT_TIMESTAMP""",
+                (key, json.dumps(turns, ensure_ascii=False)),
+            )
+            conn.execute(
+                """DELETE FROM ask_threads
+                   WHERE rowid IN (
+                     SELECT rowid FROM ask_threads
+                     WHERE thread_id LIKE 'scoped:%'
+                     ORDER BY updated_at DESC, rowid DESC
+                     LIMIT -1 OFFSET ?
+                   )""",
+                (_ASK_THREAD_LIMIT,),
+            )
+            conn.commit()
+            return len(turns)
+        finally:
+            conn.close()
+
+
+def clear_ask_thread(thread_id: str | None) -> bool:
+    key = _normalize_thread_id(thread_id)
+    if not key:
+        return False
+    with _ask_threads_lock:
+        return clear_ask_thread_scope(key)
+
+
+def _query_signals(query: str) -> set[str]:
+    """Extract lightweight retrieval signals without pretending to score answers.
+
+    Chinese questions do not reliably contain whitespace-delimited words, so
+    adjacent three-character signals provide a conservative relevance gate for
+    retrieved chunks. The vector ranking remains the fallback when no chunk
+    contains any signal.
+    """
+    signals = set(re.findall(r"[a-z0-9_]{2,}", query.lower()))
+    for phrase in re.findall(r"[\u4e00-\u9fff]+", query):
+        signals.update(phrase[index:index + 3] for index in range(len(phrase) - 2))
+    return signals
+
+
+def _has_query_signal(query: str, text: str) -> bool:
+    lowered = text.lower()
+    return any(signal in lowered for signal in _query_signals(query))
+
+
+def knowledge_query(question: str) -> str:
+    """去除疑问词噪声，保留可用于检索的关键词。"""
+    cleaned = _QUESTION_NOISE.sub(" ", question)
+    # Keep token boundaries: removing punctuation and whitespace concatenates
+    # unrelated English terms (for example, ``scope-alpha marker-419`` would
+    # become ``scopealphamarker419`` and miss the indexed tokens).
+    cleaned = re.sub(r"[^\w]+", " ", cleaned, flags=re.UNICODE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or question
+
+
+def retrieval_queries(question: str) -> list[str]:
+    """Keep the full question and add conservative sub-question/object queries."""
+    base = knowledge_query(question)
+    queries = [question.strip() or base]
+    segments = [segment.strip() for segment in re.split(r"[。！？!?；;]+", question) if segment.strip()]
+    for segment in segments or [base]:
+        segment_base = knowledge_query(segment)
+        for fragment in re.split(r"(?:和|与|及|以及|并且|分别)", segment_base):
+            fragment = re.sub(r"(?:有关系|关系|区别|差异|原理|用途|作用|是什么|是)$", "", fragment).strip()
+            if len(fragment) >= 2 and fragment not in queries:
+                queries.append(fragment)
+    return queries[:5]
+
+
+def _resolve_ask_scope(
+    *,
+    use_database: bool,
+    source_version_ids: list[str] | None,
+    source_scope_id: str | None,
+    scope_fingerprint_hint: str | None,
+) -> tuple[list[str] | None, str | None, str]:
+    if source_version_ids is not None and source_scope_id is not None:
+        raise ScopeError("固定资料范围与显式版本列表不能同时提交。", code="scope_conflict", status=400)
+    if source_version_ids is not None:
+        validate_source_version_ids(source_version_ids)
+        base_fingerprint = (
+            explicit_scope_fingerprint(source_version_ids)
+            if use_database else "database_disabled"
+        )
+    elif source_scope_id is not None:
+        metadata = validate_source_scope(source_scope_id)
+        base_fingerprint = metadata["fingerprint"] if use_database else "database_disabled"
+    elif use_database:
+        metadata = create_all_latest_scope()
+        source_scope_id = metadata["id"]
+        base_fingerprint = metadata["fingerprint"]
+    else:
+        base_fingerprint = "database_disabled"
+
+    resolved_fingerprint = ask_scope_fingerprint(base_fingerprint, use_database=use_database)
+    if scope_fingerprint_hint is not None and scope_fingerprint_hint != resolved_fingerprint:
+        raise ScopeError(
+            "问答范围在启动期间发生变化，请重新提交问题。",
+            code="scope_fingerprint_mismatch",
+            status=409,
+        )
+    return source_version_ids, source_scope_id, resolved_fingerprint
+
+
+def build_knowledge_context_detailed(
+    query: str,
+    source_version_ids: list[str] | None = None,
+    context_budget: int = _ASK_CONTEXT_CHARS,
+    source_scope_id: str | None = None,
+) -> tuple[str, list[dict], dict]:
+    """优先检索版本绑定原文，再以旧脉络、节点、记忆和快照补充。"""
+    if source_version_ids is not None and source_scope_id is not None:
+        raise ValueError("explicit source versions and a frozen scope token are mutually exclusive")
+    if source_version_ids is not None:
+        validate_source_version_ids(source_version_ids)
+    scope_metadata = validate_source_scope(source_scope_id) if source_scope_id else None
+    diagnostics = {
+        "retrieval_mode": "lexical",
+        "lexical_backend": "unknown",
+        "semantic_available": False,
+        "query_space_id": None,
+        "degraded_reasons": [],
+        "candidate_counts": {},
+        "scope_versions": (
+            int(scope_metadata["version_count"])
+            if scope_metadata is not None
+            else len(source_version_ids) if source_version_ids is not None else None
+        ),
+        "indexed_versions": 0,
+        "semantic_versions": 0,
+        "legacy_diagnostics": {
+            "retrieval_mode": "lexical",
+            "lexical_backend": "unknown",
+            "semantic_available": False,
+            "query_space_id": None,
+            "scope_versions": (
+                int(scope_metadata["version_count"])
+                if scope_metadata is not None
+                else len(source_version_ids) if source_version_ids is not None else None
+            ),
+            "indexed_versions": 0,
+            "semantic_versions": 0,
+            "degraded_reasons": [],
+        },
+        "legacy_candidate_counts": {},
+    }
+    if (source_version_ids is not None and not source_version_ids) or context_budget <= 0:
+        diagnostics["lexical_backend"] = "not_queried"
+        diagnostics["candidate_counts"] = {"source_index": 0, "legacy_chunks": 0, "delivered": 0}
+        return "", [], diagnostics
+    query = knowledge_query(query)
+    sources: list[dict] = []
+    parts: list[str] = []
+    context_chars = 0
+    seen_contexts: dict[tuple[object, ...], int] = {}
+
+    def source_precision(source: dict) -> int:
+        locator = source.get("locator") or {}
+        if (
+            locator.get("kind") == "source_version_chunk"
+            and source.get("source_version_id")
+            and locator.get("locator_status") == "exact"
+            and locator.get("char_start") is not None
+            and locator.get("char_end") is not None
+        ):
+            return 3
+        if locator.get("kind") == "source_version_chunk" and source.get("source_version_id"):
+            return 2
+        if locator.get("kind") in {"source_version_chunk", "content_chunk"}:
+            return 2
+        if locator.get("kind") == "graph_node":
+            return 1
+        return 0
+
+    def add_context(source: dict, text: str, *, per_source_budget: int | None = None) -> None:
+        """Add a source only when its excerpt actually enters the context."""
+        nonlocal context_chars
+        if not text.strip():
+            return
+        body = text.partition("\n")[2] or text
+        locator = source.get("locator") or {}
+        graph_id = str(source.get("graph_id") or locator.get("graph_id") or source.get("id") or "")
+        source_version_id = str(source.get("source_version_id") or "")
+        if (
+            source_version_id
+            and locator.get("kind") == "source_version_chunk"
+            and locator.get("locator_status") == "exact"
+            and locator.get("char_start") is not None
+            and locator.get("char_end") is not None
+        ):
+            context_key = (
+                "source-version",
+                source_version_id,
+                int(locator["char_start"]),
+                int(locator["char_end"]),
+                body,
+            )
+        elif locator.get("kind") == "graph_node" and (
+            source.get("node_id") or locator.get("node_id")
+        ):
+            context_key = (
+                "graph-node",
+                graph_id,
+                str(source.get("node_id") or locator["node_id"]),
+                str(source.get("concept_id") or ""),
+                body,
+            )
+        else:
+            context_key = (
+                "graph-content",
+                graph_id,
+                body,
+            )
+        existing_index = seen_contexts.get(context_key)
+        if existing_index is not None:
+            existing_source = sources[existing_index]
+            if source_precision(source) > source_precision(existing_source):
+                preferred_source = dict(source)
+                existing_excerpt = existing_source["context_excerpt"]
+                existing_body = existing_excerpt.partition("\n")[2] or existing_excerpt
+                preferred_source["context_excerpt"] = existing_excerpt
+                preferred_source["snippet"] = existing_body[:240]
+                preferred_locator = dict(preferred_source.get("locator") or {})
+                if (
+                    preferred_locator.get("kind") == "source_version_chunk"
+                    and preferred_locator.get("locator_status") == "exact"
+                    and preferred_locator.get("char_start") is not None
+                    and preferred_locator.get("char_end") is not None
+                ):
+                    preferred_locator["char_end"] = min(
+                        int(preferred_locator["char_end"]),
+                        int(preferred_locator["char_start"]) + len(existing_body),
+                    )
+                    preferred_source["locator"] = preferred_locator
+                sources[existing_index] = preferred_source
+            return
+        separator = "\n\n" if parts else ""
+        available = context_budget - context_chars - len(separator)
+        if per_source_budget is not None:
+            available = min(available, max(0, per_source_budget))
+        if available <= 0:
+            return
+        excerpt = text[:available]
+        header, header_separator, _body_text = text.partition("\n")
+        body_start = len(header) + len(header_separator)
+        delivered_body = excerpt[body_start:] if header_separator else excerpt
+        if not delivered_body.strip():
+            return
+        parts.append(excerpt)
+        source = dict(source)
+        locator = dict(source.get("locator") or {})
+        if (
+            locator.get("kind") == "source_version_chunk"
+            and locator.get("char_start") is not None
+            and locator.get("char_end") is not None
+        ):
+            locator["char_end"] = min(
+                int(locator["char_end"]),
+                int(locator["char_start"]) + len(delivered_body),
+            )
+            source["locator"] = locator
+        # Keep the citation payload tied to the exact text delivered to the
+        # model. A longer pre-truncation snippet can otherwise point at text
+        # that was never part of the answer context.
+        source["context_excerpt"] = excerpt
+        source["snippet"] = delivered_body[:240]
+        sources.append(source)
+        seen_contexts[context_key] = len(sources) - 1
+        context_chars += len(separator) + len(excerpt)
+
+    try:
+        detailed_search = getattr(source_index, "search_source_index_chunks_detailed", None)
+        if detailed_search is None:
+            source_index_hits = (
+                [] if source_scope_id is not None else source_index.search_source_index_chunks(
+                    query, limit=10, source_version_ids=source_version_ids
+                )
+            )
+            source_index_diagnostics = {}
+            diagnostics["degraded_reasons"].append("source_index_detailed_unavailable")
+        else:
+            source_result = detailed_search(
+                query,
+                limit=10,
+                source_version_ids=source_version_ids,
+                source_scope_id=source_scope_id,
+            )
+            source_index_hits = list(source_result.get("items") or [])
+            source_index_diagnostics = dict(source_result.get("diagnostics") or {})
+    except ScopeError:
+        raise
+    except ValueError:
+        raise
+    except Exception as exc:
+        logger.exception("版本原文索引检索失败；继续兼容检索旧脉络和快照")
+        source_index_hits = []
+        source_index_diagnostics = {}
+        diagnostics["degraded_reasons"].append(f"source_index_unavailable:{type(exc).__name__}")
+
+    try:
+        from app.memory.repos import chunk_repo
+
+        legacy_detailed_search = getattr(chunk_repo, "search_content_chunks_detailed", None)
+        if legacy_detailed_search is None:
+            legacy_hits = (
+                [] if source_scope_id is not None else repository.search_content_chunks(
+                    query, limit=10, source_version_ids=source_version_ids
+                )
+            )
+            legacy_diagnostics = {}
+            diagnostics["degraded_reasons"].append("legacy_chunks_detailed_unavailable")
+        else:
+            legacy_result = legacy_detailed_search(
+                query, limit=10, source_version_ids=source_version_ids, source_scope_id=source_scope_id
+            )
+            legacy_hits = list(legacy_result.get("items") or [])
+            legacy_diagnostics = dict(legacy_result.get("diagnostics") or {})
+    except ScopeError:
+        raise
+    except ValueError:
+        raise
+    except Exception as exc:
+        logger.exception("旧脉络分块检索失败；继续保留其他资料证据")
+        legacy_hits = []
+        legacy_diagnostics = {}
+        diagnostics["degraded_reasons"].append(f"legacy_chunks_unavailable:{type(exc).__name__}")
+
+    source_index_hits = list(source_index_hits)
+    legacy_hits = list(legacy_hits)
+    diagnostics["candidate_counts"]["source_index"] = len(source_index_hits)
+    diagnostics["candidate_counts"]["legacy_chunks"] = len(legacy_hits)
+    diagnostics["degraded_reasons"].extend(source_index_diagnostics.get("degraded_reasons") or [])
+    diagnostics["degraded_reasons"].extend(legacy_diagnostics.get("degraded_reasons") or [])
+    for key in ("retrieval_mode", "lexical_backend", "semantic_available", "query_space_id",
+                "scope_versions", "indexed_versions", "semantic_versions"):
+        if source_index_diagnostics.get(key) is not None:
+            diagnostics[key] = source_index_diagnostics[key]
+    diagnostics["legacy_diagnostics"] = {
+        key: legacy_diagnostics.get(key)
+        for key in (
+            "retrieval_mode", "lexical_backend", "semantic_available", "query_space_id",
+            "scope_versions", "indexed_versions", "semantic_versions", "degraded_reasons",
+        )
+    }
+    diagnostics["legacy_candidate_counts"] = dict(legacy_diagnostics.get("candidate_counts") or {})
+    diagnostics["legacy_coverage"] = {
+        key: legacy_diagnostics.get(key)
+        for key in ("scope_versions", "indexed_versions", "semantic_versions")
+    }
+    diagnostics["semantic_available"] = bool(
+        diagnostics["semantic_available"] or legacy_diagnostics.get("semantic_available")
+    )
+    if diagnostics["lexical_backend"] in (None, "unknown"):
+        diagnostics["lexical_backend"] = (
+            source_index_diagnostics.get("lexical_backend")
+            or legacy_diagnostics.get("lexical_backend")
+            or "unknown"
+        )
+    if diagnostics["semantic_available"]:
+        diagnostics["retrieval_mode"] = "hybrid"
+    elif source_index_diagnostics.get("retrieval_mode"):
+        diagnostics["retrieval_mode"] = source_index_diagnostics["retrieval_mode"]
+    elif legacy_diagnostics.get("retrieval_mode"):
+        diagnostics["retrieval_mode"] = legacy_diagnostics["retrieval_mode"]
+
+    def candidate_key(item: dict) -> tuple:
+        version_id = str(item.get("source_version_id") or "")
+        # Legacy graph snapshots use version-global snapshot offsets; their
+        # char_start/end values may be graph-local and must not replace them.
+        start = item.get("snapshot_start")
+        end = item.get("snapshot_end")
+        if start is None:
+            start = item.get("char_start")
+        if end is None:
+            end = item.get("char_end")
+        body = str(item.get("text") or "")
+        if version_id:
+            if item.get("locator_status") == "exact" and start is not None and end is not None:
+                return ("version", version_id, start, end, body)
+            return ("unverified-version-content", version_id, item.get("id"), body)
+        return ("graph", str(item.get("graph_id") or ""), item.get("chunk_index"), body)
+
+    merged: dict[tuple, dict] = {}
+    for kind, hits in (("source_index", source_index_hits), ("legacy", legacy_hits)):
+        for rank, item in enumerate(hits, start=1):
+            key = candidate_key(item)
+            contribution = 1.0 / (60 + rank)
+            signal_bonus = 0.002 if _has_query_signal(query, str(item.get("text") or "")) else 0.0
+            current = merged.get(key)
+            if current is None:
+                merged[key] = {"kind": kind, "item": item, "score": contribution + signal_bonus}
+            else:
+                current["score"] += contribution + signal_bonus
+                if kind == "source_index":
+                    current["kind"] = kind
+                    current["item"] = item
+    fused_candidates = sorted(merged.values(), key=lambda entry: entry["score"], reverse=True)
+
+    # High-weight personal highlights & annotations within the active scope enter context first
+    annotation_hits: list[dict] = []
+    try:
+        annotation_hits = repository.search_source_annotations(
+            query,
+            limit=3,
+            source_version_ids=source_version_ids,
+            source_scope_id=source_scope_id,
+        )
+    except Exception as exc:
+        logger.warning("检索个人批注失败，已忽略: %s", exc)
+        annotation_hits = []
+    diagnostics["candidate_counts"]["annotations"] = len(annotation_hits)
+    ann_budget = min(1400, max(320, context_budget // 4))
+    ann_used = 0
+    for ann in annotation_hits:
+        if ann_used >= ann_budget:
+            break
+        title = re.sub(
+            r"\s+", " ", str(ann.get("title") or ann.get("source_name") or "原始资料")
+        ).strip() or "原始资料"
+        version_number = ann.get("version_number")
+        version_label = f" v{version_number}" if version_number is not None else ""
+        quote_body = str(ann.get("quote") or "").strip()
+        note_body = str(ann.get("note") or "").strip()
+        lines = [f"[个人划线与批注 · {title}{version_label}]", f"原文摘录：{quote_body}"]
+        if note_body:
+            lines.append(f"个人批注：{note_body}")
+        excerpt_text = "\n".join(lines)
+        has_offsets = ann.get("char_start") is not None and ann.get("char_end") is not None
+        ann_source = {
+            "type": "source_annotation",
+            "id": ann.get("id"),
+            "source_id": ann.get("source_id"),
+            "source_version_id": ann.get("source_version_id"),
+            "version_number": version_number,
+            "title": f"{title}（个人批注）",
+            "source_name": ann.get("source_name") or title,
+            "snippet": (f"{note_body} — {quote_body}" if note_body else quote_body)[:240],
+            "locator": (
+                {
+                    "kind": "source_version_chunk",
+                    "locator_status": "exact",
+                    "char_start": ann.get("char_start"),
+                    "char_end": ann.get("char_end"),
+                }
+                if has_offsets
+                else {
+                    "kind": "source_annotation",
+                    "annotation_id": ann.get("id"),
+                }
+            ),
+        }
+        before = context_chars
+        add_context(ann_source, excerpt_text, per_source_budget=ann_budget - ann_used)
+        ann_used += max(0, context_chars - before)
+
+    for candidate in fused_candidates:
+        chunk = candidate["item"]
+        raw_chunk = str(chunk.get("text") or "")
+        if not raw_chunk.strip():
+            continue
+        if candidate["kind"] == "source_index":
+            title = re.sub(
+                r"\s+", " ", str(chunk.get("title") or chunk.get("source_name") or "原始资料")
+            ).strip() or "原始资料"
+            version_number = chunk.get("version_number")
+            exact_raw_locator = (
+                chunk.get("locator_status") == "exact"
+                and chunk.get("source_id")
+                and chunk.get("source_version_id")
+                and chunk.get("char_start") is not None
+                and chunk.get("char_end") is not None
+            )
+            if exact_raw_locator:
+                source = {
+                    "type": "source_index_chunk",
+                    "id": chunk.get("id"),
+                    "source_id": chunk.get("source_id"),
+                    "source_version_id": chunk.get("source_version_id"),
+                    "generation_id": chunk.get("generation_id"),
+                    "version_number": version_number,
+                    "title": title,
+                    "source_name": chunk.get("source_name") or title,
+                    "snippet": raw_chunk[:240],
+                    "locator": {
+                        "kind": "source_version_chunk",
+                        "chunk_id": chunk.get("id"),
+                        "generation_id": chunk.get("generation_id"),
+                        "chunk_index": chunk.get("chunk_index"),
+                        "locator_status": "exact",
+                        "char_start": chunk.get("char_start"),
+                        "char_end": chunk.get("char_end"),
+                    },
+                }
+                version_label = f" v{version_number}" if version_number is not None else ""
+                excerpt = (
+                    f"[原文 · {title}{version_label} 片段{(chunk.get('chunk_index') or 0) + 1}]\n"
+                    f"{raw_chunk}"
+                )
+            else:
+                source = {
+                    "type": "chunk",
+                    "id": chunk.get("id"),
+                    "title": title,
+                    "snippet": raw_chunk[:240],
+                    "locator": {
+                        "kind": "content_chunk",
+                        "chunk_index": chunk.get("chunk_index"),
+                        "locator_status": chunk.get("locator_status") or "unverified",
+                    },
+                }
+                excerpt = f"[资料索引片段 · {title}（原文位置未核验）]\n{raw_chunk}"
+        else:
+            title = chunk.get("graph_title") or chunk.get("title") or chunk.get("graph_id") or "原始资料"
+            source = {
+                "type": "chunk",
+                "id": chunk.get("id"),
+                "graph_id": chunk.get("graph_id") or "",
+                "source_name": chunk.get("graph_title") or title,
+                "graph_title": chunk.get("graph_title") or "",
+                "chunk_index": chunk.get("chunk_index"),
+                "text": raw_chunk[:200],
+                "title": title,
+                "snippet": raw_chunk[:240],
+                "locator": {
+                    "kind": "content_chunk",
+                    "chunk_index": chunk.get("chunk_index"),
+                    "locator_status": chunk.get("locator_status") or "unverified",
+                },
+            }
+            if (
+                chunk.get("locator_status") == "exact"
+                and chunk.get("source_id") and chunk.get("source_version_id")
+                and chunk.get("snapshot_start") is not None
+                and chunk.get("snapshot_end") is not None
+            ):
+                source.update({
+                    "source_id": chunk["source_id"],
+                    "source_version_id": chunk["source_version_id"],
+                    "version_number": chunk.get("version_number"),
+                })
+                source["locator"].update({
+                    "kind": "source_version_chunk",
+                    "chunk_id": chunk.get("id"),
+                    "generation_id": chunk.get("generation_id"),
+                    "locator_status": "exact",
+                    "char_start": chunk.get("snapshot_start"),
+                    "char_end": chunk.get("snapshot_end"),
+                })
+            excerpt = f"[原文分块 · {title} #{chunk.get('chunk_index')}]\n{raw_chunk}"
+        add_context(source, excerpt, per_source_budget=1600)
+
+    graph_hits = repository.search_graphs(
+        query, limit=5, source_version_ids=source_version_ids, source_scope_id=source_scope_id
+    )
+    diagnostics["candidate_counts"]["graphs"] = len(graph_hits)
+    for graph in graph_hits:
+        raw = (graph.get("raw_content") or "")[:600]
+        add_context(
+            {
+                "type": "graph",
+                "id": graph["id"],
+                "graph_id": graph["id"],
+                "source_id": graph.get("source_id"),
+                "source_version_id": graph.get("source_version_id"),
+                "title": graph["title"],
+                "snippet": raw[:240],
+                "locator": {"kind": "graph", "graph_id": graph["id"]},
+            },
+            f"[脉络 {graph['title']}]\n{raw}",
+        )
+    node_hits = repository.search_nodes(
+        query, limit=10, source_version_ids=source_version_ids, source_scope_id=source_scope_id
+    )
+    diagnostics["candidate_counts"]["nodes"] = len(node_hits)
+    for node in node_hits:
+        source = {
+            "type": "node",
+            "id": node["id"],
+            "node_id": node["id"],
+            "concept_id": node.get("concept_id"),
+            "graph_id": node["graph_id"],
+            "source_id": node.get("source_id"),
+            "source_version_id": node.get("source_version_id"),
+            "graph_title": node.get("graph_title") or "",
+            "title": node.get("graph_title") or node["label"],
+            "label": node["label"],
+            "source_name": node.get("graph_title") or "知识脉络",
+            "snippet": (node.get("note") or "")[:240],
+            "locator": {"kind": "graph_node", "graph_id": node["graph_id"], "node_id": node["id"]},
+        }
+        identity = f"节点 ID：{node['id']}"
+        if node.get("concept_id"):
+            identity += f" · 概念 ID：{node['concept_id']}"
+        add_context(
+            source,
+            f"[节点 {node['label']} · {identity}]\n{(node.get('note') or '')[:400]}",
+        )
+    memory_hits = repository.search_memories(
+        query, limit=5, source_version_ids=source_version_ids, source_scope_id=source_scope_id
+    )
+    diagnostics["candidate_counts"]["memories"] = len(memory_hits)
+    for memory in memory_hits:
+        source = {
+            "type": "memory",
+            "id": memory["id"],
+            "graph_id": memory.get("graph_id"),
+            "summary": memory["summary"],
+            "locator": {"kind": "memory", "memory_id": memory["id"]},
+        }
+        add_context(source, f"[记忆摘要]\n{memory['summary']}")
+
+    diagnostics["candidate_counts"]["delivered"] = len(sources)
+    diagnostics["degraded_reasons"] = list(dict.fromkeys(diagnostics["degraded_reasons"]))
+    return "\n\n".join(parts), sources, diagnostics
+
+
+def build_knowledge_context(
+    query: str,
+    source_version_ids: list[str] | None = None,
+    context_budget: int = _ASK_CONTEXT_CHARS,
+    source_scope_id: str | None = None,
+) -> tuple[str, list[dict]]:
+    """Compatibility wrapper preserving the historical two-value return shape."""
+    context, sources, _diagnostics = build_knowledge_context_detailed(
+        query,
+        source_version_ids=source_version_ids,
+        context_budget=context_budget,
+        source_scope_id=source_scope_id,
+    )
+    return context, sources
+
+
+def _web_retrieval(query: str, fetch_top: int = 1) -> tuple[list[str], list[dict]]:
+    """联网检索（Tavily），并尽力抓取前几条权威来源的正文。"""
+    from app.tools.web_search import search_web
+
+    results = search_web(query)
+    if not results or results[0].get("title") == "搜索失败":
+        return [], []
+    parts: list[str] = []
+    sources: list[dict] = []
+    ranked_results = results[: config.TAVILY_MAX_RESULTS]
+    for r in ranked_results:
+        source = {
+            "type": "web",
+            "title": r.get("title", ""),
+            "url": r.get("url", ""),
+            "locator": {"kind": "web", "url": r.get("url", "")},
+        }
+        snippet = (r.get("content") or "")[:300]
+        if snippet.strip():
+            part = f"[联网 · {r.get('title', '')}]({r.get('url', '')})\n{snippet}"
+            parts.append(part)
+            source["context_excerpt"] = part
+            source["snippet"] = snippet
+        sources.append(source)
+
+    # 尽力抓取最权威的前几条页面正文，丰富上下文
+    fetched = 0
+    for r in ranked_results:
+        if fetched >= fetch_top:
+            break
+        url = r.get("url", "")
+        if not url:
+            continue
+        try:
+            from app.tools.web_fetcher import fetch_url
+            page = fetch_url(url)
+        except Exception as exc:
+            logger.warning("联网抓取失败 %s: %s", url, exc)
+            continue
+        if page.get("error") or not page.get("content"):
+            continue
+        text = page["content"][:4000]
+        title = page.get("title") or r.get("title", "")
+        part = f"[网页正文 · {title}]({url})\n{text}"
+        parts.insert(0, part)
+        source = next((item for item in sources if item.get("url") == url), None)
+        if source is not None:
+            if not source.get("context_excerpt"):
+                source["context_excerpt"] = part
+                source["snippet"] = text[:240]
+        else:
+            sources.append({
+                "type": "web",
+                "title": title,
+                "url": url,
+                "locator": {"kind": "web", "url": url},
+                "context_excerpt": part,
+                "snippet": text[:240],
+            })
+        fetched += 1
+    return parts, [source for source in sources if source.get("context_excerpt")]
+
+
+def answer_question(
+    question: str,
+    use_database: bool = True,
+    web_fallback: bool = True,
+    on_event=None,
+    thread_id: str | None = None,
+    source_version_ids: list[str] | None = None,
+    check_active: Callable[[], None] | None = None,
+    *,
+    source_scope_id: str | None = None,
+    scope_fingerprint: str | None = None,
+) -> dict:
+    """混合 RAG 问答：知识库检索 → 覆盖率不足时联网兜底 → LLM 综合回答。
+
+    on_event：可选回调，接收 {"type","text","detail","tokens"} 轨迹事件，
+    供前端实时展示 Agent 思考链（与图谱生成轨迹同构）。
+
+    Returns:
+        {"answer": str, "sources": list[dict], "has_sources": bool,
+         "web_fallback_used": bool, "coverage": int}
+    """
+    def emit(event: dict) -> None:
+        if on_event:
+            on_event(event)
+
+    def checkpoint() -> None:
+        if check_active is not None:
+            check_active()
+
+    checkpoint()
+    source_version_ids, source_scope_id, resolved_scope_fingerprint = _resolve_ask_scope(
+        use_database=use_database,
+        source_version_ids=source_version_ids,
+        source_scope_id=source_scope_id,
+        scope_fingerprint_hint=scope_fingerprint,
+    )
+    thread_key = _normalize_thread_id(thread_id)
+    history_key = (
+        bind_ask_thread_scope(thread_key, resolved_scope_fingerprint)
+        if thread_key is not None
+        else None
+    )
+    conversation = _conversation_context(history_key)
+    sources: list[dict] = []
+    parts: list[str] = []
+    kb_context = ""
+    retrieval_diagnostics = {
+        "retrieval_mode": "lexical",
+        "lexical_backend": "not_queried" if not use_database else "unknown",
+        "semantic_available": False,
+        "query_space_id": None,
+        "degraded_reasons": ["database_disabled"] if not use_database else [],
+        "candidate_counts": {},
+        "scope_versions": 0 if not use_database else None,
+        "indexed_versions": 0,
+        "semantic_versions": 0,
+        "legacy_diagnostics": {
+            "retrieval_mode": "lexical",
+            "lexical_backend": "not_queried" if not use_database else "unknown",
+            "semantic_available": False,
+            "query_space_id": None,
+            "degraded_reasons": [],
+        },
+        "legacy_coverage": {"scope_versions": 0 if not use_database else None,
+                            "indexed_versions": 0, "semantic_versions": 0},
+        "legacy_candidate_counts": {},
+    }
+    emit({"type": "thought", "text": "正在检索知识库（脉络/节点/记忆/原文分块）…", "detail": "", "tokens": 0})
+    if use_database:
+        context_blocks: list[str] = []
+        seen_evidence: set[tuple] = set()
+        context_chars = 0
+        queries = retrieval_queries(question)
+        for index, query in enumerate(queries):
+            section_heading = "" if index == 0 else f"## 子问题检索：{query}\n"
+            separator = "\n\n" if context_blocks else ""
+            pending_reserve = sum(
+                _ASK_SUBQUERY_RESERVE_CHARS + 2 + len(f"## 子问题检索：{pending_query}\n")
+                for pending_query in queries[index + 1:]
+            )
+            # Preserve a small evidence lane for each object/sub-question so a
+            # broad top-level hit cannot consume the whole context allowance.
+            context_budget = (
+                _ASK_CONTEXT_CHARS
+                - context_chars
+                - len(separator)
+                - len(section_heading)
+                - pending_reserve
+            )
+            if context_budget <= 0:
+                break
+            checkpoint()
+            _context, kb_sources, query_diagnostics = build_knowledge_context_detailed(
+                query,
+                source_version_ids=source_version_ids,
+                source_scope_id=source_scope_id,
+                context_budget=context_budget,
+            )
+            checkpoint()
+            if query_diagnostics.get("semantic_available"):
+                retrieval_diagnostics["semantic_available"] = True
+                retrieval_diagnostics["retrieval_mode"] = "hybrid"
+            elif query_diagnostics.get("retrieval_mode"):
+                retrieval_diagnostics["retrieval_mode"] = query_diagnostics["retrieval_mode"]
+            if retrieval_diagnostics["lexical_backend"] in {"unknown", "not_queried"}:
+                retrieval_diagnostics["lexical_backend"] = query_diagnostics.get("lexical_backend") or "unknown"
+            if retrieval_diagnostics["query_space_id"] is None:
+                retrieval_diagnostics["query_space_id"] = query_diagnostics.get("query_space_id")
+            for count_key in ("scope_versions", "indexed_versions", "semantic_versions"):
+                if query_diagnostics.get(count_key) is not None:
+                    retrieval_diagnostics[count_key] = max(
+                        int(retrieval_diagnostics.get(count_key) or 0),
+                        int(query_diagnostics[count_key]),
+                    )
+            retrieval_diagnostics["degraded_reasons"].extend(
+                query_diagnostics.get("degraded_reasons") or []
+            )
+            query_legacy = query_diagnostics.get("legacy_diagnostics") or {}
+            current_legacy = retrieval_diagnostics["legacy_diagnostics"]
+            current_legacy["semantic_available"] = bool(
+                current_legacy.get("semantic_available") or query_legacy.get("semantic_available")
+            )
+            if query_legacy.get("retrieval_mode"):
+                current_legacy["retrieval_mode"] = query_legacy["retrieval_mode"]
+            if current_legacy.get("lexical_backend") in {"unknown", "not_queried"}:
+                current_legacy["lexical_backend"] = query_legacy.get("lexical_backend") or "unknown"
+            if current_legacy.get("query_space_id") is None:
+                current_legacy["query_space_id"] = query_legacy.get("query_space_id")
+            current_legacy["degraded_reasons"].extend(query_legacy.get("degraded_reasons") or [])
+            for count_key in ("scope_versions", "indexed_versions", "semantic_versions"):
+                legacy_count = (query_diagnostics.get("legacy_coverage") or {}).get(count_key)
+                if legacy_count is not None:
+                    retrieval_diagnostics["legacy_coverage"][count_key] = max(
+                        int(retrieval_diagnostics["legacy_coverage"].get(count_key) or 0),
+                        int(legacy_count),
+                    )
+            for count_key, count_value in (query_diagnostics.get("legacy_candidate_counts") or {}).items():
+                retrieval_diagnostics["legacy_candidate_counts"][count_key] = (
+                    int(retrieval_diagnostics["legacy_candidate_counts"].get(count_key) or 0)
+                    + int(count_value or 0)
+                )
+            for count_key, count_value in (query_diagnostics.get("candidate_counts") or {}).items():
+                retrieval_diagnostics["candidate_counts"][count_key] = (
+                    int(retrieval_diagnostics["candidate_counts"].get(count_key) or 0)
+                    + int(count_value or 0)
+                )
+            query_contexts: list[str] = []
+            for source in kb_sources:
+                excerpt = str(source.get("context_excerpt") or "")
+                if not excerpt.strip():
+                    continue
+                locator = source.get("locator") or {}
+                version_id = str(source.get("source_version_id") or "")
+                delivered_body = excerpt.partition("\n")[2] or excerpt
+                if (
+                    locator.get("kind") == "source_version_chunk"
+                    and locator.get("locator_status") == "exact"
+                    and version_id
+                    and locator.get("char_start") is not None
+                    and locator.get("char_end") is not None
+                ):
+                    evidence_key = (
+                        "exact-source-slice",
+                        version_id,
+                        int(locator["char_start"]),
+                        int(locator["char_end"]),
+                        delivered_body,
+                    )
+                else:
+                    evidence_key = (
+                        "source-identity",
+                        str(source.get("type") or ""),
+                        str(source.get("id") or source.get("url") or ""),
+                    )
+                if evidence_key in seen_evidence:
+                    continue
+                seen_evidence.add(evidence_key)
+                query_contexts.append(excerpt)
+                sources.append(source)
+            if query_contexts:
+                query_context = "\n\n".join(query_contexts)
+                block = f"{section_heading}{query_context}"
+                context_blocks.append(block)
+                context_chars += len(separator) + len(block)
+        kb_context = "\n\n".join(context_blocks)
+        retrieval_diagnostics["candidate_counts"]["delivered"] = len(sources)
+        retrieval_diagnostics["retrieval_mode"] = (
+            "hybrid" if retrieval_diagnostics["semantic_available"]
+            else "not_queried" if retrieval_diagnostics["lexical_backend"] == "not_queried"
+            else "lexical_only"
+        )
+        legacy_diagnostics = retrieval_diagnostics["legacy_diagnostics"]
+        legacy_diagnostics["retrieval_mode"] = (
+            "hybrid" if legacy_diagnostics["semantic_available"]
+            else "not_queried" if legacy_diagnostics["lexical_backend"] == "not_queried"
+            else "lexical_only"
+        )
+        retrieval_diagnostics["degraded_reasons"] = list(dict.fromkeys(retrieval_diagnostics["degraded_reasons"]))
+        legacy_diagnostics["degraded_reasons"] = list(dict.fromkeys(legacy_diagnostics["degraded_reasons"]))
+        if kb_context.strip():
+            parts.append(f"## 已收录知识\n{kb_context}")
+    source_labels = [
+        s.get("title") or s.get("label") or s.get("summary") or s.get("id")
+        for s in sources[:8]
+    ]
+    emit({
+        "type": "tool",
+        "text": f"知识库检索完成：{len(sources)} 个来源命中",
+        "detail": "\n".join(f"- {label}" for label in source_labels) or "（未命中）",
+        "tokens": estimate_tokens(kb_context),
+    })
+
+    coverage = sum(len(p) for p in parts)
+    web_used = False
+    if web_fallback and coverage < _KB_COVERAGE_THRESHOLD and config.TAVILY_API_KEY:
+        checkpoint()
+        query = knowledge_query(question)
+        emit({
+            "type": "action",
+            "text": "知识库覆盖不足，自动联网搜索补充",
+            "detail": f"搜索关键词：{query}",
+            "tokens": 0,
+        })
+        web_parts, web_sources = _web_retrieval(query)
+        checkpoint()
+        web_section = "## 联网搜索结果\n"
+        base_context_chars = len("\n\n".join(parts))
+        separator_chars = 2 if parts else 0
+        remaining_chars = (
+            _ASK_ANSWER_CONTEXT_CHARS
+            - base_context_chars
+            - separator_chars
+            - len(web_section)
+        )
+        if web_parts and web_sources and remaining_chars > 0:
+            delivered_web_context = "\n".join(web_parts)[:remaining_chars]
+            delivered_web_sources = [
+                source for source in web_sources
+                if source.get("context_excerpt")
+                and source["context_excerpt"] in delivered_web_context
+            ]
+            if delivered_web_context.strip() and delivered_web_sources:
+                web_used = True
+                sources.extend(delivered_web_sources)
+                parts.append(web_section + delivered_web_context)
+            emit({
+                "type": "tool",
+                "text": f"联网搜索返回 {len(delivered_web_sources)} 条来源",
+                "detail": (
+                    "\n".join(
+                        f"- {source.get('title') or source.get('url')}"
+                        for source in delivered_web_sources[:5]
+                    )
+                    or "（没有完整来源片段进入回答上下文）"
+                ),
+                "tokens": estimate_tokens(delivered_web_context),
+            })
+            if web_used:
+                logger.info("知识问答联网兜底触发，覆盖率 %d chars", coverage)
+
+    emit({"type": "thought", "text": "综合已有知识与检索结果，组织回答…", "detail": "", "tokens": 0})
+    context = "\n\n".join(parts)
+    checkpoint()
+    ask_options = {"conversation_context": conversation}
+    if check_active is not None:
+        ask_options["check_active"] = check_active
+    answer = ask_llm(question, context, **ask_options)
+    # Do not write cancelled or timed-out turns into conversation memory after
+    # an in-flight model request returns.
+    checkpoint()
+    turn_count = _remember_ask_turn(history_key, question, answer)
+    return {
+        "question": question,
+        "answer": answer,
+        "sources": sources,
+        "has_sources": bool(sources),
+        "web_fallback_used": web_used,
+        "coverage": coverage,
+        "thread_id": thread_key,
+        "turn_count": turn_count,
+        "retrieval_queries": retrieval_queries(question) if use_database else [question],
+        "source_version_ids": list(source_version_ids) if source_version_ids is not None else None,
+        "source_scope_id": source_scope_id,
+        "retrieval_diagnostics": retrieval_diagnostics,
+    }
+
+
+def local_answer(question: str, context: str) -> str:
+    """DeepSeek 不可用时的本地降级回答。"""
+    if not context.strip():
+        return (
+            "## 直接回答\n"
+            "现有知识库未直接覆盖这个问题，当前也无法联网或调用模型，因此不能可靠地下结论。\n\n"
+            "## 理解路径\n"
+            "- 请补充相关材料，或换一个更接近已有脉络的关键词。\n"
+            "- 获得新材料后，可从概念、条件、方法和例子重新建立证据链。\n\n"
+            "## 依据\n"
+            "当前没有可引用的知识库片段。"
+        )
+    return (
+        "## 直接回答\n"
+        "当前无法调用模型，本次只返回检索到的原文证据，未完成跨资料综合；不能据此给出超出原文的比较、因果或总体优劣结论。\n\n"
+        "## 理解路径\n"
+        "- 逐条核对下方片段明确记载的对象、数值和条件。\n"
+        "- 原文未提供的评价标准或前提应视为未知；补充这些信息后再重试综合。\n\n"
+        "## 依据\n"
+        f"{context[:1600]}\n\n"
+        "## 下一步\n"
+        "稍后重试以获得结构化解释；若仍无结果，请补充材料或缩小问题范围。"
+    )
+
+
+def ask_llm(
+    question: str,
+    context: str,
+    conversation_context: str = "",
+    check_active: Callable[[], None] | None = None,
+) -> str:
+    """基于检索上下文（知识库 + 联网）回答问题。"""
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    from app.services.model_profiles import model_available
+    if not model_available():
+        return local_answer(question, context)
+    history = (
+        f"## 对话上下文（仅用于承接，不作为证据）\n{conversation_context}\n\n"
+        if conversation_context else ""
+    )
+    user = f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}"
+    try:
+        llm = get_llm()
+        messages = [SystemMessage(content=_ASK_SYSTEM), HumanMessage(content=user)]
+        response = (
+            invoke_safe(llm, messages, context="ask")
+            if check_active is None
+            else invoke_cancellable(
+                llm,
+                messages,
+                check_active=check_active,
+                context="ask",
+            )
+        )
+        return response.content if hasattr(response, "content") else str(response)
+    except Exception as exc:
+        if check_active is not None:
+            check_active()
+        logger.exception("知识问答 LLM 调用失败: %s", exc)
+        return local_answer(question, context)

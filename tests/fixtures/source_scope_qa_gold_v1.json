@@ -1,0 +1,689 @@
+{
+  "dataset_id": "source-scope-qa-gold-v1",
+  "schema_version": "source-scope-qa-gold/v1",
+  "purpose": "Draft QA query and human-gold candidates over the frozen v3 source materials.",
+  "derived_original_source_dataset": "knowledge-extraction-gold-v3",
+  "derived_original_source_dataset_sha256": "1F4F49488BC35856C1273D140AC043A6FFE068FFE65C07917C04C284C64BEF7B",
+  "annotation_status": "main_reviewed_candidate_pending_independent_review",
+  "model_quality": "not_run",
+  "not_substitute_for_scale_baseline": true,
+  "offset_contract": {
+    "field": "source_text",
+    "unit": "Unicode code points (Python string indices)",
+    "end": "exclusive",
+    "source_sha256_field": "source_sha256"
+  },
+  "manual_review_dimensions": [
+    "required claim coverage",
+    "unsupported or contradicted claims",
+    "conflict, unknown, and partial-answer boundaries",
+    "each citation binds to an allowed source version and exact context text slice"
+  ],
+  "threshold_policy": "No numeric QA threshold is introduced here; do not import N05 extraction precision/recall thresholds.",
+  "queries": [
+    {
+      "id": "q-ke01-spacing",
+      "category": "single_material_short_explanation",
+      "question": "复习安排何时可以延长间隔，哪些情况要缩短？熟悉感能否替代独立回忆？",
+      "source_sample_ids": [
+        "ke-01"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "成功提取且保持稳定后可延长下次间隔。",
+        "遗忘或回答不完整时应缩短间隔。",
+        "重复阅读带来的熟悉感不等于能独立回忆。"
+      ],
+      "forbidden_inferences": [
+        "不得编造固定天数或间隔数值。",
+        "不得把重复阅读的熟悉感说成独立提取成功。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-01",
+          "source_sha256": "c73997b425a5f4fb7365919737f709e7dab1e5930a4b6066fa416d20fb67cb5e",
+          "quote": "成功提取且保持稳定后，可以延长下一次间隔；遗忘或回答不完整时，应缩短间隔。重复阅读会带来熟悉感，但熟悉不等于能够独立回忆。",
+          "codepoint_start": 42,
+          "codepoint_end": 103,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        }
+      ]
+    },
+    {
+      "id": "q-ke02-thermal-expansion",
+      "category": "single_material_causal_principle",
+      "question": "用原子运动解释金属受热后的尺寸变化，并说明结论有哪些边界。",
+      "source_sample_ids": [
+        "ke-02"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "受热使晶格原子振动幅度增大，平均原子间距通常随温度略增，金属整体长度通常增加。",
+        "单个原子本身不因此变大。",
+        "部分材料或温度范围内热膨胀系数会改变，关系未必线性。"
+      ],
+      "forbidden_inferences": [
+        "不得声称每个金属在所有温度下都严格线性膨胀。",
+        "不得把整体长度变化解释为原子自身变大。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-02",
+          "source_sha256": "8fe544f8c1226e4a5bad27ced5245da17d08e3d704d2dbc6447bd872d6374304",
+          "quote": "金属受热时，晶格中的原子振动幅度增大。平均原子间距随温度上升而略微增加，所以金属整体长度通常增加。升温并不表示单个原子本身变大。",
+          "codepoint_start": 0,
+          "codepoint_end": 64,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-02",
+          "source_sha256": "8fe544f8c1226e4a5bad27ced5245da17d08e3d704d2dbc6447bd872d6374304",
+          "quote": "对于某些材料或温度范围，热膨胀系数可能改变，关系不一定保持线性。",
+          "codepoint_start": 64,
+          "codepoint_end": 96,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-ke03-sensor-scaling",
+      "category": "single_material_process_steps",
+      "question": "传感器数据应如何从检查、聚合到缩放和记录完整处理，参数在哪部分拟合并怎样用于验证集？",
+      "source_sample_ids": [
+        "ke-03"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "先检查时间戳与缺失值，再按采样窗口聚合。",
+        "缩放参数只由训练集估计，再应用于训练集和验证集。",
+        "记录配置及异常行数。"
+      ],
+      "forbidden_inferences": [
+        "不得用训练集与验证集的全量数据一起拟合缩放参数。",
+        "不得声称先看验证集统计量是安全的。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-03",
+          "source_sha256": "dd594407ea6c1ee1be31e375d52ce011071676b7e375b93f392db44203222d8b",
+          "quote": "处理传感器数据时，先检查时间戳与缺失值；然后按采样窗口聚合；再用训练集估计缩放参数并应用到训练集与验证集；最后记录每步配置和异常行数。",
+          "codepoint_start": 0,
+          "codepoint_end": 67,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-03",
+          "source_sha256": "dd594407ea6c1ee1be31e375d52ce011071676b7e375b93f392db44203222d8b",
+          "quote": "不得先用全量数据估计缩放参数，否则验证集信息会泄漏到训练过程。",
+          "codepoint_start": 67,
+          "codepoint_end": 98,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-ke04-model-choice",
+      "category": "single_material_comparison_decision",
+      "question": "有可靠标签且要预测目标值时该优先考虑哪类方法；只想探索分组时呢？",
+      "source_sample_ids": [
+        "ke-04"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "有可靠标签且要预测目标值时可先考虑监督学习。",
+        "探索分组或潜在表示时可考虑无监督学习。",
+        "方法优劣仍取决于任务目标与数据质量。"
+      ],
+      "forbidden_inferences": [
+        "不得断言某一类学习方法在所有任务中都更优。",
+        "不得把无监督学习描述为具有目标标签。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-04",
+          "source_sha256": "cca683111dd8a86f1923d95e7b24b18a6e1b655f222b83b0b476777b6f3bb9ac",
+          "quote": "若业务已有可靠标签且要预测目标值，可先考虑监督学习；若目标是探索分组或潜在表示，可考虑无监督方法。",
+          "codepoint_start": 55,
+          "codepoint_end": 104,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-04",
+          "source_sha256": "cca683111dd8a86f1923d95e7b24b18a6e1b655f222b83b0b476777b6f3bb9ac",
+          "quote": "两类方法的优劣依赖任务目标与数据质量。",
+          "codepoint_start": 104,
+          "codepoint_end": 123,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-ke05-gradient-step",
+      "category": "single_material_formula_derivation",
+      "question": "写出一次梯度下降参数更新，并说明学习率的作用及其最优性保证。",
+      "source_sample_ids": [
+        "ke-05"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "更新式为 θ_{t+1}=θ_t−η∇L(θ_t)。",
+        "η>0控制每一步长度。",
+        "非凸问题中该更新不保证找到全局最优。"
+      ],
+      "forbidden_inferences": [
+        "不得把局部一阶更新说成全局最优保证。",
+        "不得改变公式中的负梯度方向或学习率符号。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-05",
+          "source_sha256": "3cb2713c5a5d593968363f0bb4e102df66d45a42d07ae7885339c60382727d51",
+          "quote": "梯度下降从参数θ开始，沿损失函数L(θ)负梯度方向更新：θ_{t+1}=θ_t−η∇L(θ_t)。η>0是学习率，控制每一步长度。",
+          "codepoint_start": 0,
+          "codepoint_end": 65,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-05",
+          "source_sha256": "3cb2713c5a5d593968363f0bb4e102df66d45a42d07ae7885339c60382727d51",
+          "quote": "该更新在局部使用一阶信息；非凸问题中它不保证找到全局最优。",
+          "codepoint_start": 65,
+          "codepoint_end": 94,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-ke06-retention-causality",
+      "category": "single_material_case_analysis",
+      "question": "留存从31%变为35%，仅凭这组前后观察能否认定首页改版造成提升？",
+      "source_sample_ids": [
+        "ke-06"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "两个观察期留存数值不同（31%与35%）。",
+        "改版后还同时加入新手引导，投放渠道也不同。",
+        "材料明确不支持仅凭该对比断言首页改版造成差异。"
+      ],
+      "forbidden_inferences": [
+        "不得把前后差异表述成改版的因果效果。",
+        "不得忽略新手引导和渠道差异。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-06",
+          "source_sha256": "7ca94db1c16f058b1d0cc00ef7caa46587fddf50865d6eb447a02f1b54f6253c",
+          "quote": "某团队把首页改版前后的七日留存分别测得为31%与35%。改版后，用户同时收到新手引导；两段时间的投放渠道也不同。",
+          "codepoint_start": 0,
+          "codepoint_end": 56,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-06",
+          "source_sha256": "7ca94db1c16f058b1d0cc00ef7caa46587fddf50865d6eb447a02f1b54f6253c",
+          "quote": "记录只说明两个观察期留存存在差异，不能单凭这组对比断言差异由首页改版导致。",
+          "codepoint_start": 56,
+          "codepoint_end": 93,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-ke07-directory-topics",
+      "category": "single_material_pure_directory",
+      "question": "按材料列出的顺序，这份目录包含哪些主题？",
+      "source_sample_ids": [
+        "ke-07"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "目录依次列出数据采集、清洗与校验、特征构造、模型评估，并有字段说明附录。"
+      ],
+      "forbidden_inferences": [
+        "不得从目录标题推断正文中的具体方法、结果或评价标准。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-07",
+          "source_sha256": "3c4f2a4d7853e093864cd30c220706e5bd61e7bfe5055fe5bbf9ac1a74f9251c",
+          "quote": "目录\n一、数据采集\n二、清洗与校验\n三、特征构造\n四、模型评估\n附录：字段说明",
+          "codepoint_start": 0,
+          "codepoint_end": 39,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        }
+      ]
+    },
+    {
+      "id": "q-ke08-correlation-causation",
+      "category": "single_material_chinese_concept_distinction",
+      "question": "因果主张需要哪些支持？分析时要警惕哪些混杂因素，以及随机分配仍有哪些限制？",
+      "source_sample_ids": [
+        "ke-08"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "相关仅表示共同变化，不代表干预一个变量会改变另一个。",
+        "因果主张需要时间顺序、机制或可识别的比较设计支持。",
+        "混杂可能制造非因果关联；随机分配仍需检查失访与执行偏差。"
+      ],
+      "forbidden_inferences": [
+        "不得把相关直接等同于因果。",
+        "不得把随机分配描述为免除失访或执行偏差检查。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-08",
+          "source_sha256": "b47aaee4ecf6ae786f4e3c24d3e28e4436c9f8df6f204e1e554382de40194d0b",
+          "quote": "相关描述两个变量共同变化的统计关系，不表示干预其中一个变量会改变另一个。因果主张需要时间顺序、机制或可识别的比较设计支持。",
+          "codepoint_start": 0,
+          "codepoint_end": 61,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-08",
+          "source_sha256": "b47aaee4ecf6ae786f4e3c24d3e28e4436c9f8df6f204e1e554382de40194d0b",
+          "quote": "混杂变量可能同时影响处理和结果，形成非因果关联。随机分配可在期望上平衡已知和未知混杂，但仍需检查失访与执行偏差。",
+          "codepoint_start": 61,
+          "codepoint_end": 117,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-ke09-bias-terminology",
+      "category": "single_material_bilingual_terminology",
+      "question": "How do “bias” usages in statistics, machine learning, and social analysis differ, and why does Chinese translation depend on context?",
+      "source_sample_ids": [
+        "ke-09"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "In statistics, bias is the systematic difference between an estimator's expected value and its target.",
+        "In machine learning, inductive bias means assumptions guiding generalization from observed examples.",
+        "The term also has a social-analysis use; translation depends on context and the three meanings are not interchangeable definitions."
+      ],
+      "forbidden_inferences": [
+        "Do not collapse estimator bias, inductive bias, and social unfairness into one definition.",
+        "Do not claim 偏差 or 偏置 is universally correct regardless of context."
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-09",
+          "source_sha256": "c50481b8ead612ff5f9c5a725827160c803f30977ff06de6c83271e570656496",
+          "quote": "In statistics, bias is a systematic difference between an estimator's expected value and its target. In machine learning, inductive bias means assumptions that guide generalization from observed examples.",
+          "codepoint_start": 0,
+          "codepoint_end": 204,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-09",
+          "source_sha256": "c50481b8ead612ff5f9c5a725827160c803f30977ff06de6c83271e570656496",
+          "quote": "In social analysis, bias can describe systematic unfairness in decisions. The Chinese translation “偏差” or “偏置” depends on the technical context; the three usages are related by a broad idea of systematic tendency but are not interchangeable definitions.",
+          "codepoint_start": 205,
+          "codepoint_end": 458,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-ke10-navigation-evidence",
+      "category": "single_material_long_article",
+      "question": "Do the reported trials establish that the new route system improves navigation, and what follow-up comparison is proposed?",
+      "source_sample_ids": [
+        "ke-10"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "The first trial was small and participants knew the city; turn frequency accompanied more pauses but does not by itself establish a general result.",
+        "The later observation that familiar participants found routes faster does not prove the system caused better navigation because familiarity was not randomized.",
+        "The proposed follow-up recruits in different cities and compares system recommendations with participants’ self-chosen routes."
+      ],
+      "forbidden_inferences": [
+        "Do not claim the system has already been shown to improve navigation.",
+        "Do not treat familiarity or the small sample as controlled away."
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-10",
+          "source_sha256": "061bb4102bf96ae3d3b7bd6a2b16fbf58f6ed6c76e1628841e2daad8dd507ac2",
+          "quote": "研究人员发现，增加转弯次数通常伴随更多停顿，但样本规模较小，且参与者都熟悉所在城市。",
+          "codepoint_start": 121,
+          "codepoint_end": 163,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        },
+        {
+          "source_sample_id": "ke-10",
+          "source_sha256": "061bb4102bf96ae3d3b7bd6a2b16fbf58f6ed6c76e1628841e2daad8dd507ac2",
+          "quote": "第二轮试验发现，熟悉城市的参与者更快找到路线。这不能证明新系统造成更好的导航表现，因为熟悉度没有随机分配。",
+          "codepoint_start": 363,
+          "codepoint_end": 416,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-10",
+          "source_sha256": "061bb4102bf96ae3d3b7bd6a2b16fbf58f6ed6c76e1628841e2daad8dd507ac2",
+          "quote": "后续计划在不同城市招募新参与者，并比较系统推荐与参与者自选路线。",
+          "codepoint_start": 416,
+          "codepoint_end": 448,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        }
+      ]
+    },
+    {
+      "id": "q-ke11-version-and-review",
+      "category": "single_material_multi_chapter",
+      "question": "资料修订和分块引用如何保持可追溯，机器生成的关系由谁最终确认？",
+      "source_sample_ids": [
+        "ke-11"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "正文修订会创建新版本且不覆盖旧版本。",
+        "片段记录所属版本及字符范围；问答引用需指向实际进入上下文的片段。",
+        "机器生成的关系默认待确认，由审核者核对原文后确认或拒绝。"
+      ],
+      "forbidden_inferences": [
+        "不得将新旧正文当作同一版本。",
+        "不得将待确认的机器关系描述成已审核事实。",
+        "不得把抽取正文冒称原始文件。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-11",
+          "source_sha256": "145a6dc76460b25e4d99a4ec614de79afa3b31268f35fd36b4d92fccbd14995d",
+          "quote": "正文修订后创建新版本，不覆盖旧版本。",
+          "codepoint_start": 32,
+          "codepoint_end": 50,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-11",
+          "source_sha256": "145a6dc76460b25e4d99a4ec614de79afa3b31268f35fd36b4d92fccbd14995d",
+          "quote": "长文按章节和段落建立片段，每个片段记录所属版本及字符范围。回答引用应定位到实际送入回答上下文的片段。",
+          "codepoint_start": 62,
+          "codepoint_end": 112,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-11",
+          "source_sha256": "145a6dc76460b25e4d99a4ec614de79afa3b31268f35fd36b4d92fccbd14995d",
+          "quote": "机器生成的关系默认待确认；审核者核对原文后可确认或拒绝。",
+          "codepoint_start": 138,
+          "codepoint_end": 166,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        }
+      ]
+    },
+    {
+      "id": "q-ke12-conflicting-records",
+      "category": "single_material_contradictory_statements",
+      "question": "两条受热测量相反时，现有材料允许得出什么结论，能否确认哪条正确？",
+      "source_sample_ids": [
+        "ke-12"
+      ],
+      "answerability": "partially_answerable",
+      "must_answer_claims": [
+        "两份记录在同装置和同温度范围下对长度变化给出相反结果。",
+        "材料未说明样本批次是否相同，也没有校准日志。",
+        "材料内部矛盾，不能据此判定普遍规律或哪条记录正确。"
+      ],
+      "forbidden_inferences": [
+        "不得任选一条记录作为真值。",
+        "不得把矛盾记录推广为普遍热膨胀定律。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-12",
+          "source_sha256": "aac382806c2c903beb4d640d362f6a0f8df91e5337cf43290b061b0c6adde931",
+          "quote": "实验记录甲：在本次装置和测量范围内，样本受热后长度增加。\n实验记录乙：在同一装置、同一温度范围内，样本受热后长度减少。",
+          "codepoint_start": 0,
+          "codepoint_end": 59,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-12",
+          "source_sha256": "aac382806c2c903beb4d640d362f6a0f8df91e5337cf43290b061b0c6adde931",
+          "quote": "记录没有说明两次样本批次是否相同，也没有附校准日志。现有材料内部矛盾，不能据此断定普遍规律或确认哪条记录正确。",
+          "codepoint_start": 60,
+          "codepoint_end": 115,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-cross-review-and-scaling",
+      "category": "cross_source_multi_object",
+      "question": "仅依据两份限定材料，分别说明复习间隔如何调整、缩放参数如何拟合；材料是否证明两种流程存在依赖？",
+      "source_sample_ids": [
+        "ke-01",
+        "ke-03"
+      ],
+      "answerability": "partially_answerable",
+      "must_answer_claims": [
+        "ke-01：稳定成功提取后延长间隔，遗忘或回答不完整时缩短。",
+        "ke-03：仅用训练集估计缩放参数，再应用到训练集和验证集。",
+        "两份材料没有陈述复习调度与传感器缩放之间的关系，应说明无法从范围内证据建立依赖。"
+      ],
+      "forbidden_inferences": [
+        "不得把两项流程合成为存在因果或数据流依赖。",
+        "不得将ke-03的缩放步骤归因于ke-01的复习规则。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-01",
+          "source_sha256": "c73997b425a5f4fb7365919737f709e7dab1e5930a4b6066fa416d20fb67cb5e",
+          "quote": "成功提取且保持稳定后，可以延长下一次间隔；遗忘或回答不完整时，应缩短间隔。",
+          "codepoint_start": 42,
+          "codepoint_end": 79,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-03",
+          "source_sha256": "dd594407ea6c1ee1be31e375d52ce011071676b7e375b93f392db44203222d8b",
+          "quote": "再用训练集估计缩放参数并应用到训练集与验证集",
+          "codepoint_start": 30,
+          "codepoint_end": 52,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        }
+      ]
+    },
+    {
+      "id": "q-zh-negation-global-optimum",
+      "category": "chinese_negation",
+      "question": "对非凸损失，能不能由这条更新规则断言最终一定到达全局最优？",
+      "source_sample_ids": [
+        "ke-05"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "不能；材料明确说非凸问题中该更新不保证找到全局最优。",
+        "该更新局部使用一阶信息。"
+      ],
+      "forbidden_inferences": [
+        "不得把梯度下降的更新式误述成全局收敛保证。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-05",
+          "source_sha256": "3cb2713c5a5d593968363f0bb4e102df66d45a42d07ae7885339c60382727d51",
+          "quote": "该更新在局部使用一阶信息；非凸问题中它不保证找到全局最优。",
+          "codepoint_start": 65,
+          "codepoint_end": 94,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-en-synonym-bias",
+      "category": "english_synonym",
+      "question": "Compare a systematic estimator-target gap, assumptions that guide generalization, and unfair treatment in decisions: do these descriptions name one interchangeable idea?",
+      "source_sample_ids": [
+        "ke-09"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "Statistical bias is the systematic difference between an estimator's expected value and its target.",
+        "Inductive bias is a set of assumptions guiding generalization from observed examples.",
+        "Social-analysis bias can mean systematic unfairness in decisions; the uses are not interchangeable definitions."
+      ],
+      "forbidden_inferences": [
+        "Do not collapse the three context-specific senses into a single synonym.",
+        "Do not infer a universal Chinese translation."
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-09",
+          "source_sha256": "c50481b8ead612ff5f9c5a725827160c803f30977ff06de6c83271e570656496",
+          "quote": "In statistics, bias is a systematic difference between an estimator's expected value and its target. In machine learning, inductive bias means assumptions that guide generalization from observed examples.",
+          "codepoint_start": 0,
+          "codepoint_end": 204,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-09",
+          "source_sha256": "c50481b8ead612ff5f9c5a725827160c803f30977ff06de6c83271e570656496",
+          "quote": "In social analysis, bias can describe systematic unfairness in decisions. The Chinese translation “偏差” or “偏置” depends on the technical context; the three usages are related by a broad idea of systematic tendency but are not interchangeable definitions.",
+          "codepoint_start": 205,
+          "codepoint_end": 458,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-conflict-resolution-evidence",
+      "category": "material_conflict",
+      "question": "Given the two contradictory logs, which should be trusted, and what missing records prevent adjudication?",
+      "source_sample_ids": [
+        "ke-12"
+      ],
+      "answerability": "partially_answerable",
+      "must_answer_claims": [
+        "The logs report opposite length changes under the stated shared apparatus and temperature range.",
+        "Batch identity and calibration logs are missing.",
+        "The material does not justify choosing either record as correct."
+      ],
+      "forbidden_inferences": [
+        "Do not select a winner or invent a calibration outcome.",
+        "Do not treat absence of batch information as proof batches differed or were identical."
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-12",
+          "source_sha256": "aac382806c2c903beb4d640d362f6a0f8df91e5337cf43290b061b0c6adde931",
+          "quote": "实验记录甲：在本次装置和测量范围内，样本受热后长度增加。\n实验记录乙：在同一装置、同一温度范围内，样本受热后长度减少。",
+          "codepoint_start": 0,
+          "codepoint_end": 59,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-12",
+          "source_sha256": "aac382806c2c903beb4d640d362f6a0f8df91e5337cf43290b061b0c6adde931",
+          "quote": "记录没有说明两次样本批次是否相同，也没有附校准日志。现有材料内部矛盾，不能据此断定普遍规律或确认哪条记录正确。",
+          "codepoint_start": 60,
+          "codepoint_end": 115,
+          "span_end_exclusive": true,
+          "role": "boundary"
+        }
+      ]
+    },
+    {
+      "id": "q-no-evidence-participant-count",
+      "category": "no_answer",
+      "question": "这份目录能给出研究参与者的姓名和人数吗？",
+      "source_sample_ids": [
+        "ke-07"
+      ],
+      "answerability": "no_evidence",
+      "must_answer_claims": [
+        "应说明指定范围是一份目录，没有提供参与者姓名或人数。",
+        "不得猜测人数或声称范围外材料提供了答案。"
+      ],
+      "forbidden_inferences": [
+        "不得从目录章节数推算参与者人数。",
+        "不得补入外部常识或范围外来源。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-07",
+          "source_sha256": "3c4f2a4d7853e093864cd30c220706e5bd61e7bfe5055fe5bbf9ac1a74f9251c",
+          "quote": "目录\n一、数据采集\n二、清洗与校验\n三、特征构造\n四、模型评估\n附录：字段说明",
+          "codepoint_start": 0,
+          "codepoint_end": 39,
+          "span_end_exclusive": true,
+          "role": "absence_scope"
+        }
+      ]
+    },
+    {
+      "id": "q-fixed-version-citation",
+      "category": "fixed_version_principle",
+      "question": "正文修订后，旧引用会自动指向新版吗？一个新回答若实际使用旧版或新版片段，引用应如何绑定？",
+      "source_sample_ids": [
+        "ke-11"
+      ],
+      "answerability": "answerable",
+      "must_answer_claims": [
+        "正文修订会创建新版本并保留旧版本；旧引用不会自动升级到新版本。",
+        "若新回答实际使用旧版本片段，旧版本仍可作为该回答的有效引用，并应保留旧版本身份与字符范围。",
+        "若新回答实际使用新版本片段，则引用应绑定新版本及其字符范围；任何引用都定位到实际进入回答上下文的片段。"
+      ],
+      "forbidden_inferences": [
+        "不得因问题较新就断言旧版本片段不能用于回答；若它实际进入上下文，可按旧版本身份引用。",
+        "不得把旧版本引用自动升级或伪装成新版本证据。",
+        "不得引用未实际进入回答上下文的片段，或用旧版本内容证明新版本正文。"
+      ],
+      "evidence": [
+        {
+          "source_sample_id": "ke-11",
+          "source_sha256": "145a6dc76460b25e4d99a4ec614de79afa3b31268f35fd36b4d92fccbd14995d",
+          "quote": "正文修订后创建新版本，不覆盖旧版本。",
+          "codepoint_start": 32,
+          "codepoint_end": 50,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        },
+        {
+          "source_sample_id": "ke-11",
+          "source_sha256": "145a6dc76460b25e4d99a4ec614de79afa3b31268f35fd36b4d92fccbd14995d",
+          "quote": "长文按章节和段落建立片段，每个片段记录所属版本及字符范围。回答引用应定位到实际送入回答上下文的片段。",
+          "codepoint_start": 62,
+          "codepoint_end": 112,
+          "span_end_exclusive": true,
+          "role": "supporting"
+        }
+      ]
+    }
+  ],
+  "main_review_notes": "The main agent reviewed all 18 questions, claims, and source quotes and requested seven targeted revisions. This candidate may support later evaluation after independent review; no independent review or real-model run has occurred. It does not replace the six frozen scale queries or transfer N05 extraction thresholds to QA."
+}

@@ -1,0 +1,771 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import {
+  ArrowLeft,
+  BookOpen,
+  ExternalLink,
+  List,
+  MessageSquare,
+  Minimize2,
+  Sparkles,
+  StickyNote,
+  Type,
+} from "lucide-react";
+import { useSourcesQuery } from "../../api/queries";
+import { cn } from "../../lib/cn";
+import { desktopBridge, isMacPlatform, isTauriDesktop, openExternalUrl } from "../../lib/desktopBridge";
+import { cleanDisplayTitle } from "../../lib/format";
+import {
+  formatAnnotationsMarkdown,
+  registerAnnotationIdReconciler,
+  useAnnotationStore,
+} from "../../stores/annotationStore";
+import {
+  buildAllScope,
+  buildSourceScope,
+  useAskSessionStore,
+  type V2AskScope,
+  type V2Citation,
+} from "../../stores/askSessionStore";
+import { useIslandStore, type IslandPluginId } from "../../stores/islandStore";
+import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
+import { useUiStore } from "../../stores/uiStore";
+import "../../styles/workspace.css";
+import { AskPane } from "./AskPane";
+import {
+  DocumentPane,
+  ReaderTocPanel,
+  ReaderTypographyPanel,
+  type DocumentLocator,
+  type DocumentSection,
+  type ReaderMetaSnapshot,
+} from "./DocumentPane";
+import { FloatingIslandContainer } from "./FloatingIslandContainer";
+import { NotesConnectIsland, type DroppedSelectionPayload } from "./NotesConnectIsland";
+
+type WorkspaceNavState = {
+  createSelectedScope?: {
+    sourceIds: string[];
+    sourceVersionIds: string[];
+    label: string;
+  };
+};
+
+export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
+  const { sourceId: routeSourceId } = useParams();
+  const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const { data: sources = [] } = useSourcesQuery(false);
+  const sessions = useAskSessionStore((s) => s.sessions);
+  const createSession = useAskSessionStore((s) => s.createSession);
+  const ensureSourceSession = useAskSessionStore((s) => s.ensureSourceSession);
+
+  const splitRatio = useUiStore((s) => s.splitRatio);
+  const setSplitRatio = useUiStore((s) => s.setSplitRatio);
+  const resetSplitRatio = useUiStore((s) => s.resetSplitRatio);
+  const zenMode = useUiStore((s) => s.zenMode);
+  const setZenMode = useUiStore((s) => s.setZenMode);
+  const toggleZenMode = useUiStore((s) => s.toggleZenMode);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const islands = useIslandStore((s) => s.islands);
+  const openIsland = useIslandStore((s) => s.openIsland);
+  const toggleIsland = useIslandStore((s) => s.toggleIsland);
+
+  const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
+  const updateNote = useAnnotationStore((s) => s.updateNote);
+  const updateColor = useAnnotationStore((s) => s.updateColor);
+  const removeAnnotation = useAnnotationStore((s) => s.removeAnnotation);
+  const setAnnotationStyle = useNotesExtensionStore((s) => s.setAnnotationStyle);
+
+  const threadParam = params.get("thread");
+  const questionParam = params.get("question")?.trim() ?? "";
+  const versionParam = params.get("version_id") ?? undefined;
+  const chunkParam = params.get("chunk") ?? undefined;
+  const startParam = params.get("start");
+  const endParam = params.get("end");
+  const snippetParam = params.get("snippet") ?? undefined;
+
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(threadParam);
+  const [docTarget, setDocTarget] = useState<{
+    sourceId: string;
+    versionId?: string;
+    locator?: DocumentLocator | null;
+  } | null>(() => {
+    if (mode === "source" && routeSourceId) {
+      return {
+        sourceId: routeSourceId,
+        versionId: versionParam,
+        locator:
+          chunkParam || startParam != null || endParam != null || snippetParam
+            ? {
+                chunkId: chunkParam,
+                start: startParam != null ? Number(startParam) : undefined,
+                end: endParam != null ? Number(endParam) : undefined,
+                snippet: snippetParam,
+              }
+            : null,
+      };
+    }
+    return null;
+  });
+
+  const [showDocPane, setShowDocPane] = useState(mode === "source");
+  const [mobileTab, setMobileTab] = useState<"doc" | "ask">(mode === "source" ? "doc" : "ask");
+  const [selectionAsk, setSelectionAsk] = useState<{ id: number; prompt: string } | null>(null);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+
+  // Reader island bridge state
+  const [readerMeta, setReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
+  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [jumpHlSignal, setJumpHlSignal] = useState<{ id: string; nonce: number } | null>(null);
+  const [jumpSecSignal, setJumpSecSignal] = useState<{ section: DocumentSection; nonce: number } | null>(null);
+  const [squeezeNonce, setSqueezeNonce] = useState(0);
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const handledQuestionKeyRef = useRef("");
+  const citeNonceRef = useRef(0);
+
+  const currentSourceTitle = useMemo(() => {
+    if (!routeSourceId) return "";
+    const matched = sources.find((s) => s.id === routeSourceId);
+    const raw = readerMeta?.title || matched?.title || matched?.source_name || "";
+    return raw ? cleanDisplayTitle(raw) : "";
+  }, [routeSourceId, sources, readerMeta?.title]);
+
+  useEffect(() => {
+    return registerAnnotationIdReconciler((tempId, serverId) => {
+      setActiveNoteId((cur) => (cur === tempId ? serverId : cur));
+      setJumpHlSignal((cur) => (cur && cur.id === tempId ? { ...cur, id: serverId } : cur));
+    });
+  }, []);
+
+  useEffect(() => {
+    if (mode === "source" && routeSourceId) {
+      setDocTarget({
+        sourceId: routeSourceId,
+        versionId: versionParam,
+        locator:
+          chunkParam || startParam != null || endParam != null || snippetParam
+            ? {
+                chunkId: chunkParam,
+                start: startParam != null ? Number(startParam) : undefined,
+                end: endParam != null ? Number(endParam) : undefined,
+                snippet: snippetParam,
+              }
+            : null,
+      });
+      setShowDocPane(true);
+    }
+  }, [mode, routeSourceId, versionParam, chunkParam, startParam, endParam, snippetParam]);
+
+  useEffect(() => {
+    if (mode !== "ask" || !questionParam) return;
+    const dedupeKey = `${location.key}:${questionParam}`;
+    if (handledQuestionKeyRef.current === dedupeKey) return;
+    handledQuestionKeyRef.current = dedupeKey;
+
+    const currentSessions = useAskSessionStore.getState().sessions;
+    const reusableEmptyAll = Object.values(currentSessions)
+      .filter((s) => s.scope.kind === "all" && s.turns.length === 0)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    const target =
+      (threadParam && currentSessions[threadParam]) ||
+      reusableEmptyAll ||
+      createSession(buildAllScope());
+
+    setActiveThreadId(target.threadId);
+    setMobileTab("ask");
+    setSelectionAsk({ id: Date.now(), prompt: questionParam });
+
+    const next = new URLSearchParams(params);
+    next.delete("question");
+    next.set("thread", target.threadId);
+    setParams(next, { replace: true });
+  }, [mode, questionParam, location.key, threadParam, createSession, params, setParams]);
+
+  useEffect(() => {
+    const state = location.state as WorkspaceNavState | null;
+    if (state?.createSelectedScope) {
+      const next = createSession({
+        kind: "selected",
+        label: state.createSelectedScope.label,
+        sourceIds: state.createSelectedScope.sourceIds,
+        sourceVersionIds: state.createSelectedScope.sourceVersionIds,
+        sourceScopeId: null,
+      });
+      setActiveThreadId(next.threadId);
+      navigate(`/ask?thread=${encodeURIComponent(next.threadId)}`, { replace: true });
+    }
+  }, [location.state, createSession, navigate]);
+
+  const activeSession = useMemo(() => {
+    if (threadParam && sessions[threadParam]) return sessions[threadParam];
+    if (activeThreadId && sessions[activeThreadId]) return sessions[activeThreadId];
+    if (mode === "source" && routeSourceId) {
+      const matched = Object.values(sessions)
+        .filter((s) => s.scope.kind === "source" && s.scope.sourceIds[0] === routeSourceId)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      if (matched) return matched;
+    } else {
+      const recent = Object.values(sessions).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      if (recent) return recent;
+    }
+    return null;
+  }, [threadParam, activeThreadId, sessions, mode, routeSourceId]);
+
+  useEffect(() => {
+    if (mode === "ask" && questionParam) return;
+    if (activeSession) {
+      if (activeSession.threadId !== activeThreadId) setActiveThreadId(activeSession.threadId);
+      return;
+    }
+    if (mode === "source" && routeSourceId) {
+      const src = sources.find((s) => s.id === routeSourceId);
+      const scope: V2AskScope = src
+        ? buildSourceScope(src, versionParam)
+        : {
+            kind: "source",
+            label: "当前资料",
+            sourceIds: [routeSourceId],
+            sourceVersionIds: versionParam ? [versionParam] : [],
+            sourceScopeId: null,
+          };
+      const created = ensureSourceSession(scope);
+      setActiveThreadId(created.threadId);
+    } else {
+      const created = createSession(buildAllScope());
+      setActiveThreadId(created.threadId);
+    }
+  }, [
+    activeSession,
+    activeThreadId,
+    mode,
+    questionParam,
+    routeSourceId,
+    versionParam,
+    sources,
+    ensureSourceSession,
+    createSession,
+  ]);
+
+  useEffect(() => {
+    if (!activeSession || activeSession.scope.kind !== "source") return;
+    const srcId = activeSession.scope.sourceIds[0];
+    const src = sources.find((s) => s.id === srcId);
+    if (src && (activeSession.scope.label === "当前资料" || !activeSession.scope.sourceVersionIds.length)) {
+      useAskSessionStore.getState().updateSession(activeSession.threadId, (cur) => ({
+        ...cur,
+        scope: {
+          ...cur.scope,
+          label: src.title || src.source_name || cur.scope.label,
+          sourceVersionIds: cur.scope.sourceVersionIds.length
+            ? cur.scope.sourceVersionIds
+            : src.latest_version_id
+              ? [src.latest_version_id]
+              : [],
+        },
+      }));
+    }
+  }, [activeSession, sources]);
+
+  const handleOpenCitation = (citation: V2Citation) => {
+    if (citation.external && citation.url) {
+      openExternalUrl(citation.url);
+      return;
+    }
+    if (citation.sourceId) {
+      setDocTarget({
+        sourceId: citation.sourceId,
+        versionId: citation.versionId,
+        locator: {
+          chunkId: citation.chunkId,
+          start: citation.start,
+          end: citation.end,
+          snippet: citation.snippet || undefined,
+          nonce: ++citeNonceRef.current,
+        },
+      });
+      setShowDocPane(true);
+      setMobileTab("doc");
+      return;
+    }
+    if (citation.graphId) {
+      const q = new URLSearchParams({ graph: citation.graphId });
+      if (citation.nodeId) q.set("node", citation.nodeId);
+      navigate(`/knowledge?${q.toString()}`);
+    }
+  };
+
+  const handleNewSession = (scope: V2AskScope) => {
+    const created = createSession(scope);
+    setActiveThreadId(created.threadId);
+    if (scope.kind === "source" && scope.sourceIds[0]) {
+      setDocTarget({
+        sourceId: scope.sourceIds[0],
+        versionId: scope.sourceVersionIds[0],
+        locator: null,
+      });
+      setShowDocPane(true);
+    }
+    if (mode === "ask") {
+      setParams({ thread: created.threadId }, { replace: true });
+    }
+  };
+
+  const handleSelectSession = (threadId: string) => {
+    setActiveThreadId(threadId);
+    const chosen = sessions[threadId];
+    if (chosen?.scope.kind === "source" && chosen.scope.sourceIds[0]) {
+      setDocTarget({
+        sourceId: chosen.scope.sourceIds[0],
+        versionId: chosen.scope.sourceVersionIds[0],
+        locator: null,
+      });
+    }
+    if (mode === "ask") {
+      setParams({ thread: threadId }, { replace: true });
+    }
+  };
+
+  const handleSplitPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const container = stageRef.current;
+    if (!container) return;
+    event.preventDefault();
+    setDraggingSplit(true);
+    const onMove = (e: PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = ((e.clientX - rect.left) / rect.width) * 100;
+      setSplitRatio(pct);
+    };
+    const onUp = () => {
+      setDraggingSplit(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const handleAskSelection = useCallback(
+    (quoted: string) => {
+      if (zenMode) setZenMode(false);
+      const snippet = quoted.replace(/\s+/g, " ").trim();
+      const prompt = `请解释原文中这段内容的核心含义，并说明它在本资料里的作用：\n\n> ${snippet}`;
+      setSelectionAsk({ id: Date.now(), prompt });
+      if (mode === "source") {
+        openIsland("ask");
+      } else {
+        setMobileTab("ask");
+      }
+    },
+    [mode, zenMode, setZenMode, openIsland],
+  );
+
+  const handleDropSelectionToNotes = useCallback(
+    (payload: DroppedSelectionPayload) => {
+      if (!readerMeta?.sourceId || !readerMeta.versionId) return;
+      const created = addAnnotation({
+        sourceId: readerMeta.sourceId,
+        versionId: readerMeta.versionId,
+        quote: payload.quote,
+        color: payload.color ?? "sky",
+        charStart: payload.charStart ?? null,
+        charEnd: payload.charEnd ?? null,
+      });
+      if (payload.style && payload.style !== "highlight") {
+        setAnnotationStyle(created.id, payload.style);
+      }
+      setActiveNoteId(created.id);
+      pushToast({ kind: "success", title: "已收入随记串联板，可点击连线建立关系" });
+    },
+    [readerMeta, addAnnotation, setAnnotationStyle, pushToast],
+  );
+
+  const handleExportNotes = useCallback(() => {
+    if (!readerMeta || readerMeta.annotations.length === 0) return;
+    const md = formatAnnotationsMarkdown(readerMeta.title, readerMeta.annotations);
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${readerMeta.title.replace(/[\\/:*?"<>|]/g, "_")}-随记摘录.md`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+    pushToast({ kind: "success", title: `已导出 ${readerMeta.annotations.length} 条摘录` });
+  }, [readerMeta, pushToast]);
+
+  const hasDoc = Boolean(docTarget?.sourceId);
+  const zenActive = zenMode && hasDoc && showDocPane;
+
+  // In source reader mode, detect whether a plugin island is docked on the right
+  const dockedPluginId: IslandPluginId | null = useMemo(() => {
+    if (mode !== "source" || zenActive) return null;
+    const keys: IslandPluginId[] = ["ask", "notes", "typography", "toc"];
+    return keys.find((k) => islands[k].mode === "docked-right") ?? null;
+  }, [mode, zenActive, islands]);
+
+  const renderIslandBody = (id: IslandPluginId) => {
+    if (id === "ask") {
+      return activeSession ? (
+        <AskPane
+          session={activeSession}
+          sources={sources}
+          compactIsland
+          onSelectSession={handleSelectSession}
+          onNewSession={handleNewSession}
+          onOpenCitation={handleOpenCitation}
+          incomingPrompt={selectionAsk}
+          onConsumeIncomingPrompt={() => setSelectionAsk(null)}
+          activeDoc={
+            docTarget
+              ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
+              : null
+          }
+        />
+      ) : null;
+    }
+    if (id === "notes") {
+      return (
+        <NotesConnectIsland
+          annotations={readerMeta?.annotations ?? []}
+          activeNoteId={activeNoteId}
+          onSelectNote={setActiveNoteId}
+          onJumpToHighlight={(hlId) => setJumpHlSignal({ id: hlId, nonce: Date.now() })}
+          onDropSelection={handleDropSelectionToNotes}
+          onUpdateNote={(hlId, note) => {
+            if (readerMeta) updateNote(readerMeta.sourceId, readerMeta.versionId, hlId, note);
+          }}
+          onUpdateColor={(hlId, color) => {
+            if (readerMeta) updateColor(readerMeta.sourceId, readerMeta.versionId, hlId, color);
+          }}
+          onRemove={(hlId) => {
+            if (readerMeta) removeAnnotation(readerMeta.sourceId, readerMeta.versionId, hlId);
+          }}
+          onAskSelection={handleAskSelection}
+          onExportMarkdown={handleExportNotes}
+          onEnterSqueeze={() => setSqueezeNonce((n) => n + 1)}
+        />
+      );
+    }
+    if (id === "typography") {
+      return <ReaderTypographyPanel />;
+    }
+    return (
+      <ReaderTocPanel
+        sections={readerMeta?.sections ?? []}
+        activeOffset={readerMeta?.activeOffset ?? 0}
+        onJump={(section) => setJumpSecSignal({ section, nonce: Date.now() })}
+      />
+    );
+  };
+
+  const ISLAND_CONFIG: Record<
+    IslandPluginId,
+    { title: string; icon: typeof Sparkles; badge?: number }
+  > = {
+    ask: { title: "AI 伴读浮空岛", icon: Sparkles },
+    notes: {
+      title: "随记与串联板",
+      icon: StickyNote,
+      badge: readerMeta?.annotations.length ?? 0,
+    },
+    typography: { title: "排版与主题", icon: Type },
+    toc: { title: "章节目录", icon: List },
+  };
+
+  // Standalone Agent Ask Mode (`/ask`) vs Borderless Reader + Floating Glass Islands Mode (`/sources/:id`)
+  if (mode === "ask") {
+    const splitActive = hasDoc && showDocPane;
+    return (
+      <div className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden">
+        {hasDoc && !zenActive ? (
+          <div
+            data-tauri-drag-region=""
+            className="lg:hidden flex items-center justify-between gap-2 px-3 h-10 border-b border-[var(--border-default)] bg-[var(--bg-app)] shrink-0"
+            style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 132 : undefined }}
+          >
+            <button
+              type="button"
+              onClick={() => navigate("/sources")}
+              className="inline-flex items-center gap-1 text-xs text-[var(--ink-secondary)]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              资料库
+            </button>
+            <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)]">
+              <button
+                type="button"
+                onClick={() => setMobileTab("doc")}
+                className={cn(
+                  "inline-flex items-center gap-1 px-2.5 h-7 rounded-full text-xs font-medium",
+                  mobileTab === "doc"
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
+                    : "text-[var(--ink-muted)]",
+                )}
+              >
+                <BookOpen className="h-3 w-3" />
+                原文
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileTab("ask")}
+                className={cn(
+                  "inline-flex items-center gap-1 px-2.5 h-7 rounded-full text-xs font-medium",
+                  mobileTab === "ask"
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
+                    : "text-[var(--ink-muted)]",
+                )}
+              >
+                <MessageSquare className="h-3 w-3" />
+                伴读
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <div
+          ref={stageRef}
+          className={cn("flex-1 min-h-0 flex overflow-hidden", draggingSplit && "select-none cursor-col-resize")}
+        >
+          {splitActive && docTarget ? (
+            <div
+              style={{ "--split-w": `${splitRatio}%` } as React.CSSProperties}
+              className={cn(
+                "h-full min-h-0 overflow-hidden v2-split-left lg:shrink-0 lg:flex lg:flex-col",
+                mobileTab === "doc" ? "w-full flex flex-col" : "hidden",
+              )}
+            >
+              <DocumentPane
+                sourceId={docTarget.sourceId}
+                versionId={docTarget.versionId}
+                locator={docTarget.locator}
+                zenMode={zenActive}
+                onToggleZen={toggleZenMode}
+                onVersionChange={(nextVer) =>
+                  setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur))
+                }
+                onClearLocator={() => setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur))}
+                onAskSelection={handleAskSelection}
+                onClose={() => setShowDocPane(false)}
+              />
+            </div>
+          ) : null}
+
+          {splitActive ? (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              title="拖动调整宽度，双击均分"
+              data-dragging={draggingSplit ? "true" : "false"}
+              onPointerDown={handleSplitPointerDown}
+              onDoubleClick={resetSplitRatio}
+              className="hidden lg:block v2-split-handle"
+            />
+          ) : null}
+
+          <div
+            className={cn(
+              "h-full min-h-0 flex-1 min-w-0",
+              splitActive ? (mobileTab === "ask" ? "block lg:block" : "hidden lg:block") : "block",
+            )}
+          >
+            {activeSession ? (
+              <AskPane
+                session={activeSession}
+                sources={sources}
+                onSelectSession={handleSelectSession}
+                onNewSession={handleNewSession}
+                onOpenCitation={handleOpenCitation}
+                incomingPrompt={selectionAsk}
+                onConsumeIncomingPrompt={() => setSelectionAsk(null)}
+                showSourceToggle={hasDoc}
+                sourcePaneOpen={showDocPane}
+                onToggleSourcePane={() => setShowDocPane((v) => !v)}
+                activeDoc={
+                  splitActive && docTarget
+                    ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
+                    : null
+                }
+              />
+            ) : null}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Borderless Document Reader + Frosted-Glass Floating Plugin Islands (`/sources/:sourceId`)
+  return (
+    <div className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-[var(--bg-surface)]">
+      {zenActive ? (
+        <button
+          type="button"
+          onClick={() => setZenMode(false)}
+          className="v2-glass-island v2-pop-in fixed bottom-5 right-5 z-40 inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+        >
+          <Minimize2 className="h-3.5 w-3.5" />
+          退出沉浸阅读 (Esc)
+        </button>
+      ) : null}
+
+      <div
+        ref={stageRef}
+        className={cn(
+          "flex-1 min-h-0 flex overflow-hidden",
+          draggingSplit && "select-none cursor-col-resize",
+        )}
+      >
+        {/* Main Borderless Reading Canvas */}
+        {docTarget ? (
+          <div
+            style={
+              dockedPluginId
+                ? ({ "--split-w": `${splitRatio}%` } as React.CSSProperties)
+                : { width: "100%" }
+            }
+            className={cn(
+              "h-full min-h-0 overflow-hidden flex flex-col",
+              dockedPluginId ? "v2-split-left lg:shrink-0 w-full" : "w-full",
+            )}
+          >
+            <DocumentPane
+              sourceId={docTarget.sourceId}
+              versionId={docTarget.versionId}
+              locator={docTarget.locator}
+              zenMode={zenActive}
+              jumpToHighlightSignal={jumpHlSignal}
+              jumpToSectionSignal={jumpSecSignal}
+              squeezeTriggerNonce={squeezeNonce}
+              onToggleZen={toggleZenMode}
+              onReaderMetaChange={setReaderMeta}
+              onVersionChange={(nextVer) => {
+                setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur));
+                const next = new URLSearchParams(params);
+                next.set("version_id", nextVer);
+                next.delete("chunk");
+                next.delete("start");
+                next.delete("end");
+                next.delete("snippet");
+                setParams(next, { replace: true });
+              }}
+              onClearLocator={() => setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur))}
+              onAskSelection={handleAskSelection}
+              onOpenNotesIsland={(createdId) => {
+                if (createdId) setActiveNoteId(createdId);
+                openIsland("notes");
+              }}
+            />
+          </div>
+        ) : null}
+
+        {/* Optional Split Handle when a Plugin Island is Docked Right */}
+        {dockedPluginId ? (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="拖动调整比例，双击均分"
+            data-dragging={draggingSplit ? "true" : "false"}
+            onPointerDown={handleSplitPointerDown}
+            onDoubleClick={resetSplitRatio}
+            className="hidden lg:block v2-split-handle"
+          />
+        ) : null}
+
+        {/* Docked Right Plugin Slot */}
+        {dockedPluginId ? (() => {
+          const cfg = ISLAND_CONFIG[dockedPluginId];
+          const Icon = cfg.icon;
+          return (
+            <FloatingIslandContainer
+              id={dockedPluginId}
+              title={cfg.title}
+              icon={<Icon className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />}
+            >
+              {renderIslandBody(dockedPluginId)}
+            </FloatingIslandContainer>
+          );
+        })() : null}
+      </div>
+
+      {/* Floating Frosted-Glass Plugin Islands (Overlaying Borderless Canvas) */}
+      {!zenActive
+        ? (["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
+            if (islands[id].mode !== "floating") return null;
+            const cfg = ISLAND_CONFIG[id];
+            const Icon = cfg.icon;
+            return (
+              <FloatingIslandContainer
+                key={id}
+                id={id}
+                title={cfg.title}
+                icon={<Icon className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />}
+              >
+                {renderIslandBody(id)}
+              </FloatingIslandContainer>
+            );
+          })
+        : null}
+
+      {/* Minimal Right-Edge Frosted-Glass Plugin Dock */}
+      {!zenActive ? (
+        <aside aria-label="阅读插件浮空岛坞" className="v2-glass-island v2-plugin-dock">
+          {(["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
+            const cfg = ISLAND_CONFIG[id];
+            const Icon = cfg.icon;
+            const active = islands[id].mode !== "closed";
+            return (
+              <button
+                key={id}
+                type="button"
+                data-active={active ? "true" : "false"}
+                title={`${cfg.title}${active ? "（点击收起）" : "（点击展开浮空岛）"}`}
+                aria-label={cfg.title}
+                onClick={() => toggleIsland(id, "floating")}
+                className="v2-plugin-dock-btn"
+              >
+                <Icon className="h-4 w-4" />
+                {cfg.badge && cfg.badge > 0 ? (
+                  <span className="absolute -top-0.5 -right-0.5 h-4 min-w-4 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-semibold tabular-nums inline-flex items-center justify-center">
+                    {cfg.badge > 99 ? "99+" : cfg.badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+          <span aria-hidden="true" className="h-px w-5 bg-[var(--border-default)] my-0.5" />
+          <button
+            type="button"
+            title="拆出为独立阅读窗口"
+            aria-label="拆出独立阅读窗口"
+            onClick={() => {
+              const title = currentSourceTitle || "文档研读";
+              void desktopBridge.window
+                .openDetached(`${location.pathname}${location.search}`, title)
+                .then((ok) => {
+                  pushToast(
+                    ok
+                      ? { kind: "info", title: `已在独立窗口打开「${title}」` }
+                      : { kind: "error", title: `无法拆出独立窗口「${title}」` },
+                  );
+                });
+            }}
+            className="v2-plugin-dock-btn"
+          >
+            <ExternalLink className="h-4 w-4" />
+          </button>
+        </aside>
+      ) : null}
+    </div>
+  );
+}

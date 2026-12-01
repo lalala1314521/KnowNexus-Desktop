@@ -1,0 +1,130 @@
+/* Kinopio x Heptabase Freeform Detective Clue Board Styles (code-split with KnowledgePage) */
+
+.v2-board-dock {
+  position: absolute;
+  left: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 18px;
+}
+
+.v2-board-dock-btn {
+  height: 34px;
+  width: 34px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-secondary);
+  transition: background-color 150ms ease, color 150ms ease, transform 180ms var(--ease-spring);
+}
+.v2-board-dock-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--ink-primary);
+  transform: scale(1.06);
+}
+.v2-board-dock-btn[data-active="true"] {
+  background-color: var(--coral-soft);
+  color: var(--coral);
+}
+
+.v2-board-clue-bar {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.v2-clue-pin {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32), inset 0 1px 1px rgba(255, 255, 255, 0.55);
+}
+
+.v2-stage-node {
+  border-radius: 18px;
+  border: 1.5px dashed;
+  padding: 10px 12px;
+  pointer-events: all;
+}
+.v2-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.v2-stage-rf-node .react-flow__handle {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Floating Slide-Over Borderless Source Highlight Drawer (Zero Cross-Pane Dashed Wires) */
+.v2-clue-source-drawer {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  width: 410px;
+  max-width: calc(100% - 24px);
+  z-index: 30;
+  border-radius: 18px;
+  background-color: var(--bg-paper);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--glass-island-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: v2-slide-down 220ms var(--ease-out-expo);
+}
+
+@keyframes v2-clue-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(234, 179, 8, 0.52); }
+  70% { box-shadow: 0 0 0 10px rgba(234, 179, 8, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(234, 179, 8, 0); }
+}
+
+.v2-clue-highlight-block {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: var(--mark-bg);
+  border-left: 3.5px solid var(--mark-border);
+  color: var(--ink-primary);
+  animation: v2-clue-pulse 1.2s ease-out;
+}
+.v2-clue-highlight-block .prose-compact {
+  color: var(--ink-primary);
+}
+
+.v2-reader-dark-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background-color: #23252a;
+  color: #f4f4f5;
+  font-size: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}

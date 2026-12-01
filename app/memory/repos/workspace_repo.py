@@ -1,0 +1,1143 @@
+"""桌面与工作台本地持久化仓储：空间、独立笔记、批注扩展、双链、白板叠加层、布局与问答会话。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from app.memory.database import get_connection
+
+_VALID_NOTE_COLORS = frozenset({"amber", "emerald", "sky", "rose"})
+_VALID_HIGHLIGHT_STYLES = frozenset({
+    "highlight",
+    "solid-underline",
+    "wavy-underline",
+    "dashed-underline",
+})
+_VALID_SPACE_ITEM_TYPES = frozenset({"source", "graph", "note", "annotation"})
+_VALID_LINK_TYPES = frozenset({"annotation", "note", "concept", "source", "graph"})
+
+
+class BoardVersionConflictError(RuntimeError):
+    """Raised when board_overlays optimistic concurrency version check fails."""
+
+    def __init__(self, graph_id: str, expected_version: int, current_version: int):
+        super().__init__(
+            f"白板 {graph_id} 版本冲突：期望 v{expected_version}，当前为 v{current_version}"
+        )
+        self.graph_id = graph_id
+        self.expected_version = expected_version
+        self.current_version = current_version
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _clean_tags(tags: list[str] | None) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in tags or []:
+        cleaned = str(raw or "").strip().strip("#").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
+def _parse_json(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return fallback
+
+
+def _space_row_to_dict(row: sqlite3.Row, items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "icon": row["icon"] or "folder",
+        "color": row["color"] or "amber",
+        "description": row["description"] or "",
+        "sort_order": int(row["sort_order"] or 0),
+        "items": items,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _note_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "title": row["title"] or "",
+        "content": row["content"] or "",
+        "color": row["color"] or "amber",
+        "tags": _parse_json(row["tags_json"], []),
+        "pinned": bool(row["pinned"]),
+        "source_id": row["source_id"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _link_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "from_type": row["from_type"],
+        "from_id": row["from_id"],
+        "to_type": row["to_type"],
+        "to_id": row["to_id"],
+        "relation_label": row["relation_label"] or "",
+        "created_at": row["created_at"],
+    }
+
+
+def _board_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "graph_id": row["graph_id"],
+        "payload": _parse_json(row["payload_json"], {}),
+        "version": int(row["version"] or 1),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _layout_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "layout_key": row["layout_key"],
+        "payload": _parse_json(row["payload_json"], {}),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _ask_session_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "thread_id": row["thread_id"],
+        "title": row["title"] or "",
+        "scope": _parse_json(row["scope_json"], {}),
+        "messages": _parse_json(row["messages_json"], []),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _vault_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "folder_path": row["folder_path"],
+        "enabled": bool(row["enabled"]),
+        "last_scanned_at": row["last_scanned_at"],
+        "created_at": row["created_at"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Spaces & Space Items
+# ---------------------------------------------------------------------------
+
+
+def list_spaces() -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, name, icon, color, description, sort_order, created_at, updated_at
+               FROM spaces
+               ORDER BY sort_order ASC, created_at ASC, id ASC"""
+        ).fetchall()
+        item_rows = conn.execute(
+            """SELECT space_id, item_type, item_id, added_at
+               FROM space_items
+               ORDER BY added_at ASC"""
+        ).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in item_rows:
+            grouped.setdefault(item["space_id"], []).append({
+                "item_type": item["item_type"],
+                "item_id": item["item_id"],
+                "added_at": item["added_at"],
+            })
+        return [_space_row_to_dict(row, grouped.get(row["id"], [])) for row in rows]
+    finally:
+        conn.close()
+
+
+def create_space(
+    name: str,
+    *,
+    icon: str = "folder",
+    color: str = "amber",
+    description: str = "",
+    sort_order: int = 0,
+    space_id: str | None = None,
+) -> dict[str, Any]:
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("空间名称不能为空")
+    sid = (space_id or "").strip() or f"spc_{uuid.uuid4().hex[:12]}"
+    now = _now()
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO spaces (id, name, icon, color, description, sort_order, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (sid, clean_name, icon or "folder", color or "amber", description or "", int(sort_order), now, now),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
+            (sid,),
+        ).fetchone()
+        return _space_row_to_dict(row, [])
+    finally:
+        conn.close()
+
+
+def update_space(
+    space_id: str,
+    *,
+    name: str | None = None,
+    icon: str | None = None,
+    color: str | None = None,
+    description: str | None = None,
+    sort_order: int | None = None,
+) -> dict[str, Any] | None:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
+            (space_id,),
+        ).fetchone()
+        if not row:
+            return None
+        next_name = (name.strip() if name is not None else row["name"])
+        if not next_name:
+            raise ValueError("空间名称不能为空")
+        next_icon = icon if icon is not None else row["icon"]
+        next_color = color if color is not None else row["color"]
+        next_desc = description if description is not None else row["description"]
+        next_order = int(sort_order) if sort_order is not None else int(row["sort_order"])
+        now = _now()
+        conn.execute(
+            """UPDATE spaces
+               SET name = ?, icon = ?, color = ?, description = ?, sort_order = ?, updated_at = ?
+               WHERE id = ?""",
+            (next_name, next_icon, next_color, next_desc, next_order, now, space_id),
+        )
+        conn.commit()
+        updated = conn.execute(
+            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
+            (space_id,),
+        ).fetchone()
+        items = [
+            {
+                "item_type": r["item_type"],
+                "item_id": r["item_id"],
+                "added_at": r["added_at"],
+            }
+            for r in conn.execute(
+                "SELECT item_type, item_id, added_at FROM space_items WHERE space_id = ? ORDER BY added_at ASC",
+                (space_id,),
+            ).fetchall()
+        ]
+        return _space_row_to_dict(updated, items)
+    finally:
+        conn.close()
+
+
+def delete_space(space_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute("DELETE FROM spaces WHERE id = ?", (space_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str, Any] | None:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
+            (space_id,),
+        ).fetchone()
+        if not row:
+            return None
+        now = _now()
+        conn.execute("DELETE FROM space_items WHERE space_id = ?", (space_id,))
+        seen: set[tuple[str, str]] = set()
+        for item in items:
+            itype = str(item.get("item_type") or "").strip()
+            iid = str(item.get("item_id") or "").strip()
+            if itype not in _VALID_SPACE_ITEM_TYPES or not iid:
+                continue
+            if (itype, iid) in seen:
+                continue
+            seen.add((itype, iid))
+            conn.execute(
+                "INSERT INTO space_items (space_id, item_type, item_id, added_at) VALUES (?, ?, ?, ?)",
+                (space_id, itype, iid, now),
+            )
+        conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
+        conn.commit()
+        updated = conn.execute(
+            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
+            (space_id,),
+        ).fetchone()
+        saved_items = [
+            {
+                "item_type": r["item_type"],
+                "item_id": r["item_id"],
+                "added_at": r["added_at"],
+            }
+            for r in conn.execute(
+                "SELECT item_type, item_id, added_at FROM space_items WHERE space_id = ? ORDER BY added_at ASC",
+                (space_id,),
+            ).fetchall()
+        ]
+        return _space_row_to_dict(updated, saved_items)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Standalone Notes
+# ---------------------------------------------------------------------------
+
+
+def list_standalone_notes(*, limit: int = 500) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
+               FROM standalone_notes
+               ORDER BY pinned DESC, updated_at DESC, id DESC
+               LIMIT ?""",
+            (int(limit),),
+        ).fetchall()
+        return [_note_row_to_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def create_standalone_note(
+    content: str,
+    *,
+    title: str = "",
+    color: str = "amber",
+    tags: list[str] | None = None,
+    pinned: bool = False,
+    source_id: str | None = None,
+    note_id: str | None = None,
+) -> dict[str, Any]:
+    clean_content = (content or "").strip()
+    clean_title = (title or "").strip()
+    if not clean_content and not clean_title:
+        raise ValueError("笔记标题与内容不能同时为空")
+    clean_color = color if color in _VALID_NOTE_COLORS else "amber"
+    clean_tags = _clean_tags(tags)
+    nid = (note_id or "").strip() or f"note_{uuid.uuid4().hex[:12]}"
+    now = _now()
+    conn = get_connection()
+    try:
+        resolved_source = None
+        if source_id:
+            found = conn.execute(
+                "SELECT id FROM source_documents WHERE id = ?", (source_id,)
+            ).fetchone()
+            if found:
+                resolved_source = source_id
+        conn.execute(
+            """INSERT INTO standalone_notes
+                   (id, title, content, color, tags_json, pinned, source_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                nid,
+                clean_title,
+                clean_content,
+                clean_color,
+                json.dumps(clean_tags, ensure_ascii=False),
+                1 if pinned else 0,
+                resolved_source,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute(
+            """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
+               FROM standalone_notes WHERE id = ?""",
+            (nid,),
+        ).fetchone()
+        return _note_row_to_dict(row)
+    finally:
+        conn.close()
+
+
+def update_standalone_note(
+    note_id: str,
+    *,
+    title: str | None = None,
+    content: str | None = None,
+    color: str | None = None,
+    tags: list[str] | None = None,
+    pinned: bool | None = None,
+) -> dict[str, Any] | None:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
+               FROM standalone_notes WHERE id = ?""",
+            (note_id,),
+        ).fetchone()
+        if not row:
+            return None
+        next_title = title.strip() if title is not None else row["title"]
+        next_content = content.strip() if content is not None else row["content"]
+        if not next_title and not next_content:
+            raise ValueError("笔记标题与内容不能同时为空")
+        next_color = (
+            color if color in _VALID_NOTE_COLORS else row["color"]
+        ) if color is not None else row["color"]
+        next_tags_json = (
+            json.dumps(_clean_tags(tags), ensure_ascii=False)
+            if tags is not None
+            else row["tags_json"]
+        )
+        next_pinned = (1 if pinned else 0) if pinned is not None else int(row["pinned"])
+        now = _now()
+        conn.execute(
+            """UPDATE standalone_notes
+               SET title = ?, content = ?, color = ?, tags_json = ?, pinned = ?, updated_at = ?
+               WHERE id = ?""",
+            (next_title, next_content, next_color, next_tags_json, next_pinned, now, note_id),
+        )
+        conn.commit()
+        updated = conn.execute(
+            """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
+               FROM standalone_notes WHERE id = ?""",
+            (note_id,),
+        ).fetchone()
+        return _note_row_to_dict(updated)
+    finally:
+        conn.close()
+
+
+def delete_standalone_note(note_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute("DELETE FROM standalone_notes WHERE id = ?", (note_id,))
+        if cursor.rowcount > 0:
+            conn.execute(
+                """DELETE FROM note_links
+                   WHERE (from_type = 'note' AND from_id = ?)
+                      OR (to_type = 'note' AND to_id = ?)""",
+                (note_id, note_id),
+            )
+            conn.execute(
+                "DELETE FROM space_items WHERE item_type = 'note' AND item_id = ?",
+                (note_id,),
+            )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Annotation Extensions (tags & pin state)
+# ---------------------------------------------------------------------------
+
+
+def list_annotation_extensions() -> dict[str, dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT annotation_id, style, tags_json, pinned, updated_at FROM annotation_extensions"
+        ).fetchall()
+        return {
+            row["annotation_id"]: {
+                "annotation_id": row["annotation_id"],
+                "style": row["style"] or "highlight",
+                "tags": _parse_json(row["tags_json"], []),
+                "pinned": bool(row["pinned"]),
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        }
+    finally:
+        conn.close()
+
+
+def upsert_annotation_extension(
+    annotation_id: str,
+    *,
+    style: str | None = None,
+    tags: list[str] | None = None,
+    pinned: bool | None = None,
+) -> dict[str, Any] | None:
+    conn = get_connection()
+    try:
+        ann = conn.execute(
+            "SELECT id FROM source_annotations WHERE id = ?", (annotation_id,)
+        ).fetchone()
+        if not ann:
+            return None
+        existing = conn.execute(
+            "SELECT style, tags_json, pinned FROM annotation_extensions WHERE annotation_id = ?",
+            (annotation_id,),
+        ).fetchone()
+        next_style = (
+            style if style in _VALID_HIGHLIGHT_STYLES else (existing["style"] if existing else "highlight")
+        ) if style is not None else (existing["style"] if existing else "highlight")
+        next_tags = (
+            _clean_tags(tags)
+            if tags is not None
+            else (_parse_json(existing["tags_json"], []) if existing else [])
+        )
+        next_pinned = (
+            bool(pinned)
+            if pinned is not None
+            else (bool(existing["pinned"]) if existing else False)
+        )
+        now = _now()
+        conn.execute(
+            """INSERT INTO annotation_extensions (annotation_id, style, tags_json, pinned, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(annotation_id) DO UPDATE SET
+                   style = excluded.style,
+                   tags_json = excluded.tags_json,
+                   pinned = excluded.pinned,
+                   updated_at = excluded.updated_at""",
+            (
+                annotation_id,
+                next_style,
+                json.dumps(next_tags, ensure_ascii=False),
+                1 if next_pinned else 0,
+                now,
+            ),
+        )
+        conn.commit()
+        return {
+            "annotation_id": annotation_id,
+            "style": next_style,
+            "tags": next_tags,
+            "pinned": next_pinned,
+            "updated_at": now,
+        }
+    finally:
+        conn.close()
+
+
+def delete_annotation_extension(annotation_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM annotation_extensions WHERE annotation_id = ?", (annotation_id,)
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Note Links (Bidirectional object / wiki links)
+# ---------------------------------------------------------------------------
+
+
+def list_note_links(
+    *,
+    entity_type: str | None = None,
+    entity_id: str | None = None,
+) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        if entity_type and entity_id:
+            rows = conn.execute(
+                """SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
+                   FROM note_links
+                   WHERE (from_type = ? AND from_id = ?) OR (to_type = ? AND to_id = ?)
+                   ORDER BY created_at DESC""",
+                (entity_type, entity_id, entity_type, entity_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
+                   FROM note_links
+                   ORDER BY created_at DESC"""
+            ).fetchall()
+        return [_link_row_to_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def create_note_link(
+    from_type: str,
+    from_id: str,
+    to_type: str,
+    to_id: str,
+    *,
+    relation_label: str = "",
+    link_id: str | None = None,
+) -> dict[str, Any]:
+    if from_type not in _VALID_LINK_TYPES or to_type not in _VALID_LINK_TYPES:
+        raise ValueError("双向链接实体类型不合法")
+    clean_from = (from_id or "").strip()
+    clean_to = (to_id or "").strip()
+    if not clean_from or not clean_to:
+        raise ValueError("双向链接两端实体 ID 不能为空")
+    if from_type == to_type and clean_from == clean_to:
+        raise ValueError("不支持实体链接到自身")
+
+    lid = (link_id or "").strip() or f"nlnk_{uuid.uuid4().hex[:12]}"
+    now = _now()
+    conn = get_connection()
+    try:
+        existing = conn.execute(
+            """SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
+               FROM note_links
+               WHERE from_type = ? AND from_id = ? AND to_type = ? AND to_id = ?""",
+            (from_type, clean_from, to_type, clean_to),
+        ).fetchone()
+        if existing:
+            if relation_label and relation_label != existing["relation_label"]:
+                conn.execute(
+                    "UPDATE note_links SET relation_label = ? WHERE id = ?",
+                    (relation_label.strip(), existing["id"]),
+                )
+                conn.commit()
+                existing = conn.execute(
+                    "SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at FROM note_links WHERE id = ?",
+                    (existing["id"],),
+                ).fetchone()
+            return _link_row_to_dict(existing)
+
+        conn.execute(
+            """INSERT INTO note_links
+                   (id, from_type, from_id, to_type, to_id, relation_label, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (lid, from_type, clean_from, to_type, clean_to, (relation_label or "").strip(), now),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at FROM note_links WHERE id = ?",
+            (lid,),
+        ).fetchone()
+        return _link_row_to_dict(row)
+    finally:
+        conn.close()
+
+
+def delete_note_link(link_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute("DELETE FROM note_links WHERE id = ?", (link_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Board Overlays (with optimistic concurrency version lock)
+# ---------------------------------------------------------------------------
+
+
+def list_board_overlays() -> dict[str, dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT graph_id, payload_json, version, updated_at FROM board_overlays"
+        ).fetchall()
+        return {row["graph_id"]: _board_row_to_dict(row) for row in rows}
+    finally:
+        conn.close()
+
+
+def get_board_overlay(graph_id: str) -> dict[str, Any] | None:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT graph_id, payload_json, version, updated_at FROM board_overlays WHERE graph_id = ?",
+            (graph_id,),
+        ).fetchone()
+        return _board_row_to_dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def upsert_board_overlay(
+    graph_id: str,
+    payload: dict[str, Any],
+    *,
+    expected_version: int | None = None,
+) -> dict[str, Any]:
+    clean_gid = (graph_id or "").strip()
+    if not clean_gid:
+        raise ValueError("graph_id 不能为空")
+    encoded = json.dumps(payload or {}, ensure_ascii=False)
+    now = _now()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT version FROM board_overlays WHERE graph_id = ?",
+            (clean_gid,),
+        ).fetchone()
+        if row is not None:
+            current_version = int(row["version"])
+            if expected_version is not None and int(expected_version) != current_version:
+                conn.rollback()
+                raise BoardVersionConflictError(clean_gid, int(expected_version), current_version)
+            next_version = current_version + 1
+            conn.execute(
+                """UPDATE board_overlays
+                   SET payload_json = ?, version = ?, updated_at = ?
+                   WHERE graph_id = ?""",
+                (encoded, next_version, now, clean_gid),
+            )
+        else:
+            if expected_version is not None and int(expected_version) != 0:
+                conn.rollback()
+                raise BoardVersionConflictError(clean_gid, int(expected_version), 0)
+            next_version = 1
+            conn.execute(
+                """INSERT INTO board_overlays (graph_id, payload_json, version, updated_at)
+                   VALUES (?, ?, ?, ?)""",
+                (clean_gid, encoded, next_version, now),
+            )
+        conn.commit()
+        return {
+            "graph_id": clean_gid,
+            "payload": payload or {},
+            "version": next_version,
+            "updated_at": now,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Window Layouts & UI Preferences
+# ---------------------------------------------------------------------------
+
+
+def list_window_layouts() -> dict[str, dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT layout_key, payload_json, updated_at FROM window_layouts"
+        ).fetchall()
+        return {row["layout_key"]: _layout_row_to_dict(row) for row in rows}
+    finally:
+        conn.close()
+
+
+def get_window_layout(layout_key: str) -> dict[str, Any] | None:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT layout_key, payload_json, updated_at FROM window_layouts WHERE layout_key = ?",
+            (layout_key,),
+        ).fetchone()
+        return _layout_row_to_dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def upsert_window_layout(layout_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+    clean_key = (layout_key or "").strip()
+    if not clean_key:
+        raise ValueError("layout_key 不能为空")
+    encoded = json.dumps(payload or {}, ensure_ascii=False)
+    now = _now()
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO window_layouts (layout_key, payload_json, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(layout_key) DO UPDATE SET
+                   payload_json = excluded.payload_json,
+                   updated_at = excluded.updated_at""",
+            (clean_key, encoded, now),
+        )
+        conn.commit()
+        return {"layout_key": clean_key, "payload": payload or {}, "updated_at": now}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Ask UI Sessions
+# ---------------------------------------------------------------------------
+
+
+def list_ask_ui_sessions() -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT thread_id, title, scope_json, messages_json, updated_at
+               FROM ask_ui_sessions
+               ORDER BY updated_at DESC"""
+        ).fetchall()
+        return [_ask_session_row_to_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def upsert_ask_ui_session(
+    thread_id: str,
+    *,
+    title: str = "",
+    scope: dict[str, Any] | None = None,
+    messages: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    clean_tid = (thread_id or "").strip()
+    if not clean_tid:
+        raise ValueError("thread_id 不能为空")
+    now = _now()
+    scope_obj = scope if isinstance(scope, dict) else {}
+    messages_list = messages if isinstance(messages, list) else []
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO ask_ui_sessions (thread_id, title, scope_json, messages_json, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(thread_id) DO UPDATE SET
+                   title = excluded.title,
+                   scope_json = excluded.scope_json,
+                   messages_json = excluded.messages_json,
+                   updated_at = excluded.updated_at""",
+            (
+                clean_tid,
+                (title or "").strip(),
+                json.dumps(scope_obj, ensure_ascii=False),
+                json.dumps(messages_list, ensure_ascii=False),
+                now,
+            ),
+        )
+        conn.commit()
+        return {
+            "thread_id": clean_tid,
+            "title": (title or "").strip(),
+            "scope": scope_obj,
+            "messages": messages_list,
+            "updated_at": now,
+        }
+    finally:
+        conn.close()
+
+
+def delete_ask_ui_session(thread_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute("DELETE FROM ask_ui_sessions WHERE thread_id = ?", (thread_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Watched Vaults
+# ---------------------------------------------------------------------------
+
+
+def list_watched_vaults() -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, folder_path, enabled, last_scanned_at, created_at
+               FROM watched_vaults
+               ORDER BY created_at DESC"""
+        ).fetchall()
+        return [_vault_row_to_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str, Any]:
+    clean_path = (folder_path or "").strip()
+    if not clean_path:
+        raise ValueError("文件夹路径不能为空")
+    now = _now()
+    conn = get_connection()
+    try:
+        existing = conn.execute(
+            "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE folder_path = ?",
+            (clean_path,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE watched_vaults SET enabled = ? WHERE id = ?",
+                (1 if enabled else 0, existing["id"]),
+            )
+            conn.commit()
+            updated = conn.execute(
+                "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE id = ?",
+                (existing["id"],),
+            ).fetchone()
+            return _vault_row_to_dict(updated)
+
+        vid = f"vault_{uuid.uuid4().hex[:12]}"
+        conn.execute(
+            """INSERT INTO watched_vaults (id, folder_path, enabled, created_at)
+               VALUES (?, ?, ?, ?)""",
+            (vid, clean_path, 1 if enabled else 0, now),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE id = ?",
+            (vid,),
+        ).fetchone()
+        return _vault_row_to_dict(row)
+    finally:
+        conn.close()
+
+
+def delete_watched_vault(vault_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute("DELETE FROM watched_vaults WHERE id = ?", (vault_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Full Workspace Snapshot & Idempotent LocalStorage Migration
+# ---------------------------------------------------------------------------
+
+
+def get_workspace_snapshot() -> dict[str, Any]:
+    return {
+        "spaces": list_spaces(),
+        "standalone_notes": list_standalone_notes(),
+        "annotation_extensions": list_annotation_extensions(),
+        "note_links": list_note_links(),
+        "board_overlays": list_board_overlays(),
+        "window_layouts": list_window_layouts(),
+        "ask_ui_sessions": list_ask_ui_sessions(),
+        "watched_vaults": list_watched_vaults(),
+    }
+
+
+def migrate_local_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Idempotently import legacy localStorage workspace records into SQLite."""
+    now = _now()
+    stats = {
+        "spaces_imported": 0,
+        "notes_imported": 0,
+        "extensions_imported": 0,
+        "extensions_skipped_orphan": 0,
+        "links_imported": 0,
+        "boards_imported": 0,
+        "layouts_imported": 0,
+        "ask_sessions_imported": 0,
+    }
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # 1. Spaces (collections)
+        for idx, raw_space in enumerate(payload.get("spaces") or []):
+            if not isinstance(raw_space, dict):
+                continue
+            sid = str(raw_space.get("id") or "").strip()
+            name = str(raw_space.get("name") or "").strip()
+            if not sid or not name:
+                continue
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO spaces
+                       (id, name, icon, color, description, sort_order, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    sid,
+                    name,
+                    str(raw_space.get("icon") or "folder"),
+                    str(raw_space.get("color") or "amber"),
+                    str(raw_space.get("description") or ""),
+                    int(raw_space.get("sort_order", idx)),
+                    now,
+                    now,
+                ),
+            )
+            if cursor.rowcount > 0:
+                stats["spaces_imported"] += 1
+            for raw_item in raw_space.get("items") or []:
+                if not isinstance(raw_item, dict):
+                    continue
+                itype = str(raw_item.get("item_type") or "").strip()
+                iid = str(raw_item.get("item_id") or "").strip()
+                if itype in _VALID_SPACE_ITEM_TYPES and iid:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO space_items (space_id, item_type, item_id, added_at)
+                           VALUES (?, ?, ?, ?)""",
+                        (sid, itype, iid, now),
+                    )
+
+        # 2. Standalone Notes
+        for raw_note in payload.get("standalone_notes") or []:
+            if not isinstance(raw_note, dict):
+                continue
+            nid = str(raw_note.get("id") or "").strip()
+            title = str(raw_note.get("title") or "").strip()
+            content = str(raw_note.get("content") or "").strip()
+            if not nid or (not title and not content):
+                continue
+            color = str(raw_note.get("color") or "amber")
+            if color not in _VALID_NOTE_COLORS:
+                color = "amber"
+            source_id = str(raw_note.get("source_id") or "").strip() or None
+            if source_id:
+                found = conn.execute(
+                    "SELECT id FROM source_documents WHERE id = ?", (source_id,)
+                ).fetchone()
+                if not found:
+                    source_id = None
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO standalone_notes
+                       (id, title, content, color, tags_json, pinned, source_id, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    nid,
+                    title,
+                    content,
+                    color,
+                    json.dumps(_clean_tags(raw_note.get("tags")), ensure_ascii=False),
+                    1 if raw_note.get("pinned") else 0,
+                    source_id,
+                    str(raw_note.get("created_at") or now),
+                    str(raw_note.get("updated_at") or now),
+                ),
+            )
+            if cursor.rowcount > 0:
+                stats["notes_imported"] += 1
+
+        # 3. Annotation Extensions (skip orphans cleanly to preserve FK integrity)
+        raw_exts = payload.get("annotation_extensions") or {}
+        if isinstance(raw_exts, dict):
+            for ann_id, ext in raw_exts.items():
+                if not isinstance(ext, dict):
+                    continue
+                exists = conn.execute(
+                    "SELECT id FROM source_annotations WHERE id = ?", (str(ann_id),)
+                ).fetchone()
+                if not exists:
+                    stats["extensions_skipped_orphan"] += 1
+                    continue
+                raw_style = str(ext.get("style") or "highlight")
+                clean_style = raw_style if raw_style in _VALID_HIGHLIGHT_STYLES else "highlight"
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO annotation_extensions
+                           (annotation_id, style, tags_json, pinned, updated_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        str(ann_id),
+                        clean_style,
+                        json.dumps(_clean_tags(ext.get("tags")), ensure_ascii=False),
+                        1 if ext.get("pinned") else 0,
+                        now,
+                    ),
+                )
+                if cursor.rowcount > 0:
+                    stats["extensions_imported"] += 1
+
+        # 4. Note Links
+        for raw_link in payload.get("note_links") or []:
+            if not isinstance(raw_link, dict):
+                continue
+            ft = str(raw_link.get("from_type") or "").strip()
+            fi = str(raw_link.get("from_id") or "").strip()
+            tt = str(raw_link.get("to_type") or "").strip()
+            ti = str(raw_link.get("to_id") or "").strip()
+            if ft not in _VALID_LINK_TYPES or tt not in _VALID_LINK_TYPES or not fi or not ti:
+                continue
+            if ft == tt and fi == ti:
+                continue
+            lid = str(raw_link.get("id") or "").strip() or f"nlnk_{uuid.uuid4().hex[:12]}"
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO note_links
+                       (id, from_type, from_id, to_type, to_id, relation_label, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (lid, ft, fi, tt, ti, str(raw_link.get("relation_label") or "").strip(), now),
+            )
+            if cursor.rowcount > 0:
+                stats["links_imported"] += 1
+
+        # 5. Board Overlays (only insert if board doesn't already exist in SQLite)
+        raw_boards = payload.get("board_overlays") or {}
+        if isinstance(raw_boards, dict):
+            for gid, board_payload in raw_boards.items():
+                clean_gid = str(gid or "").strip()
+                if not clean_gid or not isinstance(board_payload, dict):
+                    continue
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO board_overlays
+                           (graph_id, payload_json, version, updated_at)
+                       VALUES (?, ?, 1, ?)""",
+                    (clean_gid, json.dumps(board_payload, ensure_ascii=False), now),
+                )
+                if cursor.rowcount > 0:
+                    stats["boards_imported"] += 1
+
+        # 6. Window Layouts
+        raw_layouts = payload.get("window_layouts") or {}
+        if isinstance(raw_layouts, dict):
+            for lkey, lpayload in raw_layouts.items():
+                clean_key = str(lkey or "").strip()
+                if not clean_key or not isinstance(lpayload, dict):
+                    continue
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO window_layouts (layout_key, payload_json, updated_at)
+                       VALUES (?, ?, ?)""",
+                    (clean_key, json.dumps(lpayload, ensure_ascii=False), now),
+                )
+                if cursor.rowcount > 0:
+                    stats["layouts_imported"] += 1
+
+        # 7. Ask UI Sessions
+        for raw_session in payload.get("ask_ui_sessions") or []:
+            if not isinstance(raw_session, dict):
+                continue
+            tid = str(raw_session.get("thread_id") or "").strip()
+            if not tid:
+                continue
+            scope = raw_session.get("scope") if isinstance(raw_session.get("scope"), dict) else {}
+            messages = (
+                raw_session.get("messages")
+                if isinstance(raw_session.get("messages"), list)
+                else []
+            )
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO ask_ui_sessions
+                       (thread_id, title, scope_json, messages_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    tid,
+                    str(raw_session.get("title") or "").strip(),
+                    json.dumps(scope, ensure_ascii=False),
+                    json.dumps(messages, ensure_ascii=False),
+                    now,
+                ),
+            )
+            if cursor.rowcount > 0:
+                stats["ask_sessions_imported"] += 1
+
+        conn.commit()
+        return stats
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()

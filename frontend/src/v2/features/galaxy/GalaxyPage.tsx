@@ -1,0 +1,1223 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import {
+  AlertCircle,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  List,
+  Loader2,
+  Maximize2,
+  Minus,
+  Network,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Route as RouteIcon,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { api } from "../../../api";
+import type { Concept } from "../../../types";
+import { useConceptDetailQuery, useGalaxyQuery } from "../../api/queries";
+import { Badge, type BadgeVariant } from "../../components/ui/Badge";
+import { Button } from "../../components/ui/Button";
+import { GalaxyEmptyArt } from "../../components/ui/EmptyIllustrations";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { cn } from "../../lib/cn";
+import { isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
+import { errorMessage, masteryLabel, relationTypeLabel } from "../../lib/format";
+import { useUiStore } from "../../stores/uiStore";
+import {
+  EDGE_PALETTE,
+  GalaxySigmaCanvas,
+  type CommunitySummary,
+  type GalaxyCanvasHandle,
+} from "./GalaxySigmaCanvas";
+
+interface MasteryPresentation {
+  reviewed: boolean;
+  badgeLabel: string;
+  badgeVariant: BadgeVariant;
+  retrievabilityPct: number | null;
+  stageSteps: number;
+  reviewCount: number;
+  toneColor: string;
+  hintText: string;
+}
+
+function describeMastery(mastery?: Concept["mastery"]): MasteryPresentation {
+  const raw = mastery?.mastery;
+  const reviewCount = typeof mastery?.review_count === "number" ? mastery.review_count : 0;
+  const rawRet = mastery?.retrievability;
+  const retPct =
+    typeof rawRet === "number" && Number.isFinite(rawRet)
+      ? Math.round(Math.max(0, Math.min(1, rawRet)) * 100)
+      : null;
+  const hasReviewed = (Boolean(raw) && raw !== "unseen") || retPct != null || reviewCount > 0;
+
+  if (!hasReviewed) {
+    return {
+      reviewed: false,
+      badgeLabel: "已收录",
+      badgeVariant: "neutral",
+      retrievabilityPct: null,
+      stageSteps: 0,
+      reviewCount: 0,
+      toneColor: "var(--ink-muted)",
+      hintText: "已收录入个人概念图谱，可结合原文持续追问梳理",
+    };
+  }
+
+  if (raw === "forgotten" || raw === "weak") {
+    return {
+      reviewed: true,
+      badgeLabel: masteryLabel(raw),
+      badgeVariant: raw === "forgotten" ? "danger" : "warning",
+      retrievabilityPct: retPct,
+      stageSteps: 1,
+      reviewCount,
+      toneColor: "var(--warn)",
+      hintText: "可结合原文证据重新梳理核心脉络",
+    };
+  }
+
+  if (raw === "stable" || raw === "strong") {
+    return {
+      reviewed: true,
+      badgeLabel: masteryLabel(raw),
+      badgeVariant: "success",
+      retrievabilityPct: retPct,
+      stageSteps: raw === "strong" ? 4 : 3,
+      reviewCount,
+      toneColor: "var(--ok)",
+      hintText: raw === "strong" ? "已与多篇资料建立稳固关联" : "理解结构较为稳固",
+    };
+  }
+
+  if (raw === "new" || raw === "learning" || raw === "medium") {
+    return {
+      reviewed: true,
+      badgeLabel: masteryLabel(raw),
+      badgeVariant: "brand",
+      retrievabilityPct: retPct,
+      stageSteps: raw === "medium" ? 2 : 1,
+      reviewCount,
+      toneColor: "var(--accent)",
+      hintText: "正在形成跨文档联结，可在工作台继续深挖",
+    };
+  }
+
+  const inferredStage =
+    retPct == null ? 1 : retPct >= 85 ? 4 : retPct >= 70 ? 3 : retPct >= 45 ? 2 : 1;
+  const inferredVariant: BadgeVariant =
+    retPct == null ? "brand" : retPct >= 70 ? "success" : retPct >= 45 ? "brand" : "warning";
+  const inferredTone =
+    retPct == null
+      ? "var(--accent)"
+      : retPct >= 70
+        ? "var(--ok)"
+        : retPct >= 45
+          ? "var(--accent)"
+          : "var(--warn)";
+
+  return {
+    reviewed: true,
+    badgeLabel: raw ? masteryLabel(raw) : retPct != null && retPct < 50 ? "待巩固" : "学习中",
+    badgeVariant: inferredVariant,
+    retrievabilityPct: retPct,
+    stageSteps: inferredStage,
+    reviewCount,
+    toneColor: inferredTone,
+    hintText:
+      retPct != null && retPct < 50
+        ? "记忆留存偏低，适合现在巩固"
+        : "已有复习轨迹，可继续深化理解",
+  };
+}
+
+export default function GalaxyPage() {
+  const [params, setParams] = useSearchParams();
+  const { data, isLoading, isError, error, refetch, isFetching } = useGalaxyQuery();
+  const resolvedTheme = useUiStore((s) => s.resolvedTheme);
+  const setImportOpen = useUiStore((s) => s.setImportOpen);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const selectedId = params.get("concept");
+  const { data: conceptDetail, isLoading: detailLoading } = useConceptDetailQuery(selectedId);
+
+  const canvasRef = useRef<GalaxyCanvasHandle>(null);
+  const [domainFilter, setDomainFilter] = useState("all");
+  const [edgeKindFilter, setEdgeKindFilter] = useState<"all" | "directed" | "undirected">("all");
+  const [egoDepth, setEgoDepth] = useState<1 | 2>(1);
+  const [timelapseActive, setTimelapseActive] = useState(false);
+  const [timelapsePlaying, setTimelapsePlaying] = useState(false);
+  const [timelapseStep, setTimelapseStep] = useState(0);
+  const [query, setQuery] = useState("");
+  const [viewMode, setViewMode] = useState<"canvas" | "list">("canvas");
+  const [legendExpanded, setLegendExpanded] = useState(true);
+  const [communities, setCommunities] = useState<CommunitySummary[]>([]);
+  const [conceptCommunityMap, setConceptCommunityMap] = useState<
+    Record<string, { id: string; label: string; color: string }>
+  >({});
+
+  const [pathOpen, setPathOpen] = useState(false);
+  const [pathStart, setPathStart] = useState("");
+  const [pathEnd, setPathEnd] = useState("");
+  const [pathLoading, setPathLoading] = useState(false);
+  const [pathError, setPathError] = useState("");
+  const [pathResult, setPathResult] = useState<{
+    labels: string[];
+    nodeIds: string[];
+    edgeIds: string[];
+    explanation: string;
+  } | null>(null);
+  const [refreshingDomains, setRefreshingDomains] = useState(false);
+
+  const concepts = data?.concepts ?? [];
+  const links = data?.links ?? [];
+  const domains = data?.domains ?? [];
+
+  const domainNameById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const d of domains) m.set(d.id, d.name);
+    return m;
+  }, [domains]);
+
+  const chronologicalConcepts = useMemo(() => {
+    return [...concepts].sort((a, b) => {
+      const ta = (a as Concept & { created_at?: string }).created_at || "";
+      const tb = (b as Concept & { created_at?: string }).created_at || "";
+      if (ta && tb && ta !== tb) return ta.localeCompare(tb);
+      return (b.mention_count ?? 0) - (a.mention_count ?? 0);
+    });
+  }, [concepts]);
+
+  const chronologicalIds = useMemo(
+    () => chronologicalConcepts.map((c) => c.id),
+    [chronologicalConcepts],
+  );
+
+  useEffect(() => {
+    if (!timelapsePlaying || !timelapseActive || chronologicalIds.length === 0) return;
+    const stepInc = Math.max(1, Math.ceil(chronologicalIds.length / 40));
+    const timer = window.setInterval(() => {
+      setTimelapseStep((prev) => {
+        if (prev >= chronologicalIds.length) {
+          setTimelapsePlaying(false);
+          return chronologicalIds.length;
+        }
+        return Math.min(chronologicalIds.length, prev + stepInc);
+      });
+    }, 190);
+    return () => window.clearInterval(timer);
+  }, [timelapsePlaying, timelapseActive, chronologicalIds.length]);
+
+  const safeTimelapseStep =
+    chronologicalConcepts.length > 0
+      ? Math.min(chronologicalConcepts.length, Math.max(1, timelapseStep))
+      : 0;
+
+  const timelapseVisibleIds = useMemo(() => {
+    if (!timelapseActive || safeTimelapseStep === 0) return null;
+    return new Set(chronologicalIds.slice(0, safeTimelapseStep));
+  }, [timelapseActive, chronologicalIds, safeTimelapseStep]);
+
+  const latestLitConcept = useMemo(() => {
+    if (!timelapseActive || safeTimelapseStep === 0) return null;
+    return chronologicalConcepts[safeTimelapseStep - 1] ?? null;
+  }, [timelapseActive, chronologicalConcepts, safeTimelapseStep]);
+
+  const latestLitCommunity = useMemo(() => {
+    if (!latestLitConcept) return null;
+    const fromGraph = conceptCommunityMap[latestLitConcept.id];
+    if (fromGraph) return fromGraph;
+    if (latestLitConcept.domain_id) {
+      const name = domainNameById.get(latestLitConcept.domain_id);
+      if (name) return { label: name, color: "var(--accent)" };
+    }
+    return null;
+  }, [latestLitConcept, conceptCommunityMap, domainNameById]);
+
+  const selectedConcept = useMemo(
+    () => concepts.find((c) => c.id === selectedId) ?? null,
+    [concepts, selectedId],
+  );
+
+  const selectedCommunity = useMemo(() => {
+    if (!selectedConcept) return null;
+    const fromGraph = conceptCommunityMap[selectedConcept.id];
+    if (fromGraph) return fromGraph;
+    if (selectedConcept.domain_id) {
+      const name = domainNameById.get(selectedConcept.domain_id);
+      if (name) return { label: name, color: "var(--accent)" };
+    }
+    return null;
+  }, [selectedConcept, conceptCommunityMap, domainNameById]);
+
+  const selectedMasteryInfo = useMemo(() => {
+    if (!selectedConcept) return null;
+    const activeMastery = conceptDetail?.concept?.mastery ?? selectedConcept.mastery;
+    return describeMastery(activeMastery);
+  }, [selectedConcept, conceptDetail]);
+
+  const filteredConcepts = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return concepts.filter((c) => {
+      if (domainFilter !== "all") {
+        if (domainFilter.startsWith("louvain-")) {
+          const comm = conceptCommunityMap[c.id];
+          if (comm && comm.id !== domainFilter) return false;
+        } else if ((c.domain_id || "unassigned") !== domainFilter) {
+          return false;
+        }
+      }
+      if (!needle) return true;
+      return (
+        c.canonical_label.toLowerCase().includes(needle) ||
+        (c.summary || c.description || "").toLowerCase().includes(needle)
+      );
+    });
+  }, [concepts, conceptCommunityMap, domainFilter, query]);
+
+  const searchMatches = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return [];
+    return concepts
+      .filter((c) => c.canonical_label.toLowerCase().includes(needle))
+      .slice(0, 6);
+  }, [concepts, query]);
+
+  const selectConcept = useCallback(
+    (concept: Concept | null) => {
+      const next = new URLSearchParams(params);
+      if (concept) next.set("concept", concept.id);
+      else next.delete("concept");
+      setParams(next, { replace: true });
+      if (concept) canvasRef.current?.focus(concept.id);
+    },
+    [params, setParams],
+  );
+
+  const handleFindPath = async () => {
+    if (!pathStart || !pathEnd || pathStart === pathEnd) {
+      setPathError("请选择两个不同的起点和终点概念。");
+      return;
+    }
+    setPathLoading(true);
+    setPathError("");
+    try {
+      const res = await api.conceptPath(pathStart, pathEnd);
+      setPathResult({
+        labels: res.path.map((n) => n.canonical_label),
+        nodeIds: res.path.map((n) => n.id),
+        edgeIds: res.relations.map((r) => r.id),
+        explanation: res.explanation || "",
+      });
+    } catch (err) {
+      setPathResult(null);
+      setPathError(errorMessage(err, "这两个概念之间暂未找到连通路径。"));
+    } finally {
+      setPathLoading(false);
+    }
+  };
+
+  const handleRefreshDomains = async () => {
+    setRefreshingDomains(true);
+    try {
+      await api.galaxyDomainRefresh();
+      await refetch();
+      pushToast({ kind: "success", title: "已提交领域聚类刷新" });
+    } catch (err) {
+      pushToast({ kind: "error", title: "领域刷新失败", description: errorMessage(err) });
+    } finally {
+      setRefreshingDomains(false);
+    }
+  };
+
+  return (
+    <div className="flex h-full min-h-0 overflow-hidden bg-[var(--bg-app)]">
+      {/* Full-bleed Stage */}
+      <div className="flex-1 min-w-0 h-full relative overflow-hidden">
+        {isLoading ? (
+          <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            正在构建 WebGL 概念星图…
+          </div>
+        ) : isError ? (
+          <EmptyState
+            icon={<AlertCircle className="h-5 w-5 text-[var(--danger)]" />}
+            title="星图读取失败"
+            description={errorMessage(error)}
+            action={
+              <Button size="sm" onClick={() => void refetch()}>
+                重试
+              </Button>
+            }
+          />
+        ) : concepts.length === 0 ? (
+          <EmptyState
+            illustration={<GalaxyEmptyArt />}
+            title="还没有全局概念"
+            description="导入资料并生成知识脉络后，跨文档的概念网络会自动在这里汇聚成矿物星图。"
+            action={
+              <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
+                <Plus className="h-3.5 w-3.5" />
+                导入资料
+              </Button>
+            }
+          />
+        ) : viewMode === "list" ? (
+          <div className="h-full overflow-y-auto pt-16 pb-8 px-4 sm:px-8 max-w-4xl mx-auto space-y-3">
+            <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
+              <label className="relative flex-1 min-w-48">
+                <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="筛选列表中的概念或摘要…"
+                  aria-label="筛选星图概念列表"
+                  className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                {query ? (
+                  <button
+                    type="button"
+                    aria-label="清空搜索"
+                    onClick={() => setQuery("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                ) : null}
+              </label>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {communities.length > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setDomainFilter("all")}
+                      className={cn(
+                        "px-2.5 py-1 rounded-full text-xs border transition-colors",
+                        domainFilter === "all"
+                          ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-surface)] font-medium"
+                          : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                      )}
+                    >
+                      全部 {concepts.length}
+                    </button>
+                    {communities.slice(0, 6).map((comm) => {
+                      const active = domainFilter === comm.id;
+                      return (
+                        <button
+                          key={comm.id}
+                          type="button"
+                          onClick={() => setDomainFilter(active ? "all" : comm.id)}
+                          className={cn(
+                            "inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs border transition-colors max-w-36",
+                            active
+                              ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
+                              : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                          )}
+                        >
+                          <i
+                            className="h-2 w-2 rounded-full shrink-0"
+                            style={{ backgroundColor: comm.color }}
+                          />
+                          <span className="truncate">{comm.label}</span>
+                        </button>
+                      );
+                    })}
+                  </>
+                ) : null}
+                <span className="text-xs text-[var(--ink-muted)] tabular-nums pl-1">
+                  共 {filteredConcepts.length} 项
+                </span>
+              </div>
+            </div>
+
+            <div className="v2-paper-card rounded-2xl divide-y divide-[var(--border-default)] overflow-hidden">
+              {filteredConcepts.length === 0 ? (
+                <div className="px-5 py-10 text-center text-xs text-[var(--ink-muted)]">
+                  没有匹配当前筛选条件的概念，可清空搜索或切回「全部」。
+                </div>
+              ) : (
+                filteredConcepts.map((c) => {
+                  const active = c.id === selectedId;
+                  const mastery = describeMastery(c.mastery);
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => selectConcept(c)}
+                      className={cn(
+                        "w-full text-left px-5 py-3 flex items-center justify-between gap-3 transition-colors",
+                        active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-subtle)]",
+                      )}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
+                          {c.canonical_label}
+                        </p>
+                        {c.summary || c.description ? (
+                          <p className="mt-0.5 text-xs text-[var(--ink-secondary)] line-clamp-1">
+                            {c.summary || c.description}
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Badge variant={mastery.badgeVariant}>
+                          {mastery.retrievabilityPct != null
+                            ? `${mastery.badgeLabel} ${mastery.retrievabilityPct}%`
+                            : mastery.badgeLabel}
+                        </Badge>
+                        <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                          {c.mention_count ?? 0} 次提及
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        ) : (
+          <GalaxySigmaCanvas
+            ref={canvasRef}
+            data={data!}
+            dark={resolvedTheme === "dark"}
+            domainFilter={domainFilter}
+            edgeKindFilter={edgeKindFilter}
+            egoDepth={egoDepth}
+            timelapseVisibleIds={timelapseVisibleIds}
+            timelapseHighlightId={timelapseActive ? (latestLitConcept?.id ?? null) : null}
+            query={query}
+            selectedId={selectedId}
+            pathNodeIds={pathResult?.nodeIds ?? []}
+            pathEdgeIds={pathResult?.edgeIds ?? []}
+            onSelect={selectConcept}
+            onCommunitiesChange={setCommunities}
+            onConceptCommunityMapChange={setConceptCommunityMap}
+            onFallbackList={() => setViewMode("list")}
+          />
+        )}
+
+        {/* Top-Left Minimal Floating Mode & Path Pill */}
+        {concepts.length > 0 ? (
+          <div className="absolute top-3.5 left-3.5 z-10 flex flex-col items-start gap-2 pointer-events-none">
+            <div className="pointer-events-auto v2-glass-bar flex items-center gap-1.5 p-1 rounded-full">
+              <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)]">
+                <button
+                  type="button"
+                  onClick={() => setViewMode("canvas")}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full text-xs font-medium transition-colors",
+                    viewMode === "canvas"
+                      ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                  )}
+                >
+                  <Network className="h-3.5 w-3.5" />
+                  星图
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("list")}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full text-xs font-medium transition-colors",
+                    viewMode === "list"
+                      ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                  )}
+                >
+                  <List className="h-3.5 w-3.5" />
+                  列表
+                </button>
+              </div>
+
+              <Button
+                size="sm"
+                variant={pathOpen || pathResult ? "secondary" : "ghost"}
+                onClick={() => setPathOpen((v) => !v)}
+                disabled={concepts.length < 2}
+                className="h-7 px-2.5 text-xs"
+              >
+                <RouteIcon className="h-3.5 w-3.5" />
+                路径探索
+              </Button>
+
+              {viewMode === "canvas" ? (
+                <Button
+                  size="sm"
+                  variant={timelapseActive ? "secondary" : "ghost"}
+                  disabled={concepts.length < 2}
+                  onClick={() => {
+                    if (timelapseActive) {
+                      setTimelapseActive(false);
+                      setTimelapsePlaying(false);
+                    } else {
+                      selectConcept(null);
+                      setPathResult(null);
+                      setTimelapseStep(1);
+                      setTimelapseActive(true);
+                      setTimelapsePlaying(true);
+                    }
+                  }}
+                  className="h-7 px-2.5 text-xs"
+                >
+                  {timelapsePlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                  生长回放
+                </Button>
+              ) : null}
+            </div>
+
+            {/* Floating Path Explorer Popover */}
+            {pathOpen ? (
+              <div
+                className="pointer-events-auto v2-glass-bar w-80 rounded-2xl p-3.5 space-y-2.5 v2-spotlight-enter"
+                style={{ maxWidth: "calc(100vw - 2rem)" }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
+                    概念最短路径探索
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="关闭路径探索"
+                    onClick={() => setPathOpen(false)}
+                    className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 gap-2">
+                  <select
+                    aria-label="起点概念"
+                    value={pathStart}
+                    onChange={(e) => setPathStart(e.target.value)}
+                    className="h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)]"
+                  >
+                    <option value="">选择起点概念…</option>
+                    {concepts.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.canonical_label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="终点概念"
+                    value={pathEnd}
+                    onChange={(e) => setPathEnd(e.target.value)}
+                    className="h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)]"
+                  >
+                    <option value="">选择终点概念…</option>
+                    {concepts.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.canonical_label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={pathLoading}
+                    onClick={() => void handleFindPath()}
+                    className="h-7 text-xs"
+                  >
+                    {pathLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                    查找路径
+                  </Button>
+                  {pathResult ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 text-xs"
+                      onClick={() => {
+                        setPathResult(null);
+                        setPathError("");
+                      }}
+                    >
+                      清除高亮
+                    </Button>
+                  ) : null}
+                </div>
+                {pathError ? <p className="text-xs text-[var(--danger)]">{pathError}</p> : null}
+                {pathResult ? (
+                  <div className="rounded-xl bg-[var(--accent-soft)] p-2.5 text-xs text-[var(--ink-secondary)]">
+                    <p className="font-medium text-[var(--accent)]">
+                      {pathResult.labels.join(" → ")}
+                    </p>
+                    {pathResult.explanation ? (
+                      <p className="mt-1 text-xs leading-relaxed">{pathResult.explanation}</p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Top-Right Floating Editorial Observatory Legend & Search Card (Canvas Mode Only) */}
+        {concepts.length > 0 && viewMode === "canvas" ? (
+          <aside
+            aria-label="星图图例与搜索"
+            className="absolute top-3.5 right-3.5 z-10 w-64 sm:w-72 v2-glass-bar rounded-2xl text-[var(--ink-primary)] overflow-hidden"
+            style={{
+              maxWidth: "calc(100vw - 1.75rem)",
+              top: isTauriDesktop() && !isMacPlatform() ? 48 : undefined,
+            }}
+          >
+            {/* Editorial Legend Header */}
+            <div className="px-3.5 py-2.5 flex items-center justify-between border-b border-[var(--border-default)]">
+              <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
+                星图概览
+              </span>
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  title="刷新领域聚类"
+                  aria-label="刷新领域聚类"
+                  disabled={refreshingDomains}
+                  onClick={() => void handleRefreshDomains()}
+                  className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <Sparkles className={cn("h-3.5 w-3.5", refreshingDomains && "animate-spin")} />
+                </button>
+                <button
+                  type="button"
+                  title="重新加载"
+                  aria-label="重新加载星图"
+                  disabled={isFetching}
+                  onClick={() => void refetch()}
+                  className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={legendExpanded ? "折叠图例" : "展开图例"}
+                  onClick={() => setLegendExpanded((v) => !v)}
+                  className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  {legendExpanded ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {legendExpanded ? (
+              <div className="p-3.5 space-y-3 text-xs">
+                {/* Graph Summary */}
+                <p className="text-xs leading-relaxed text-[var(--ink-secondary)] tabular-nums">
+                  共 <strong className="text-[var(--ink-primary)] font-semibold">{concepts.length}</strong> 颗概念星辰、{" "}
+                  <strong className="text-[var(--ink-primary)] font-semibold">{links.length}</strong> 条脉络连线与{" "}
+                  <strong className="text-[var(--ink-primary)] font-semibold">{communities.length}</strong> 片星域。
+                </p>
+
+                {/* Cluster Filter Pills */}
+                <div className="pt-2.5 border-t border-[var(--border-default)] space-y-2">
+                  <p className="text-xs font-medium text-[var(--ink-muted)]">
+                    星域与掌握度图例
+                  </p>
+                  <div className="flex items-start gap-2">
+                    <span
+                      aria-hidden="true"
+                      className="mt-1 inline-block h-3 w-3 rotate-45 border-2 border-[var(--ink-primary)] bg-transparent shrink-0"
+                    />
+                    <div className="leading-snug space-y-1">
+                      <p className="font-medium text-[var(--ink-primary)]">知识概念节点</p>
+                      <p className="text-xs text-[var(--ink-muted)]">
+                        矿石色：领域 / 社区 · 大小：关联与提及
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-xs text-[var(--ink-secondary)]">
+                        <span className="inline-flex items-center gap-1">
+                          <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--warn)] inline-block" />
+                          待巩固
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--ok)] inline-block" />
+                          已稳固
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <i className="h-2.5 w-2.5 rotate-45 border border-[var(--border-strong)] inline-block" />
+                          尚未复习
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {communities.length > 0 ? (
+                    <div className="flex flex-wrap gap-1 pt-0.5 max-h-24 overflow-y-auto">
+                      <button
+                        type="button"
+                        onClick={() => setDomainFilter("all")}
+                        className={cn(
+                          "px-2 py-0.5 rounded-full text-xs border transition-colors",
+                          domainFilter === "all"
+                            ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-surface)] font-medium"
+                            : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                        )}
+                      >
+                        全部 {concepts.length}
+                      </button>
+                      {communities.slice(0, 8).map((comm) => {
+                        const active = domainFilter === comm.id;
+                        return (
+                          <button
+                            key={comm.id}
+                            type="button"
+                            onClick={() => setDomainFilter(active ? "all" : comm.id)}
+                            className={cn(
+                              "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border transition-colors max-w-36",
+                              active
+                                ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
+                                : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                            )}
+                          >
+                            <i
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: comm.color }}
+                            />
+                            <span className="truncate">{comm.label}</span>
+                            <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                              {comm.count}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+
+                {/* EDGES Legend (Interactive Filter Toggles) */}
+                <div className="pt-2.5 border-t border-[var(--border-default)] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-medium text-[var(--ink-muted)]">
+                      关系边筛选
+                    </p>
+                    {edgeKindFilter !== "all" ? (
+                      <button
+                        type="button"
+                        onClick={() => setEdgeKindFilter("all")}
+                        className="text-xs text-[var(--accent)] hover:underline"
+                      >
+                        显示全部
+                      </button>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    aria-pressed={edgeKindFilter === "directed"}
+                    onClick={() => setEdgeKindFilter((v) => (v === "directed" ? "all" : "directed"))}
+                    className={cn(
+                      "w-full flex items-center gap-2 px-1.5 py-1 rounded-lg text-xs transition-colors text-left",
+                      edgeKindFilter === "directed"
+                        ? "bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
+                        : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <svg width="26" height="10" viewBox="0 0 26 10" className="shrink-0" aria-hidden="true">
+                      <line x1="1" y1="5" x2="19" y2="5" stroke={EDGE_PALETTE.directed} strokeWidth="1.8" />
+                      <polygon points="18,2 25,5 18,8" fill={EDGE_PALETTE.directed} />
+                    </svg>
+                    <span>A 指向 B（前置 / 因果 / 支撑）</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={edgeKindFilter === "undirected"}
+                    onClick={() => setEdgeKindFilter((v) => (v === "undirected" ? "all" : "undirected"))}
+                    className={cn(
+                      "w-full flex items-center gap-2 px-1.5 py-1 rounded-lg text-xs transition-colors text-left",
+                      edgeKindFilter === "undirected"
+                        ? "bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
+                        : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <svg width="26" height="10" viewBox="0 0 26 10" className="shrink-0" aria-hidden="true">
+                      <line x1="1" y1="5" x2="24" y2="5" stroke={EDGE_PALETTE.undirected} strokeWidth="1.8" />
+                    </svg>
+                    <span>A 与 B 关联 / 跨篇共现</span>
+                  </button>
+                </div>
+
+                {/* Search Input */}
+                <div className="pt-2 border-t border-[var(--border-default)] space-y-1.5">
+                  <label className="relative block">
+                    <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder="搜索概念…"
+                      aria-label="搜索星图概念"
+                      className="w-full h-8 pl-8 pr-7 rounded-lg bg-[var(--bg-app)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    {query ? (
+                      <button
+                        type="button"
+                        aria-label="清空搜索"
+                        onClick={() => setQuery("")}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                  </label>
+
+                  {searchMatches.length > 0 ? (
+                    <ul className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] divide-y divide-[var(--border-default)] max-h-36 overflow-y-auto">
+                      {searchMatches.map((c) => (
+                        <li key={c.id}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              selectConcept(c);
+                              setQuery("");
+                            }}
+                            className="w-full text-left px-2.5 py-1.5 text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] flex items-center justify-between gap-2"
+                          >
+                            <span className="truncate">{c.canonical_label}</span>
+                            <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
+                              {c.mention_count ?? 0}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+          </aside>
+        ) : null}
+
+        {/* Bottom-Center Cinematic Growth Replay Dock */}
+        {timelapseActive && viewMode === "canvas" && chronologicalConcepts.length > 0 ? (
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-full max-w-md sm:max-w-lg px-3 pointer-events-none">
+            <div className="pointer-events-auto v2-glass-bar rounded-2xl px-4 py-3 space-y-2.5 shadow-lg v2-spotlight-enter">
+              {/* Cinematic Real-Time Subtitle */}
+              {latestLitConcept ? (
+                <div
+                  aria-live="polite"
+                  className="flex items-center justify-between gap-3 border-b border-[var(--border-default)] pb-2"
+                >
+                  <div className="min-w-0 flex items-center gap-2">
+                    <Sparkles
+                      className={cn(
+                        "h-3.5 w-3.5 shrink-0",
+                        timelapsePlaying && "v2-star-twinkle",
+                      )}
+                      style={{ color: latestLitCommunity?.color ?? "var(--warm)" }}
+                    />
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-[var(--warm)] shrink-0">
+                        {safeTimelapseStep >= chronologicalConcepts.length && !timelapsePlaying
+                          ? "星图已点亮"
+                          : "刚刚点亮"}
+                      </span>
+                      <span className="text-xs text-[var(--ink-muted)] shrink-0" aria-hidden="true">
+                        ·
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTimelapseActive(false);
+                          setTimelapsePlaying(false);
+                          selectConcept(latestLitConcept);
+                        }}
+                        title={`定位并查看「${latestLitConcept.canonical_label}」`}
+                        className="reader-serif text-sm font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)] truncate transition-colors"
+                      >
+                        「{latestLitConcept.canonical_label}」
+                      </button>
+                      {latestLitCommunity ? (
+                        <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] shrink-0 max-w-32">
+                          <i
+                            className="h-1.5 w-1.5 rotate-45 shrink-0"
+                            style={{ backgroundColor: latestLitCommunity.color }}
+                          />
+                          <span className="truncate">{latestLitCommunity.label}</span>
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <span className="text-xs font-medium text-[var(--ink-secondary)] tabular-nums shrink-0">
+                    {safeTimelapseStep} / {chronologicalConcepts.length} 颗星辰
+                  </span>
+                </div>
+              ) : null}
+
+              {/* Playback Transport & Timeline Scrubber */}
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  aria-label={timelapsePlaying ? "暂停回放" : "继续回放"}
+                  onClick={() => {
+                    if (!timelapsePlaying && safeTimelapseStep >= chronologicalConcepts.length) {
+                      setTimelapseStep(1);
+                    }
+                    setTimelapsePlaying((v) => !v);
+                  }}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)] shrink-0"
+                >
+                  {timelapsePlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                </button>
+                <input
+                  type="range"
+                  aria-label="星图生长时间轴"
+                  min={1}
+                  max={chronologicalConcepts.length}
+                  value={safeTimelapseStep}
+                  onChange={(e) => {
+                    setTimelapsePlaying(false);
+                    setTimelapseStep(Number(e.target.value));
+                  }}
+                  className="flex-1 accent-[var(--accent)] cursor-pointer"
+                />
+                <button
+                  type="button"
+                  title="重新播放"
+                  aria-label="重新播放"
+                  onClick={() => {
+                    setTimelapseStep(1);
+                    setTimelapsePlaying(true);
+                  }}
+                  className="p-1.5 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="退出回放"
+                  aria-label="退出回放"
+                  onClick={() => {
+                    setTimelapseActive(false);
+                    setTimelapsePlaying(false);
+                  }}
+                  className="p-1.5 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Bottom-Right Floating Camera Controls */}
+        {concepts.length > 0 && viewMode === "canvas" ? (
+          <div className="absolute bottom-4 right-4 z-10 v2-glass-bar flex items-center gap-0.5 p-1 rounded-full">
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="缩小星图"
+              onClick={() => canvasRef.current?.zoomOut()}
+              className="h-7 w-7"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="放大星图"
+              onClick={() => canvasRef.current?.zoomIn()}
+              className="h-7 w-7"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="适配视野"
+              title="适配视野"
+              onClick={() => canvasRef.current?.fit()}
+              className="h-7 w-7"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Right Concept Inspector Drawer */}
+      {selectedConcept && selectedMasteryInfo ? (
+        <aside
+          aria-label="概念详情"
+          className="w-80 shrink-0 border-l border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-col overflow-hidden"
+        >
+          <div
+            data-tauri-drag-region=""
+            className="h-11 px-4 flex items-center justify-between border-b border-[var(--border-default)] shrink-0"
+            style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 124 : undefined }}
+          >
+            <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
+              概念详情
+            </span>
+            <button
+              type="button"
+              aria-label="关闭概念详情"
+              onClick={() => selectConcept(null)}
+              className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            <div className="space-y-2">
+              <h3 className="reader-serif text-lg font-semibold text-[var(--ink-primary)] leading-snug">
+                {selectedConcept.canonical_label}
+              </h3>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedCommunity ? (
+                  <Badge variant="neutral">
+                    <i
+                      className="h-1.5 w-1.5 rotate-45 inline-block shrink-0"
+                      style={{ backgroundColor: selectedCommunity.color }}
+                    />
+                    <span className="truncate max-w-36">{selectedCommunity.label}</span>
+                  </Badge>
+                ) : null}
+                <Badge variant={selectedMasteryInfo.badgeVariant}>
+                  {selectedMasteryInfo.badgeLabel}
+                </Badge>
+                <Badge variant="neutral">提及 {selectedConcept.mention_count ?? 0} 次</Badge>
+              </div>
+            </div>
+
+            {/* Deep Inquiry & Source Traceability Card (Replaces Legacy Review Redirect) */}
+            <section
+              aria-label="概念深挖与伴读入口"
+              className="rounded-xl bg-[var(--bg-app)] p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--ink-secondary)]">
+                  关联度与研读入口
+                </span>
+                <span className="text-xs font-semibold tabular-nums text-[var(--ink-primary)]">
+                  出现 {selectedConcept.mention_count ?? 0} 次
+                </span>
+              </div>
+
+              <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
+                在个人资料库中追问该概念的来龙去脉，或直接跳转下方来源白板核对原文证据。
+              </p>
+
+              <Link
+                to={`/ask?question=${encodeURIComponent(`请结合我的全部资料，系统梳理「${selectedConcept.canonical_label}」的定义、核心机制、关联概念与原文依据。`)}`}
+                className="w-full h-9 px-3.5 rounded-full inline-flex items-center justify-center gap-2 text-xs font-semibold bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] transition-colors"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>AI 伴读深挖此概念</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </section>
+
+            {/* 1-Hop / 2-Hop Ego-Cluster Focus Toggle */}
+            {viewMode === "canvas" ? (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-1.5">
+                <span className="pl-1.5 text-xs text-[var(--ink-secondary)]">星团聚焦范围</span>
+                <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)]">
+                  {([1, 2] as const).map((depth) => (
+                    <button
+                      key={depth}
+                      type="button"
+                      onClick={() => setEgoDepth(depth)}
+                      className={cn(
+                        "px-2.5 h-6 rounded-md text-xs font-medium transition-colors tabular-nums",
+                        egoDepth === depth
+                          ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                          : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      {depth} 跳邻域
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {selectedConcept.summary || selectedConcept.description ? (
+              <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
+                {selectedConcept.summary || selectedConcept.description}
+              </p>
+            ) : null}
+
+            {detailLoading ? (
+              <div className="py-4 flex items-center gap-2 text-xs text-[var(--ink-muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                加载出处与关联…
+              </div>
+            ) : conceptDetail ? (
+              <>
+                {conceptDetail.mentions.length > 0 ? (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium text-[var(--ink-muted)]">
+                      来源出处（{conceptDetail.mentions.length}）
+                    </p>
+                    <ul className="space-y-1.5">
+                      {conceptDetail.mentions.map((m) => (
+                        <li key={`${m.graph_id}-${m.node_id}`}>
+                          <Link
+                            to={`/knowledge?graph=${encodeURIComponent(m.graph_id)}&node=${encodeURIComponent(m.node_id)}`}
+                            className="v2-paper-card block p-2.5 rounded-xl hover:bg-[var(--bg-subtle)] transition-colors"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--ink-primary)]">
+                              <span className="truncate">{m.graph_title}</span>
+                              <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
+                            </div>
+                            {m.note ? (
+                              <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2">
+                                {m.note}
+                              </p>
+                            ) : null}
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+
+                {conceptDetail.links.length > 0 ? (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium text-[var(--ink-muted)]">
+                      相连概念（{conceptDetail.links.length}）
+                    </p>
+                    <div className="space-y-1.5">
+                      {conceptDetail.links.slice(0, 12).map((l) => {
+                        const otherId =
+                          l.from_concept === selectedConcept.id ? l.to_concept : l.from_concept;
+                        const other = concepts.find((c) => c.id === otherId);
+                        if (!other) return null;
+                        return (
+                          <button
+                            key={l.id}
+                            type="button"
+                            onClick={() => selectConcept(other)}
+                            className="v2-paper-card w-full text-left px-3 py-2 rounded-xl hover:bg-[var(--bg-subtle)] text-xs flex items-center justify-between gap-2"
+                          >
+                            <span className="truncate font-medium text-[var(--ink-primary)]">
+                              {other.canonical_label}
+                            </span>
+                            <Badge variant="brand">{relationTypeLabel(l.relation_type)}</Badge>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        </aside>
+      ) : null}
+    </div>
+  );
+}
