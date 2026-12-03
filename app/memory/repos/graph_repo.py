@@ -385,6 +385,31 @@ def restore_archived_graph(graph_id: str) -> bool:
         conn.close()
 
 
+def _cleanup_orphaned_concepts_for_graph(conn, graph_id: str, affected_concept_ids: list[str]) -> None:
+    """删除白板后同步更新或清理已无任何节点引用的孤立概念，避免星图残留幽灵节点。"""
+    for cid in affected_concept_ids:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM graph_nodes WHERE concept_id = ?",
+            (cid,),
+        ).fetchone()
+        remaining = int(row["cnt"]) if row else 0
+        if remaining <= 0:
+            conn.execute("DELETE FROM concepts WHERE id = ?", (cid,))
+        else:
+            conn.execute(
+                "UPDATE concepts SET mention_count = ? WHERE id = ?",
+                (remaining, cid),
+            )
+
+
+def _collect_graph_concept_ids(conn, graph_id: str) -> list[str]:
+    rows = conn.execute(
+        "SELECT DISTINCT concept_id FROM graph_nodes WHERE graph_id = ? AND concept_id IS NOT NULL",
+        (graph_id,),
+    ).fetchall()
+    return [str(r["concept_id"]) for r in rows if r["concept_id"]]
+
+
 def purge_archived_graph(graph_id: str) -> bool:
     """Permanently delete an archived knowledge graph and its board overlay."""
     conn = get_connection()
@@ -395,6 +420,7 @@ def purge_archived_graph(graph_id: str) -> bool:
         ).fetchone()
         if not row:
             return False
+        affected_concepts = _collect_graph_concept_ids(conn, graph_id)
         conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (graph_id,))
         conn.execute(
             "DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?",
@@ -408,6 +434,7 @@ def purge_archived_graph(graph_id: str) -> bool:
             "DELETE FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
             (graph_id,),
         )
+        _cleanup_orphaned_concepts_for_graph(conn, graph_id, affected_concepts)
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -425,6 +452,7 @@ def purge_expired_archived_graphs(cutoff_iso: str) -> int:
         ).fetchall()
         ids = [str(row["id"]) for row in rows]
         for gid in ids:
+            affected_concepts = _collect_graph_concept_ids(conn, gid)
             conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (gid,))
             conn.execute(
                 "DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?",
@@ -438,6 +466,7 @@ def purge_expired_archived_graphs(cutoff_iso: str) -> int:
                 "DELETE FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
                 (gid,),
             )
+            _cleanup_orphaned_concepts_for_graph(conn, gid, affected_concepts)
         conn.commit()
         return len(ids)
     finally:
@@ -447,11 +476,22 @@ def purge_expired_archived_graphs(cutoff_iso: str) -> int:
 def delete_graph(graph_id: str) -> bool:
     conn = get_connection()
     try:
-        conn.execute("DELETE FROM knowledge_graphs WHERE id = ?", (graph_id,))
+        affected_concepts = _collect_graph_concept_ids(conn, graph_id)
+        conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (graph_id,))
+        conn.execute(
+            "DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?",
+            (graph_id,),
+        )
+        conn.execute(
+            "DELETE FROM note_links WHERE (from_type = 'graph' AND from_id = ?) OR (to_type = 'graph' AND to_id = ?)",
+            (graph_id, graph_id),
+        )
+        cursor = conn.execute("DELETE FROM knowledge_graphs WHERE id = ?", (graph_id,))
+        _cleanup_orphaned_concepts_for_graph(conn, graph_id, affected_concepts)
         conn.commit()
+        return cursor.rowcount > 0
     finally:
         conn.close()
-    return True
 
 
 def add_node(

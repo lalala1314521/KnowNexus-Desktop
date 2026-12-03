@@ -1,15 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
+  AlertCircle,
   Archive,
   BarChart3,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Compass,
   FolderPlus,
   Hash,
   Layers,
+  Loader2,
   MessageSquare,
   Network,
   PanelLeftClose,
@@ -20,6 +23,7 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../../../api";
 import { BrandMark } from "../ui/BrandMark";
@@ -165,10 +169,27 @@ export function DesktopSidebar() {
   const openContextMenu = useContextMenuStore((s) => s.openMenu);
 
   const tasks = useTaskStore((s) => s.tasks);
+  const activeTaskId = useTaskStore((s) => s.activeTaskId);
+  const taskDisplayMode = useTaskStore((s) => s.displayMode);
   const setDisplayMode = useTaskStore((s) => s.setDisplayMode);
+  const removeTask = useTaskStore((s) => s.removeTask);
   const runningTasksCount = tasks.filter(
     (t) => t.status === "parsing" || t.status === "generating",
   ).length;
+  const focusedTask = tasks.find((t) => t.id === activeTaskId) ?? tasks[0] ?? null;
+  const focusedTaskRunning =
+    focusedTask?.status === "parsing" || focusedTask?.status === "generating";
+  const focusedTaskDone = focusedTask?.status === "done";
+  const focusedTaskFailed =
+    focusedTask?.status === "error" || focusedTask?.status === "cancelled";
+  const focusedTaskProgress = !focusedTask
+    ? 0
+    : focusedTaskDone
+      ? 100
+      : Math.min(
+          96,
+          Math.max(8, Math.round(focusedTask.progress ?? (focusedTask.status === "parsing" ? 12 : 24))),
+        );
 
   const [spaceMenuOpen, setSpaceMenuOpen] = useState(false);
   const [creatingSpace, setCreatingSpace] = useState(false);
@@ -834,15 +855,139 @@ export function DesktopSidebar() {
 
       {/* Bottom Action & More Strip */}
       <div className="px-2.5 py-2.5 border-t border-[var(--border-default)] space-y-1.5 shrink-0">
-        {runningTasksCount > 0 && !collapsed ? (
-          <button
-            type="button"
-            onClick={() => setDisplayMode("expanded")}
-            className="w-full h-7 px-2.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium flex items-center justify-between"
-          >
-            <span>后台处理中</span>
-            <span className="tabular-nums">{runningTasksCount} 项</span>
-          </button>
+        {focusedTask ? (
+          !collapsed ? (
+            <div
+              data-task-trigger="sidebar"
+              className={cn(
+                "relative overflow-hidden rounded-xl border transition-colors",
+                taskDisplayMode === "expanded"
+                  ? "border-[var(--accent)]/50 bg-[var(--bg-surface)]"
+                  : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]",
+              )}
+            >
+              <div className="flex items-center gap-1.5 px-2.5 py-2">
+                <button
+                  type="button"
+                  onClick={() => setDisplayMode(taskDisplayMode === "expanded" ? "pill" : "expanded")}
+                  className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                  title={`${focusedTask.title} · ${focusedTask.stage || "点击查看任务详情"}`}
+                >
+                  {focusedTaskRunning ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                  ) : focusedTaskDone ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok)] shrink-0" />
+                  ) : (
+                    <AlertCircle className="h-3.5 w-3.5 text-[var(--danger)] shrink-0" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                        {focusedTask.title}
+                      </span>
+                      <span
+                        className={cn(
+                          "text-xs font-semibold tabular-nums shrink-0",
+                          focusedTaskDone
+                            ? "text-[var(--ok)]"
+                            : focusedTaskFailed
+                              ? "text-[var(--danger)]"
+                              : "text-[var(--accent)]",
+                        )}
+                      >
+                        {focusedTaskDone
+                          ? "就绪"
+                          : focusedTaskFailed
+                            ? "失败"
+                            : `${focusedTaskProgress}%`}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[var(--ink-muted)] truncate">
+                      {runningTasksCount > 1
+                        ? `共 ${runningTasksCount} 项后台处理中`
+                        : focusedTask.stage || (focusedTaskDone ? "脉络已就绪" : "正在处理…")}
+                    </p>
+                  </div>
+                </button>
+                {!focusedTaskRunning ? (
+                  <button
+                    type="button"
+                    aria-label="关闭任务提示"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeTask(focusedTask.id);
+                    }}
+                    className="h-5 w-5 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                ) : null}
+              </div>
+              <div className="h-0.5 w-full bg-[var(--bg-hover)]">
+                <div
+                  className={cn(
+                    "h-full transition-all duration-500",
+                    focusedTaskRunning && "bg-[var(--accent)]",
+                    focusedTaskDone && "bg-[var(--ok)]",
+                    focusedTaskFailed && "bg-[var(--danger)]",
+                  )}
+                  style={{ width: `${focusedTaskProgress}%` }}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="flex justify-center" data-task-trigger="sidebar">
+              <button
+                type="button"
+                onClick={() => setDisplayMode(taskDisplayMode === "expanded" ? "pill" : "expanded")}
+                title={`${focusedTask.title} · ${focusedTaskDone ? "已完成" : focusedTaskFailed ? "失败" : `${focusedTaskProgress}%`}`}
+                aria-label="后台任务进度"
+                className={cn(
+                  "relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition-colors",
+                  taskDisplayMode === "expanded"
+                    ? "bg-[var(--bg-active)]"
+                    : "hover:bg-[var(--bg-hover)]",
+                )}
+              >
+                <svg className="h-6 w-6 -rotate-90" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle
+                    cx="12"
+                    cy="12"
+                    r="9.5"
+                    fill="none"
+                    stroke="var(--border-strong)"
+                    strokeWidth="2"
+                  />
+                  <circle
+                    cx="12"
+                    cy="12"
+                    r="9.5"
+                    fill="none"
+                    stroke={
+                      focusedTaskDone
+                        ? "var(--ok)"
+                        : focusedTaskFailed
+                          ? "var(--danger)"
+                          : "var(--accent)"
+                    }
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeDasharray={59.7}
+                    strokeDashoffset={59.7 * (1 - focusedTaskProgress / 100)}
+                  />
+                </svg>
+                <span className="absolute inset-0 flex items-center justify-center">
+                  {focusedTaskRunning ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
+                  ) : focusedTaskDone ? (
+                    <CheckCircle2 className="h-3 w-3 text-[var(--ok)]" />
+                  ) : (
+                    <AlertCircle className="h-3 w-3 text-[var(--danger)]" />
+                  )}
+                </span>
+              </button>
+            </div>
+          )
         ) : null}
 
         {!collapsed ? (

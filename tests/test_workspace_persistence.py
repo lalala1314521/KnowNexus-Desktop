@@ -377,6 +377,35 @@ class WorkspacePersistenceTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in reordered[:3]], [s3["id"], s1["id"], s2["id"]])
         self.assertEqual([s["sort_order"] for s in reordered[:3]], [0, 1, 2])
 
+    def test_delete_graph_cleans_board_overlay_and_orphaned_concepts(self) -> None:
+        g1 = repository.create_graph(title="待删白板", raw_content="孤立概念与共享概念")
+        g2 = repository.create_graph(title="保留白板", raw_content="共享概念")
+        n1_orphan = repository.add_node(g1, label="孤立概念")
+        n1_shared = repository.add_node(g1, label="共享概念")
+        n2_shared = repository.add_node(g2, label="共享概念")
+
+        c_orphan = repository.create_concept("孤立概念")
+        c_shared = repository.create_concept("共享概念")
+        with closing(get_connection()) as conn:
+            with conn:
+                conn.execute("UPDATE graph_nodes SET concept_id = ? WHERE id = ?", (c_orphan, n1_orphan))
+                conn.execute("UPDATE graph_nodes SET concept_id = ? WHERE id = ?", (c_shared, n1_shared))
+                conn.execute("UPDATE graph_nodes SET concept_id = ? WHERE id = ?", (c_shared, n2_shared))
+                conn.execute("UPDATE concepts SET mention_count = 1 WHERE id = ?", (c_orphan,))
+                conn.execute("UPDATE concepts SET mention_count = 2 WHERE id = ?", (c_shared,))
+
+        workspace_upsert_board_overlay(
+            g1,
+            BoardOverlayUpsertRequest(payload={"positions": {n1_orphan: {"x": 10, "y": 20}}}, expected_version=0),
+        )
+        self.assertTrue(repository.delete_graph(g1))
+        self.assertIsNone(repository.get_graph(g1))
+        self.assertIsNone(repository.get_concept(c_orphan))
+        kept = repository.get_concept(c_shared)
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept["mention_count"], 1)
+        self.assertNotIn(g1, workspace_snapshot()["data"]["board_overlays"])
+
 
 if __name__ == "__main__":
     unittest.main()

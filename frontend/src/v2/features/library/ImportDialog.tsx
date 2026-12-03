@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
-import { CheckCircle2, FileUp, FolderOpen, Globe, Loader2, Sparkles, Type, Video } from "lucide-react";
+import { CheckCircle2, FileUp, FolderOpen, Globe, Loader2, Sparkles, Type, Video, X } from "lucide-react";
 import { api } from "../../../api";
 import { useInvalidateWorkspace } from "../../api/queries";
 import { Button } from "../../components/ui/Button";
@@ -23,6 +23,39 @@ type VaultReport = {
   files_found: number;
   errors: string[];
 };
+
+type BatchFileReport = {
+  total: number;
+  imported: number;
+  failed: number;
+  errors: string[];
+};
+
+type BatchProgress = {
+  current: number;
+  total: number;
+  fileName: string;
+};
+
+const SUPPORTED_FILE_ACCEPT =
+  ".pdf,.docx,.md,.markdown,.txt,.rst,.ipynb,.html,.htm,.srt,.vtt,.py,.js,.ts,.tsx,.jsx,.java,.cpp,.c,.h,.css,.xml,.json,.yaml,.yml,.sql,.sh";
+
+function fileKey(f: File): string {
+  return `${f.name}::${f.size}::${f.lastModified}`;
+}
+
+function mergeFileList(prev: File[], incoming: File[]): File[] {
+  const seen = new Set(prev.map(fileKey));
+  const next = [...prev];
+  for (const item of incoming) {
+    const key = fileKey(item);
+    if (!seen.has(key)) {
+      seen.add(key);
+      next.push(item);
+    }
+  }
+  return next;
+}
 
 type VideoPreview = {
   title: string;
@@ -86,8 +119,8 @@ function isHttpUrl(value: string): boolean {
 export function ImportDialog() {
   const open = useUiStore((s) => s.importOpen);
   const setOpen = useUiStore((s) => s.setImportOpen);
-  const droppedFile = useUiStore((s) => s.droppedFile);
-  const setDroppedFile = useUiStore((s) => s.setDroppedFile);
+  const droppedFiles = useUiStore((s) => s.droppedFiles);
+  const setDroppedFiles = useUiStore((s) => s.setDroppedFiles);
   const pushToast = useUiStore((s) => s.pushToast);
   const addTask = useTaskStore((s) => s.addTask);
   const updateTask = useTaskStore((s) => s.updateTask);
@@ -95,7 +128,9 @@ export function ImportDialog() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<ImportTab>("file");
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
+  const [batchResult, setBatchResult] = useState<BatchFileReport | null>(null);
   const [pasteText, setPasteText] = useState("");
   const [urlText, setUrlText] = useState("");
   const [videoUrl, setVideoUrl] = useState("");
@@ -114,15 +149,18 @@ export function ImportDialog() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!droppedFile) return;
+    if (droppedFiles.length === 0) return;
     setTab("file");
-    setFile(droppedFile);
+    setFiles((prev) => mergeFileList(prev, droppedFiles));
+    setBatchResult(null);
     setError("");
-    setDroppedFile(null);
-  }, [droppedFile, setDroppedFile]);
+    setDroppedFiles([]);
+  }, [droppedFiles, setDroppedFiles]);
 
   const reset = () => {
-    setFile(null);
+    setFiles([]);
+    setBatchProgress(null);
+    setBatchResult(null);
     setPasteText("");
     setUrlText("");
     setVideoUrl("");
@@ -132,19 +170,26 @@ export function ImportDialog() {
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
+  const isMultiFileBatch = tab === "file" && files.length > 1;
+  const singleFile = files.length === 1 ? files[0] : null;
+
   const canSubmit =
     !submitting &&
     !fetchingVideo &&
-    ((tab === "file" && Boolean(file)) ||
+    ((tab === "file" && files.length > 0) ||
       (tab === "paste" && pasteText.trim().length > 0) ||
       (tab === "url" && isHttpUrl(urlText)) ||
       (tab === "video" && Boolean(videoPreview?.content.trim())) ||
       (tab === "vault" && vaultPath.trim().length > 0));
 
   const onFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const next = event.currentTarget.files?.[0] ?? null;
-    setFile(next);
-    setError("");
+    const picked = Array.from(event.currentTarget.files ?? []);
+    if (picked.length > 0) {
+      setFiles((prev) => (prev.length > 0 ? mergeFileList(prev, picked) : picked));
+      setBatchResult(null);
+      setError("");
+    }
+    event.currentTarget.value = "";
   };
 
   const onDragOver = (event: DragEvent<HTMLLabelElement>) => {
@@ -157,11 +202,17 @@ export function ImportDialog() {
   const onDrop = (event: DragEvent<HTMLLabelElement>) => {
     event.preventDefault();
     setDragging(false);
-    const dropped = event.dataTransfer.files?.[0] ?? null;
-    if (dropped) {
-      setFile(dropped);
+    const dropped = Array.from(event.dataTransfer.files ?? []);
+    if (dropped.length > 0) {
+      setFiles((prev) => mergeFileList(prev, dropped));
+      setBatchResult(null);
       setError("");
     }
+  };
+
+  const removeQueuedFile = (target: File) => {
+    const targetKey = fileKey(target);
+    setFiles((prev) => prev.filter((item) => fileKey(item) !== targetKey));
   };
 
   const handlePickDirectory = async () => {
@@ -243,9 +294,54 @@ export function ImportDialog() {
       return;
     }
 
+    if (tab === "file" && files.length > 1) {
+      setBatchResult(null);
+      const queue = [...files];
+      let importedCount = 0;
+      const errors: string[] = [];
+
+      for (let idx = 0; idx < queue.length; idx += 1) {
+        const current = queue[idx];
+        setBatchProgress({ current: idx + 1, total: queue.length, fileName: current.name });
+        try {
+          const parsed = await api.parseSource({ file: current });
+          if (parsed.parse_status === "failed" || parsed.parse_error) {
+            const msg = parsed.parse_error || "解析失败";
+            errors.push(`${current.name}: ${msg}`);
+            setRecentImports(recordRecentImport({ title: current.name, kind: "file", ok: false, error: msg }));
+          } else {
+            importedCount += 1;
+            const title = parsed.source_name || current.name;
+            setRecentImports(recordRecentImport({ title, kind: "file", ok: true }));
+          }
+        } catch (err) {
+          const msg = errorMessage(err, "上传失败");
+          errors.push(`${current.name}: ${msg}`);
+          setRecentImports(recordRecentImport({ title: current.name, kind: "file", ok: false, error: msg }));
+        }
+      }
+
+      setBatchProgress(null);
+      setBatchResult({
+        total: queue.length,
+        imported: importedCount,
+        failed: errors.length,
+        errors,
+      });
+      setFiles([]);
+      invalidateWorkspace();
+      pushToast({
+        kind: importedCount > 0 ? "success" : "error",
+        title: `批量导入完成：成功 ${importedCount} / ${queue.length} 份`,
+        description: errors.length > 0 ? `${errors.length} 份未能导入，可在弹窗中查看详情` : undefined,
+      });
+      setSubmitting(false);
+      return;
+    }
+
     const payload =
-      tab === "file" && file
-        ? { file }
+      tab === "file" && singleFile
+        ? { file: singleFile }
         : tab === "paste"
           ? { text: pasteText.trim() }
           : tab === "video" && videoPreview
@@ -253,8 +349,8 @@ export function ImportDialog() {
             : { url: urlText.trim() };
 
     const draftTitle =
-      tab === "file" && file
-        ? file.name
+      tab === "file" && singleFile
+        ? singleFile.name
         : tab === "url"
           ? urlText.trim().replace(/^https?:\/\//, "").slice(0, 48)
           : tab === "video" && videoPreview
@@ -356,13 +452,14 @@ export function ImportDialog() {
           if (!next) {
             setError("");
             setVaultResult(null);
+            setBatchResult(null);
           }
         }
       }}
     >
       <DialogContent
         title="放入新资料"
-        description="支持单份文件、正文粘贴、网页抓取、视频字幕提取，或批量导入本地 Markdown 文件夹。"
+        description="支持单份或多份文件上传、正文粘贴、网页抓取、视频字幕提取，或扫描本地文件夹批量导入 PDF / DOCX / Markdown / TXT / HTML / 代码等资料。"
       >
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
           <div className="overflow-x-auto">
@@ -372,6 +469,7 @@ export function ImportDialog() {
                 setTab(nextTab);
                 setError("");
                 setVaultResult(null);
+                setBatchResult(null);
               }}
               items={tabItems}
               ariaLabel="导入方式"
@@ -380,45 +478,154 @@ export function ImportDialog() {
           </div>
 
           {tab === "file" ? (
-            <label
-              onDragOver={onDragOver}
-              onDragLeave={() => setDragging(false)}
-              onDrop={onDrop}
-              className={cn(
-                "flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed px-5 py-8 text-center cursor-pointer transition-colors",
-                dragging
-                  ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                  : "border-[var(--border-strong)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]",
-              )}
-            >
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".pdf,.docx,.md,.markdown,.txt,.ipynb,.html,.htm,.srt,.vtt,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml"
-                onChange={onFileChange}
-                className="sr-only"
-              />
-              <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--ink-secondary)]">
-                <FileUp className="h-5 w-5" />
-              </div>
-              {file ? (
-                <div>
-                  <p className="text-sm font-medium text-[var(--ink-primary)]">{file.name}</p>
-                  <p className="text-xs text-[var(--ink-muted)] mt-0.5 tabular-nums">
-                    {formatBytes(file.size)} · 点击可重新选择
-                  </p>
+            <div className="space-y-3">
+              <label
+                onDragOver={onDragOver}
+                onDragLeave={() => setDragging(false)}
+                onDrop={onDrop}
+                className={cn(
+                  "flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed px-5 py-7 text-center cursor-pointer transition-colors",
+                  dragging
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                    : "border-[var(--border-strong)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]",
+                )}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept={SUPPORTED_FILE_ACCEPT}
+                  onChange={onFileChange}
+                  className="sr-only"
+                />
+                <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--ink-secondary)]">
+                  <FileUp className="h-5 w-5" />
                 </div>
-              ) : (
-                <div>
-                  <p className="text-sm font-medium text-[var(--ink-primary)]">
-                    点击选择文件，或拖拽到此处
-                  </p>
-                  <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-                    支持 PDF（智能排版 + 原件双模）、DOCX、Markdown（含本地 LaTeX 公式）、HTML、Notebook、代码与字幕（最大 50 MB）
-                  </p>
+                {singleFile ? (
+                  <div>
+                    <p className="text-sm font-medium text-[var(--ink-primary)]">{singleFile.name}</p>
+                    <p className="text-xs text-[var(--ink-muted)] mt-0.5 tabular-nums">
+                      {formatBytes(singleFile.size)} · 点击可追加更多文件或拖拽替换
+                    </p>
+                  </div>
+                ) : files.length > 1 ? (
+                  <div>
+                    <p className="text-sm font-medium text-[var(--ink-primary)] tabular-nums">
+                      已选择 {files.length} 份文件
+                    </p>
+                    <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                      点击可继续添加更多文件，支持混合多种格式批量解析入库
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <p className="text-sm font-medium text-[var(--ink-primary)]">
+                      点击选择单份或多份文件，或拖拽到此处
+                    </p>
+                    <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                      支持 PDF（智能排版 + 原件双模）、DOCX、Markdown（含本地 LaTeX 公式）、TXT、HTML、Notebook、代码与字幕（单文件最大 50 MB）
+                    </p>
+                  </div>
+                )}
+              </label>
+
+              {files.length > 0 ? (
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between px-1 text-xs text-[var(--ink-muted)]">
+                    <span className="tabular-nums">待导入队列（{files.length}）</span>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => setFiles([])}
+                      className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors disabled:opacity-50"
+                    >
+                      清空列表
+                    </button>
+                  </div>
+                  <ul className="max-h-32 overflow-y-auto space-y-1">
+                    {files.map((item) => (
+                      <li
+                        key={fileKey(item)}
+                        className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs border border-[var(--border-default)]"
+                      >
+                        <span className="truncate text-[var(--ink-primary)] font-medium">{item.name}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[var(--ink-muted)] tabular-nums">{formatBytes(item.size)}</span>
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            aria-label={`移除 ${item.name}`}
+                            onClick={() => removeQueuedFile(item)}
+                            className="h-5 w-5 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                  {isMultiFileBatch ? (
+                    <p className="px-1 text-xs text-[var(--ink-muted)]">
+                      批量上传将直接解析入库并建立全文索引，避免一次触发大量模型生成。
+                    </p>
+                  ) : null}
                 </div>
-              )}
-            </label>
+              ) : null}
+
+              {batchProgress ? (
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate text-[var(--ink-primary)] font-medium">
+                      正在导入：{batchProgress.fileName}
+                    </span>
+                    <span className="shrink-0 tabular-nums text-[var(--accent)] font-medium">
+                      {batchProgress.current} / {batchProgress.total}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-[var(--bg-hover)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                      style={{ width: `${Math.round((batchProgress.current / batchProgress.total) * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              {batchResult ? (
+                <div className="rounded-xl border border-[var(--ok)] bg-[var(--ok-soft)] p-3.5 space-y-2 text-sm">
+                  <div className="flex items-center gap-2 font-medium text-[var(--ok)]">
+                    <CheckCircle2 className="h-4 w-4" />
+                    <span>批量上传完成</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
+                    <div className="p-2 rounded-lg bg-[var(--bg-surface)]">
+                      <p className="text-xs text-[var(--ink-muted)]">总文件数</p>
+                      <p className="text-sm font-semibold text-[var(--ink-primary)]">{batchResult.total}</p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[var(--bg-surface)]">
+                      <p className="text-xs text-[var(--ink-muted)]">成功入库</p>
+                      <p className="text-sm font-semibold text-[var(--ok)]">{batchResult.imported}</p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[var(--bg-surface)]">
+                      <p className="text-xs text-[var(--ink-muted)]">未能导入</p>
+                      <p className="text-sm font-semibold text-[var(--danger)]">{batchResult.failed}</p>
+                    </div>
+                  </div>
+                  {batchResult.errors.length > 0 ? (
+                    <details className="text-xs text-[var(--danger)]">
+                      <summary className="cursor-pointer tabular-nums">
+                        {batchResult.errors.length} 个文件未能导入（点击查看）
+                      </summary>
+                      <ul className="mt-1 list-disc pl-4 space-y-0.5 max-h-24 overflow-y-auto">
+                        {batchResult.errors.map((e, i) => (
+                          <li key={i}>{e}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
           ) : tab === "paste" ? (
             <div>
               <FieldLabel htmlFor="import-paste" hint={`${pasteText.length} 字`}>
@@ -505,13 +712,13 @@ export function ImportDialog() {
           ) : (
             <div className="space-y-3">
               <div>
-                <FieldLabel htmlFor="import-vault-path" hint="由本机服务端扫描并去重导入">
-                  Obsidian Vault 或 Markdown 文件夹路径
+                <FieldLabel htmlFor="import-vault-path" hint="自动识别 PDF / DOCX / Markdown / TXT / HTML / 代码等">
+                  本地资料文件夹路径
                 </FieldLabel>
                 <div className="flex items-center gap-2">
                   <Input
                     id="import-vault-path"
-                    placeholder="例如：D:\Notes\MyVault"
+                    placeholder="例如：D:\Documents\Papers"
                     value={vaultPath}
                     onChange={(e) => {
                       setVaultPath(e.target.value);
@@ -526,6 +733,9 @@ export function ImportDialog() {
                     </Button>
                   ) : null}
                 </div>
+                <p className="mt-1.5 text-xs text-[var(--ink-muted)]">
+                  递归扫描目录内受支持的文档（PDF、DOCX、Markdown、TXT、HTML、Notebook、字幕与常见代码），自动跳过隐藏目录与重复内容。
+                </p>
               </div>
               <div className="grid grid-cols-2 gap-3 items-end">
                 <div>
@@ -585,7 +795,7 @@ export function ImportDialog() {
             </div>
           )}
 
-          {tab !== "vault" ? (
+          {tab !== "vault" && !isMultiFileBatch ? (
             <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
@@ -658,21 +868,25 @@ export function ImportDialog() {
 
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-default)]">
             <Button variant="ghost" onClick={() => setOpen(false)} disabled={submitting}>
-              {vaultResult ? "完成" : "取消"}
+              {vaultResult || batchResult ? "完成" : "取消"}
             </Button>
             <Button variant="primary" type="submit" disabled={!canSubmit}>
               {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
               {submitting
                 ? tab === "vault"
                   ? "正在扫描导入…"
-                  : "正在解析入库…"
+                  : batchProgress
+                    ? `正在导入 (${batchProgress.current}/${batchProgress.total})…`
+                    : "正在解析入库…"
                 : tab === "vault"
                   ? "开始批量导入"
-                  : tab === "video"
-                    ? "导入字幕为资料"
-                    : autoGenerate
-                      ? "导入并生成脉络"
-                      : "立即导入"}
+                  : isMultiFileBatch
+                    ? `批量导入 ${files.length} 份文件`
+                    : tab === "video"
+                      ? "导入字幕为资料"
+                      : autoGenerate
+                        ? "导入并生成脉络"
+                        : "立即导入"}
             </Button>
           </div>
         </form>

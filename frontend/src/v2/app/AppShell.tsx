@@ -106,8 +106,8 @@ export function AppShell({
   const importOpen = useUiStore((s) => s.importOpen);
   const onboardingOpen = useUiStore((s) => s.onboardingOpen);
   const setOnboardingOpen = useUiStore((s) => s.setOnboardingOpen);
-  const droppedFile = useUiStore((s) => s.droppedFile);
-  const setDroppedFile = useUiStore((s) => s.setDroppedFile);
+  const droppedFiles = useUiStore((s) => s.droppedFiles);
+  const setDroppedFiles = useUiStore((s) => s.setDroppedFiles);
   const hydrateCloseAction = useUiStore((s) => s.hydrateCloseAction);
   const { data: libraryOverview } = useLibraryOverviewQuery();
   const onboardingCheckedRef = useRef(false);
@@ -302,9 +302,9 @@ export function AppShell({
     event.preventDefault();
     dragDepthRef.current = 0;
     setWindowDragging(false);
-    const file = event.dataTransfer.files?.[0];
-    if (file) {
-      setDroppedFile(file);
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (files.length > 0) {
+      setDroppedFiles(files);
       setImportOpen(true);
     }
   };
@@ -451,13 +451,13 @@ export function AppShell({
             </span>
             <p className="text-lg font-semibold text-[var(--ink-primary)]">松开以放入本地资料</p>
             <p className="text-sm text-[var(--ink-secondary)]">
-              支持 PDF、DOCX、Markdown、TXT、图片与音视频，直接落入本地 SQLite 与资料库。
+              支持单份或多份 PDF、DOCX、Markdown、TXT、HTML、Notebook、字幕与代码文件。
             </p>
           </div>
         </div>
       ) : null}
 
-      {importOpen || droppedFile ? (
+      {importOpen || droppedFiles.length > 0 ? (
         <Suspense fallback={null}>{importModal}</Suspense>
       ) : null}
       {commandOpen ? (

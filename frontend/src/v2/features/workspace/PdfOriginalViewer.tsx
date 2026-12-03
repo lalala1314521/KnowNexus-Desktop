@@ -367,12 +367,25 @@ export function PdfOriginalViewer({
   sourceId,
   versionId,
   filename,
+  sourceTitle,
+  jumpToPageSignal,
   onSwitchToMarkdown,
+  onSendExcerptToBoard,
 }: {
   sourceId: string;
   versionId: string;
   filename?: string;
+  sourceTitle?: string;
+  jumpToPageSignal?: { page: number; nonce: number } | null;
   onSwitchToMarkdown: () => void;
+  onSendExcerptToBoard?: (anchor: {
+    sourceId: string;
+    versionId?: string;
+    sourceTitle: string;
+    quote?: string;
+    page?: number | null;
+    annotationId?: string;
+  }) => void;
 }) {
   const pushToast = useUiStore((s) => s.pushToast);
   const byDoc = useAnnotationStore((s) => s.byDoc);
@@ -581,6 +594,11 @@ export function PdfOriginalViewer({
     },
     [numPages],
   );
+
+  useEffect(() => {
+    if (!jumpToPageSignal?.page || numPages <= 0) return;
+    scrollToPage(jumpToPageSignal.page);
+  }, [jumpToPageSignal, numPages, scrollToPage]);
 
   const handleCreateDraft = useCallback(
     (payload: { page: number; quote: string; rects: PdfNormRect[] }) => {
@@ -910,6 +928,25 @@ export function PdfOriginalViewer({
                 ))}
               </div>
               <div className="flex items-center gap-1.5">
+                {onSendExcerptToBoard ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      const quote = (draft.quote || draft.note).trim() || `第 ${draft.page} 页框选摘录`;
+                      onSendExcerptToBoard({
+                        sourceId,
+                        versionId,
+                        sourceTitle: sourceTitle || filename || "PDF 文档",
+                        quote,
+                        page: draft.page,
+                      });
+                      setDraft(null);
+                    }}
+                  >
+                    摘录到白板
+                  </Button>
+                ) : null}
                 <Button size="sm" variant="ghost" onClick={() => setDraft(null)}>
                   取消
                 </Button>
@@ -969,20 +1006,41 @@ export function PdfOriginalViewer({
               placeholder="编辑批注内容…"
               className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
-            <div className="flex items-center gap-1.5">
-              {HIGHLIGHT_COLORS.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  aria-label={c.label}
-                  onClick={() => updateColor(sourceId, versionId, selectedAnn.id, c.id)}
-                  className={cn(
-                    "h-5 w-5 rounded-full transition-transform",
-                    selectedAnn.color === c.id ? "ring-2 ring-[var(--ink-primary)] scale-110" : "opacity-75",
-                  )}
-                  style={{ backgroundColor: c.swatch }}
-                />
-              ))}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {HIGHLIGHT_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    aria-label={c.label}
+                    onClick={() => updateColor(sourceId, versionId, selectedAnn.id, c.id)}
+                    className={cn(
+                      "h-5 w-5 rounded-full transition-transform",
+                      selectedAnn.color === c.id ? "ring-2 ring-[var(--ink-primary)] scale-110" : "opacity-75",
+                    )}
+                    style={{ backgroundColor: c.swatch }}
+                  />
+                ))}
+              </div>
+              {onSendExcerptToBoard ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    onSendExcerptToBoard({
+                      sourceId,
+                      versionId,
+                      sourceTitle: sourceTitle || filename || "PDF 文档",
+                      quote: selectedAnn.quote || selectedAnn.note || `第 ${selectedAnn.page ?? 1} 页摘录`,
+                      page: selectedAnn.page ?? null,
+                      annotationId: selectedAnn.id,
+                    });
+                    setSelectedAnnId(null);
+                  }}
+                >
+                  送上白板
+                </Button>
+              ) : null}
             </div>
           </div>
         </div>

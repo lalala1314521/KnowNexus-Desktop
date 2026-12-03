@@ -26,8 +26,10 @@ from app.web.schemas import (
     VideoSubtitleRequest,
 )
 
+from app.tools.doc_parser import SUPPORTED_DOCUMENT_EXTENSIONS
+
 _STAGED_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_STAGED_ALLOWED_EXTS = {".pdf", ".md", ".markdown", ".docx", ".txt"}
+_STAGED_ALLOWED_EXTS = SUPPORTED_DOCUMENT_EXTENSIONS
 _STAGED_MAX_BYTES = 200 * 1024 * 1024
 
 router = APIRouter()
@@ -376,7 +378,11 @@ def import_staged_source(payload: ImportStagedRequest):
 def import_vault(payload: VaultImportRequest):
     from app.tools.vault_importer import import_vault as run_import
     try:
-        result = run_import(payload.path, limit=payload.limit)
+        result = run_import(
+            payload.path,
+            limit=payload.limit,
+            generate_graphs=payload.generate_graphs,
+        )
     except ValueError as exc:
         raise ApiError(str(exc))
     return ok(result)

@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -12,13 +14,18 @@ import {
   BookOpen,
   ExternalLink,
   List,
+  Loader2,
   MessageSquare,
   Minimize2,
+  Network,
   Sparkles,
   StickyNote,
   Type,
+  X,
 } from "lucide-react";
-import { useSourcesQuery } from "../../api/queries";
+import { useGraphDetailQuery, useGraphsQuery, useSourcesQuery } from "../../api/queries";
+import type { BoardSourceAnchor } from "../../stores/boardStore";
+import type { NormalizedEdge, PendingBoardExcerpt } from "../knowledge/RelationGraphCanvas";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
@@ -54,6 +61,10 @@ import {
 } from "./DocumentPane";
 import { FloatingIslandContainer } from "./FloatingIslandContainer";
 import { NotesConnectIsland, type DroppedSelectionPayload } from "./NotesConnectIsland";
+
+const LazyRelationGraphCanvas = lazy(() =>
+  import("../knowledge/RelationGraphCanvas").then((mod) => ({ default: mod.RelationGraphCanvas })),
+);
 
 type WorkspaceNavState = {
   createSelectedScope?: {
@@ -134,6 +145,67 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const [jumpHlSignal, setJumpHlSignal] = useState<{ id: string; nonce: number } | null>(null);
   const [jumpSecSignal, setJumpSecSignal] = useState<{ section: DocumentSection; nonce: number } | null>(null);
   const [squeezeNonce, setSqueezeNonce] = useState(0);
+
+  // Parallel Spatial Whiteboard Panel for `/sources/:sourceId` (LiquidText x Kinopio reading flow)
+  const [parallelBoardOpen, setParallelBoardOpen] = useState(false);
+  const [pendingBoardExcerpt, setPendingBoardExcerpt] = useState<PendingBoardExcerpt | null>(null);
+  const { data: graphsList = [] } = useGraphsQuery();
+  const matchedSourceGraph = useMemo(
+    () =>
+      docTarget
+        ? graphsList.find((g) => g.source_id === docTarget.sourceId) ?? null
+        : null,
+    [graphsList, docTarget],
+  );
+  const { data: matchedGraphDetail } = useGraphDetailQuery(
+    parallelBoardOpen && matchedSourceGraph ? matchedSourceGraph.id : null,
+  );
+  const parallelBoardId =
+    matchedSourceGraph?.id ?? (docTarget ? `source-board:${docTarget.sourceId}` : "");
+  const parallelBoardEdges = useMemo<NormalizedEdge[]>(() => {
+    if (!matchedGraphDetail) return [];
+    const seen = new Set<string>();
+    const out: NormalizedEdge[] = [];
+    for (const rel of matchedGraphDetail.relations ?? []) {
+      const key = `${rel.from_node_id}\0${rel.to_node_id}\0${rel.relation_type}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: rel.id,
+        from: rel.from_node_id,
+        to: rel.to_node_id,
+        relationType: rel.relation_type || "related",
+        directed: rel.directed === true,
+        status: rel.review_status || "pending",
+        reviewable: true,
+        evidence: rel.evidence ?? [],
+      });
+    }
+    return out;
+  }, [matchedGraphDetail]);
+
+  const handleSendExcerptToParallelBoard = useCallback((anchor: BoardSourceAnchor) => {
+    setParallelBoardOpen(true);
+    setPendingBoardExcerpt({ nonce: Date.now() + Math.random(), anchor });
+  }, []);
+
+  const handleJumpFromParallelBoard = useCallback(
+    (anchor: BoardSourceAnchor) => {
+      const locator: DocumentLocator = {
+        start: anchor.charStart ?? undefined,
+        end: anchor.charEnd ?? undefined,
+        snippet: anchor.quote,
+        page: anchor.page ?? null,
+        nonce: ++citeNonceRef.current,
+      };
+      setDocTarget({
+        sourceId: anchor.sourceId,
+        versionId: anchor.versionId,
+        locator,
+      });
+    },
+    [],
+  );
 
   const stageRef = useRef<HTMLDivElement>(null);
   const handledQuestionKeyRef = useRef("");
@@ -666,13 +738,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           {docTarget ? (
             <div
               style={
-                dockedPluginId
+                dockedPluginId || parallelBoardOpen
                   ? ({ "--split-w": `${splitRatio}%` } as React.CSSProperties)
                   : { width: "100%" }
               }
               className={cn(
                 "h-full min-h-0 overflow-hidden flex flex-col",
-                dockedPluginId ? "v2-split-left lg:shrink-0 w-full" : "w-full",
+                dockedPluginId || parallelBoardOpen ? "v2-split-left lg:shrink-0 w-full" : "w-full",
               )}
             >
               <DocumentPane
@@ -706,6 +778,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   setParams(next, { replace: true });
                 }}
                 onAskSelection={handleAskSelection}
+                onSendExcerptToBoard={parallelBoardOpen ? handleSendExcerptToParallelBoard : undefined}
                 onOpenNotesIsland={(createdId) => {
                   if (createdId) setActiveNoteId(createdId);
                   openIsland("notes");
@@ -714,8 +787,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             </div>
           ) : null}
 
-          {/* Optional Split Handle when a Plugin Island is Docked Right */}
-          {dockedPluginId ? (
+          {/* Optional Split Handle when a Plugin Island or Parallel Whiteboard is Docked Right */}
+          {dockedPluginId || parallelBoardOpen ? (
             <div
               role="separator"
               aria-orientation="vertical"
@@ -727,8 +800,66 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             />
           ) : null}
 
+          {/* Parallel Spatial Whiteboard Docked Right */}
+          {parallelBoardOpen && parallelBoardId ? (
+            <div className="hidden lg:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-app)] border-l border-[var(--border-default)]">
+              <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Network className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
+                    空间阅读白板
+                  </span>
+                  <span className="text-[11px] text-[var(--ink-muted)] truncate hidden xl:inline">
+                    划词拖放或点「摘录到白板」生成活摘录卡
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {matchedSourceGraph ? (
+                    <button
+                      type="button"
+                      onClick={() => navigate(buildKnowledgeHref({ graph: matchedSourceGraph.id }))}
+                      className="h-6 px-2 rounded-md text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                    >
+                      全屏白板
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label="收起空间白板"
+                    onClick={() => setParallelBoardOpen(false)}
+                    className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 min-h-0">
+                <Suspense
+                  fallback={
+                    <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      正在加载空间白板…
+                    </div>
+                  }
+                >
+                  <LazyRelationGraphCanvas
+                    graphId={parallelBoardId}
+                    nodes={matchedGraphDetail?.nodes ?? []}
+                    edges={parallelBoardEdges}
+                    selectedNodeId={null}
+                    selectedEdgeId={null}
+                    pendingExcerpt={pendingBoardExcerpt}
+                    onSelectNode={() => {}}
+                    onSelectEdge={() => {}}
+                    onJumpToSourceAnchor={handleJumpFromParallelBoard}
+                  />
+                </Suspense>
+              </div>
+            </div>
+          ) : null}
+
           {/* Docked Right Plugin Slot */}
-          {dockedPluginId ? (() => {
+          {!parallelBoardOpen && dockedPluginId ? (() => {
             const cfg = ISLAND_CONFIG[dockedPluginId];
             const Icon = cfg.icon;
             return (
@@ -765,6 +896,20 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         {/* Minimal Right-Edge Frosted-Glass Plugin Dock */}
         {!zenActive ? (
           <aside aria-label="阅读插件浮空岛坞" className="v2-glass-surface v2-plugin-dock">
+            <SimpleTooltip
+              side="left"
+              label={parallelBoardOpen ? "收起并行空间白板" : "展开并行空间白板（边读边摘录连线）"}
+            >
+              <button
+                type="button"
+                data-active={parallelBoardOpen ? "true" : "false"}
+                aria-label="空间阅读白板"
+                onClick={() => setParallelBoardOpen((v) => !v)}
+                className="v2-plugin-dock-btn v2-pressable"
+              >
+                <Network className="h-4 w-4" />
+              </button>
+            </SimpleTooltip>
             {(["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
               const cfg = ISLAND_CONFIG[id];
               const Icon = cfg.icon;

@@ -33,6 +33,7 @@ import remarkGfm from "remark-gfm";
 import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanDisplayTitle } from "../../lib/format";
+import { normalizeDisplayMarkdown } from "../../lib/markdownNormalize";
 import { hasMathSyntax, parseNoteTokens, type NoteObjectEmbed } from "../../lib/noteSyntax";
 import { splitCitationTokens } from "../../lib/studioLogic";
 import type { ReaderHeadingStyle } from "../../stores/uiStore";
@@ -520,13 +521,14 @@ export function MarkdownView({
   onTagClick,
   onRendered,
 }: MarkdownViewProps) {
-  const needsMath = useMemo(() => hasMathSyntax(content), [content]);
+  const displayContent = useMemo(() => normalizeDisplayMarkdown(content), [content]);
+  const needsMath = useMemo(() => hasMathSyntax(displayContent), [displayContent]);
 
   useLayoutEffect(() => {
     if (!needsMath) {
       onRendered?.({ phase: "plain" });
     }
-  }, [needsMath, content, onRendered]);
+  }, [needsMath, displayContent, onRendered]);
 
   const handleMathRendered = useCallback(() => {
     onRendered?.({ phase: "math" });
@@ -535,14 +537,14 @@ export function MarkdownView({
   const renderChildren = useMemo(() => {
     const needsInlineDecoration =
       Boolean(citations && citations.length > 0) ||
-      content.includes("[[") ||
-      content.includes("#");
+      displayContent.includes("[[") ||
+      displayContent.includes("#");
     if (!needsInlineDecoration) {
       return (children: ReactNode) => children;
     }
     return (children: ReactNode) =>
       decorateChildren(children, citations, onCitationClick, onObjectClick, onTagClick);
-  }, [citations, content, onCitationClick, onObjectClick, onTagClick]);
+  }, [citations, displayContent, onCitationClick, onObjectClick, onTagClick]);
 
   const components = useMemo<Components>(
     () => ({
@@ -609,7 +611,7 @@ export function MarkdownView({
 
   const plainMarkdown = (
     <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-      {content}
+      {displayContent}
     </ReactMarkdown>
   );
 
@@ -618,7 +620,7 @@ export function MarkdownView({
       {needsMath ? (
         <Suspense fallback={plainMarkdown}>
           <LazyMathMarkdown
-            content={content}
+            content={displayContent}
             components={components}
             onRendered={handleMathRendered}
           />

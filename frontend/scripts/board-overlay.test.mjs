@@ -114,3 +114,89 @@ test("board history undo/redo enforces 50-step cap and restores snapshots", () =
   assert.ok(redone);
   assert.equal(redone.overlay.positions.n1.x, 55 * 8);
 });
+
+test("normalizeBoardOverlay preserves v3 excerpt cards, stacks, dividers, and edge curve styles", () => {
+  const raw = {
+    schema_version: 3,
+    positions: {},
+    customEdges: [
+      {
+        id: "ce-curve",
+        from: "pnote-1",
+        to: "pnote-2",
+        label: "支持",
+        color: "#0f766e",
+        curve: "straight",
+        directed: false,
+        animated: true,
+      },
+    ],
+    pinnedNotes: [
+      {
+        id: "pnote-1",
+        title: "原文摘录",
+        body: "自注意力能够在单步中建立任意位置之间的依赖。",
+        color: "#d97706",
+        x: 120.4,
+        y: 80.2,
+        width: 264,
+        kind: "excerpt",
+        heading: "h2",
+        stackId: "stack-1",
+        sourceAnchor: {
+          sourceId: "src-1",
+          versionId: "ver-1",
+          sourceTitle: "Attention Is All You Need",
+          quote: "Self-attention relates different positions",
+          page: 3,
+          charStart: 120,
+          charEnd: 185,
+        },
+      },
+      {
+        id: "pnote-2",
+        title: "自由想法",
+        body: "思考延伸",
+        color: "#1e56a0",
+        x: 420,
+        y: 120,
+        stackId: "stack-missing",
+      },
+    ],
+    stacks: [
+      {
+        id: "stack-1",
+        title: "核心论据栈",
+        color: "#0f766e",
+        x: 100,
+        y: 60,
+        width: 280,
+        collapsed: false,
+        itemIds: ["pnote-1", "pnote-missing"],
+      },
+    ],
+    dividers: [
+      { id: "div-1", title: "实验分析", color: "#1e56a0", y: 420.6 },
+    ],
+  };
+
+  const normalized = normalizeBoardOverlay(raw);
+  assert.equal(normalized.schema_version, BOARD_SCHEMA_VERSION);
+  assert.equal(normalized.customEdges[0].curve, "straight");
+  assert.equal(normalized.customEdges[0].directed, false);
+  assert.equal(normalized.customEdges[0].animated, true);
+
+  assert.equal(normalized.pinnedNotes.length, 2);
+  assert.equal(normalized.pinnedNotes[0].kind, "excerpt");
+  assert.equal(normalized.pinnedNotes[0].heading, "h2");
+  assert.equal(normalized.pinnedNotes[0].width, 264);
+  assert.equal(normalized.pinnedNotes[0].stackId, "stack-1");
+  assert.equal(normalized.pinnedNotes[0].sourceAnchor?.sourceId, "src-1");
+  assert.equal(normalized.pinnedNotes[0].sourceAnchor?.page, 3);
+  assert.equal(normalized.pinnedNotes[1].stackId, undefined);
+
+  assert.equal(normalized.stacks.length, 1);
+  assert.deepEqual(normalized.stacks[0].itemIds, ["pnote-1"]);
+  assert.equal(normalized.dividers.length, 1);
+  assert.equal(normalized.dividers[0].y, 421);
+});

@@ -35,6 +35,11 @@ export type DroppedSelectionPayload = {
   charEnd?: number | null;
   color?: HighlightColor;
   style?: HighlightStyle;
+  sourceId?: string;
+  versionId?: string;
+  sourceTitle?: string;
+  page?: number | null;
+  annotationId?: string;
 };
 
 /**

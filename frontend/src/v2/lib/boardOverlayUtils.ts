@@ -33,6 +33,20 @@ export type BoardCustomEdge = {
   to: string;
   label: string;
   color: string;
+  curve?: "bezier" | "straight";
+  directed?: boolean;
+  animated?: boolean;
+};
+
+export type BoardSourceAnchor = {
+  sourceId: string;
+  versionId?: string;
+  sourceTitle: string;
+  quote?: string;
+  page?: number | null;
+  charStart?: number | null;
+  charEnd?: number | null;
+  annotationId?: string;
 };
 
 export type BoardPinnedNote = {
@@ -41,6 +55,29 @@ export type BoardPinnedNote = {
   body: string;
   color: string;
   x: number;
+  y: number;
+  width?: number;
+  kind?: "note" | "excerpt";
+  heading?: "normal" | "h1" | "h2";
+  stackId?: string | null;
+  sourceAnchor?: BoardSourceAnchor;
+};
+
+export type BoardStack = {
+  id: string;
+  title: string;
+  color: string;
+  x: number;
+  y: number;
+  width: number;
+  collapsed?: boolean;
+  itemIds: string[];
+};
+
+export type BoardDivider = {
+  id: string;
+  title: string;
+  color: string;
   y: number;
 };
 
@@ -51,6 +88,8 @@ export type GraphBoardOverlay = {
   customEdges: BoardCustomEdge[];
   pinnedNotes: BoardPinnedNote[];
   groups: BoardGroup[];
+  stacks: BoardStack[];
+  dividers: BoardDivider[];
   node_meta: Record<string, BoardNodeMeta>;
 };
 
@@ -78,7 +117,7 @@ export type BoardHistory = {
   future: GraphBoardOverlay[];
 };
 
-export const BOARD_SCHEMA_VERSION = 2;
+export const BOARD_SCHEMA_VERSION = 3;
 export const BOARD_GRID_SIZE = 8;
 export const MAX_BOARD_HISTORY = 50;
 
@@ -88,6 +127,15 @@ export const STAGE_COLORS = [
   "#d97706",
   "#7c3aed",
   "#be185d",
+] as const;
+
+export const CARD_COLOR_PALETTE = [
+  { label: "暖砂", value: "#d97706" },
+  { label: "深青", value: "#0f766e" },
+  { label: "石青", value: "#1e56a0" },
+  { label: "紫灰", value: "#6f4e9e" },
+  { label: "绛红", value: "#b5384b" },
+  { label: "素灰", value: "#64748b" },
 ] as const;
 
 export const CLUE_EDGE_PRESETS = [
@@ -104,6 +152,8 @@ export const EMPTY_BOARD_OVERLAY: GraphBoardOverlay = Object.freeze({
   customEdges: Object.freeze([]) as unknown as BoardCustomEdge[],
   pinnedNotes: Object.freeze([]) as unknown as BoardPinnedNote[],
   groups: Object.freeze([]) as unknown as BoardGroup[],
+  stacks: Object.freeze([]) as unknown as BoardStack[],
+  dividers: Object.freeze([]) as unknown as BoardDivider[],
   node_meta: Object.freeze({}) as Record<string, BoardNodeMeta>,
 });
 
@@ -115,6 +165,8 @@ export function emptyOverlay(): GraphBoardOverlay {
     customEdges: [],
     pinnedNotes: [],
     groups: [],
+    stacks: [],
+    dividers: [],
     node_meta: {},
   };
 }
@@ -168,29 +220,113 @@ export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
       if (typeof rec.id !== "string" || typeof rec.from !== "string" || typeof rec.to !== "string") continue;
-      customEdges.push({
+      const edge: BoardCustomEdge = {
         id: rec.id,
         from: rec.from,
         to: rec.to,
         label: typeof rec.label === "string" ? rec.label : "推演",
         color: typeof rec.color === "string" ? rec.color : STAGE_COLORS[0],
+      };
+      if (rec.curve === "bezier" || rec.curve === "straight") edge.curve = rec.curve;
+      if (typeof rec.directed === "boolean") edge.directed = rec.directed;
+      if (typeof rec.animated === "boolean") edge.animated = rec.animated;
+      customEdges.push(edge);
+    }
+  }
+
+  const rawStacks: BoardStack[] = [];
+  const validStackIds = new Set<string>();
+  if (Array.isArray(obj.stacks)) {
+    for (const item of obj.stacks) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id !== "string" || !rec.id) continue;
+      validStackIds.add(rec.id);
+      rawStacks.push({
+        id: rec.id,
+        title: typeof rec.title === "string" && rec.title.trim() ? rec.title : "卡片栈",
+        color: typeof rec.color === "string" ? rec.color : STAGE_COLORS[1],
+        x: Math.round(finiteNumber(rec.x, 80)),
+        y: Math.round(finiteNumber(rec.y, 80)),
+        width: Math.max(230, Math.round(finiteNumber(rec.width, 272))),
+        collapsed: rec.collapsed === true,
+        itemIds: Array.isArray(rec.itemIds)
+          ? rec.itemIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+          : [],
       });
     }
   }
 
   const pinnedNotes: BoardPinnedNote[] = [];
+  const validPinnedIds = new Set<string>();
   if (Array.isArray(obj.pinnedNotes)) {
     for (const item of obj.pinnedNotes) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
       if (typeof rec.id !== "string" || !rec.id) continue;
-      pinnedNotes.push({
+      validPinnedIds.add(rec.id);
+      const note: BoardPinnedNote = {
         id: rec.id,
-        title: typeof rec.title === "string" ? rec.title : "推理便签",
+        title: typeof rec.title === "string" ? rec.title : "",
         body: typeof rec.body === "string" ? rec.body : "",
         color: typeof rec.color === "string" ? rec.color : "#d97706",
         x: Math.round(finiteNumber(rec.x, 80)),
         y: Math.round(finiteNumber(rec.y, 80)),
+      };
+      if (typeof rec.width === "number" && Number.isFinite(rec.width)) {
+        note.width = Math.max(180, Math.min(480, Math.round(rec.width)));
+      }
+      if (rec.kind === "note" || rec.kind === "excerpt") {
+        note.kind = rec.kind;
+      }
+      if (rec.heading === "normal" || rec.heading === "h1" || rec.heading === "h2") {
+        note.heading = rec.heading;
+      }
+      if (typeof rec.stackId === "string" && validStackIds.has(rec.stackId)) {
+        note.stackId = rec.stackId;
+      }
+      if (rec.sourceAnchor && typeof rec.sourceAnchor === "object" && !Array.isArray(rec.sourceAnchor)) {
+        const anc = rec.sourceAnchor as Record<string, unknown>;
+        if (typeof anc.sourceId === "string" && anc.sourceId) {
+          note.sourceAnchor = {
+            sourceId: anc.sourceId,
+            versionId: typeof anc.versionId === "string" && anc.versionId ? anc.versionId : undefined,
+            sourceTitle: typeof anc.sourceTitle === "string" ? anc.sourceTitle : "关联资料",
+            quote: typeof anc.quote === "string" ? anc.quote : undefined,
+            page: typeof anc.page === "number" && Number.isFinite(anc.page) ? Math.round(anc.page) : null,
+            charStart:
+              typeof anc.charStart === "number" && Number.isFinite(anc.charStart)
+                ? Math.round(anc.charStart)
+                : null,
+            charEnd:
+              typeof anc.charEnd === "number" && Number.isFinite(anc.charEnd)
+                ? Math.round(anc.charEnd)
+                : null,
+            annotationId:
+              typeof anc.annotationId === "string" && anc.annotationId ? anc.annotationId : undefined,
+          };
+        }
+      }
+      pinnedNotes.push(note);
+    }
+  }
+
+  const stacks: BoardStack[] = rawStacks.map((stack) => ({
+    ...stack,
+    itemIds: Array.from(new Set(stack.itemIds.filter((id) => validPinnedIds.has(id)))),
+  }));
+
+  const dividers: BoardDivider[] = [];
+  if (Array.isArray(obj.dividers)) {
+    for (const item of obj.dividers) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id !== "string" || !rec.id) continue;
+      dividers.push({
+        id: rec.id,
+        title: typeof rec.title === "string" && rec.title.trim() ? rec.title : "章节分区",
+        color: typeof rec.color === "string" ? rec.color : STAGE_COLORS[1],
+        y: Math.round(finiteNumber(rec.y, 240)),
       });
     }
   }
@@ -244,6 +380,8 @@ export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
     customEdges,
     pinnedNotes,
     groups,
+    stacks,
+    dividers,
     node_meta,
   };
 }
@@ -256,8 +394,13 @@ export function cloneOverlay(overlay: GraphBoardOverlay): GraphBoardOverlay {
     ),
     stages: overlay.stages.map((s) => ({ ...s })),
     customEdges: overlay.customEdges.map((e) => ({ ...e })),
-    pinnedNotes: overlay.pinnedNotes.map((n) => ({ ...n })),
+    pinnedNotes: overlay.pinnedNotes.map((n) => ({
+      ...n,
+      sourceAnchor: n.sourceAnchor ? { ...n.sourceAnchor } : undefined,
+    })),
     groups: overlay.groups.map((g) => ({ ...g })),
+    stacks: overlay.stacks.map((st) => ({ ...st, itemIds: [...st.itemIds] })),
+    dividers: overlay.dividers.map((d) => ({ ...d })),
     node_meta: Object.fromEntries(
       Object.entries(overlay.node_meta).map(([k, v]) => [k, { ...v }]),
     ),

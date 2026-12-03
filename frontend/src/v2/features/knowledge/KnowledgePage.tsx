@@ -27,12 +27,15 @@ import {
   ListTree,
   Loader2,
   Network,
+  PanelLeft,
+  PanelLeftClose,
   PanelRight,
   PanelRightClose,
   Plus,
   Quote,
   RefreshCw,
   Search,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -45,6 +48,7 @@ import {
   useGraphsQuery,
   useSourceContentQuery,
   useSourceDetailQuery,
+  useSourcesQuery,
 } from "../../api/queries";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
@@ -60,6 +64,7 @@ import {
 import { EmptyState } from "../../components/ui/EmptyState";
 import { FieldLabel, Input, Textarea } from "../../components/ui/Input";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
+import { CompactSelect } from "../../components/ui/Select";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
@@ -79,13 +84,18 @@ import {
   type KnowledgeViewMode,
 } from "../../lib/navigation";
 import { locateClueParagraph } from "../../lib/tagTree";
-import { STAGE_COLORS, useBoardStore } from "../../stores/boardStore";
+import { STAGE_COLORS, useBoardStore, type BoardSourceAnchor } from "../../stores/boardStore";
 import { useUiStore } from "../../stores/uiStore";
+import type { DocumentLocator } from "../workspace/DocumentPane";
 import { ConceptAlignmentDrawer } from "./ConceptAlignmentDrawer";
-import type { NormalizedEdge } from "./RelationGraphCanvas";
+import type { NormalizedEdge, PendingBoardExcerpt } from "./RelationGraphCanvas";
 
 const LazyRelationGraphCanvas = lazy(() =>
   import("./RelationGraphCanvas").then((mod) => ({ default: mod.RelationGraphCanvas })),
+);
+
+const LazyDocumentPane = lazy(() =>
+  import("../workspace/DocumentPane").then((mod) => ({ default: mod.DocumentPane })),
 );
 
 type NodeMineralKey = "question" | "conclusion" | "method" | "case" | "formula" | "concept" | "source";
@@ -388,6 +398,116 @@ export default function KnowledgePage() {
   const { data: pendingAlignments } = useConceptAlignmentReviewsQuery(activeGraphId ?? undefined, "pending");
   const pendingAlignmentCount = pendingAlignments?.items?.length ?? 0;
 
+  // LiquidText-style Parallel Left Document Reader + Multi-Document Excerpt Sync
+  const { data: allSources = [] } = useSourcesQuery(false);
+  const [parallelReaderOpen, setParallelReaderOpen] = useState(false);
+  const [parallelReaderPct, setParallelReaderPct] = useState(44);
+  const [draggingParallelSplit, setDraggingParallelSplit] = useState(false);
+  const [parallelSourceId, setParallelSourceId] = useState<string>("");
+  const [parallelVersionId, setParallelVersionId] = useState<string | undefined>(undefined);
+  const [parallelLocator, setParallelLocator] = useState<DocumentLocator | null>(null);
+  const [pendingExcerpt, setPendingExcerpt] = useState<PendingBoardExcerpt | null>(null);
+  const parallelStageRef = useRef<HTMLDivElement>(null);
+
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
+  const [deletingGraph, setDeletingGraph] = useState(false);
+
+  const handleConfirmDeleteGraph = async () => {
+    if (!deleteTarget || deletingGraph) return;
+    setDeletingGraph(true);
+    const { id: targetId, title: targetTitle } = deleteTarget;
+    try {
+      await api.deleteGraph(targetId);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: queryKeys.graphs() }),
+        qc.invalidateQueries({ queryKey: ["galaxy"] }),
+        qc.invalidateQueries({ queryKey: queryKeys.libraryOverview() }),
+      ]);
+      if (activeGraphId === targetId) {
+        const nextGraph = graphs.find((g) => g.id !== targetId);
+        setParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.delete("focus");
+            next.delete("node");
+            if (nextGraph) next.set("graph", nextGraph.id);
+            else next.delete("graph");
+            return next;
+          },
+          { replace: true },
+        );
+      }
+      setDeleteTarget(null);
+      pushToast({
+        kind: "success",
+        title: `已删除白板「${targetTitle}」`,
+        description: "白板节点已清理，资料库原件保持完好。",
+      });
+    } catch (err) {
+      pushToast({
+        kind: "error",
+        title: "删除白板失败",
+        description: errorMessage(err),
+      });
+    } finally {
+      setDeletingGraph(false);
+    }
+  };
+
+  const effectiveParallelSourceId =
+    parallelSourceId || detail?.graph.source_id || allSources[0]?.id || "";
+  const effectiveParallelVersionId =
+    parallelSourceId && parallelSourceId !== detail?.graph.source_id
+      ? parallelVersionId
+      : parallelVersionId ?? (detail?.graph.source_version_id || undefined);
+
+  const parallelSourceOptions = useMemo(
+    () =>
+      allSources.map((src) => ({
+        value: src.id,
+        label: cleanDisplayTitle(src.title || src.source_name || src.id),
+      })),
+    [allSources],
+  );
+
+  const handleSendExcerptToBoard = useCallback((anchor: BoardSourceAnchor) => {
+    setPendingExcerpt({ nonce: Date.now() + Math.random(), anchor });
+  }, []);
+
+  const handleJumpToSourceAnchor = useCallback((anchor: BoardSourceAnchor) => {
+    setParallelReaderOpen(true);
+    setParallelSourceId(anchor.sourceId);
+    setParallelVersionId(anchor.versionId);
+    setParallelLocator({
+      start: anchor.charStart ?? undefined,
+      end: anchor.charEnd ?? undefined,
+      snippet: anchor.quote,
+      page: anchor.page ?? null,
+      nonce: Date.now(),
+    });
+  }, []);
+
+  const handleParallelSplitPointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      setDraggingParallelSplit(true);
+      const onMove = (moveEv: PointerEvent) => {
+        const rect = parallelStageRef.current?.getBoundingClientRect();
+        if (!rect || rect.width <= 0) return;
+        const pct = ((moveEv.clientX - rect.left) / rect.width) * 100;
+        setParallelReaderPct(Math.round(Math.min(62, Math.max(28, pct))));
+      };
+      const onUp = () => {
+        setDraggingParallelSplit(false);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [],
+  );
+
   const handleCreateBoardCard = (event: FormEvent) => {
     event.preventDefault();
     if (!detail) return;
@@ -414,6 +534,9 @@ export default function KnowledgePage() {
     setSelectedEdgeId(null);
     setExpandedEvidenceIds(new Set());
     setNodeTypeFilter("all");
+    setParallelSourceId("");
+    setParallelVersionId(undefined);
+    setParallelLocator(null);
   }, [activeGraphId]);
 
   const filteredGraphs = useMemo(() => {
@@ -727,38 +850,56 @@ export default function KnowledgePage() {
                       const cleanTitle = cleanDisplayTitle(g.title, "未命名脉络");
                       const dateLabel = formatShortDate(g.updated_at || g.created_at);
                       return (
-                        <button
+                        <div
                           key={g.id}
-                          type="button"
-                          onClick={() => selectGraph(g.id)}
                           className={cn(
-                            "v2-pressable w-full text-left px-3 py-2.5 rounded-xl transition-colors flex items-start justify-between gap-2.5",
+                            "group/row w-full rounded-xl transition-colors flex items-center gap-1 pr-1.5",
                             active
                               ? "v2-nav-active"
                               : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                           )}
                         >
-                          <div className="min-w-0 flex-1">
-                            <p
-                              className="reader-serif text-sm font-semibold truncate text-[var(--ink-primary)]"
-                              title={cleanTitle}
-                            >
-                              {cleanTitle}
-                            </p>
-                            <div className="mt-1 flex items-center gap-2 text-xs text-[var(--ink-muted)] min-w-0">
-                              {g.source_name ? (
-                                <span className="inline-flex items-center gap-1 truncate">
-                                  <BookOpen className="h-3 w-3 shrink-0" />
-                                  <span className="truncate">{cleanDisplayTitle(g.source_name, g.source_name)}</span>
-                                </span>
-                              ) : null}
-                              <span className="shrink-0 tabular-nums">{dateLabel}</span>
+                          <button
+                            type="button"
+                            onClick={() => selectGraph(g.id)}
+                            className="v2-pressable flex-1 min-w-0 text-left px-3 py-2.5 flex items-start justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p
+                                className="reader-serif text-sm font-semibold truncate text-[var(--ink-primary)]"
+                                title={cleanTitle}
+                              >
+                                {cleanTitle}
+                              </p>
+                              <div className="mt-1 flex items-center gap-2 text-xs text-[var(--ink-muted)] min-w-0">
+                                {g.source_name ? (
+                                  <span className="inline-flex items-center gap-1 truncate">
+                                    <BookOpen className="h-3 w-3 shrink-0" />
+                                    <span className="truncate">{cleanDisplayTitle(g.source_name, g.source_name)}</span>
+                                  </span>
+                                ) : null}
+                                <span className="shrink-0 tabular-nums">{dateLabel}</span>
+                              </div>
                             </div>
-                          </div>
-                          {active ? (
-                            <Check className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" />
-                          ) : null}
-                        </button>
+                            {active ? (
+                              <Check className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" />
+                            ) : null}
+                          </button>
+                          <SimpleTooltip label="删除此白板" side="right">
+                            <button
+                              type="button"
+                              aria-label={`删除白板 ${cleanTitle}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSwitcherOpen(false);
+                                setDeleteTarget({ id: g.id, title: cleanTitle });
+                              }}
+                              className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-muted)] opacity-70 hover:opacity-100 hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition-colors shrink-0"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </SimpleTooltip>
+                        </div>
                       );
                     })
                   )}
@@ -779,6 +920,23 @@ export default function KnowledgePage() {
           }
           actions={
             <>
+              {allSources.length > 0 ? (
+                <SimpleTooltip label="在左侧展开并行原文阅读（支持跨文档切换与拖拽摘录到白板）" side="bottom">
+                  <Button
+                    size="sm"
+                    variant={parallelReaderOpen ? "secondary" : "ghost"}
+                    onClick={() => setParallelReaderOpen((v) => !v)}
+                  >
+                    {parallelReaderOpen ? (
+                      <PanelLeftClose className="h-3.5 w-3.5" />
+                    ) : (
+                      <PanelLeft className="h-3.5 w-3.5" />
+                    )}
+                    <span className="hidden md:inline">阅读分屏</span>
+                  </Button>
+                </SimpleTooltip>
+              ) : null}
+
               {detail?.graph.source_id ? (
                 <SimpleTooltip label="展开或收起右侧原文高亮抽屉" side="bottom">
                   <Button
@@ -852,6 +1010,20 @@ export default function KnowledgePage() {
               ) : null}
 
               {detail ? (
+                <SimpleTooltip label="删除当前白板（保留原资料）" side="bottom">
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label="删除当前白板"
+                    onClick={() => setDeleteTarget({ id: detail.graph.id, title: activeTitle })}
+                    className="text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)]"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                </SimpleTooltip>
+              ) : null}
+
+              {detail ? (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <Button size="icon" variant="ghost" aria-label="导出与选项" title="导出与选项">
@@ -887,6 +1059,52 @@ export default function KnowledgePage() {
                         {showRejected ? "隐藏已拒绝关系" : `显示已拒绝关系 (${rejectedCount})`}
                       </DropdownMenuItem>
                     ) : null}
+                    <DropdownMenuItem
+                      className="text-[var(--danger)] focus:text-[var(--danger)]"
+                      onSelect={() => {
+                        const targetId = detail.graph.id;
+                        const targetTitle = activeTitle;
+                        void api
+                          .archiveGraph(targetId)
+                          .then(async () => {
+                            await qc.invalidateQueries({ queryKey: queryKeys.graphs() });
+                            const nextGraph = graphs.find((g) => g.id !== targetId);
+                            setParams(
+                              (prev) => {
+                                const next = new URLSearchParams(prev);
+                                next.delete("focus");
+                                next.delete("node");
+                                if (nextGraph) next.set("graph", nextGraph.id);
+                                else next.delete("graph");
+                                return next;
+                              },
+                              { replace: true },
+                            );
+                            pushToast({
+                              kind: "info",
+                              title: `已移除白板「${targetTitle}」（原资料已保留）`,
+                              timeoutMs: 8000,
+                              action: {
+                                label: "撤销",
+                                onClick: async () => {
+                                  await api.restoreGraph(targetId);
+                                  await qc.invalidateQueries({ queryKey: queryKeys.graphs() });
+                                  pushToast({ kind: "success", title: "已恢复该白板" });
+                                },
+                              },
+                            });
+                          })
+                          .catch((err) => {
+                            pushToast({
+                              kind: "error",
+                              title: "移除白板失败",
+                              description: errorMessage(err),
+                            });
+                          });
+                      }}
+                    >
+                      移除此白板（保留原资料）
+                    </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
               ) : null}
@@ -894,8 +1112,87 @@ export default function KnowledgePage() {
           }
         />
 
-      {/* Main Full-Width Stage + Contextual Right Inspector */}
-      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+      {/* Main Full-Width Stage + Optional Parallel Left Document Reader + Contextual Right Inspector */}
+      <div
+        ref={parallelStageRef}
+        className={cn(
+          "relative flex-1 min-h-0 flex overflow-hidden",
+          draggingParallelSplit && "select-none cursor-col-resize",
+        )}
+      >
+        {parallelReaderOpen && effectiveParallelSourceId ? (
+          <>
+            <section
+              aria-label="并行原文阅读区"
+              style={{ width: `${parallelReaderPct}%` }}
+              className="hidden lg:flex h-full min-w-[300px] max-w-[65%] flex-col bg-[var(--bg-surface)] shrink-0 overflow-hidden"
+            >
+              <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-app)] flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                  <BookOpen className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  {parallelSourceOptions.length > 1 ? (
+                    <CompactSelect<string>
+                      value={effectiveParallelSourceId}
+                      onValueChange={(nextId) => {
+                        setParallelSourceId(nextId);
+                        setParallelVersionId(undefined);
+                        setParallelLocator(null);
+                      }}
+                      options={parallelSourceOptions}
+                      ariaLabel="切换对照阅读资料"
+                      className="h-7 text-xs max-w-64"
+                    />
+                  ) : (
+                    <span className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                      {parallelSourceOptions[0]?.label || "关联原文"}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭阅读分屏"
+                  onClick={() => setParallelReaderOpen(false)}
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+                <Suspense
+                  fallback={
+                    <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      正在加载原文阅读器…
+                    </div>
+                  }
+                >
+                  <LazyDocumentPane
+                    sourceId={effectiveParallelSourceId}
+                    versionId={effectiveParallelVersionId}
+                    locator={parallelLocator}
+                    showPageHeader={false}
+                    onVersionChange={(nextVer) => {
+                      setParallelVersionId(nextVer);
+                      setParallelLocator(null);
+                    }}
+                    onClearLocator={() => setParallelLocator(null)}
+                    onSendExcerptToBoard={handleSendExcerptToBoard}
+                  />
+                </Suspense>
+              </div>
+            </section>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              title="拖动调整阅读与白板宽度，双击复位"
+              data-dragging={draggingParallelSplit ? "true" : "false"}
+              onPointerDown={handleParallelSplitPointerDown}
+              onDoubleClick={() => setParallelReaderPct(44)}
+              className="hidden lg:block v2-parallel-splitter"
+            />
+          </>
+        ) : null}
+
         <div className="flex-1 min-w-0 h-full overflow-hidden">
           {!activeGraphId && !catalogLoading ? (
             <div className="h-full flex items-center justify-center bg-[var(--bg-app)]">
@@ -959,6 +1256,7 @@ export default function KnowledgePage() {
                 selectedNodeId={selectedNodeId}
                 selectedEdgeId={selectedEdgeId}
                 focusNodeId={focusParam}
+                pendingExcerpt={pendingExcerpt}
                 onSelectNode={(id) => {
                   syncFocusParam(id);
                   if (!id) setSourceSplitOpen(false);
@@ -967,6 +1265,7 @@ export default function KnowledgePage() {
                   setSelectedEdgeId(id);
                 }}
                 onRequestAddNode={() => setAddCardOpen(true)}
+                onJumpToSourceAnchor={handleJumpToSourceAnchor}
               />
             </Suspense>
           ) : detail ? (
@@ -1792,6 +2091,41 @@ export default function KnowledgePage() {
               </Button>
             </div>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirm Permanent Delete Whiteboard Dialog */}
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(next) => {
+          if (!deletingGraph && !next) setDeleteTarget(null);
+        }}
+      >
+        <DialogContent
+          title={`删除白板「${deleteTarget?.title ?? ""}」？`}
+          description="将永久删除该白板及其节点与画布编排，并自动清理概念星图中不再被引用的孤立概念；资料库中的原始文档保持完整不受影响。"
+          className="max-w-md"
+        >
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={deletingGraph}
+              onClick={() => setDeleteTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={deletingGraph}
+              onClick={() => void handleConfirmDeleteGraph()}
+              className="bg-[var(--danger)] hover:bg-[var(--danger)]/90 text-white"
+            >
+              {deletingGraph ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              {deletingGraph ? "正在删除…" : "确认删除"}
+            </Button>
+          </div>
         </DialogContent>
       </Dialog>
       </div>

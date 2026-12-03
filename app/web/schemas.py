@@ -151,6 +151,7 @@ class ConceptAlignmentReviewResolveRequest(BaseModel):
 class VaultImportRequest(BaseModel):
     path: str
     limit: Optional[int] = None
+    generate_graphs: bool = True
 
 
 class LegacyMigrationRequest(BaseModel):

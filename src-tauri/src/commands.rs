@@ -17,6 +17,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Clone, Serialize)]
@@ -461,6 +462,35 @@ pub fn focus_main_window(app: AppHandle, route: Option<String>) -> Result<(), St
     }
 
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_window_progress(
+    app: AppHandle,
+    status: String,
+    progress: Option<u64>,
+) -> Result<(), String> {
+    let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return Ok(());
+    };
+    let parsed_status = match status.trim().to_ascii_lowercase().as_str() {
+        "normal" => ProgressBarStatus::Normal,
+        "indeterminate" => ProgressBarStatus::Indeterminate,
+        "error" => ProgressBarStatus::Error,
+        "paused" => ProgressBarStatus::Paused,
+        _ => ProgressBarStatus::None,
+    };
+    let clamped_progress = progress.map(|p| p.min(100));
+    let state = ProgressBarState {
+        status: Some(parsed_status),
+        progress: if matches!(parsed_status, ProgressBarStatus::None | ProgressBarStatus::Indeterminate) {
+            None
+        } else {
+            clamped_progress
+        },
+    };
+    win.set_progress_bar(state)
+        .map_err(|err| format!("更新任务栏进度失败: {err}"))
 }
 
 #[tauri::command]

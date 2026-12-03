@@ -153,6 +153,69 @@ class TestDocParserAdaptation(unittest.TestCase):
             self.assertNotIn("*******************", res["content"])
             self.assertEqual(_derive_graph_title(rst_sample), "Python 内置对象参考")
 
+    def test_rst_grid_table_simple_table_and_cjk_wrap_conversion(self) -> None:
+        sphinx_txt = (
+            '产生布尔值结果的运算和内置函数总是返回 "0" 或 "False" 作为假值，"1" 或 "True" 作为真值，除非另行说明。\n'
+            '（重要例外：布尔运算 "or" 和 "and" 总\n'
+            '是返回其中一个操作数。）\n\n'
+            '布尔运算 --- "and", "or", "not"\n'
+            '===============================\n\n'
+            '这些属于布尔运算，按优先级升序排列：\n\n'
+            '+---------------+-----------------------------------+---------+\n'
+            '| 运算          | 结果：                            | 备注    |\n'
+            '|===============|===================================|=========|\n'
+            '| "x or y"      | 如果 x 为真值，则 x，否则 y       | (1)     |\n'
+            '+---------------+-----------------------------------+---------+\n'
+            '| "x and y"     | 如果 x 为假值，则返回 x，否则     | (2)     |\n'
+            '|               | 返回 y                            |         |\n'
+            '+---------------+-----------------------------------+---------+\n'
+            '| "not x"       | 如果 x 为假值，则为 "True"，否    | (3)     |\n'
+            '|               | 则为 "False"                      |         |\n'
+            '+---------------+-----------------------------------+---------+\n\n'
+            '========  ==================\n'
+            '类型      说明\n'
+            '========  ==================\n'
+            'int       任意精度整数\n'
+            'float     双精度\n'
+            '          浮点数\n'
+            '========  ==================\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "stdtypes.txt"
+            fp.write_text(sphinx_txt, encoding="utf-8")
+            res = parse_document(str(fp))
+            self.assertNotIn("error", res)
+            content = res["content"]
+            self.assertIn("总是返回其中一个操作数", content)
+            self.assertIn('## 布尔运算 --- "and", "or", "not"', content)
+            self.assertIn("| 运算 | 结果： | 备注 |", content)
+            self.assertIn("| --- | --- | --- |", content)
+            self.assertIn('| "x and y" | 如果 x 为假值，则返回 x，否则返回 y | (2) |', content)
+            self.assertIn('| "not x" | 如果 x 为假值，则为 "True"，否则为 "False" | (3) |', content)
+            self.assertNotIn("+---------------+", content)
+            self.assertNotIn("|===============|", content)
+            self.assertIn("| 类型 | 说明 |", content)
+            self.assertIn("| float | 双精度浮点数 |", content)
+
+    def test_python_doctest_blocks_fenced_and_sphinx_literals_cleaned(self) -> None:
+        doctest_txt = (
+            "返回表示一个整数的字节数组。\n\n"
+            "   >>> (1024).to_bytes(2, byteorder='big')\n"
+            "   b'\\x04\\x00'\n"
+            "   >>> (-1024).to_bytes(10, byteorder='big', signed=True)\n"
+            "   b'\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfc\\x00'\n\n"
+            "byteorder 参数确定用于表示整数的字节序，默认为 \"\"'big'\"\"。\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "int_docs.txt"
+            fp.write_text(doctest_txt, encoding="utf-8")
+            res = parse_document(str(fp))
+            self.assertNotIn("error", res)
+            content = res["content"]
+            self.assertIn("```python\n>>> (1024).to_bytes(2, byteorder='big')\nb'\\x04\\x00'", content)
+            self.assertIn("`\'big\'`", content)
+            self.assertNotIn('""\'big\'""', content)
+
 
 class DocParserFidelityTests(unittest.TestCase):
     def test_parse_html_preserves_headings_tables_links_and_emphasis(self) -> None:

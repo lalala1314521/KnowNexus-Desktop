@@ -200,7 +200,7 @@ type UiState = {
   shortcutSheetOpen: boolean;
   importOpen: boolean;
   onboardingOpen: boolean;
-  droppedFile: File | null;
+  droppedFiles: File[];
   toasts: ToastItem[];
   setTheme: (theme: ThemePreference) => void;
   toggleTheme: () => void;
@@ -238,7 +238,7 @@ type UiState = {
   setShortcutSheetOpen: (open: boolean) => void;
   setImportOpen: (open: boolean) => void;
   setOnboardingOpen: (open: boolean) => void;
-  setDroppedFile: (file: File | null) => void;
+  setDroppedFiles: (files: File[]) => void;
   pushToast: (toast: Omit<ToastItem, "id">) => void;
   dismissToast: (id: string) => void;
   exportPrefsPayload: () => Record<string, unknown>;
@@ -304,7 +304,7 @@ export const useUiStore = create<UiState>((set, get) => {
     shortcutSheetOpen: false,
     importOpen: false,
     onboardingOpen: false,
-    droppedFile: null,
+    droppedFiles: [],
     toasts: [],
 
     setTheme: (theme) => {
@@ -599,7 +599,7 @@ export const useUiStore = create<UiState>((set, get) => {
     setShortcutSheetOpen: (open) => set({ shortcutSheetOpen: open }),
     setImportOpen: (open) => set({ importOpen: open }),
     setOnboardingOpen: (open) => set({ onboardingOpen: open }),
-    setDroppedFile: (file) => set({ droppedFile: file }),
+    setDroppedFiles: (files) => set({ droppedFiles: files }),
 
     pushToast: (toast) => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;

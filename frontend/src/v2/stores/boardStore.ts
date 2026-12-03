@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api, ApiHttpError } from "../../api";
 import {
   BOARD_SCHEMA_VERSION,
+  CARD_COLOR_PALETTE,
   CLUE_EDGE_PRESETS,
   EMPTY_BOARD_OVERLAY,
   STAGE_COLORS,
@@ -16,11 +17,14 @@ import {
   undoBoardHistory,
   type AlignKind,
   type BoardCustomEdge,
+  type BoardDivider,
   type BoardGroup,
   type BoardHistory,
   type BoardNodeMeta,
   type BoardPinnedNote,
   type BoardPoint,
+  type BoardSourceAnchor,
+  type BoardStack,
   type BoardStageZone,
   type BoxItem,
   type GraphBoardOverlay,
@@ -29,6 +33,7 @@ import { desktopBridge } from "../lib/desktopBridge";
 
 export {
   BOARD_SCHEMA_VERSION,
+  CARD_COLOR_PALETTE,
   CLUE_EDGE_PRESETS,
   EMPTY_BOARD_OVERLAY,
   STAGE_COLORS,
@@ -36,10 +41,13 @@ export {
   normalizeBoardOverlay,
   type AlignKind,
   type BoardCustomEdge,
+  type BoardDivider,
   type BoardGroup,
   type BoardNodeMeta,
   type BoardPinnedNote,
   type BoardPoint,
+  type BoardSourceAnchor,
+  type BoardStack,
   type BoardStageZone,
   type BoxItem,
   type GraphBoardOverlay,
@@ -92,6 +100,7 @@ type BoardStoreState = {
       stagePositions?: Record<string, BoardPoint>;
       groupPositions?: Record<string, BoardPoint>;
       pinnedNotePositions?: Record<string, BoardPoint>;
+      stackPositions?: Record<string, BoardPoint>;
     },
   ) => void;
   resetNodePositions: (graphId: string, unlockedOnly?: boolean) => void;
@@ -133,19 +142,75 @@ type BoardStoreState = {
       groupIds?: string[];
       pinnedNoteIds?: string[];
       customEdgeIds?: string[];
+      stackIds?: string[];
+      dividerIds?: string[];
     },
   ) => void;
   addCustomEdge: (
     graphId: string,
-    input: { from: string; to: string; label: string; color: string },
+    input: {
+      from: string;
+      to: string;
+      label: string;
+      color: string;
+      curve?: "bezier" | "straight";
+      directed?: boolean;
+      animated?: boolean;
+    },
   ) => BoardCustomEdge | null;
+  updateCustomEdge: (
+    graphId: string,
+    edgeId: string,
+    patch: Partial<Pick<BoardCustomEdge, "label" | "color" | "curve" | "directed" | "animated">>,
+  ) => void;
+  reverseCustomEdge: (graphId: string, edgeId: string) => void;
   removeCustomEdge: (graphId: string, edgeId: string) => void;
   addPinnedNote: (
     graphId: string,
-    input: { title: string; body: string; color?: string; x?: number; y?: number },
+    input: {
+      title: string;
+      body: string;
+      color?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      kind?: "note" | "excerpt";
+      heading?: "normal" | "h1" | "h2";
+      stackId?: string | null;
+      sourceAnchor?: BoardSourceAnchor;
+    },
   ) => BoardPinnedNote;
+  updatePinnedNote: (
+    graphId: string,
+    noteId: string,
+    patch: Partial<
+      Pick<BoardPinnedNote, "title" | "body" | "color" | "width" | "kind" | "heading" | "sourceAnchor">
+    >,
+  ) => void;
   movePinnedNote: (graphId: string, noteId: string, pos: BoardPoint) => void;
   removePinnedNote: (graphId: string, noteId: string) => void;
+  addStack: (
+    graphId: string,
+    input?: { title?: string; color?: string; x?: number; y?: number; width?: number; itemIds?: string[] },
+  ) => BoardStack;
+  updateStack: (
+    graphId: string,
+    stackId: string,
+    patch: Partial<Pick<BoardStack, "title" | "color" | "x" | "y" | "width" | "collapsed" | "itemIds">>,
+  ) => void;
+  moveStack: (graphId: string, stackId: string, pos: BoardPoint) => void;
+  removeStack: (graphId: string, stackId: string) => void;
+  attachNoteToStack: (graphId: string, noteId: string, stackId: string | null) => void;
+  addDivider: (
+    graphId: string,
+    input?: { title?: string; color?: string; y?: number },
+  ) => BoardDivider;
+  updateDivider: (
+    graphId: string,
+    dividerId: string,
+    patch: Partial<Pick<BoardDivider, "title" | "color" | "y">>,
+  ) => void;
+  removeDivider: (graphId: string, dividerId: string) => void;
   undo: (graphId: string) => boolean;
   redo: (graphId: string) => boolean;
   hydrateFromWorkspace: (
@@ -267,7 +332,9 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       const hasGroups = updates.groupPositions && Object.keys(updates.groupPositions).length > 0;
       const hasPinned =
         updates.pinnedNotePositions && Object.keys(updates.pinnedNotePositions).length > 0;
-      if (!hasNodes && !hasStages && !hasGroups && !hasPinned) return;
+      const hasStacks =
+        updates.stackPositions && Object.keys(updates.stackPositions).length > 0;
+      if (!hasNodes && !hasStages && !hasGroups && !hasPinned && !hasStacks) return;
 
       patchGraph(graphId, (cur) => {
         const nextPositions = { ...cur.positions };
@@ -294,12 +361,19 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
               return pt ? { ...n, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : n;
             })
           : cur.pinnedNotes;
+        const nextStacks = updates.stackPositions
+          ? cur.stacks.map((st) => {
+              const pt = updates.stackPositions?.[st.id];
+              return pt ? { ...st, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : st;
+            })
+          : cur.stacks;
         return {
           ...cur,
           positions: nextPositions,
           stages: nextStages,
           groups: nextGroups,
           pinnedNotes: nextPinned,
+          stacks: nextStacks,
         };
       });
     },
@@ -598,7 +672,16 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       const groupSet = new Set(selection.groupIds ?? []);
       const pinnedSet = new Set(selection.pinnedNoteIds ?? []);
       const edgeSet = new Set(selection.customEdgeIds ?? []);
-      if (stageSet.size === 0 && groupSet.size === 0 && pinnedSet.size === 0 && edgeSet.size === 0) {
+      const stackSet = new Set(selection.stackIds ?? []);
+      const dividerSet = new Set(selection.dividerIds ?? []);
+      if (
+        stageSet.size === 0 &&
+        groupSet.size === 0 &&
+        pinnedSet.size === 0 &&
+        edgeSet.size === 0 &&
+        stackSet.size === 0 &&
+        dividerSet.size === 0
+      ) {
         return;
       }
       patchGraph(graphId, (cur) => {
@@ -639,32 +722,73 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
           node_meta: nextMeta,
           stages: cur.stages.filter((s) => !stageSet.has(s.id)),
           groups: cur.groups.filter((g) => !groupSet.has(g.id)),
+          dividers: cur.dividers.filter((d) => !dividerSet.has(d.id)),
+          stacks: cur.stacks
+            .filter((st) => !stackSet.has(st.id))
+            .map((st) => ({
+              ...st,
+              itemIds: st.itemIds.filter((id) => !pinnedSet.has(id)),
+            })),
           pinnedNotes: cur.pinnedNotes
             .filter((n) => !pinnedSet.has(n.id))
-            .map((n) => (promotedPinned[n.id] ? { ...n, ...promotedPinned[n.id] } : n)),
+            .map((n) => {
+              const moved = promotedPinned[n.id] ? { ...n, ...promotedPinned[n.id] } : n;
+              if (moved.stackId && stackSet.has(moved.stackId)) {
+                const { stackId: _drop, ...rest } = moved;
+                return rest;
+              }
+              return moved;
+            }),
           customEdges: cur.customEdges.filter(
-            (e) => !edgeSet.has(e.id) && !pinnedSet.has(e.from) && !pinnedSet.has(e.to),
+            (e) =>
+              !edgeSet.has(e.id) &&
+              !pinnedSet.has(e.from) &&
+              !pinnedSet.has(e.to) &&
+              !stackSet.has(e.from) &&
+              !stackSet.has(e.to),
           ),
         };
       });
     },
 
-    addCustomEdge: (graphId, { from, to, label, color }) => {
+    addCustomEdge: (graphId, { from, to, label, color, curve, directed, animated }) => {
       if (!graphId || !from || !to || from === to) return null;
       const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+      const cleanLabel = label.trim();
       const exists = cur.customEdges.some(
-        (e) => e.from === from && e.to === to && e.label === label,
+        (e) => e.from === from && e.to === to && e.label === cleanLabel,
       );
       if (exists) return null;
       const edge: BoardCustomEdge = {
         id: `cedge-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         from,
         to,
-        label: label.trim() || "推演",
+        label: cleanLabel,
         color,
+        curve: curve ?? "bezier",
+        directed: directed ?? true,
+        animated: animated ?? false,
       };
       patchGraph(graphId, (c) => ({ ...c, customEdges: [...c.customEdges, edge] }));
       return edge;
+    },
+
+    updateCustomEdge: (graphId, edgeId, patch) => {
+      if (!graphId || !edgeId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        customEdges: cur.customEdges.map((e) => (e.id === edgeId ? { ...e, ...patch } : e)),
+      }));
+    },
+
+    reverseCustomEdge: (graphId, edgeId) => {
+      if (!graphId || !edgeId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        customEdges: cur.customEdges.map((e) =>
+          e.id === edgeId ? { ...e, from: e.to, to: e.from } : e,
+        ),
+      }));
     },
 
     removeCustomEdge: (graphId, edgeId) => {
@@ -674,19 +798,45 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       }));
     },
 
-    addPinnedNote: (graphId, { title, body, color = "#d97706", x, y }) => {
+    addPinnedNote: (
+      graphId,
+      { title, body, color = "#d97706", x, y, width, kind, heading, stackId, sourceAnchor },
+    ) => {
       const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
       const idx = cur.pinnedNotes.length;
       const note: BoardPinnedNote = {
         id: `pnote-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        title: title.trim() || "推理便签",
+        title: title.trim(),
         body: body.trim(),
         color,
         x: snapToGridValue(x ?? 80 + (idx % 3) * 260),
         y: snapToGridValue(y ?? 80 + Math.floor(idx / 3) * 160),
+        ...(width ? { width: Math.max(180, Math.min(480, Math.round(width))) } : {}),
+        ...(kind ? { kind } : {}),
+        ...(heading ? { heading } : {}),
+        ...(stackId ? { stackId } : {}),
+        ...(sourceAnchor ? { sourceAnchor } : {}),
       };
-      patchGraph(graphId, (c) => ({ ...c, pinnedNotes: [...c.pinnedNotes, note] }));
+      patchGraph(graphId, (c) => ({
+        ...c,
+        pinnedNotes: [...c.pinnedNotes, note],
+        stacks: stackId
+          ? c.stacks.map((st) =>
+              st.id === stackId && !st.itemIds.includes(note.id)
+                ? { ...st, itemIds: [...st.itemIds, note.id] }
+                : st,
+            )
+          : c.stacks,
+      }));
       return note;
+    },
+
+    updatePinnedNote: (graphId, noteId, patch) => {
+      if (!graphId || !noteId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        pinnedNotes: cur.pinnedNotes.map((n) => (n.id === noteId ? { ...n, ...patch } : n)),
+      }));
     },
 
     movePinnedNote: (graphId, noteId, pos) => {
@@ -706,9 +856,146 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
           ...cur,
           node_meta: nextMeta,
           pinnedNotes: cur.pinnedNotes.filter((n) => n.id !== noteId),
+          stacks: cur.stacks.map((st) => ({
+            ...st,
+            itemIds: st.itemIds.filter((id) => id !== noteId),
+          })),
           customEdges: cur.customEdges.filter((e) => e.from !== noteId && e.to !== noteId),
         };
       });
+    },
+
+    addStack: (graphId, input) => {
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+      const idx = cur.stacks.length;
+      const stack: BoardStack = {
+        id: `stack-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: input?.title?.trim() || `卡片栈 ${idx + 1}`,
+        color: input?.color || STAGE_COLORS[(idx + 1) % STAGE_COLORS.length],
+        x: snapToGridValue(input?.x ?? 120 + (idx % 3) * 320),
+        y: snapToGridValue(input?.y ?? 100 + Math.floor(idx / 3) * 280),
+        width: Math.max(230, Math.round(input?.width ?? 272)),
+        collapsed: false,
+        itemIds: input?.itemIds ? Array.from(new Set(input.itemIds)) : [],
+      };
+      const itemSet = new Set(stack.itemIds);
+      patchGraph(graphId, (c) => ({
+        ...c,
+        stacks: [...c.stacks, stack],
+        pinnedNotes:
+          itemSet.size > 0
+            ? c.pinnedNotes.map((n) => (itemSet.has(n.id) ? { ...n, stackId: stack.id } : n))
+            : c.pinnedNotes,
+      }));
+      return stack;
+    },
+
+    updateStack: (graphId, stackId, patch) => {
+      if (!graphId || !stackId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        stacks: cur.stacks.map((st) =>
+          st.id === stackId
+            ? {
+                ...st,
+                ...patch,
+                x: patch.x !== undefined ? snapToGridValue(patch.x) : st.x,
+                y: patch.y !== undefined ? snapToGridValue(patch.y) : st.y,
+                width: patch.width !== undefined ? Math.max(230, snapToGridValue(patch.width)) : st.width,
+              }
+            : st,
+        ),
+      }));
+    },
+
+    moveStack: (graphId, stackId, pos) => {
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        stacks: cur.stacks.map((st) =>
+          st.id === stackId ? { ...st, x: snapToGridValue(pos.x), y: snapToGridValue(pos.y) } : st,
+        ),
+      }));
+    },
+
+    removeStack: (graphId, stackId) => {
+      patchGraph(graphId, (cur) => {
+        const target = cur.stacks.find((s) => s.id === stackId);
+        let offsetIdx = 0;
+        return {
+          ...cur,
+          stacks: cur.stacks.filter((st) => st.id !== stackId),
+          pinnedNotes: cur.pinnedNotes.map((n) => {
+            if (n.stackId !== stackId) return n;
+            const { stackId: _drop, ...rest } = n;
+            const yOffset = offsetIdx * 116;
+            offsetIdx += 1;
+            return {
+              ...rest,
+              x: snapToGridValue((target?.x ?? n.x) + 12),
+              y: snapToGridValue((target?.y ?? n.y) + 44 + yOffset),
+            };
+          }),
+          customEdges: cur.customEdges.filter((e) => e.from !== stackId && e.to !== stackId),
+        };
+      });
+    },
+
+    attachNoteToStack: (graphId, noteId, stackId) => {
+      if (!graphId || !noteId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        stacks: cur.stacks.map((st) => {
+          const filtered = st.itemIds.filter((id) => id !== noteId);
+          if (stackId && st.id === stackId) {
+            return { ...st, itemIds: [...filtered, noteId] };
+          }
+          return { ...st, itemIds: filtered };
+        }),
+        pinnedNotes: cur.pinnedNotes.map((n) => {
+          if (n.id !== noteId) return n;
+          if (!stackId) {
+            const { stackId: _drop, ...rest } = n;
+            return rest;
+          }
+          return { ...n, stackId };
+        }),
+      }));
+    },
+
+    addDivider: (graphId, input) => {
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+      const idx = cur.dividers.length;
+      const divider: BoardDivider = {
+        id: `div-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: input?.title?.trim() || `章节 ${idx + 1}`,
+        color: input?.color || STAGE_COLORS[(idx + 1) % STAGE_COLORS.length],
+        y: snapToGridValue(input?.y ?? 260 + idx * 360),
+      };
+      patchGraph(graphId, (c) => ({ ...c, dividers: [...c.dividers, divider] }));
+      return divider;
+    },
+
+    updateDivider: (graphId, dividerId, patch) => {
+      if (!graphId || !dividerId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        dividers: cur.dividers.map((d) =>
+          d.id === dividerId
+            ? {
+                ...d,
+                ...patch,
+                y: patch.y !== undefined ? snapToGridValue(patch.y) : d.y,
+              }
+            : d,
+        ),
+      }));
+    },
+
+    removeDivider: (graphId, dividerId) => {
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        dividers: cur.dividers.filter((d) => d.id !== dividerId),
+      }));
     },
 
     undo: (graphId) => {

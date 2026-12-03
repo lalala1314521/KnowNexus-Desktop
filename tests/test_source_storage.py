@@ -1182,3 +1182,60 @@ print(json.dumps(legacy_migration.migrate_legacy_graphs(dry_run=False), ensure_a
         for bad_id in ["../secrets/vault.key", "sub/a.md", "bad.exe", "..\\evil.md"]:
             bad = self.client.post("/api/v1/sources/import-staged", json={"staged_id": bad_id})
             self.assertEqual(bad.status_code, 400, f"expected 400 for {bad_id}")
+
+    def test_vault_import_discovers_multi_format_documents_and_skips_hidden_dirs(self):
+        vault = Path(self.temp_dir.name) / "multi-format-vault"
+        (vault / "papers").mkdir(parents=True)
+        (vault / ".git").mkdir(parents=True)
+        (vault / "node_modules").mkdir(parents=True)
+
+        (vault / "note.md").write_text("# Markdown 笔记\n\n核心概念整理。", encoding="utf-8")
+        (vault / "readme.txt").write_text("纯文本资料\n\n用于测试多格式批量导入。", encoding="utf-8")
+        (vault / "papers" / "article.html").write_text(
+            "<html><head><title>网页论文</title></head><body><h1>摘要</h1><p>多格式目录扫描正文。</p></body></html>",
+            encoding="utf-8",
+        )
+        (vault / "papers" / "script.py").write_text("def hello():\n    return 'world'\n", encoding="utf-8")
+        # Hidden/noise dirs and unsupported binaries must be ignored cleanly.
+        (vault / ".git" / "hidden.md").write_text("# Ignore me", encoding="utf-8")
+        (vault / "node_modules" / "pkg.md").write_text("# Ignore pkg", encoding="utf-8")
+        (vault / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        with patch("app.services.longtext.map_reduce", return_value={"node_payloads": [], "chunks": []}), \
+             patch("app.services.concept_alignment.align_graph_nodes", return_value=None):
+            resp = self.client.post("/api/v1/sources/import-vault", json={"path": str(vault)})
+        self.assertEqual(resp.status_code, 200)
+        report = resp.json()["data"]
+        self.assertEqual(report["files_found"], 4)
+        self.assertEqual(report["imported"], 4)
+        self.assertEqual(report["errors"], [])
+
+        sources = self.client.get("/api/v1/sources").json()["data"]
+        imported_names = {Path(item["source_name"]).name for item in sources}
+        self.assertEqual(imported_names, {"note.md", "readme.txt", "article.html", "script.py"})
+
+    def test_vault_import_index_only_mode_skips_graph_generation(self):
+        vault = Path(self.temp_dir.name) / "index-only-vault"
+        vault.mkdir()
+        (vault / "a.txt").write_text("索引模式资料一\n\n纯入库不自动建白板。", encoding="utf-8")
+        (vault / "b.md").write_text("# 索引模式资料二\n\n支持全文搜索与稍后按需生成。", encoding="utf-8")
+
+        resp = self.client.post(
+            "/api/v1/sources/import-vault",
+            json={"path": str(vault), "generate_graphs": False},
+        )
+        self.assertEqual(resp.status_code, 200)
+        report = resp.json()["data"]
+        self.assertEqual(report["files_found"], 2)
+        self.assertEqual(report["imported"], 2)
+        self.assertEqual(report["duplicate_skipped"], 0)
+        self.assertEqual(repository.list_graphs(100), [])
+
+        # Re-importing the exact same files in index-only mode deduplicates cleanly.
+        again = self.client.post(
+            "/api/v1/sources/import-vault",
+            json={"path": str(vault), "generate_graphs": False},
+        ).json()["data"]
+        self.assertEqual(again["imported"], 0)
+        self.assertEqual(again["duplicate_skipped"], 2)
+        self.assertEqual(repository.list_graphs(100), [])

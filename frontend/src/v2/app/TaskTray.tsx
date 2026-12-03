@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
   ArrowRight,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Database,
@@ -17,8 +18,9 @@ import {
 import { api } from "../../api";
 import { useInvalidateWorkspace } from "../api/queries";
 import { Button } from "../components/ui/Button";
-import { AnimatedCheck, OrigamiPlane, SparkleBurst } from "../components/ui/MicroMotion";
+import { AnimatedCheck } from "../components/ui/MicroMotion";
 import { cn } from "../lib/cn";
+import { desktopBridge, isDetachedWindow, isMacPlatform } from "../lib/desktopBridge";
 import { errorMessage } from "../lib/format";
 import { useTaskStore, type BackgroundTask } from "../stores/taskStore";
 import { useUiStore } from "../stores/uiStore";
@@ -26,10 +28,10 @@ import { useUiStore } from "../stores/uiStore";
 const POLL_MS = 1200;
 
 const PIPELINE_STEPS = [
-  { key: "parse", label: "解析入库", icon: FileText },
-  { key: "extract", label: "提取概念与关系", icon: Sparkles },
-  { key: "save", label: "保存与对齐", icon: Database },
-  { key: "done", label: "脉络就绪", icon: GitBranch },
+  { key: "parse", label: "解析", icon: FileText },
+  { key: "extract", label: "提取", icon: Sparkles },
+  { key: "save", label: "对齐", icon: Database },
+  { key: "done", label: "就绪", icon: GitBranch },
 ] as const;
 
 function resolveStepIndex(task: BackgroundTask): number {
@@ -62,9 +64,11 @@ function formatDuration(ms: number): string {
 }
 
 /**
- * In-Flow Zero-Occlusion Generation Flight Runway.
- * Renders cleanly above `<main>` inside AppShell so it NEVER floats over page headers,
- * toolbars, or document content, while staying prominently in the user's top sightline.
+ * Native Desktop Activity Center:
+ * - Zero layout shift: never pushes `<main>` content downward.
+ * - Synchronizes native OS taskbar / dock progress via Tauri v2 `set_window_progress`.
+ * - Anchors cleanly beside the left sidebar's integrated activity capsule on desktop,
+ *   or falls back to a minimal floating glass pill on detached/zen/mobile surfaces.
  */
 export function TaskTray() {
   const tasks = useTaskStore((s) => s.tasks);
@@ -75,25 +79,89 @@ export function TaskTray() {
   const clearFinished = useTaskStore((s) => s.clearFinished);
   const setActiveTask = useTaskStore((s) => s.setActiveTask);
   const setDisplayMode = useTaskStore((s) => s.setDisplayMode);
+
+  const sidebarCollapsed = useUiStore((s) => s.sidebarCollapsed);
+  const zenMode = useUiStore((s) => s.zenMode);
   const pushToast = useUiStore((s) => s.pushToast);
+
   const invalidateWorkspace = useInvalidateWorkspace();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const pollingRef = useRef<Set<string>>(new Set());
+  const popoverRef = useRef<HTMLElement>(null);
   const [traceExpanded, setTraceExpanded] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
+
+  const detached = isDetachedWindow();
+  const isWorkspaceRoute =
+    location.pathname.startsWith("/sources/") || location.pathname === "/ask";
+  const sidebarHidden = detached || (zenMode && isWorkspaceRoute);
 
   const activeJobs = useMemo(
     () => tasks.filter((t) => t.status === "generating" && Boolean(t.jobId)),
     [tasks],
   );
-  const anyRunning = tasks.some((t) => t.status === "parsing" || t.status === "generating");
+  const runningTasks = useMemo(
+    () => tasks.filter((t) => t.status === "parsing" || t.status === "generating"),
+    [tasks],
+  );
+  const anyRunning = runningTasks.length > 0;
+  const anyError = tasks.some((t) => t.status === "error");
 
   useEffect(() => {
     if (!anyRunning) return;
     const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [anyRunning]);
+
+  // Synchronize native Windows taskbar / macOS Dock progress indicator.
+  useEffect(() => {
+    if (runningTasks.length > 0) {
+      const avg = Math.round(
+        runningTasks.reduce((acc, item) => {
+          const val = Math.min(96, Math.max(8, item.progress ?? (item.status === "parsing" ? 12 : 24)));
+          return acc + val;
+        }, 0) / runningTasks.length,
+      );
+      void desktopBridge.window.setProgressBar("normal", avg);
+      return;
+    }
+    if (anyError) {
+      void desktopBridge.window.setProgressBar("error", 100);
+      return;
+    }
+    void desktopBridge.window.setProgressBar("none");
+  }, [runningTasks, anyError]);
+
+  useEffect(() => {
+    return () => {
+      void desktopBridge.window.setProgressBar("none");
+    };
+  }, []);
+
+  // Dismiss expanded popover on Escape or outside click (ignoring sidebar trigger).
+  useEffect(() => {
+    if (displayMode !== "expanded") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDisplayMode("pill");
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (target.closest("[data-task-trigger='sidebar']")) return;
+      setDisplayMode("pill");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [displayMode, setDisplayMode]);
 
   useEffect(() => {
     if (activeJobs.length === 0) return;
@@ -123,7 +191,16 @@ export function TaskTray() {
                 elapsedMs,
               });
               invalidateWorkspace();
-              pushToast({ kind: "success", title: `「${task.title}」脉络已生成` });
+              pushToast({
+                kind: "success",
+                title: `「${task.title}」脉络已生成`,
+                action: graphId
+                  ? {
+                      label: "查看脉络",
+                      onClick: () => navigate(`/knowledge?graph=${encodeURIComponent(graphId)}`),
+                    }
+                  : undefined,
+              });
             } else if (st === "cancelled" || st === "canceled") {
               updateTask(task.id, { status: "cancelled", stage: "已取消", trace, elapsedMs });
             } else if (st === "failed" || st === "error" || st === "timeout") {
@@ -157,14 +234,12 @@ export function TaskTray() {
     pollOnce();
     const timer = window.setInterval(pollOnce, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [activeJobs, invalidateWorkspace, pushToast, updateTask]);
+  }, [activeJobs, invalidateWorkspace, navigate, pushToast, updateTask]);
 
   if (tasks.length === 0) return null;
 
   const focusedTask = tasks.find((t) => t.id === activeTaskId) ?? tasks[0];
-  const runningCount = tasks.filter(
-    (t) => t.status === "parsing" || t.status === "generating",
-  ).length;
+  const runningCount = runningTasks.length;
   const isRunning = focusedTask.status === "parsing" || focusedTask.status === "generating";
   const isDone = focusedTask.status === "done";
   const isFailed = focusedTask.status === "error" || focusedTask.status === "cancelled";
@@ -179,7 +254,7 @@ export function TaskTray() {
     ? Math.max(focusedTask.elapsedMs ?? 0, Math.max(0, nowTick - focusedTask.createdAt))
     : focusedTask.elapsedMs ?? Math.max(0, nowTick - focusedTask.createdAt);
   const traces = focusedTask.trace ?? [];
-  const visibleTraces = traceExpanded ? traces : traces.slice(-3);
+  const visibleTraces = traceExpanded ? traces : traces.slice(-4);
   const expanded = displayMode === "expanded";
 
   const handleCancel = async (task: BackgroundTask) => {
@@ -227,346 +302,271 @@ export function TaskTray() {
     }
   };
 
-  return (
-    <section
-      aria-label="脉络生成进度"
-      data-task-dock="in-flow"
-      className={cn(
-        "shrink-0 w-full border-b transition-colors duration-300 v2-spotlight-enter",
-        isDone
-          ? "bg-[var(--ok-soft)] border-[var(--border-default)]"
-          : isFailed
-            ? "bg-[var(--danger-soft)] border-[var(--danger)]"
-            : "bg-[var(--bg-app)] border-[var(--border-default)]",
-      )}
-    >
-      {/* Compact Non-Occluding Top Flight Runway Strip */}
+  const sidebarOffsetPx = sidebarCollapsed ? (isMacPlatform() ? 84 : 68) : 234;
+
+  // Compact floating pill ONLY when sidebar is hidden (detached window, zen mode, or mobile).
+  // On standard desktop viewports, DesktopSidebar hosts the integrated activity capsule directly.
+  if (!expanded) {
+    return (
       <div
-        className="px-4 sm:px-5 min-h-11 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-3"
-        style={{
-          paddingLeft: "max(1.25rem, var(--win-controls-inset-left, 0px))",
-          paddingRight: "max(1.25rem, var(--win-controls-inset-right, 0px))",
-        }}
+        data-task-dock="desktop-popover"
+        className={cn(
+          "fixed bottom-4 right-4 z-40",
+          !sidebarHidden && "md:hidden",
+        )}
       >
         <button
           type="button"
-          onClick={() => setDisplayMode(expanded ? "pill" : "expanded")}
-          className="flex items-center gap-2.5 min-w-0 text-left group"
+          onClick={() => setDisplayMode("expanded")}
+          aria-label="展开后台任务详情"
+          className="v2-glass-surface v2-pressable flex items-center gap-2 h-9 px-3 rounded-full shadow-md text-xs text-[var(--ink-primary)] max-w-64"
         >
+          {isRunning ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)] shrink-0" />
+          ) : isDone ? (
+            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok)] shrink-0" />
+          ) : (
+            <AlertCircle className="h-3.5 w-3.5 text-[var(--danger)] shrink-0" />
+          )}
+          <span className="truncate font-medium">{focusedTask.title}</span>
           <span
             className={cn(
-              "relative flex h-6 w-6 items-center justify-center rounded-full shrink-0",
-              isRunning
-                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                : isDone
-                  ? "bg-[var(--ok)] text-white"
-                  : "bg-[var(--danger-soft)] text-[var(--danger)]",
+              "shrink-0 font-semibold tabular-nums",
+              isDone ? "text-[var(--ok)]" : isFailed ? "text-[var(--danger)]" : "text-[var(--accent)]",
             )}
           >
-            {isRunning ? (
-              <>
-                <span className="v2-pulse-ring absolute inset-0 rounded-full" aria-hidden="true" />
-                <Sparkles className="h-3.5 w-3.5" />
-              </>
-            ) : isDone ? (
-              <>
-                <SparkleBurst active />
-                <AnimatedCheck className="h-3.5 w-3.5" />
-              </>
-            ) : (
-              <AlertCircle className="h-3.5 w-3.5" />
-            )}
+            {isDone ? "就绪" : isFailed ? "失败" : `${progressValue}%`}
           </span>
-
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs font-semibold text-[var(--ink-primary)] truncate max-w-44 md:max-w-56">
-                {focusedTask.title}
-              </span>
-              <span
-                className={cn(
-                  "text-xs font-semibold tabular-nums shrink-0",
-                  isDone
-                    ? "text-[var(--ok)]"
-                    : isFailed
-                      ? "text-[var(--danger)]"
-                      : "text-[var(--accent)]",
-                )}
-              >
-                {progressValue}%
-              </span>
-              {runningCount > 1 ? (
-                <span className="text-xs font-medium px-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] tabular-nums">
-                  +{runningCount - 1}
-                </span>
-              ) : null}
-            </div>
-            <p className="text-xs text-[var(--ink-secondary)] truncate max-w-56 sm:max-w-72 tabular-nums">
-              {focusedTask.error || focusedTask.stage || "正在处理…"} · {formatDuration(elapsedMs)}
-              {typeof focusedTask.totalTokens === "number" && focusedTask.totalTokens > 0
-                ? ` · ${focusedTask.totalTokens.toLocaleString()} tok`
-                : ""}
-            </p>
-          </div>
         </button>
+      </div>
+    );
+  }
 
-        {/* Center: Organic Paper-Plane Contrail Flight Runway */}
-        <div
-          className="hidden md:flex flex-1 items-center px-3 min-w-44"
-          aria-label={`当前生成进度 ${progressValue}%`}
-        >
-          <div className="relative w-full h-5 flex items-center">
-            <div className="h-1.5 w-full rounded-full bg-[var(--bg-hover)] overflow-hidden relative">
-              {isRunning ? (
-                <div className="v2-contrail-track absolute inset-0 opacity-40" aria-hidden="true" />
-              ) : null}
-              <div
-                className={cn(
-                  "h-full rounded-full transition-all duration-700 v2-ease-silk",
-                  isRunning && "v2-shimmer-bar bg-[var(--accent)]",
-                  isDone && "bg-[var(--ok)]",
-                  isFailed && "bg-[var(--danger)]",
-                )}
-                style={{ width: `${progressValue}%` }}
-              />
-            </div>
-
-            <div
-              aria-hidden="true"
-              className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 transition-all duration-700 v2-ease-silk pointer-events-none"
-              style={{ left: `clamp(12px, ${progressValue}%, calc(100% - 12px))` }}
-            >
-              {isDone ? (
-                <span className="relative flex h-5 w-5 items-center justify-center rounded-full bg-[var(--ok)] text-white shadow-xs v2-pop-in">
-                  <SparkleBurst active />
-                  <AnimatedCheck className="h-3 w-3" />
-                </span>
-              ) : (
-                <OrigamiPlane
-                  flying={isRunning}
-                  className={isRunning ? "text-[var(--accent)]" : "text-[var(--danger)]"}
-                />
-              )}
-            </div>
-          </div>
+  return (
+    <section
+      ref={popoverRef}
+      aria-label="后台任务中心"
+      data-task-dock="desktop-popover"
+      style={sidebarHidden ? undefined : { left: sidebarOffsetPx }}
+      className={cn(
+        "fixed z-40 bottom-3 w-[356px] max-w-[calc(100vw-24px)] rounded-2xl v2-glass-surface v2-popover-content overflow-hidden",
+        sidebarHidden ? "right-4" : "right-3 md:right-auto",
+      )}
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-[var(--border-default)]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-xs font-semibold text-[var(--ink-primary)]">后台任务</span>
+          <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+            {runningCount > 0 ? `${runningCount} 项进行中` : `共 ${tasks.length} 项`}
+          </span>
         </div>
-
-        {/* Right: Quick Actions */}
-        <div className="ml-auto flex items-center gap-1.5 shrink-0">
-          {isDone && focusedTask.graphId ? (
-            <Button size="sm" variant="primary" className="h-7 px-2.5 text-xs" onClick={() => openGraph(focusedTask)}>
-              查看脉络
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Button>
-          ) : null}
-
-          {isFailed && focusedTask.jobId ? (
-            <Button size="sm" variant="primary" className="h-7 px-2.5 text-xs" onClick={() => void handleRetry(focusedTask)}>
-              <RotateCcw className="h-3 w-3" />
-              重试
-            </Button>
-          ) : null}
-
-          <button
-            type="button"
-            onClick={() => setDisplayMode(expanded ? "pill" : "expanded")}
-            aria-expanded={expanded}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-          >
-            <span>{expanded ? "收起流程" : "展开流程"}</span>
-            {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-          </button>
-
-          {!isRunning ? (
+        <div className="flex items-center gap-1">
+          {runningCount === 0 && tasks.length > 0 ? (
             <button
               type="button"
-              aria-label="关闭进度条"
-              onClick={() => removeTask(focusedTask.id)}
-              className="h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              onClick={clearFinished}
+              className="h-6 px-2 rounded-md text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
             >
-              <X className="h-3.5 w-3.5" />
+              清空
             </button>
           ) : null}
+          <button
+            type="button"
+            aria-label="收起任务面板"
+            onClick={() => setDisplayMode("pill")}
+            className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
 
-      {/* Smoothly Unfolding In-Flow 4-Step Pipeline Drawer */}
-      {expanded ? (
-        <div className="px-4 sm:px-5 pb-3.5 pt-2.5 border-t border-[var(--border-default)] space-y-3 bg-[var(--bg-surface)] v2-spotlight-enter">
-          {tasks.length > 1 ? (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-              {tasks.slice(0, 6).map((t) => {
-                const selected = t.id === focusedTask.id;
-                const tRunning = t.status === "parsing" || t.status === "generating";
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setActiveTask(t.id)}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full text-xs whitespace-nowrap transition-colors",
-                      selected
-                        ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium border border-[var(--border-strong)] shadow-xs"
-                        : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                    )}
-                  >
-                    {tRunning ? (
-                      <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
-                    ) : t.status === "done" ? (
-                      <AnimatedCheck className="h-3 w-3 text-[var(--ok)]" />
-                    ) : (
-                      <AlertCircle className="h-3 w-3 text-[var(--danger)]" />
-                    )}
-                    <span className="max-w-32 truncate">{t.title}</span>
-                  </button>
-                );
-              })}
-              {runningCount === 0 ? (
+      {/* Multi-task switcher */}
+      {tasks.length > 1 ? (
+        <div className="flex items-center gap-1 px-3 pt-2.5 overflow-x-auto">
+          {tasks.slice(0, 6).map((t) => {
+            const selected = t.id === focusedTask.id;
+            const tRunning = t.status === "parsing" || t.status === "generating";
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTask(t.id)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 px-2.5 h-6 rounded-full text-xs whitespace-nowrap transition-colors shrink-0",
+                  selected
+                    ? "bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
+                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                )}
+              >
+                {tRunning ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
+                ) : t.status === "done" ? (
+                  <AnimatedCheck className="h-3 w-3 text-[var(--ok)]" />
+                ) : (
+                  <AlertCircle className="h-3 w-3 text-[var(--danger)]" />
+                )}
+                <span className="max-w-28 truncate">{t.title}</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {/* Focused task body */}
+      <div className="p-3.5 space-y-3">
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm font-medium text-[var(--ink-primary)] truncate">{focusedTask.title}</p>
+            <span
+              className={cn(
+                "text-xs font-semibold tabular-nums shrink-0",
+                isDone ? "text-[var(--ok)]" : isFailed ? "text-[var(--danger)]" : "text-[var(--accent)]",
+              )}
+            >
+              {progressValue}%
+            </span>
+          </div>
+
+          <div className="h-1.5 w-full rounded-full bg-[var(--bg-hover)] overflow-hidden">
+            <div
+              className={cn(
+                "h-full rounded-full transition-all duration-500",
+                isRunning && "bg-[var(--accent)]",
+                isDone && "bg-[var(--ok)]",
+                isFailed && "bg-[var(--danger)]",
+              )}
+              style={{ width: `${progressValue}%` }}
+            />
+          </div>
+
+          <p className="text-xs text-[var(--ink-secondary)] truncate tabular-nums">
+            {focusedTask.error || focusedTask.stage || "正在处理…"} · {formatDuration(elapsedMs)}
+            {typeof focusedTask.totalTokens === "number" && focusedTask.totalTokens > 0
+              ? ` · ${focusedTask.totalTokens.toLocaleString()} tok`
+              : ""}
+          </p>
+        </div>
+
+        {/* Restrained 4-step inline milestone row */}
+        <ol className="grid grid-cols-4 gap-1.5 pt-0.5" aria-label="生成阶段">
+          {PIPELINE_STEPS.map((step, idx) => {
+            const completed = isDone || idx < stepIndex;
+            const current = isRunning && idx === stepIndex;
+            const failedHere = isFailed && idx === stepIndex;
+            return (
+              <li
+                key={step.key}
+                className={cn(
+                  "flex items-center justify-center gap-1 py-1 px-1.5 rounded-lg text-xs border transition-colors",
+                  completed
+                    ? "bg-[var(--ok-soft)] border-transparent text-[var(--ok)] font-medium"
+                    : current
+                      ? "bg-[var(--accent-soft)] border-[var(--accent)]/30 text-[var(--accent)] font-medium"
+                      : failedHere
+                        ? "bg-[var(--danger-soft)] border-transparent text-[var(--danger)] font-medium"
+                        : "bg-[var(--bg-subtle)] border-transparent text-[var(--ink-muted)]",
+                )}
+              >
+                {completed ? (
+                  <AnimatedCheck className="h-3 w-3 shrink-0" />
+                ) : current ? (
+                  <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                ) : failedHere ? (
+                  <AlertCircle className="h-3 w-3 shrink-0" />
+                ) : null}
+                <span>{step.label}</span>
+              </li>
+            );
+          })}
+        </ol>
+
+        {/* Optional collapsible trace */}
+        {traces.length > 0 ? (
+          <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-default)] px-2.5 py-2">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                处理动态（{traces.length}）
+              </span>
+              {traces.length > 4 ? (
                 <button
                   type="button"
-                  onClick={clearFinished}
-                  className="ml-auto text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] px-1.5"
+                  onClick={() => setTraceExpanded((v) => !v)}
+                  className="inline-flex items-center gap-0.5 text-xs text-[var(--accent)] hover:underline"
                 >
-                  清空全部
+                  {traceExpanded ? (
+                    <>
+                      收起 <ChevronUp className="h-3 w-3" />
+                    </>
+                  ) : (
+                    <>
+                      全部 <ChevronDown className="h-3 w-3" />
+                    </>
+                  )}
                 </button>
               ) : null}
             </div>
-          ) : null}
-
-          <ol className="grid grid-cols-4 gap-2 max-w-3xl mx-auto" aria-label="生成阶段">
-            {PIPELINE_STEPS.map((step, idx) => {
-              const Icon = step.icon;
-              const completed = isDone || idx < stepIndex;
-              const current = isRunning && idx === stepIndex;
-              const failedHere = isFailed && idx === stepIndex;
-
-              return (
-                <li key={step.key} className="relative flex flex-col items-center text-center">
-                  {idx < PIPELINE_STEPS.length - 1 ? (
-                    <div
-                      aria-hidden="true"
-                      style={{ left: "calc(50% + 16px)", right: "calc(-50% + 16px)" }}
-                      className="hidden sm:block absolute top-3.5 h-0.5 bg-[var(--border-default)] overflow-hidden rounded-full"
-                    >
-                      <div
-                        className={cn(
-                          "h-full transition-all duration-500 v2-ease-silk",
-                          completed && "w-full bg-[var(--ok)]",
-                          current && "v2-shimmer-bar w-full bg-[var(--accent)]",
-                          !completed && !current && "w-0",
-                        )}
-                      />
-                    </div>
-                  ) : null}
-
-                  <div
-                    className={cn(
-                      "relative z-10 flex h-7 w-7 items-center justify-center rounded-full border transition-all duration-300 v2-ease-spring",
-                      completed
-                        ? "bg-[var(--ok-soft)] border-[var(--ok)] text-[var(--ok)]"
-                        : current
-                          ? "bg-[var(--accent)] border-[var(--accent)] text-white shadow-xs scale-105"
-                          : failedHere
-                            ? "bg-[var(--danger-soft)] border-[var(--danger)] text-[var(--danger)]"
-                            : "bg-[var(--bg-subtle)] border-[var(--border-strong)] text-[var(--ink-muted)]",
-                    )}
-                  >
-                    {current ? (
-                      <span className="v2-pulse-ring absolute inset-0 rounded-full" aria-hidden="true" />
-                    ) : null}
-                    {completed ? (
-                      <AnimatedCheck className="h-3.5 w-3.5" />
-                    ) : current ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : failedHere ? (
-                      <AlertCircle className="h-3.5 w-3.5" />
-                    ) : (
-                      <Icon className="h-3.5 w-3.5" />
-                    )}
-                  </div>
-
-                  <span
-                    className={cn(
-                      "mt-1.5 text-xs leading-tight",
-                      current
-                        ? "font-semibold text-[var(--accent)]"
-                        : completed
-                          ? "font-medium text-[var(--ink-primary)]"
-                          : failedHere
-                            ? "font-medium text-[var(--danger)]"
-                            : "text-[var(--ink-muted)]",
-                    )}
-                  >
-                    {step.label}
+            <ul className="space-y-0.5 max-h-24 overflow-y-auto text-xs">
+              {visibleTraces.map((item, idx) => (
+                <li key={idx} className="flex items-baseline justify-between gap-2 text-[var(--ink-secondary)]">
+                  <span className="truncate">
+                    <span className="text-[var(--ink-primary)]">{item.text || item.type || "执行步骤"}</span>
+                    {item.detail ? <span className="text-[var(--ink-muted)]"> · {item.detail}</span> : null}
                   </span>
+                  {typeof item.ms === "number" && item.ms > 0 ? (
+                    <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
+                      {(item.ms / 1000).toFixed(1)}s
+                    </span>
+                  ) : null}
                 </li>
-              );
-            })}
-          </ol>
+              ))}
+            </ul>
+          </div>
+        ) : null}
 
-          <div className="max-w-3xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            {traces.length > 0 ? (
-              <div className="flex-1 min-w-0 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-default)] px-3 py-2">
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-xs font-medium text-[var(--ink-muted)]">
-                    实时处理动态（{traces.length}）
-                  </span>
-                  {traces.length > 3 ? (
-                    <button
-                      type="button"
-                      onClick={() => setTraceExpanded((v) => !v)}
-                      className="inline-flex items-center gap-0.5 text-xs text-[var(--accent)] hover:underline"
-                    >
-                      {traceExpanded ? "收起" : "查看全部"}
-                    </button>
-                  ) : null}
-                </div>
-                <ul className="space-y-0.5 max-h-24 overflow-y-auto text-xs">
-                  {visibleTraces.map((item, idx) => (
-                    <li key={idx} className="flex items-baseline justify-between gap-2 text-[var(--ink-secondary)]">
-                      <span className="truncate">
-                        <span className="text-[var(--ink-primary)]">
-                          {item.text || item.type || "执行步骤"}
-                        </span>
-                        {item.detail ? (
-                          <span className="text-[var(--ink-muted)]"> · {item.detail}</span>
-                        ) : null}
-                      </span>
-                      {typeof item.ms === "number" && item.ms > 0 ? (
-                        <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
-                          {(item.ms / 1000).toFixed(1)}s
-                        </span>
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : (
-              <span className="text-xs text-[var(--ink-muted)]">
-                {isRunning
-                  ? "此进度条位于页面顶部流式区域，不会遮挡阅读、浮空岛或线索白板控件。"
-                  : isDone
-                    ? "知识脉络与概念关系已保存到本地库。"
-                    : "原始资料已安全保存在资料库中。"}
-              </span>
-            )}
+        {/* Actions */}
+        <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)]">
+          <div className="flex items-center gap-1.5">
+            {isRunning && focusedTask.jobId ? (
+              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => void handleCancel(focusedTask)}>
+                <Square className="h-3 w-3" />
+                取消
+              </Button>
+            ) : null}
+            {!isRunning ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs text-[var(--ink-muted)]"
+                onClick={() => removeTask(focusedTask.id)}
+              >
+                移除
+              </Button>
+            ) : null}
+          </div>
 
-            <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
-              {isRunning && focusedTask.jobId ? (
-                <Button size="sm" variant="ghost" onClick={() => void handleCancel(focusedTask)}>
-                  <Square className="h-3 w-3" />
-                  取消任务
-                </Button>
-              ) : null}
-              {!isRunning && focusedTask.sourceId ? (
-                <Button size="sm" variant="outline" onClick={() => openSource(focusedTask)}>
-                  打开原文
-                </Button>
-              ) : null}
-            </div>
+          <div className="flex items-center gap-1.5">
+            {!isRunning && focusedTask.sourceId ? (
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => openSource(focusedTask)}>
+                打开原文
+              </Button>
+            ) : null}
+            {isFailed && focusedTask.jobId ? (
+              <Button size="sm" variant="primary" className="h-7 px-2.5 text-xs" onClick={() => void handleRetry(focusedTask)}>
+                <RotateCcw className="h-3 w-3" />
+                重试
+              </Button>
+            ) : null}
+            {isDone && focusedTask.graphId ? (
+              <Button size="sm" variant="primary" className="h-7 px-2.5 text-xs" onClick={() => openGraph(focusedTask)}>
+                查看脉络
+                <ArrowRight className="h-3 w-3" />
+              </Button>
+            ) : null}
           </div>
         </div>
-      ) : null}
+      </div>
     </section>
   );
 }

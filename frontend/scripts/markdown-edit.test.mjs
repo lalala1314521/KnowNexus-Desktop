@@ -7,6 +7,7 @@ import {
   toggleLinePrefix,
   wrapSelection,
 } from "../src/v2/lib/markdownEdit.ts";
+import { normalizeDisplayMarkdown } from "../src/v2/lib/markdownNormalize.ts";
 
 test("wrapSelection wraps, unwraps, handles empty selection and reversed range", () => {
   const wrapped = wrapSelection("hello world", 6, 11, "**");
@@ -84,4 +85,58 @@ test("autoLinkPaste turns selected text + URL into Markdown link and ignores non
   assert.equal(autoLinkPaste("", "https://example.com"), null);
   assert.equal(autoLinkPaste("文本", "not a url"), null);
   assert.equal(autoLinkPaste("文本", "javascript:alert(1)"), null);
+});
+
+test("normalizeDisplayMarkdown converts Sphinx RST grid/simple tables and repairs CJK wraps while preserving code fences", () => {
+  const input = [
+    '（重要例外：布尔运算 "or" 和 "and" 总',
+    "是返回其中一个操作数。）",
+    "",
+    "+---------------+-----------------------------------+---------+",
+    "| 运算          | 结果：                            | 备注    |",
+    "|===============|===================================|=========|",
+    '| "x or y"      | 如果 x 为真值，则 x，否则 y       | (1)     |',
+    "+---------------+-----------------------------------+---------+",
+    '| "x and y"     | 如果 x 为假值，则返回 x，否则     | (2)     |',
+    "|               | 返回 y                            |         |",
+    "+---------------+-----------------------------------+---------+",
+    '| "not x"       | 如果 x 为假值，则为 "True"，否    | (3)     |',
+    '|               | 则为 "False"                      |         |',
+    "+---------------+-----------------------------------+---------+",
+    "",
+    "```text",
+    "+---+---+",
+    "| a | b |",
+    "+---+---+",
+    "```",
+  ].join("\n");
+
+  const out = normalizeDisplayMarkdown(input);
+  assert.match(out, /总是返回其中一个操作数/);
+  assert.match(out, /\| 运算 \| 结果： \| 备注 \|/);
+  assert.match(out, /\| --- \| --- \| --- \|/);
+  assert.match(out, /\| "x and y" \| 如果 x 为假值，则返回 x，否则返回 y \| \(2\) \|/);
+  assert.match(out, /\| "not x" \| 如果 x 为假值，则为 "True"，否则为 "False" \| \(3\) \|/);
+  assert.match(out, /```text\n\+---\+\---\+\n\| a \| b \|\n\+---\+\---\+\n```/);
+});
+
+test("normalizeDisplayMarkdown wraps raw Python >>> doctest sessions in python code fences and cleans double-quoted literals", () => {
+  const input = [
+    "返回表示一个整数的字节数组。",
+    "",
+    "   >>> (1024).to_bytes(2, byteorder='big')",
+    "   b'\\x04\\x00'",
+    "   >>> int.from_bytes(b'\\x00\\x10', byteorder='big')",
+    "   16",
+    "",
+    "byteorder 默认为 \"\"'big'\"\"。",
+  ].join("\n");
+
+  const out = normalizeDisplayMarkdown(input);
+  assert.match(
+    out,
+    /```python\n>>> \(1024\)\.to_bytes\(2, byteorder='big'\)\nb'\\x04\\x00'\n>>> int\.from_bytes\(b'\\x00\\x10', byteorder='big'\)\n16\n```/,
+  );
+  assert.match(out, /`'big'`/);
+  assert.doesNotMatch(out, /""'big'""/);
 });

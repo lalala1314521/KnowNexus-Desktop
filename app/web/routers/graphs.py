@@ -142,7 +142,7 @@ def _validate_upload(filename: str, raw: bytes) -> str | None:
     if suffix == ".docx" and not raw.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         return "文件内容不是有效的 DOCX"
     text_suffixes = {
-        ".txt", ".md", ".markdown", ".ipynb", ".py", ".js", ".ts", ".tsx", ".jsx",
+        ".txt", ".rst", ".md", ".markdown", ".ipynb", ".py", ".js", ".ts", ".tsx", ".jsx",
         ".html", ".htm", ".json", ".yaml", ".yml", ".srt", ".vtt", ".css", ".sql",
     }
     if suffix in text_suffixes:

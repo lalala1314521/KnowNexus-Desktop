@@ -133,6 +133,21 @@ function escapeXml(raw: string): string {
     .replace(/'/g, "&apos;");
 }
 
+function truncateGalaxyLabel(raw: string, maxChars = 18): string {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars - 1)}…`;
+}
+
+function resolveZoomLabelLimit(nodeCount: number, cameraRatio: number): number {
+  if (nodeCount <= 28) return Number.POSITIVE_INFINITY;
+  if (cameraRatio >= 1.0) return Math.min(10, Math.max(4, Math.ceil(nodeCount * 0.04)));
+  if (cameraRatio >= 0.65) return 22;
+  if (cameraRatio >= 0.40) return 55;
+  if (cameraRatio >= 0.24) return 130;
+  return Number.POSITIVE_INFINITY;
+}
+
 type NodeStatus = "normal" | "active";
 type EdgeStatus = "normal" | "direct" | "indirect" | "path";
 type MasteryTier = "needs_review" | "mastered" | "learning" | "unseen";
@@ -188,7 +203,9 @@ interface NodeAttrs {
   x: number;
   y: number;
   score: number;
+  rank: number;
   label: string;
+  fullLabel: string;
   metaText: string;
   modularityClass: number;
   communityId: string;
@@ -236,7 +253,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       getNodeDisplayData: Sigma["getNodeDisplayData"];
       setNodeState: (node: string, state: Partial<{ status: NodeStatus; isHighlighted: boolean }>) => void;
       setEdgeState: (edge: string, state: Partial<{ status: EdgeStatus }>) => void;
-      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean }>) => void;
+      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean; labelLimit: number }>) => void;
       kill: () => void;
     } | null>(null);
     const overlayRef = useRef<{ setColor: (color: string) => void } | null>(null);
@@ -307,7 +324,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           x: Math.cos(theta) * radius,
           y: Math.sin(theta) * radius,
           score: 1,
-          label: c.canonical_label,
+          rank: idx,
+          label: truncateGalaxyLabel(c.canonical_label, 18),
+          fullLabel: c.canonical_label,
           metaText: metaParts.join(" · "),
           modularityClass: 0,
           communityId: c.domain_id || "unassigned",
@@ -445,6 +464,19 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       if (!Number.isFinite(sMin)) sMin = 0;
       if (!Number.isFinite(sMax) || sMax <= sMin) sMax = sMin + 1;
 
+      // Rank nodes by structural centrality so progressive zoom LOD reveals hubs first.
+      const rankedNodeIds = g.nodes().sort((a, b) => {
+        const na = g.getNodeAttributes(a);
+        const nb = g.getNodeAttributes(b);
+        if (nb.score !== na.score) return nb.score - na.score;
+        if (nb.degree !== na.degree) return nb.degree - na.degree;
+        if (nb.mentions !== na.mentions) return nb.mentions - na.mentions;
+        return a.localeCompare(b);
+      });
+      rankedNodeIds.forEach((id, rank) => {
+        g.setNodeAttribute(id, "rank", rank);
+      });
+
       // Run ForceAtlas2 physics layout (calibrated for small connected constellations & large graphs)
       if (g.order >= 2) {
         const isSmall = g.order <= 40;
@@ -559,6 +591,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           },
           customGraphState: {
             hasActiveSubgraph: false,
+            labelLimit: resolveZoomLabelLimit(graph.order, 1),
           },
           primitives: {
             depthLayers: [
@@ -637,6 +670,17 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                 },
               },
               {
+                when: (attributes, { status, isHovered, isHighlighted }, { hasActiveSubgraph, labelLimit }) =>
+                  !isHovered &&
+                  !isHighlighted &&
+                  !(hasActiveSubgraph && status === "active") &&
+                  typeof attributes.rank === "number" &&
+                  attributes.rank >= labelLimit,
+                then: {
+                  labelVisibility: "hidden",
+                },
+              },
+              {
                 when: (_attributes, { isHovered, isHighlighted }) =>
                   isHovered || isHighlighted,
                 then: {
@@ -693,9 +737,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             itemSizesReference: "positions",
             renderLabels: true,
             renderEdgeLabels: graph.size <= 60,
-            labelDensity: 0.55,
-            labelGridCellSize: 100,
-            labelRenderedSizeThreshold: 5,
+            labelDensity: 0.16,
+            labelGridCellSize: 160,
+            labelRenderedSizeThreshold: graph.order > 100 ? 7 : 5,
             stagePadding: 68,
             minCameraRatio: 0.05,
             maxCameraRatio: 4.5,
@@ -718,10 +762,22 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       sigmaRef.current = instance;
       overlayRef.current = overlay;
 
+      // Sync progressive zoom-tier label budget on camera updates (only triggers on tier transitions).
+      let lastLabelLimit = resolveZoomLabelLimit(graph.order, instance.getCamera().getState().ratio);
+      const syncZoomLabelLimit = () => {
+        const ratio = instance.getCamera().getState().ratio;
+        const nextLimit = resolveZoomLabelLimit(graph.order, ratio);
+        if (nextLimit !== lastLabelLimit) {
+          lastLabelLimit = nextLimit;
+          instance.setGraphState({ labelLimit: nextLimit });
+        }
+      };
+
       // Sync lightweight cluster watermark labels on every frame (0 React re-renders!)
       const syncClusterWatermarks = () => {
         const host = clusterOverlayRef.current;
         if (!host) return;
+        const ratio = instance.getCamera().getState().ratio;
         const visibleFilter = timelapseVisibleIdsRef.current;
         const nodesByCluster = new Map<string, Array<{ x: number; y: number }>>();
         graph.forEachNode((id, attrs) => {
@@ -736,7 +792,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         labels.forEach((el) => {
           const cid = el.dataset.clusterWm || "";
           const pts = nodesByCluster.get(cid);
-          if (!pts || pts.length < 2) {
+          if (!pts || pts.length < 2 || ratio < 0.42) {
             el.style.opacity = "0";
             return;
           }
@@ -748,7 +804,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           }
           const vp = instance.graphToViewport({ x: sumX / pts.length, y: maxY });
           el.style.transform = `translate3d(${Math.round(vp.x)}px, ${Math.round(vp.y - 26)}px, 0) translate(-50%, -100%)`;
-          el.style.opacity = "0.84";
+          el.style.opacity = ratio < 0.6 ? "0.48" : "0.84";
         });
       };
 
@@ -781,6 +837,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       instance.on("enterNode", handleEnterNode);
       instance.on("leaveNode", handleLeaveNode);
       instance.on("afterRender", syncClusterWatermarks);
+      instance.getCamera().on("updated", syncZoomLabelLimit);
+      syncZoomLabelLimit();
       syncClusterWatermarks();
 
       const canvases = container.querySelectorAll("canvas");

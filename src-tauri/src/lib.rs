@@ -157,6 +157,7 @@ pub fn run() {
             commands::drain_pending_open_events,
             commands::open_workspace_window,
             commands::focus_main_window,
+            commands::set_window_progress,
             commands::emit_state_sync,
             commands::hide_quick_capture,
             commands::reveal_path_in_file_manager,

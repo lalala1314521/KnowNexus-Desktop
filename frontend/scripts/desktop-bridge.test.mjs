@@ -28,6 +28,7 @@ test("desktopBridge.ts keeps single transport per runtime and Tauri v2 global IP
   assert.match(bridgeSrc, /export function detectDesktopRuntime\(/);
   assert.match(bridgeSrc, /get_sidecar_connection/);
   assert.match(bridgeSrc, /open_workspace_window/);
+  assert.match(bridgeSrc, /set_window_progress/);
   assert.match(bridgeSrc, /hide_quick_capture/);
   assert.match(bridgeSrc, /emit_state_sync/);
   assert.match(bridgeSrc, /get_app_preferences/);
@@ -109,6 +110,9 @@ test("frameless native desktop shell removes browser tabs/status bar and wires B
     /<FloatingWindowControls \/>\s*<TaskTray \/>\s*<main\b/,
     "TaskTray must live inside the vertical main canvas column above <main>, never as a flex-row sibling",
   );
+  const taskTraySrc = read("frontend/src/v2/app/TaskTray.tsx");
+  assert.match(taskTraySrc, /data-task-dock="desktop-popover"/);
+  assert.match(taskTraySrc, /desktopBridge\.window\.setProgressBar/);
 
   const controlsSrc = read("frontend/src/v2/components/desktop/FloatingWindowControls.tsx");
   assert.match(controlsSrc, /isMac \?/, "FloatingWindowControls must render controls on both macOS and Windows");

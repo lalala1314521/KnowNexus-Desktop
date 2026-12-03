@@ -43,12 +43,12 @@ type TaskState = {
 export const useTaskStore = create<TaskState>((set) => ({
   tasks: [],
   activeTaskId: null,
-  displayMode: "expanded",
+  displayMode: "pill",
 
   addTask: (task) =>
     set((s) => ({
       activeTaskId: task.id,
-      displayMode: "expanded",
+      displayMode: s.displayMode === "expanded" ? "expanded" : "pill",
       tasks: [{ ...task, createdAt: Date.now() }, ...s.tasks.filter((t) => t.id !== task.id)].slice(0, 20),
     })),
 

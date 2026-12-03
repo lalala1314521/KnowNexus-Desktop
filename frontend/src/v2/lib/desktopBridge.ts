@@ -613,6 +613,24 @@ export const desktopBridge = {
       }
     },
 
+    async setProgressBar(
+      status: "none" | "normal" | "indeterminate" | "error" | "paused",
+      progress?: number,
+    ): Promise<void> {
+      if (!isTauriDesktop()) return;
+      try {
+        await tauriInvoke("set_window_progress", {
+          status,
+          progress:
+            typeof progress === "number" && Number.isFinite(progress)
+              ? Math.max(0, Math.min(100, Math.round(progress)))
+              : null,
+        });
+      } catch {
+        // Native taskbar progress is progressive enhancement; ignore errors cleanly.
+      }
+    },
+
     async openDetached(
       route: string,
       title: string,

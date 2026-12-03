@@ -85,6 +85,7 @@ export type DocumentLocator = {
   start?: number;
   end?: number;
   snippet?: string;
+  page?: number | null;
   nonce?: number;
 };
 
@@ -849,6 +850,7 @@ export function DocumentPane({
   onVersionChange,
   onClearLocator,
   onAskSelection,
+  onSendExcerptToBoard,
   onOpenNotesIsland,
   onReaderMetaChange,
   onClose,
@@ -865,6 +867,16 @@ export function DocumentPane({
   onVersionChange?: (versionId: string) => void;
   onClearLocator?: () => void;
   onAskSelection?: (selectedText: string) => void;
+  onSendExcerptToBoard?: (anchor: {
+    sourceId: string;
+    versionId?: string;
+    sourceTitle: string;
+    quote?: string;
+    page?: number | null;
+    charStart?: number | null;
+    charEnd?: number | null;
+    annotationId?: string;
+  }) => void;
   onOpenNotesIsland?: (createdId?: string) => void;
   onReaderMetaChange?: (meta: ReaderMetaSnapshot) => void;
   onClose?: () => void;
@@ -1039,13 +1051,18 @@ export function DocumentPane({
   const setManualViewMode = (mode: "markdown" | "raw") => setManualView({ key: locatorKey, mode });
 
   useEffect(() => {
+    if (locator?.page && isPdfSource && canDownload) {
+      setSqueezeMode(false);
+      setPdfMode(true);
+      return;
+    }
     if (hasLocator) {
       setSqueezeMode(false);
       setPdfMode(false);
     } else {
       lastScrolledLocatorKeyRef.current = "";
     }
-  }, [hasLocator, locatorKey]);
+  }, [hasLocator, locatorKey, locator?.page, isPdfSource, canDownload]);
 
   const renderMode: "markdown" | "raw" =
     manualViewMode ?? (markdownFallbackRaw && activeRange ? "raw" : "markdown");
@@ -1328,12 +1345,23 @@ export function DocumentPane({
     const { charStart, charEnd } = computeOffsets(quote);
     e.dataTransfer.setData(
       NEXUS_SELECTION_MIME,
-      JSON.stringify({ quote, charStart, charEnd, color: "sky", style: activeStyle }),
+      JSON.stringify({
+        quote,
+        charStart,
+        charEnd,
+        color: "sky",
+        style: activeStyle,
+        sourceId,
+        versionId: activeVersionId,
+        sourceTitle: title,
+      }),
     );
     e.dataTransfer.setData("text/plain", quote);
     e.dataTransfer.effectAllowed = "copy";
-    // Ensure the LiquidText Notes Connect Island is open to catch the drop!
-    onOpenNotesIsland?.();
+    // Only auto-open the floating Notes island when not dragging onto a parallel whiteboard.
+    if (!onSendExcerptToBoard) {
+      onOpenNotesIsland?.();
+    }
   };
 
   const handleObjectClick = useCallback(
@@ -1689,7 +1717,12 @@ export function DocumentPane({
             sourceId={sourceId}
             versionId={activeVersionId}
             filename={version?.original_filename}
+            sourceTitle={title}
+            jumpToPageSignal={
+              locator?.page ? { page: locator.page, nonce: locator.nonce ?? 0 } : null
+            }
             onSwitchToMarkdown={() => setPdfMode(false)}
+            onSendExcerptToBoard={onSendExcerptToBoard}
           />
         </Suspense>
       ) : (
@@ -1873,17 +1906,38 @@ export function DocumentPane({
                 ))}
               </div>
 
-              {/* LiquidText Drag-to-Notes Handle + Click Fallback */}
+              {/* Drag-to-Board / Notes Handle + Click Fallback */}
               <button
                 type="button"
                 draggable
                 onDragStart={handleSelectionDragStart}
-                onClick={() => handleHighlightSelection("sky", true)}
-                title="拖动到随记串联岛，或点击直接收入串联板"
+                onClick={() => {
+                  if (onSendExcerptToBoard) {
+                    const quote = selectionPopup.text.trim();
+                    const { charStart, charEnd } = computeOffsets(quote);
+                    onSendExcerptToBoard({
+                      sourceId,
+                      versionId: activeVersionId,
+                      sourceTitle: title,
+                      quote,
+                      charStart,
+                      charEnd,
+                    });
+                    window.getSelection()?.removeAllRanges();
+                    setSelectionPopup(null);
+                  } else {
+                    handleHighlightSelection("sky", true);
+                  }
+                }}
+                title={
+                  onSendExcerptToBoard
+                    ? "点击或拖动到右侧空间白板生成带原文定位的摘录卡"
+                    : "拖动到随记串联岛，或点击直接收入串联板"
+                }
                 className="inline-flex items-center gap-1 px-2 h-6 rounded-full text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] whitespace-nowrap cursor-grab"
               >
                 <GripVertical className="h-3 w-3 text-[var(--ink-muted)]" />
-                <span>拖入随记</span>
+                <span>{onSendExcerptToBoard ? "摘录到白板" : "拖入随记"}</span>
               </button>
 
               {onAskSelection ? (

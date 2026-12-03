@@ -27,6 +27,7 @@ _CODE_LANG_BY_SUFFIX: dict[str, str] = {
 
 _TEXT_SUFFIXES = (
     ".txt",
+    ".rst",
     ".md",
     ".markdown",
     ".html",
@@ -35,6 +36,14 @@ _TEXT_SUFFIXES = (
     ".vtt",
     ".ipynb",
     *_CODE_LANG_BY_SUFFIX.keys(),
+)
+
+SUPPORTED_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".pdf",
+        ".docx",
+        *_TEXT_SUFFIXES,
+    }
 )
 
 
@@ -73,6 +82,372 @@ def _validate_magic(fp: Path, suffix: str) -> str | None:
             if b"\x00" in raw and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
                 return "文本文件包含二进制内容"
     return None
+
+
+_CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]")
+_GRID_ROW_SEP_RE = re.compile(r"^[ \t]*\+(?:-+\+)+[ \t]*$")
+_GRID_HEADER_SEP_RE = re.compile(r"^[ \t]*[+|](?:=+[+|])+[ \t]*$")
+_GRID_DATA_ROW_RE = re.compile(r"^[ \t]*\|.*\|[ \t]*$")
+_SIMPLE_TABLE_BORDER_RE = re.compile(r"^[ \t]*={2,}(?:[ \t]+={2,})+[ \t]*$")
+
+
+def _display_width(text: str) -> int:
+    width = 0
+    for ch in text:
+        width += 2 if _CJK_CHAR_RE.match(ch) else 1
+    return width
+
+
+def _join_wrapped_fragments(fragments: list[str]) -> str:
+    """合并跨行折断的单元格或段落片段：中文之间无缝衔接，英文词间保留单空格。"""
+    joined = ""
+    for raw in fragments:
+        seg = raw.strip()
+        if not seg:
+            continue
+        if not joined:
+            joined = seg
+        elif _CJK_CHAR_RE.match(joined[-1]) or _CJK_CHAR_RE.match(seg[0]):
+            joined += seg
+        else:
+            joined += " " + seg
+    return joined
+
+
+def _render_gfm_table(rows: list[list[str]], indent: str = "") -> list[str]:
+    if not rows:
+        return []
+    col_count = max(len(r) for r in rows)
+    if col_count == 0:
+        return []
+    normalized = [
+        [cell.replace("|", "\\|").strip() for cell in (r + [""] * (col_count - len(r)))]
+        for r in rows
+    ]
+    header = f"{indent}| " + " | ".join(normalized[0]) + " |"
+    sep = f"{indent}| " + " | ".join(["---"] * col_count) + " |"
+    body = [f"{indent}| " + " | ".join(r) + " |" for r in normalized[1:]]
+    return [header, sep, *body]
+
+
+def _split_grid_cells(line: str, col_count: int) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    parts = [part.strip() for part in stripped.split("|")]
+    if len(parts) < col_count:
+        parts.extend([""] * (col_count - len(parts)))
+    elif len(parts) > col_count:
+        parts = parts[: col_count - 1] + [" | ".join(parts[col_count - 1 :])]
+    return parts
+
+
+def _convert_rst_grid_tables(text: str) -> str:
+    """将 reStructuredText / Sphinx 网格表（+---+ / |===|）转换为标准 GFM Markdown 表格。"""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    in_fence = False
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out.append(line)
+            i += 1
+            continue
+        if in_fence or not _GRID_ROW_SEP_RE.match(line):
+            out.append(line)
+            i += 1
+            continue
+
+        # 尝试解析从第 i 行开始的完整网格表
+        col_count = max(1, stripped.count("+") - 1)
+        j = i + 1
+        logical_rows: list[list[str]] = []
+        current_cell_lines: list[list[str]] = [[] for _ in range(col_count)]
+        has_data = False
+        valid = False
+
+        def flush_row() -> None:
+            nonlocal current_cell_lines
+            if any(col for col in current_cell_lines):
+                logical_rows.append([_join_wrapped_fragments(col) for col in current_cell_lines])
+                current_cell_lines = [[] for _ in range(col_count)]
+
+        while j < n:
+            cur = lines[j]
+            if _GRID_HEADER_SEP_RE.match(cur):
+                flush_row()
+                j += 1
+                continue
+            if _GRID_ROW_SEP_RE.match(cur):
+                flush_row()
+                j += 1
+                # 检查下一行是否仍属于当前表格
+                if j < n and (_GRID_DATA_ROW_RE.match(lines[j]) or _GRID_HEADER_SEP_RE.match(lines[j])):
+                    continue
+                valid = has_data
+                break
+            if _GRID_DATA_ROW_RE.match(cur):
+                has_data = True
+                cells = _split_grid_cells(cur, col_count)
+                for idx in range(col_count):
+                    if cells[idx]:
+                        current_cell_lines[idx].append(cells[idx])
+                j += 1
+                continue
+            break
+
+        if valid and logical_rows:
+            if out and out[-1].strip():
+                out.append("")
+            out.extend(_render_gfm_table(logical_rows))
+            if j < n and lines[j].strip():
+                out.append("")
+            i = j
+        else:
+            out.append(line)
+            i += 1
+
+    return "\n".join(out)
+
+
+def _convert_rst_simple_tables(text: str) -> str:
+    """将 reStructuredText / Sphinx 简单表（=== ===）转换为标准 GFM Markdown 表格。"""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    in_fence = False
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out.append(line)
+            i += 1
+            continue
+        if in_fence or not _SIMPLE_TABLE_BORDER_RE.match(line):
+            out.append(line)
+            i += 1
+            continue
+
+        # 提取列边界
+        spans = [(m.start(), m.end()) for m in re.finditer(r"={2,}", line)]
+        if len(spans) < 2:
+            out.append(line)
+            i += 1
+            continue
+
+        # 寻找结束边框（需至少有 1 行内容和 1 个底边框）
+        border_indices: list[int] = []
+        j = i + 1
+        while j < n:
+            if _SIMPLE_TABLE_BORDER_RE.match(lines[j]):
+                border_indices.append(j)
+                if len(border_indices) >= 2:
+                    break
+            elif not lines[j].strip() and border_indices:
+                break
+            j += 1
+
+        if not border_indices:
+            out.append(line)
+            i += 1
+            continue
+
+        end_idx = border_indices[-1]
+        header_sep_idx = border_indices[0] if len(border_indices) >= 2 else None
+
+        def slice_cols(raw_line: str) -> list[str]:
+            # 按视觉列宽（中文占 2 列、ASCII 占 1 列）切分，避免中文简单表列偏移。
+            col_ranges: list[tuple[int, int | None]] = [
+                (spans[idx][0], spans[idx + 1][0] if idx + 1 < len(spans) else None)
+                for idx in range(len(spans))
+            ]
+            buckets: list[list[str]] = [[] for _ in spans]
+            col_pos = 0
+            for ch in raw_line:
+                ch_w = 2 if _CJK_CHAR_RE.match(ch) else 1
+                for idx, (c_start, c_end) in enumerate(col_ranges):
+                    if col_pos >= c_start and (c_end is None or col_pos < c_end):
+                        buckets[idx].append(ch)
+                        break
+                col_pos += ch_w
+            return ["".join(b).strip() for b in buckets]
+
+        def collect_section(start_line: int, stop_line: int) -> list[list[str]]:
+            rows_acc: list[list[list[str]]] = []
+            for k in range(start_line, stop_line):
+                raw_line = lines[k]
+                if not raw_line.strip():
+                    continue
+                cols = slice_cols(raw_line)
+                # 首列有内容视为新行，首列为空则合并到上一行对应列
+                if cols[0] or not rows_acc:
+                    rows_acc.append([[c] if c else [] for c in cols])
+                else:
+                    for c_idx, val in enumerate(cols):
+                        if val:
+                            rows_acc[-1][c_idx].append(val)
+            return [[_join_wrapped_fragments(col) for col in row] for row in rows_acc]
+
+        if header_sep_idx is not None:
+            header_rows = collect_section(i + 1, header_sep_idx)
+            body_rows = collect_section(header_sep_idx + 1, end_idx)
+            if len(header_rows) > 1:
+                merged_header = [
+                    _join_wrapped_fragments([r[c] for r in header_rows])
+                    for c in range(len(spans))
+                ]
+                all_rows = [merged_header, *body_rows]
+            else:
+                all_rows = [*header_rows, *body_rows]
+        else:
+            all_rows = collect_section(i + 1, end_idx)
+
+        if all_rows:
+            if out and out[-1].strip():
+                out.append("")
+            out.extend(_render_gfm_table(all_rows))
+            if end_idx + 1 < n and lines[end_idx + 1].strip():
+                out.append("")
+            i = end_idx + 1
+        else:
+            out.append(line)
+            i += 1
+
+    return "\n".join(out)
+
+
+def _is_structural_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if line.startswith(("    ", "\t")):
+        return True
+    if stripped.startswith(("#", "-", "*", "+", ">", "|", "```", "~~~", ".. ", ">>>")):
+        return True
+    if re.match(r"^(?:\d+[.)、]|[（(]\d+[)）])\s*", stripped):
+        return True
+    return False
+
+
+def _unwrap_cjk_prose_lines(text: str) -> str:
+    """修复 Sphinx/纯文本按固定列宽硬折行导致的中文词中断裂（如 '总\\n是返回' -> '总是返回'）。"""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    in_fence = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+
+        if (
+            out
+            and not _is_structural_line(out[-1])
+            and not _is_structural_line(line)
+            and _display_width(out[-1].strip()) >= 24
+            and not re.search(r"[。！？：:]$", out[-1].strip())
+            and (
+                _CJK_CHAR_RE.match(out[-1].strip()[-1])
+                or _CJK_CHAR_RE.match(stripped[0])
+            )
+        ):
+            prev = out[-1].rstrip()
+            if _CJK_CHAR_RE.match(prev[-1]) or _CJK_CHAR_RE.match(stripped[0]):
+                out[-1] = prev + stripped
+            else:
+                out[-1] = prev + " " + stripped
+        else:
+            out.append(line)
+
+    return "\n".join(out)
+
+
+_DOCTEST_PROMPT_RE = re.compile(r"^[ \t]*>>>(?:[ \t]|$)")
+_DOUBLE_QUOTED_LITERAL_RE = re.compile(r'""([^"\n]+?)""')
+
+
+def _convert_python_doctest_blocks(text: str) -> str:
+    """将 Python REPL / Sphinx doctest（>>> ...）包裹为 ```python 代码块，避免 Markdown 误解析为三层引用块。"""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    in_fence = False
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out.append(line)
+            i += 1
+            continue
+        if in_fence or not _DOCTEST_PROMPT_RE.match(line):
+            out.append(line)
+            i += 1
+            continue
+
+        block: list[str] = []
+        j = i
+        while j < n:
+            cur = lines[j]
+            cur_strip = cur.strip()
+            if not cur_strip:
+                break
+            if cur_strip.startswith(("```", "~~~", "# ", "## ", "### ", "#### ", "| ")):
+                break
+            if _GRID_ROW_SEP_RE.match(cur) or _SIMPLE_TABLE_BORDER_RE.match(cur):
+                break
+            block.append(cur)
+            j += 1
+
+        # 去掉公共前导缩进，保留代码块内部相对缩进
+        indents = [len(b) - len(b.lstrip(" \t")) for b in block if b.strip()]
+        common_indent = min(indents) if indents else 0
+        dedented = [b[common_indent:] if len(b) >= common_indent else b.lstrip() for b in block]
+
+        if out and out[-1].strip():
+            out.append("")
+        out.append("```python")
+        out.extend(dedented)
+        out.append("```")
+        if j < n and lines[j].strip():
+            out.append("")
+        i = j
+
+    return "\n".join(out)
+
+
+def _clean_sphinx_inline_literals(text: str) -> str:
+    """清理 Sphinx 纯文本输出中形如 ""'big'"" 的双引号字面量包装（跳过围栏代码块）。"""
+    lines = text.split("\n")
+    out: list[str] = []
+    in_fence = False
+    for line in lines:
+        if line.strip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        out.append(_DOUBLE_QUOTED_LITERAL_RE.sub(r"`\1`", line))
+    return "\n".join(out)
 
 
 def _normalize_rst_headings(text: str) -> str:
@@ -137,9 +512,15 @@ def parse_document(file_path: str) -> dict:
             content = _normalize_whitespace(_read_text_with_fallback(fp))
             return {"title": title, "content": content, "file_type": suffix}
 
-        if suffix == ".txt":
+        if suffix in (".txt", ".rst"):
             raw_text = _read_text_with_fallback(fp)
-            content = _normalize_whitespace(_normalize_rst_headings(raw_text))
+            normalized = _convert_rst_grid_tables(raw_text)
+            normalized = _convert_rst_simple_tables(normalized)
+            normalized = _convert_python_doctest_blocks(normalized)
+            normalized = _normalize_rst_headings(normalized)
+            normalized = _unwrap_cjk_prose_lines(normalized)
+            normalized = _clean_sphinx_inline_literals(normalized)
+            content = _normalize_whitespace(normalized)
             return {"title": title, "content": content, "file_type": suffix}
 
         if suffix in (".html", ".htm"):

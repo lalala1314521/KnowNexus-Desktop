@@ -19,7 +19,11 @@ pub const OPEN_STAGED_EVENT: &str = "knownexus://open-staged";
 pub const OPEN_STAGED_ERROR_EVENT: &str = "knownexus://open-staged-error";
 pub const DEEP_LINK_EVENT: &str = "knownexus://deep-link";
 
-pub const ALLOWED_EXTS: &[&str] = &["pdf", "md", "markdown", "docx", "txt"];
+pub const ALLOWED_EXTS: &[&str] = &[
+    "pdf", "md", "markdown", "docx", "txt", "rst", "ipynb", "html", "htm", "srt", "vtt",
+    "py", "js", "ts", "tsx", "jsx", "java", "cpp", "c", "h", "css", "xml",
+    "json", "yaml", "yml", "sql", "sh",
+];
 pub const MAX_STAGE_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_RECENT_FILES: usize = 10;
 const RECENT_FILE_NAME: &str = "recent.json";

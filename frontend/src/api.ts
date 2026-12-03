@@ -378,6 +378,7 @@ export const api = {
   graphs: (includeArchived = false, signal?: AbortSignal) => request<Graph[]>(`/graphs${includeArchived ? "?include_archived=true" : ""}`, { signal }),
   archiveGraph: (id: string) => request<{ id: string; archived: boolean }>(`/graphs/${encodeURIComponent(id)}/archive`, { method: "POST" }),
   restoreGraph: (id: string) => request<{ id: string; archived: boolean }>(`/graphs/${encodeURIComponent(id)}/restore`, { method: "POST" }),
+  deleteGraph: (id: string) => request<{ id: string }>(`/graphs/${encodeURIComponent(id)}`, { method: "DELETE" }),
   memories: (limit = 50) => request<MemorySnapshot[]>(`/memories?limit=${Math.max(1, Math.min(limit, 100))}`),
   graph: (id: string) => request<GraphDetail>(`/graphs/${encodeURIComponent(id)}`),
   concept: (id: string, signal?: AbortSignal) => request<ConceptDetail>(`/concepts/${encodeURIComponent(id)}`, { signal }),
@@ -421,10 +422,15 @@ export const api = {
   libraryOverview: (signal?: AbortSignal) => request<LibraryOverview>("/library/overview", { signal }),
   archiveSource: (id: string) => request<{ id: string; archived: boolean }>(`/sources/${encodeURIComponent(id)}/archive`, { method: "POST" }),
   restoreSource: (id: string) => request<{ id: string; archived: boolean }>(`/sources/${encodeURIComponent(id)}/restore`, { method: "POST" }),
-  importVault: (path: string, limit?: number) => request<{ imported: number; duplicate_skipped: number; files_found: number; errors: string[] }>("/sources/import-vault", {
-    method: "POST",
-    body: JSON.stringify({ path, ...(limit ? { limit } : {}) }),
-  }),
+  importVault: (path: string, limit?: number, options?: { generateGraphs?: boolean }) =>
+    request<{ imported: number; duplicate_skipped: number; files_found: number; errors: string[] }>("/sources/import-vault", {
+      method: "POST",
+      body: JSON.stringify({
+        path,
+        ...(limit ? { limit } : {}),
+        generate_graphs: options?.generateGraphs ?? false,
+      }),
+    }),
   importStaged: (stagedId: string, originalName?: string) =>
     request<{
       source_id: string;
