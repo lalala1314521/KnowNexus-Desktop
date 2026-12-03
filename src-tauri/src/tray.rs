@@ -1,9 +1,8 @@
-use crate::sidecar::SidecarManager;
-use crate::window::{focus_main_window, toggle_quick_capture};
-use std::sync::Arc;
-use tauri::menu::{Menu, MenuItem};
+use crate::menu::{COMMAND_APP_QUIT, COMMAND_NAV_SETTINGS, MENU_EVENT};
+use crate::window::{focus_main_window, toggle_quick_capture, MAIN_WINDOW_LABEL};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter};
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, "open-main", "打开主工作台", true, None::<&str>)?;
@@ -14,9 +13,17 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 KnowNexus", true, None::<&str>)?;
+    // 托盘“设置/退出”复用应用命令 id，与 macOS 原生菜单和前端 COMMANDS 一致。
+    let settings_item =
+        MenuItem::with_id(app, COMMAND_NAV_SETTINGS, "设置", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item =
+        MenuItem::with_id(app, COMMAND_APP_QUIT, "退出 KnowNexus", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&open_item, &capture_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&open_item, &capture_item, &settings_item, &separator, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("knownexus-tray")
         .menu(&menu)
@@ -25,12 +32,16 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
             "open-main" => focus_main_window(app_handle),
             "quick-capture" => toggle_quick_capture(app_handle),
-            "quit" => {
-                if let Some(sidecar) = app_handle.try_state::<Arc<SidecarManager>>() {
-                    sidecar.shutdown();
-                }
-                app_handle.exit(0);
+            COMMAND_NAV_SETTINGS => {
+                focus_main_window(app_handle);
+                // 与原生应用菜单同一条命令通道；只投递主窗口，避免独立窗口重复响应。
+                let _ = app_handle.emit_to(
+                    MAIN_WINDOW_LABEL,
+                    MENU_EVENT,
+                    COMMAND_NAV_SETTINGS,
+                );
             }
+            COMMAND_APP_QUIT => crate::commands::quit_app(app_handle.clone()),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

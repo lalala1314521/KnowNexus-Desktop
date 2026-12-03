@@ -37,6 +37,16 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["ok"])
 
+    def test_system_info_exposes_runtime_diagnostics(self):
+        response = self.client.get("/api/v1/system/info")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["protocol"], "v1")
+        self.assertIn("sidecar_pid", data)
+        self.assertIn("log_dir", data)
+        self.assertIn("database_bytes", data)
+        self.assertIsInstance(data["started_at"], (int, float))
+
     def test_index_and_vendor_assets(self):
         index = self.client.get("/")
         self.assertEqual(index.status_code, 200)
@@ -261,30 +271,6 @@ class WebApiTestCase(unittest.TestCase):
             [],
         )
 
-    def test_quiz_and_review(self):
-        graph_id = repository.create_graph(title="复习测试", graph_type="markdown")
-        node_id = repository.add_node(graph_id, "过拟合")
-        quiz = self.client.post(
-            "/api/v1/quiz",
-            json={
-                "graph_id": graph_id,
-                "node_id": node_id,
-                "question": "什么是过拟合？",
-                "answer": "模型在训练集上表现好但在新数据上差",
-            },
-        )
-        self.assertEqual(quiz.status_code, 200)
-        quiz_id = quiz.json()["data"]["id"]
-
-        queue = self.client.get("/api/v1/review").json()["data"]
-        self.assertEqual(queue["items"][0]["quiz_id"], quiz_id)
-        review_id = queue["items"][0]["id"]
-
-        submitted = self.client.post(f"/api/v1/review/{review_id}", json={"rating": 2})
-        self.assertEqual(submitted.status_code, 200)
-        stats = self.client.get("/api/v1/review").json()["data"]["stats"]
-        self.assertGreaterEqual(stats["total"], 1)
-
     def test_hydrate_old_graph_nodes(self):
         graph_id = repository.create_graph(
             title="旧图",
@@ -388,6 +374,86 @@ class WebApiTestCase(unittest.TestCase):
             1,
         )
         self.assertFalse(any("量子计算" in source["context_excerpt"] for source in sources))
+
+    def test_sources_pagination_filters_and_library_overview(self):
+        s1 = repository.get_or_create_source(
+            canonical_key="pdf:page-1",
+            title="线性代数基础",
+            source_type="PDF",
+            source_name="linalg.pdf",
+        )
+        s2 = repository.get_or_create_source(
+            canonical_key="md:page-2",
+            title="深度学习笔记",
+            source_type="MD",
+            source_name="dl.md",
+        )
+        s3 = repository.get_or_create_source(
+            canonical_key="txt:page-3",
+            title="已归档备忘",
+            source_type="TEXT",
+            source_name="old.txt",
+        )
+        repository.archive_source(s3["id"])
+        space = repository.create_space(name="数学专题", color="sky")
+        repository.replace_space_items(
+            space["id"],
+            [{"item_type": "source", "item_id": s1["id"]}],
+        )
+        repository.create_standalone_note(title="矩阵随记", content="特征值", source_id=s1["id"], tags=["代数"])
+
+        page1 = self.client.get("/api/v1/sources?limit=1&offset=0").json()["data"]
+        page2 = self.client.get("/api/v1/sources?limit=1&offset=1").json()["data"]
+        self.assertEqual(len(page1), 1)
+        self.assertEqual(len(page2), 1)
+        self.assertNotEqual(page1[0]["id"], page2[0]["id"])
+
+        pdf_only = self.client.get("/api/v1/sources?type=PDF").json()["data"]
+        self.assertEqual([item["id"] for item in pdf_only], [s1["id"]])
+
+        space_only = self.client.get(f"/api/v1/sources?space_id={space['id']}").json()["data"]
+        self.assertEqual([item["id"] for item in space_only], [s1["id"]])
+
+        tag_only = self.client.get("/api/v1/sources?tag=代数").json()["data"]
+        self.assertEqual([item["id"] for item in tag_only], [s1["id"]])
+
+        overview_resp = self.client.get("/api/v1/library/overview")
+        self.assertEqual(overview_resp.status_code, 200)
+        ov = overview_resp.json()["data"]
+        self.assertGreaterEqual(ov["sources"], 2)
+        self.assertGreaterEqual(ov["archived_sources"], 1)
+        self.assertGreaterEqual(ov["notes"], 1)
+
+    def test_search_contract_and_diagnostics_redaction(self):
+        repository.create_standalone_note(title="量子纠缠笔记", content="叠加态与贝尔不等式")
+        resp = self.client.get("/api/v1/search?q=量子纠缠&types=note&limit=10&offset=0")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        data = body["data"]
+        self.assertEqual(data["query"], "量子纠缠")
+        self.assertIn("took_ms", data)
+        self.assertIn("groups", data)
+        self.assertGreaterEqual(data["total"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp_logs:
+            log_file = Path(tmp_logs) / "sidecar.log"
+            log_file.write_text(
+                "INFO startup ok\n"
+                "DEBUG header X-KnowNexus-Token: supersecret123\n"
+                "DEBUG api_key=sk-1234567890abcdef\n"
+                "INFO ready on loopback\n",
+                encoding="utf-8",
+            )
+            with mock.patch("app.web.routers.system.resolve_log_dir", return_value=Path(tmp_logs)):
+                diag = self.client.get("/api/v1/system/diagnostics")
+            self.assertEqual(diag.status_code, 200, diag.text)
+            lines = diag.json()["data"]["recent_logs"]
+            joined = "\n".join(lines)
+            self.assertIn("startup ok", joined)
+            self.assertIn("ready on loopback", joined)
+            self.assertNotIn("supersecret123", joined)
+            self.assertNotIn("sk-1234567890abcdef", joined)
 
 
 if __name__ == "__main__":

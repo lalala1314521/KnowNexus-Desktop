@@ -15,6 +15,8 @@ export type DocumentAnnotation = {
   color: HighlightColor;
   charStart?: number | null;
   charEnd?: number | null;
+  page?: number | null;
+  rects?: Array<{ x: number; y: number; w: number; h: number }> | null;
   createdAt: string;
   updatedAt: string;
   synced?: boolean;
@@ -50,6 +52,8 @@ function fromServer(raw: SourceAnnotation): DocumentAnnotation {
     color: raw.color,
     charStart: raw.char_start ?? null,
     charEnd: raw.char_end ?? null,
+    page: raw.page ?? null,
+    rects: raw.rects ?? null,
     createdAt: raw.created_at,
     updatedAt: raw.updated_at,
     synced: true,
@@ -104,10 +108,12 @@ type AnnotationState = {
     note?: string;
     charStart?: number | null;
     charEnd?: number | null;
+    page?: number | null;
+    rects?: Array<{ x: number; y: number; w: number; h: number }> | null;
   }) => DocumentAnnotation;
   updateNote: (sourceId: string, versionId: string, id: string, note: string) => void;
   updateColor: (sourceId: string, versionId: string, id: string, color: HighlightColor) => void;
-  removeAnnotation: (sourceId: string, versionId: string, id: string) => void;
+  removeAnnotation: (sourceId: string, versionId: string, id: string) => Promise<boolean>;
 };
 
 export const useAnnotationStore = create<AnnotationState>((set, get) => ({
@@ -171,19 +177,32 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
     await Promise.all(workers);
   },
 
-  addAnnotation: ({ sourceId, versionId, quote, color, note = "", charStart = null, charEnd = null }) => {
+  addAnnotation: ({
+    sourceId,
+    versionId,
+    quote,
+    color,
+    note = "",
+    charStart = null,
+    charEnd = null,
+    page = null,
+    rects = null,
+  }) => {
     const now = new Date().toISOString();
     const tempId = `hl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const cleanQuote = quote.trim() || (page && rects?.length ? `[第 ${page} 页框选区域]` : "");
     const item: DocumentAnnotation = {
       id: tempId,
       clientKey: tempId,
       sourceId,
       versionId,
-      quote: quote.trim(),
+      quote: cleanQuote,
       note: note.trim(),
       color,
       charStart,
       charEnd,
+      page,
+      rects,
       createdAt: now,
       updatedAt: now,
       synced: false,
@@ -205,6 +224,8 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
           color: item.color,
           char_start: charStart,
           char_end: charEnd,
+          page,
+          rects,
         })
         .then((created) => {
           if (!created?.id) return;
@@ -352,9 +373,17 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
     }
   },
 
-  removeAnnotation: (sourceId, versionId, id) => {
+  removeAnnotation: async (sourceId, versionId, id) => {
     const key = docKey(sourceId, versionId);
     const cur = (get().byDoc[key] ?? []).find((x) => x.id === id);
+    if (cur?.synced) {
+      // Persist first; keep the local highlight visible when the request fails.
+      try {
+        await api.deleteSourceAnnotation(sourceId, id);
+      } catch {
+        return false;
+      }
+    }
     if (cur && cur.synced === false) {
       deletedDraftIds.add(id);
     }
@@ -374,9 +403,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
       saveAll(next);
       return { byDoc: next };
     });
-    if (cur?.synced) {
-      void api.deleteSourceAnnotation(sourceId, id).catch(() => {});
-    }
+    return true;
   },
 }));
 

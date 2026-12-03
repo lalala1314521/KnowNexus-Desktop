@@ -28,6 +28,7 @@ import type {
 } from "sigma/types";
 import type { Concept, GalaxyData } from "../../../types";
 import { masteryLabel, relationTypeLabel } from "../../lib/format";
+import { motionDuration } from "../../lib/motion";
 
 export interface GalaxyCanvasHandle {
   zoomIn: () => void;
@@ -64,7 +65,7 @@ interface GalaxySigmaCanvasProps {
   onFallbackList?: () => void;
 }
 
-// Crisp modern desktop palettes tuned for pure light (#f7f8fa) & dark charcoal (#121316)
+// Crisp modern desktop palettes tuned for globals.css warm-paper light (#f5f4f0) & dark charcoal (#15171c)
 export const LIGHT_NODES_PALETTE: Record<number, string> = {
   0: "#1e56a0",
   1: "#0f766e",
@@ -249,10 +250,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
     timelapseVisibleIdsRef.current = timelapseVisibleIds;
 
     const palette = dark ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE;
-    const background = dark ? "#121316" : "#f7f8fa";
-    const surface = dark ? "#18191d" : "#ffffff";
-    const textColor = dark ? "#f3f4f6" : "#111827";
-    const pathEdgeColor = dark ? "#60a5fa" : "#1e56a0";
+    const background = dark ? "#15171c" : "#f5f4f0";
+    const surface = dark ? "#1b1d23" : "#ffffff";
+    const textColor = dark ? "#f2f0ea" : "#17181c";
+    const pathEdgeColor = dark ? "#60a5fa" : "#1d4ed8";
 
     const conceptMap = useMemo(() => {
       const m = new Map<string, Concept>();
@@ -933,13 +934,13 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       ref,
       () => ({
         zoomIn: () => {
-          void sigmaRef.current?.getCamera().zoomIn({ duration: 240, factor: 1.5 });
+          void sigmaRef.current?.getCamera().zoomIn({ duration: motionDuration(240), factor: 1.5 });
         },
         zoomOut: () => {
-          void sigmaRef.current?.getCamera().zoomOut({ duration: 240, factor: 1.5 });
+          void sigmaRef.current?.getCamera().zoomOut({ duration: motionDuration(240), factor: 1.5 });
         },
         fit: () => {
-          void sigmaRef.current?.getCamera().reset({ duration: 320 });
+          void sigmaRef.current?.getCamera().reset({ duration: motionDuration(320) });
         },
         focus: (conceptId: string) => {
           const sigma = sigmaRef.current;
@@ -948,7 +949,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           if (!pos) return;
           void sigma.getCamera().animate(
             { x: pos.x, y: pos.y, ratio: 0.36 },
-            { duration: 420 },
+            { duration: motionDuration(420) },
           );
         },
       }),
@@ -996,7 +997,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
               className="reader-serif pointer-events-none select-none absolute left-0 top-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs tracking-widest whitespace-nowrap transition-opacity duration-200"
               style={{
                 opacity: 0,
-                backgroundColor: dark ? "rgba(20, 19, 17, 0.56)" : "rgba(243, 238, 228, 0.68)",
+                backgroundColor: dark ? "rgba(27, 29, 35, 0.72)" : "rgba(245, 244, 240, 0.78)",
                 color: dark ? "#d8cfc0" : "#564c40",
                 border: `1px solid ${comm.color}38`,
               }}

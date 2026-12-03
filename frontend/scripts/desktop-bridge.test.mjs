@@ -30,6 +30,13 @@ test("desktopBridge.ts keeps single transport per runtime and Tauri v2 global IP
   assert.match(bridgeSrc, /open_workspace_window/);
   assert.match(bridgeSrc, /hide_quick_capture/);
   assert.match(bridgeSrc, /emit_state_sync/);
+  assert.match(bridgeSrc, /get_app_preferences/);
+  assert.match(bridgeSrc, /set_close_action/);
+  assert.match(bridgeSrc, /quit_app/);
+  assert.match(bridgeSrc, /get_sidecar_status/);
+  assert.match(bridgeSrc, /restart_sidecar/);
+  assert.match(bridgeSrc, /knownexus:\/\/navigate/);
+  assert.match(bridgeSrc, /knownexus:\/\/sidecar-status/);
   assert.match(bridgeSrc, /BroadcastChannel/);
   assert.match(bridgeSrc, /if \(isTauriDesktop\(\)\) \{[\s\S]*?return;/, "Tauri must not double-emit over BroadcastChannel");
   assert.doesNotMatch(bridgeSrc, /from "@tauri-apps\//, "desktopBridge must use withGlobalTauri to keep first-load JS lean");
@@ -50,6 +57,8 @@ test("boardStore and notesExtensionStore guard 409 single-flight concurrency and
   const hydratorSrc = read("frontend/src/v2/lib/workspaceHydrator.ts");
   assert.match(hydratorSrc, /isTemporaryAnnotationId/);
   assert.match(hydratorSrc, /refreshSeq/);
+  assert.match(hydratorSrc, /missingLocalNotes/);
+  assert.match(hydratorSrc, /localNotesExist && !serverNotesExist/);
 });
 
 test("all 5 frontend stores wire SQLite write-through and workspace hydration", () => {
@@ -117,7 +126,7 @@ test("frameless native desktop shell removes browser tabs/status bar and wires B
   assert.match(notesPageSrc, /\/galaxy\?concept=/);
   assert.match(notesPageSrc, /matchesTitleMention/);
   assert.match(notesPageSrc, /handledNewRef/);
-  assert.match(notesPageSrc, /ns-bear-rail/);
+  assert.doesNotMatch(notesPageSrc, /ns-bear-rail/, "duplicate notes sidebar rail must remain removed");
   assert.match(notesPageSrc, /ns-info-popover/);
 
   const knowledgeSrc = read("frontend/src/v2/features/knowledge/KnowledgePage.tsx");

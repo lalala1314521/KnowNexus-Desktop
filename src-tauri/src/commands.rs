@@ -1,11 +1,51 @@
-use crate::sidecar::{SidecarConnection, SidecarManager};
-use crate::window::{hide_quick_capture_window, open_detached_window};
+use crate::files::{
+    stage_and_notify, PendingOpenEvents, PendingOpenQueue, RecentFileEntry, RecentFilesStore,
+};
+use crate::preferences::{AppPreferences, CloseAction, PreferencesState};
+use crate::shortcut::{GlobalShortcutStatus, ShortcutRegistryState};
+use crate::sidecar::{
+    port_from_base_url, sidecar_http_json, swap_data_dir_with_staging, SidecarConnection,
+    SidecarManager, SidecarStatus,
+};
+use crate::window::{
+    hide_quick_capture_window, open_detached_window, validate_safe_route, MAIN_WINDOW_LABEL,
+};
+use crate::window_state::WindowStateStore;
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppRuntimeInfo {
+    pub app_version: String,
+    pub tauri_version: String,
+    pub os: String,
+    pub arch: String,
+    pub data_dir: Option<String>,
+    pub backup_dir: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupProgressPayload {
+    phase: String,
+    bytes_done: u64,
+    bytes_total: u64,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreFinishedPayload {
+    ok: bool,
+    pre_restore_path: Option<String>,
+    error: Option<String>,
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,14 +62,376 @@ pub fn get_sidecar_connection(state: State<'_, Arc<SidecarManager>>) -> SidecarC
 }
 
 #[tauri::command]
-pub fn open_workspace_window(
+pub fn get_sidecar_status(state: State<'_, Arc<SidecarManager>>) -> SidecarStatus {
+    state.status()
+}
+
+#[tauri::command]
+pub fn restart_sidecar(app: AppHandle, state: State<'_, Arc<SidecarManager>>) {
+    let manager = state.inner().clone();
+    std::thread::spawn(move || {
+        if let Err(err) = manager.restart(&app) {
+            eprintln!("[KnowNexus] 手动重启 Sidecar 失败: {err}");
+        }
+    });
+}
+
+#[tauri::command]
+pub fn get_app_preferences(state: State<'_, PreferencesState>) -> AppPreferences {
+    state.snapshot()
+}
+
+#[tauri::command]
+pub fn set_close_action(
+    state: State<'_, PreferencesState>,
+    action: CloseAction,
+) -> Result<AppPreferences, String> {
+    state.set_close_action(action)
+}
+
+#[tauri::command]
+pub fn get_app_info(app: AppHandle, state: State<'_, Arc<SidecarManager>>) -> AppRuntimeInfo {
+    let conn = state.connection();
+    AppRuntimeInfo {
+        app_version: app.package_info().version.to_string(),
+        tauri_version: tauri::VERSION.to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        data_dir: conn.data_dir,
+        backup_dir: conn.backup_dir,
+    }
+}
+
+#[tauri::command]
+pub fn get_shortcut_statuses(
+    state: State<'_, ShortcutRegistryState>,
+) -> Vec<GlobalShortcutStatus> {
+    state.snapshot()
+}
+
+#[tauri::command]
+pub fn get_recent_files(state: State<'_, RecentFilesStore>) -> Vec<RecentFileEntry> {
+    state.list()
+}
+
+#[tauri::command]
+pub fn open_recent_file(
+    app: AppHandle,
+    sidecar: State<'_, Arc<SidecarManager>>,
+    path: String,
+) -> Result<(), String> {
+    let data_dir = sidecar
+        .connection()
+        .data_dir
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "应用数据目录尚未初始化".to_string())?;
+    std::thread::spawn(move || {
+        stage_and_notify(&app, &path, &data_dir);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn drain_pending_open_events(
+    window: tauri::WebviewWindow,
+    state: State<'_, PendingOpenQueue>,
+) -> PendingOpenEvents {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return PendingOpenEvents {
+            staged: Vec::new(),
+            deep_links: Vec::new(),
+            errors: Vec::new(),
+        };
+    }
+    state.drain()
+}
+
+/// Orchestrate offline backup restoration:
+/// 1) Sidecar verifies and copies backup into sibling staging dir,
+/// 2) Suppress watchdog auto-restart & stop Sidecar to release DB/log locks,
+/// 3) Atomically swap data_dir with staging (preserving data.pre-restore-*),
+/// 4) Restart Sidecar and emit `knownexus://restore-finished`.
+#[tauri::command]
+pub fn restore_backup(
+    app: AppHandle,
+    state: State<'_, Arc<SidecarManager>>,
+    backup_id: String,
+) -> Result<(), String> {
+    let trimmed = backup_id.trim().to_string();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("备份 ID 不合法".to_string());
+    }
+
+    let conn = state.connection();
+    let port = port_from_base_url(&conn.api_base_url)
+        .ok_or_else(|| "本地服务尚未就绪，无法准备恢复".to_string())?;
+    let data_dir_str = conn
+        .data_dir
+        .clone()
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| "应用数据目录尚未初始化，无法执行恢复".to_string())?;
+    let data_dir = PathBuf::from(data_dir_str);
+    let token = conn.auth_token.clone();
+
+    let manager = state.inner().clone();
+    if !manager.begin_restore(&app) {
+        return Err("已有正在进行的恢复任务，请等待完成".to_string());
+    }
+
+    std::thread::spawn(move || {
+        let emit_progress = |phase: &str, bytes_done: u64, bytes_total: u64, message: &str| {
+            let _ = app.emit(
+                "knownexus://backup-progress",
+                BackupProgressPayload {
+                    phase: phase.to_string(),
+                    bytes_done,
+                    bytes_total,
+                    message: message.to_string(),
+                },
+            );
+        };
+
+        emit_progress("preparing", 0, 0, "正在校验备份清单并准备暂存目录…");
+
+        let poll_stop = Arc::new(AtomicBool::new(false));
+        let poll_stop_bg = Arc::clone(&poll_stop);
+        let poll_app = app.clone();
+        let poll_token = token.clone();
+        let poller = std::thread::spawn(move || {
+            while !poll_stop_bg.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                if poll_stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok((200, body)) = sidecar_http_json(
+                    port,
+                    &poll_token,
+                    "GET",
+                    "/api/v1/system/restore/status",
+                    None,
+                    3,
+                ) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                        if let Some(data) = val.get("data") {
+                            let phase = data
+                                .get("phase")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("preparing");
+                            let bytes_done = data
+                                .get("bytes_done")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let bytes_total = data
+                                .get("bytes_total")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let msg = data
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("正在校验与复制备份文件…");
+                            let _ = poll_app.emit(
+                                "knownexus://backup-progress",
+                                BackupProgressPayload {
+                                    phase: phase.to_string(),
+                                    bytes_done,
+                                    bytes_total,
+                                    message: msg.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        let payload_json = serde_json::json!({ "backup_id": trimmed }).to_string();
+        let prepare_res = sidecar_http_json(
+            port,
+            &token,
+            "POST",
+            "/api/v1/system/restore/prepare",
+            Some(&payload_json),
+            300,
+        );
+        poll_stop.store(true, Ordering::SeqCst);
+        let _ = poller.join();
+
+        let staging_path = match prepare_res {
+            Ok((200, body)) => {
+                match serde_json::from_str::<serde_json::Value>(&body) {
+                    Ok(val) if val.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                        match val
+                            .get("data")
+                            .and_then(|d| d.get("staging"))
+                            .and_then(|s| s.as_str())
+                        {
+                            Some(path) if !path.trim().is_empty() => PathBuf::from(path),
+                            _ => {
+                                manager.end_restore();
+                                let _ = app.emit(
+                                    "knownexus://restore-finished",
+                                    RestoreFinishedPayload {
+                                        ok: false,
+                                        pre_restore_path: None,
+                                        error: Some("恢复准备未返回有效的暂存目录路径".to_string()),
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    Ok(val) => {
+                        let msg = val
+                            .get("error")
+                            .and_then(|e| e.get("message").or(Some(e)))
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("备份校验或恢复准备失败")
+                            .to_string();
+                        manager.end_restore();
+                        let _ = app.emit(
+                            "knownexus://restore-finished",
+                            RestoreFinishedPayload {
+                                ok: false,
+                                pre_restore_path: None,
+                                error: Some(msg),
+                            },
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        manager.end_restore();
+                        let _ = app.emit(
+                            "knownexus://restore-finished",
+                            RestoreFinishedPayload {
+                                ok: false,
+                                pre_restore_path: None,
+                                error: Some(format!("无法解析恢复准备响应: {err}")),
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+            Ok((status, body)) => {
+                let msg = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("error")
+                            .and_then(|e| e.get("message").or(Some(e)))
+                            .and_then(|m| m.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| format!("恢复准备失败 (HTTP {status})"));
+                manager.end_restore();
+                let _ = app.emit(
+                    "knownexus://restore-finished",
+                    RestoreFinishedPayload {
+                        ok: false,
+                        pre_restore_path: None,
+                        error: Some(msg),
+                    },
+                );
+                return;
+            }
+            Err(err) => {
+                manager.end_restore();
+                let _ = app.emit(
+                    "knownexus://restore-finished",
+                    RestoreFinishedPayload {
+                        ok: false,
+                        pre_restore_path: None,
+                        error: Some(err),
+                    },
+                );
+                return;
+            }
+        };
+
+        emit_progress("stopping", 0, 0, "正在停止本地服务以释放数据库句柄…");
+        manager.shutdown();
+
+        emit_progress("swapping", 0, 0, "正在切换数据目录并保留恢复前副本…");
+        let swap_result = swap_data_dir_with_staging(&data_dir, &staging_path);
+
+        emit_progress("restarting", 0, 0, "正在重启本地服务…");
+        manager.end_restore();
+        let restart_result = manager.start(&app);
+
+        match (swap_result, restart_result) {
+            (Ok(pre_path), Ok(_)) => {
+                emit_progress("done", 1, 1, "恢复完成，本地服务已就绪。");
+                let _ = app.emit(
+                    "knownexus://restore-finished",
+                    RestoreFinishedPayload {
+                        ok: true,
+                        pre_restore_path: Some(pre_path.to_string_lossy().to_string()),
+                        error: None,
+                    },
+                );
+            }
+            (Err(swap_err), _) => {
+                let _ = app.emit(
+                    "knownexus://restore-finished",
+                    RestoreFinishedPayload {
+                        ok: false,
+                        pre_restore_path: None,
+                        error: Some(swap_err),
+                    },
+                );
+            }
+            (Ok(pre_path), Err(start_err)) => {
+                let _ = app.emit(
+                    "knownexus://restore-finished",
+                    RestoreFinishedPayload {
+                        ok: false,
+                        pre_restore_path: Some(pre_path.to_string_lossy().to_string()),
+                        error: Some(format!("数据目录已切换，但重启本地服务失败: {start_err}")),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// Shut the Sidecar down off the caller thread, then exit the whole application.
+/// Repeated calls are safe because `SidecarManager::shutdown` is idempotent.
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    if let Some(store) = app.try_state::<Arc<WindowStateStore>>() {
+        store.flush();
+    }
+    std::thread::spawn(move || {
+        // Hide first so a slow Sidecar shutdown never looks like a frozen window.
+        for window in app.webview_windows().values() {
+            let _ = window.hide();
+        }
+        if let Some(sidecar) = app.try_state::<Arc<SidecarManager>>() {
+            sidecar.shutdown();
+        }
+        app.exit(0);
+    });
+}
+
+#[tauri::command]
+pub async fn open_workspace_window(
     app: AppHandle,
     route: String,
     title: String,
     width: Option<f64>,
     height: Option<f64>,
     label: Option<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    // Async commands run off the event-loop thread; blocking sync commands on
+    // the main thread deadlocks while WebView2 creates a second window.
     open_detached_window(
         &app,
         route,
@@ -38,6 +440,27 @@ pub fn open_workspace_window(
         height.unwrap_or(760.0),
         label,
     )
+}
+
+#[tauri::command]
+pub fn focus_main_window(app: AppHandle, route: Option<String>) -> Result<(), String> {
+    let safe_route = match route.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(raw) => Some(validate_safe_route(raw)?),
+        None => None,
+    };
+
+    if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
+        return Err("主工作台窗口当前不可用".to_string());
+    }
+
+    crate::window::focus_main_window(&app);
+
+    if let Some(target_route) = safe_route {
+        app.emit_to(MAIN_WINDOW_LABEL, "knownexus://navigate", target_route)
+            .map_err(|err| format!("主窗口路由切换失败: {err}"))?;
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -73,13 +496,17 @@ pub fn reveal_path_in_file_manager(
     state: State<'_, Arc<SidecarManager>>,
     path: String,
 ) -> Result<(), String> {
-    let data_dir_str = state
-        .connection()
+    let conn = state.connection();
+    let data_dir_str = conn
         .data_dir
         .filter(|d| !d.trim().is_empty())
         .ok_or_else(|| "Sidecar 应用数据目录尚未初始化，拒绝访问本地文件系统".to_string())?;
     let data_dir = PathBuf::from(data_dir_str);
-    let safe_path = validate_reveal_target(&path, &data_dir)?;
+    let backup_dir = conn
+        .backup_dir
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from);
+    let safe_path = validate_reveal_target(&path, &data_dir, backup_dir.as_deref())?;
 
     #[cfg(target_os = "windows")]
     {
@@ -111,9 +538,13 @@ pub fn reveal_path_in_file_manager(
     }
 }
 
-/// Enforce strict containment inside the managed app data directory, rejecting UNC paths,
-/// parent traversal segments, and symbolic links before touching Explorer/Finder.
-pub(crate) fn validate_reveal_target(raw: &str, data_dir: &Path) -> Result<PathBuf, String> {
+/// Enforce strict containment inside the managed app data directory or backup directory,
+/// rejecting UNC paths, parent traversal segments, and symbolic links before touching Explorer/Finder.
+pub(crate) fn validate_reveal_target(
+    raw: &str,
+    data_dir: &Path,
+    backup_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("文件路径不能为空".to_string());
@@ -143,27 +574,36 @@ pub(crate) fn validate_reveal_target(raw: &str, data_dir: &Path) -> Result<PathB
         .canonicalize()
         .map_err(|e| format!("无法解析目标本地路径: {e}"))?;
 
-    if !canonical_target.starts_with(&canonical_root) {
-        return Err("目标路径超出 KnowNexus 应用数据目录范围".to_string());
+    let mut matched_root: Option<PathBuf> = None;
+
+    if canonical_target.starts_with(&canonical_root) {
+        // Restrict reveals to managed subdirectories (source_objects / logs) or root data_dir itself.
+        let allowed_subs = [
+            canonical_root.join("source_objects"),
+            canonical_root.join("logs"),
+        ];
+        if canonical_target == canonical_root
+            || allowed_subs.iter().any(|sub| canonical_target.starts_with(sub))
+        {
+            matched_root = Some(canonical_root.clone());
+        } else {
+            return Err("仅允许定位资料原件目录、日志目录、备份目录或应用数据根目录".to_string());
+        }
+    } else if let Some(bdir) = backup_dir {
+        if let Ok(canonical_backup) = bdir.canonicalize() {
+            if canonical_target.starts_with(&canonical_backup) {
+                matched_root = Some(canonical_backup);
+            }
+        }
     }
 
-    // Restrict reveals to managed subdirectories (source_objects / logs) or root data_dir itself.
-    let allowed_roots = [
-        canonical_root.clone(),
-        canonical_root.join("source_objects"),
-        canonical_root.join("logs"),
-    ];
-    let allowed = canonical_target == canonical_root
-        || allowed_roots[1..]
-            .iter()
-            .any(|sub| canonical_target.starts_with(sub));
-    if !allowed {
-        return Err("仅允许定位资料原件目录、日志目录或应用数据根目录".to_string());
-    }
+    let Some(root_for_symlink_check) = matched_root else {
+        return Err("目标路径超出 KnowNexus 应用数据目录或备份目录范围".to_string());
+    };
 
-    // Ensure no intermediate component between canonical_root and candidate is a symlink.
-    if let Ok(rel) = canonical_target.strip_prefix(&canonical_root) {
-        let mut cursor = canonical_root.clone();
+    // Ensure no intermediate component between root and candidate is a symlink.
+    if let Ok(rel) = canonical_target.strip_prefix(&root_for_symlink_check) {
+        let mut cursor = root_for_symlink_check;
         for comp in rel.components() {
             cursor.push(comp);
             if let Ok(step_meta) = std::fs::symlink_metadata(&cursor) {
@@ -197,28 +637,34 @@ mod tests {
     #[test]
     fn rejects_unc_and_parent_traversal_paths() {
         let root = std::env::temp_dir();
-        assert!(validate_reveal_target(r"\\evil\share\secret.pdf", &root).is_err());
-        assert!(validate_reveal_target("//evil/share/secret.pdf", &root).is_err());
-        assert!(validate_reveal_target(r"C:\Windows\..\System32\cmd.exe", &root).is_err());
-        assert!(validate_reveal_target("", &root).is_err());
+        assert!(validate_reveal_target(r"\\evil\share\secret.pdf", &root, None).is_err());
+        assert!(validate_reveal_target("//evil/share/secret.pdf", &root, None).is_err());
+        assert!(validate_reveal_target(r"C:\Windows\..\System32\cmd.exe", &root, None).is_err());
+        assert!(validate_reveal_target("", &root, None).is_err());
     }
 
     #[test]
     fn enforces_data_dir_and_managed_subdirectory_containment() {
         let base = std::env::temp_dir().join(format!("kn-reveal-test-{}", std::process::id()));
+        let backups = std::env::temp_dir().join(format!("kn-reveal-backups-{}", std::process::id()));
         let objects = base.join("source_objects");
         let secrets = base.join("secrets");
         std::fs::create_dir_all(&objects).unwrap();
         std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
         let ok_file = objects.join("doc.pdf");
         let secret_file = secrets.join("vault.key");
+        let backup_item = backups.join("backup-1");
+        std::fs::create_dir_all(&backup_item).unwrap();
         std::fs::write(&ok_file, b"pdf").unwrap();
         std::fs::write(&secret_file, b"key").unwrap();
 
-        assert!(validate_reveal_target(&ok_file.to_string_lossy(), &base).is_ok());
-        assert!(validate_reveal_target(&secret_file.to_string_lossy(), &base).is_err());
+        assert!(validate_reveal_target(&ok_file.to_string_lossy(), &base, Some(&backups)).is_ok());
+        assert!(validate_reveal_target(&backup_item.to_string_lossy(), &base, Some(&backups)).is_ok());
+        assert!(validate_reveal_target(&secret_file.to_string_lossy(), &base, Some(&backups)).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&backups);
     }
 
     #[test]

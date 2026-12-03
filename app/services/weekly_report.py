@@ -61,7 +61,6 @@ def generate_weekly_report() -> dict:
                 "retrievability": state.get("retrievability"),
                 "mastery": state.get("mastery"),
             })
-    due_count = len(repository.get_due_review(limit=1000))
     domains = _domain_mastery_stats(repository.list_domains(), concepts, mastery)
     concept_activity = {
         row["date"]: row["count"]
@@ -70,10 +69,6 @@ def generate_weekly_report() -> dict:
     link_activity = {
         row["date"]: row["count"]
         for row in repository.list_concept_link_activity(days=7)
-    }
-    review_activity = {
-        row["date"]: row["count"]
-        for row in repository.list_review_activity(days=7)
     }
     learning_activity = {
         row["date"]: row["seconds"]
@@ -87,10 +82,9 @@ def generate_weekly_report() -> dict:
             "date": day,
             "new_concepts": concept_activity.get(day, 0),
             "new_links": link_activity.get(day, 0),
-            "review": review_activity.get(day, 0),
+            "review": 0,
             "minutes": round(learning_seconds / 60, 2),
         })
-    review_events = sum(review_activity.values())
     learning_minutes = round(sum(learning_activity.values()) / 60, 2)
     return {
         "week_end": date.today().isoformat(),
@@ -99,8 +93,8 @@ def generate_weekly_report() -> dict:
         "total_concepts": len(concepts),
         "mastery_top5": top5,
         "active_domains": domains[:5],
-        "next_week_review_pressure": due_count,
-        "review_events": review_events,
+        "next_week_review_pressure": 0,
+        "review_events": 0,
         "learning_minutes": learning_minutes,
         "activity": activity,
     }

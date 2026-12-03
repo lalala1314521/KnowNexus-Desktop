@@ -2,7 +2,7 @@
 
 版本：v1.0 · 2026-11-26  
 范围：`frontend/src/v2/` 表现层、外壳拓扑与页面交互重塑（不改后端 `/api/v1` 契约、不改数据库 Schema、不伪造学习数据）。  
-文档定位：本文件为本次前端 UI 重构的设计规范与批次实施蓝图，不替代仓库唯一产品主方案 [`docs/UNIFIED_REDESIGN_PLAN.md`](UNIFIED_REDESIGN_PLAN.md)。实施验收结论与状态统一沉淀至主方案第 15 节。
+文档定位：本文件是本次前端 UI 重构的设计规范与批次实施蓝图，记录已落地的「温暖私人书房」视觉语言、契约红线、分批实施与实测记录；它不是产品主方案。后续实施计划与当前进度以[桌面端对标改进方案](DESKTOP_PARITY_PLAN.md)为准，架构入口与排障以[维护手册](MAINTENANCE.md)为准，用户可见术语以[用户术语表](TERMINOLOGY.md)为准。
 
 ---
 
@@ -112,7 +112,7 @@
    - 静态产物 `base = /static/app/`，零外部字体/媒体 CDN 链接；
    - 首屏 `index-*.js < 500 KB`、`index-*.css < 60 KB`；
    - 8 个既有懒加载 chunk（`LibraryPage`、`WorkspacePage`、`KnowledgePage`、`GalaxyPage`、`ReviewPage`、`ReportPage`、`SettingsPage`、`RelationGraphCanvas`）独立拆分，新增 `HomePage` 同样懒加载；
-   - 不恢复 `study-ui`、`nexus`、`App.tsx`。
+   - 不恢复 `study-ui`、`nexus`、`App.tsx`（由 `frontend/scripts/v2-build-contract.test.mjs` 断言）。
 
 ### 4.2 四批次切片与文件所有权
 

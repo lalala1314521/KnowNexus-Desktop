@@ -17,6 +17,7 @@ data/.vault-import-locks/
 data/dev-sandbox*/
 data/edge-diag-profile/
 data/desktop-data/
+data/backups/
 data/desktop-webview2*/
 data/preview-*/
 data/verify-*/

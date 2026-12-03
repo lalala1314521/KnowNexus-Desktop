@@ -1152,3 +1152,33 @@ print(json.dumps(legacy_migration.migrate_legacy_graphs(dry_run=False), ensure_a
         self.assertEqual(preview["candidates"], 1)
         self.assertIsNone(repository.get_graph(graph_id)["source_id"])
         self.assertEqual(migrate_legacy_graphs(dry_run=False)["migrated"], 1)
+
+    def test_import_staged_file_and_security_guards(self):
+        inbox = Path(self.db_path).parent / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        staged_file = inbox / "staged_abc123.md"
+        staged_file.write_text("# 外链导入测试\n\n通过文件关联暂存进入 inbox 的正文。", encoding="utf-8")
+
+        resp = self.client.post(
+            "/api/v1/sources/import-staged",
+            json={"staged_id": "staged_abc123.md", "original_name": "读书笔记.md"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()["data"]
+        self.assertTrue(data["source_id"])
+        self.assertEqual(data["parse_status"], "ready")
+        self.assertEqual(data["source_name"], "读书笔记.md")
+        # Staged inbox copy must be deleted after consumption
+        self.assertFalse(staged_file.exists())
+
+        # Re-importing consumed staged file returns 404
+        missing = self.client.post(
+            "/api/v1/sources/import-staged",
+            json={"staged_id": "staged_abc123.md"},
+        )
+        self.assertEqual(missing.status_code, 404)
+
+        # Path traversal and disallowed extensions must be rejected with 400
+        for bad_id in ["../secrets/vault.key", "sub/a.md", "bad.exe", "..\\evil.md"]:
+            bad = self.client.post("/api/v1/sources/import-staged", json={"staged_id": bad_id})
+            self.assertEqual(bad.status_code, 400, f"expected 400 for {bad_id}")

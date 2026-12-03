@@ -1,19 +1,34 @@
 """/api/v1 来源域路由：资料版本、Vault 导入、视频字幕、Anki 导出。"""
 
+import mimetypes
+import re
+from pathlib import Path
+
 from fastapi import APIRouter, Response, Query
 from fastapi.responses import FileResponse
 
+from app.config import config
 from app.memory import repository
 from app.memory.database import init_db
-from app.services.source_storage import object_file_present, object_matches_hash, object_path
+from app.services.source_storage import (
+    object_file_present,
+    object_matches_hash,
+    object_path,
+    persist_source,
+)
 from app.web.routers.common import ApiError, ok
 from app.web.schemas import (
+    ImportStagedRequest,
     LegacyMigrationRequest,
     SourceAnnotationCreate,
     SourceAnnotationUpdate,
     VaultImportRequest,
     VideoSubtitleRequest,
 )
+
+_STAGED_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_STAGED_ALLOWED_EXTS = {".pdf", ".md", ".markdown", ".docx", ".txt"}
+_STAGED_MAX_BYTES = 200 * 1024 * 1024
 
 router = APIRouter()
 
@@ -45,9 +60,36 @@ def _source_summary(source: dict) -> dict:
 
 
 @router.get("/sources")
-def list_source_documents(q: str = "", limit: int = 100, include_archived: bool = False):
+def list_source_documents(
+    q: str = "",
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=50000),
+    type: str = "",
+    space_id: str = "",
+    tag: str = "",
+    include_archived: bool = False,
+):
     init_db()
-    return ok([_source_summary(item) for item in repository.list_sources(q.strip(), limit=min(limit, 1000), include_archived=include_archived)])
+    return ok(
+        [
+            _source_summary(item)
+            for item in repository.list_sources(
+                q.strip(),
+                limit=min(limit, 1000),
+                include_archived=include_archived,
+                offset=offset,
+                source_type=type.strip(),
+                space_id=space_id.strip(),
+                tag=tag.strip(),
+            )
+        ]
+    )
+
+
+@router.get("/library/overview")
+def get_library_overview():
+    init_db()
+    return ok(repository.get_library_overview())
 
 
 @router.post("/sources/{source_id}/archive")
@@ -204,6 +246,8 @@ def create_annotation_for_source(source_id: str, payload: SourceAnnotationCreate
             color=payload.color,
             char_start=payload.char_start,
             char_end=payload.char_end,
+            page=payload.page,
+            rects=[r.model_dump() for r in payload.rects] if payload.rects else None,
         )
     except ValueError as exc:
         raise ApiError(str(exc), status=400)
@@ -241,6 +285,93 @@ def delete_annotation_for_source(source_id: str, annotation_id: str):
     return ok({"id": annotation_id, "deleted": True})
 
 
+@router.post("/sources/import-staged")
+def import_staged_source(payload: ImportStagedRequest):
+    init_db()
+    staged_id = (payload.staged_id or "").strip()
+    if not _STAGED_ID_RE.match(staged_id) or ".." in staged_id or "/" in staged_id or "\\" in staged_id:
+        raise ApiError("非法的暂存文件标识", status=400)
+
+    suffix = Path(staged_id).suffix.lower()
+    if suffix not in _STAGED_ALLOWED_EXTS:
+        raise ApiError(f"不支持的暂存文件类型: {suffix or '未知'}", status=400)
+
+    inbox_dir = (Path(config.DATABASE_PATH).parent / "inbox").resolve()
+    candidate = inbox_dir / staged_id
+    if candidate.is_symlink():
+        raise ApiError("拒绝读取符号链接暂存文件", status=400)
+    if not candidate.exists():
+        raise ApiError("暂存文件不存在或已被消费", status=404)
+    if not candidate.is_file():
+        raise ApiError("暂存目标不是有效文件", status=400)
+
+    resolved_candidate = candidate.resolve()
+    if resolved_candidate.parent != inbox_dir:
+        raise ApiError("暂存文件路径超出 inbox 目录范围", status=400)
+
+    size = resolved_candidate.stat().st_size
+    if size <= 0:
+        resolved_candidate.unlink(missing_ok=True)
+        raise ApiError("暂存文件内容为空", status=400)
+    if size > _STAGED_MAX_BYTES:
+        resolved_candidate.unlink(missing_ok=True)
+        raise ApiError("暂存文件超过 200 MB 大小限制", status=400)
+
+    display_name = Path((payload.original_name or staged_id).strip()).name or staged_id
+    raw = b""
+    parsed: dict = {}
+    parse_error = ""
+    try:
+        raw = resolved_candidate.read_bytes()
+        from app.tools.doc_parser import parse_document
+
+        try:
+            parsed = parse_document(str(resolved_candidate))
+        except Exception as exc:
+            parsed = {"title": display_name, "content": ""}
+            parse_error = str(exc)
+    finally:
+        resolved_candidate.unlink(missing_ok=True)
+
+    parse_error = parse_error or str(parsed.get("error") or "")
+    content = parsed.get("content", "") if not parse_error else ""
+    parsed_title = str(parsed.get("title") or "").strip()
+    if not parsed_title or parsed_title == resolved_candidate.stem:
+        parsed_title = Path(display_name).stem or display_name
+
+    mime_type, _ = mimetypes.guess_type(display_name)
+    saved = persist_source(
+        source_type=suffix.lstrip(".").upper(),
+        source_name=display_name,
+        title=parsed_title,
+        content=content,
+        raw=raw,
+        original_filename=display_name,
+        mime_type=mime_type or "",
+        parse_status="failed" if parse_error else "ready",
+        parse_error=parse_error,
+    )
+    persisted_version = saved["version"]
+    version_id = persisted_version["id"]
+    index_state = None
+    if persisted_version.get("parse_status") == "ready":
+        from app.services.source_index import ensure_source_index
+
+        index_state = ensure_source_index(version_id)
+
+    return ok({
+        "source_id": saved["source"]["id"],
+        "version_id": version_id,
+        "version": persisted_version.get("version_number", 1),
+        "title": saved["source"]["title"],
+        "source_name": saved["source"]["source_name"],
+        "deduplicated": saved["deduplicated"],
+        "parse_status": persisted_version.get("parse_status"),
+        "parse_error": persisted_version.get("parse_error") or "",
+        "index_state": index_state,
+    })
+
+
 @router.post("/sources/import-vault")
 def import_vault(payload: VaultImportRequest):
     from app.tools.vault_importer import import_vault as run_import
@@ -263,17 +394,3 @@ def video_subtitle(payload: VideoSubtitleRequest):
         "content": result.get("content", ""),
         "preview": estimate_long_text(result.get("content", "")),
     })
-
-
-@router.get("/export/anki.apkg")
-def export_anki():
-    from app.services.anki_export import build_apkg_bytes
-    try:
-        content = build_apkg_bytes()
-    except RuntimeError as exc:
-        raise ApiError(str(exc), status=501)
-    return Response(
-        content=content,
-        media_type="application/octet-stream",
-        headers={"Content-Disposition": "attachment; filename=learning-context.apkg"},
-    )

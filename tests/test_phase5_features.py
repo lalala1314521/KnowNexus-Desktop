@@ -175,22 +175,8 @@ class Phase5TestCase(unittest.TestCase):
         self.assertEqual(result["content"], "")
         self.assertIn("暂支持直接字幕文件", result["error"])
 
-    def test_weekly_report_counts_durable_review_events(self):
-        graph_id = repository.create_graph(title="复习活动报告", graph_type="markdown")
-        node_id = repository.add_node(graph_id, "可回溯概念", note="用于报告活动统计")
-        with patch("app.services.concept_alignment._disambiguate_with_llm", return_value=None):
-            align_graph_nodes(graph_id)
-        quiz_id = repository.add_quiz_question(graph_id, node_id, "如何解释可回溯概念？", "保留复习证据")
-        review_id = repository.ensure_review(graph_id, node_id, quiz_id)
-        from app.services.review import submit_review
-
-        self.assertTrue(submit_review(review_id, 2))
-        report = self.client.get("/api/v1/weekly-report").json()["data"]
-        self.assertGreaterEqual(report["review_events"], 1)
-        self.assertGreaterEqual(sum(day["review"] for day in report["activity"]), 1)
-
     def test_weekly_report_aggregates_learning_time_events(self):
-        recorded = repository.record_learning_time(90, "/review")
+        recorded = repository.record_learning_time(90, "/sources")
         self.assertEqual(recorded["duration_seconds"], 90)
         report = self.client.get("/api/v1/weekly-report").json()["data"]
         self.assertEqual(report["learning_minutes"], 1.5)
@@ -203,84 +189,13 @@ class Phase5TestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data"]["duration_seconds"], 30)
 
-    def test_weekly_report_aggregates_domain_mastery_from_persisted_state(self):
-        graph_id = repository.create_graph(title="领域掌握报告", graph_type="markdown")
-        node_id = repository.add_node(graph_id, "领域内概念", note="用于领域掌握聚合")
-        align_graph_nodes(graph_id)
-        concept = repository.list_concepts()[0]
-        domain_id = repository.create_domain("测试领域")
-        repository.update_concept(concept["id"], domain_id=domain_id)
-        repository.update_domain_count(domain_id, 1)
-        quiz_id = repository.add_quiz_question(graph_id, node_id, "如何解释领域内概念？", "保留领域掌握依据")
-        review_id = repository.ensure_review(graph_id, node_id, quiz_id)
-        from app.services.review import submit_review
-
-        self.assertTrue(submit_review(review_id, 2))
-        report = self.client.get("/api/v1/weekly-report").json()["data"]
-        domain = next(item for item in report["active_domains"] if item["id"] == domain_id)
-        self.assertEqual(domain["concept_count"], 1)
-        self.assertEqual(domain["mastery_known_count"], 1)
-        self.assertIsNotNone(domain["mastered_count"])
-        self.assertIsNotNone(domain["mastery_ratio"])
-        self.assertEqual(domain["mastery_rule"], "retrievability>=0.7")
-        self.assertGreaterEqual(domain["mastery_ratio"], 0)
-        self.assertLessEqual(domain["mastery_ratio"], 1)
-
-    def test_unreviewed_concepts_are_not_reported_as_mastered(self):
-        graph_id = repository.create_graph(title="未复习报告", graph_type="markdown")
-        labels = [f"未复习概念{i}" for i in range(10)]
-        node_ids = [repository.add_node(graph_id, label, note="尚未进行自评") for label in labels]
-        with patch("app.services.concept_alignment._disambiguate_with_llm", return_value=None):
-            align_graph_nodes(graph_id)
-        concepts = {item["canonical_label"]: item for item in repository.list_concepts()}
-        domain_id = repository.create_domain("尚未覆盖的领域")
-        for node_id, label in zip(node_ids, labels):
-            concept_id = concepts[label]["id"]
-            repository.update_concept(concept_id, domain_id=domain_id)
-            quiz_id = repository.add_quiz_question(graph_id, node_id, f"解释{label}", "尚未复习")
-            repository.ensure_review(graph_id, node_id, quiz_id)
-        repository.update_domain_count(domain_id, len(labels))
-
-        report = self.client.get("/api/v1/weekly-report").json()["data"]
-        self.assertEqual(report["mastery_top5"], [])
-        domain = next(item for item in report["active_domains"] if item["id"] == domain_id)
-        self.assertEqual(domain["concept_count"], len(labels))
-        self.assertEqual(domain["mastery_known_count"], 0)
-        self.assertIsNone(domain["mastered_count"])
-        self.assertIsNone(domain["mastery_ratio"])
-
-        galaxy = self.client.get("/api/v1/galaxy").json()["data"]
-        self.assertTrue(all(item["mastery"]["mastery"] == "unseen" for item in galaxy["concepts"]))
-        self.assertTrue(all(item["mastery"]["retrievability"] is None for item in galaxy["concepts"]))
-
+    def test_achievements_reflect_personal_library_milestones(self):
         achievements = self.client.get("/api/v1/achievements").json()["data"]
-        master_ten = next(item for item in achievements if item["id"] == "master_ten")
-        self.assertFalse(master_ten["unlocked"])
-
-    def test_anki_export(self):
-        repository.create_concept("注意力机制", summary="通过查询、键和值计算上下文表示")
-        response = self.client.get("/api/v1/export/anki.apkg")
-        self.assertEqual(response.status_code, 200)
-        self.assertGreater(len(response.content), 0)
-        self.assertIn("apkg", response.headers.get("content-disposition", ""))
-
-        saved_path = pathlib.Path(self.temp_dir.name) / "learning-context.apkg"
-        saved_path.write_bytes(response.content)
-        self.assertEqual(saved_path.read_bytes(), response.content)
-        with zipfile.ZipFile(saved_path) as package:
-            self.assertIsNone(package.testzip())
-            self.assertIn("collection.anki2", package.namelist())
-            collection = sqlite3.connect(":memory:")
-            try:
-                collection.deserialize(package.read("collection.anki2"))
-                notes = collection.execute("SELECT flds FROM notes").fetchall()
-                self.assertEqual(len(notes), 1)
-                self.assertEqual(
-                    notes[0][0],
-                    "注意力机制\x1f通过查询、键和值计算上下文表示",
-                )
-            finally:
-                collection.close()
+        ids = {item["id"] for item in achievements}
+        self.assertIn("first_source", ids)
+        self.assertIn("deep_reading", ids)
+        self.assertNotIn("first_review", ids)
+        self.assertNotIn("master_ten", ids)
 
     def test_ask_falls_back_without_deepseek(self):
         original = config.DEEPSEEK_API_KEY

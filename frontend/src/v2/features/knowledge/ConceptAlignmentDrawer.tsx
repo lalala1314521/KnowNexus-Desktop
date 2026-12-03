@@ -19,8 +19,15 @@ import {
 } from "../../api/queries";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
-import { Dialog, DialogContent } from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "../../components/ui/Sheet";
+import { AnimatedTabs } from "../../components/ui/Tabs";
 import { cn } from "../../lib/cn";
 import { errorMessage } from "../../lib/format";
 import { useUiStore } from "../../stores/uiStore";
@@ -138,48 +145,34 @@ export function ConceptAlignmentDrawer({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        title="概念对齐审核"
-        description="核对新建节点与全局概念库的重名或近义候选，决定合并到已有概念还是创建新概念。"
-        className="md:w-11/12 max-w-4xl h-4/5"
-      >
-        <div className="flex flex-col h-full min-h-0 -mx-6 -my-4">
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent side="right" style={{ maxWidth: "48rem" }}>
+        <SheetHeader style={{ paddingRight: "3rem" }}>
+          <SheetTitle>概念对齐审核</SheetTitle>
+          <SheetDescription>
+            核对新建节点与全局概念库的重名或近义候选，决定合并到已有概念还是创建新概念。
+          </SheetDescription>
+        </SheetHeader>
+
+        <div className="flex flex-col flex-1 min-h-0">
           {/* Toolbar */}
-          <div className="px-6 py-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="px-5 py-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)]">
-                <button
-                  type="button"
-                  onClick={() => setOnlyPending(true)}
-                  className={cn(
-                    "px-3 h-7 rounded-full text-xs font-medium transition-colors",
-                    onlyPending
-                      ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  仅待处理
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOnlyPending(false)}
-                  className={cn(
-                    "px-3 h-7 rounded-full text-xs font-medium transition-colors",
-                    !onlyPending
-                      ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  全部记录
-                </button>
-              </div>
+              <AnimatedTabs
+                value={onlyPending ? "pending" : "all"}
+                onValueChange={(next) => setOnlyPending(next === "pending")}
+                ariaLabel="按状态筛选对齐记录"
+                items={[
+                  { value: "pending", label: "仅待处理" },
+                  { value: "all", label: "全部记录" },
+                ]}
+              />
               {graphId ? (
                 <button
                   type="button"
                   onClick={() => setScopeAll((v) => !v)}
                   className={cn(
-                    "px-3 h-8 rounded-full text-xs font-medium border transition-colors",
+                    "v2-pressable px-3 h-8 rounded-lg text-xs font-medium border transition-colors",
                     scopeAll
                       ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                       : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
@@ -437,7 +430,7 @@ export function ConceptAlignmentDrawer({
             )}
           </div>
         </div>
-      </DialogContent>
-    </Dialog>
+      </SheetContent>
+    </Sheet>
   );
 }

@@ -1,0 +1,687 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+} from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import {
+  AlertTriangle,
+  ArrowRight,
+  FileText,
+  FolderOpen,
+  GitBranch,
+  Highlighter,
+  Loader2,
+  MessageSquare,
+  RefreshCw,
+  Search,
+  Sparkles,
+  StickyNote,
+  X,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
+import type { SearchGroup } from "../../../types";
+import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { Button } from "../../components/ui/Button";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { AnimatedTabs, type AnimatedTabItem } from "../../components/ui/Tabs";
+import { cn } from "../../lib/cn";
+import { desktopBridge } from "../../lib/desktopBridge";
+import { errorMessage } from "../../lib/format";
+import {
+  SEARCH_TYPE_LABELS,
+  SEARCH_TYPE_ORDER,
+  flattenSearchGroups,
+  parseSearchTypeParam,
+  recordRecentSearch,
+  readRecentSearches,
+  searchEntryKey,
+  searchItemHref,
+  sliceSnippetRanges,
+  useSearchQuery,
+  type SearchResultEntry,
+  type SearchType,
+} from "./useSearchQuery";
+
+const PAGE_LIMIT = 20;
+
+const TYPE_ICONS: Record<SearchType, LucideIcon> = {
+  source: FileText,
+  note: StickyNote,
+  annotation: Highlighter,
+  graph: GitBranch,
+  space: FolderOpen,
+};
+
+const FILTER_OPTIONS: ReadonlyArray<{ value: SearchType | "all"; label: string }> = [
+  { value: "all", label: "全部" },
+  ...SEARCH_TYPE_ORDER.map((type) => ({ value: type, label: SEARCH_TYPE_LABELS[type] })),
+];
+
+function SnippetLine({ segments }: { segments: ReturnType<typeof sliceSnippetRanges> }) {
+  if (segments.length === 0) return null;
+  return (
+    <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
+      {segments.map((segment, index) =>
+        segment.highlighted ? (
+          <mark
+            key={index}
+            className="rounded-sm bg-[var(--mark-bg)] px-0.5 text-[var(--ink-primary)]"
+          >
+            {segment.text}
+          </mark>
+        ) : (
+          <span key={index}>{segment.text}</span>
+        ),
+      )}
+    </p>
+  );
+}
+
+function SearchResultRow({
+  entry,
+  active,
+  onOpen,
+  buttonRef,
+}: {
+  entry: SearchResultEntry;
+  active: boolean;
+  onOpen: () => void;
+  buttonRef: (element: HTMLButtonElement | null) => void;
+}) {
+  const Icon = TYPE_ICONS[entry.type];
+  const { item } = entry;
+  const snippets = item.snippets.slice(0, 2);
+
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      onClick={onOpen}
+      aria-current={active ? "true" : undefined}
+      title="Enter 打开 · Ctrl + Enter 在新窗口打开"
+      className={cn(
+        "w-full text-left rounded-xl border px-3.5 py-3 transition-colors",
+        active
+          ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+          : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]",
+      )}
+    >
+      <div className="flex items-start gap-3">
+        <span
+          className={cn(
+            "mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg",
+            active
+              ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+              : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)]",
+          )}
+          aria-hidden="true"
+        >
+          <Icon className="h-3.5 w-3.5" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-baseline gap-2">
+            <span className="truncate text-sm font-medium text-[var(--ink-primary)]">
+              {item.title || "未命名条目"}
+            </span>
+            {item.subtitle ? (
+              <span className="shrink-0 text-xs text-[var(--ink-muted)]">{item.subtitle}</span>
+            ) : null}
+          </span>
+          {snippets.length > 0 ? (
+            snippets.map((snippet, index) => (
+              <SnippetLine key={index} segments={sliceSnippetRanges(snippet.text, snippet.ranges)} />
+            ))
+          ) : item.subtitle ? (
+            <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
+              {item.subtitle}
+            </p>
+          ) : null}
+        </span>
+        <span className="mt-0.5 shrink-0 text-xs text-[var(--ink-muted)]">
+          {active ? "Enter ↵" : SEARCH_TYPE_LABELS[entry.type]}
+        </span>
+      </div>
+    </button>
+  );
+}
+
+export default function SearchPage() {
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+
+  const queryParam = params.get("q") ?? "";
+  const typeFilter = useMemo(() => parseSearchTypeParam(params.get("type")), [params]);
+
+  const [inputValue, setInputValue] = useState(queryParam);
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => readRecentSearches());
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastUrlQueryRef = useRef(queryParam);
+
+  const { data, error, isError, isFetching, isPending, refetch, debouncedQuery } = useSearchQuery(
+    queryParam,
+    typeFilter,
+    { limit: PAGE_LIMIT },
+  );
+
+  const hasQuery = queryParam.trim().length > 0;
+  const entries = useMemo(() => flattenSearchGroups(data?.groups), [data]);
+  const resultSignature = useMemo(() => entries.map(searchEntryKey).join("|"), [entries]);
+
+  const updateParams = useCallback(
+    (mutate: (next: URLSearchParams) => void) => {
+      setParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          mutate(next);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setParams],
+  );
+
+  // Keep the controlled input in sync with back/forward navigation and deep links.
+  useEffect(() => {
+    if (lastUrlQueryRef.current === queryParam) return;
+    lastUrlQueryRef.current = queryParam;
+    setInputValue(queryParam);
+  }, [queryParam]);
+
+  // New result sets start at the top so Enter always opens a visible hit.
+  useEffect(() => {
+    setSelectedIndex(entries.length > 0 ? 0 : null);
+    // The signature changes exactly when the ordered result identities change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resultSignature]);
+
+  useEffect(() => {
+    if (selectedIndex == null) return;
+    itemRefs.current[selectedIndex]?.scrollIntoView({ block: "nearest" });
+  }, [selectedIndex, resultSignature]);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  const syncQueryParam = useCallback(
+    (value: string) => {
+      updateParams((next) => {
+        if (value.trim()) next.set("q", value);
+        else next.delete("q");
+      });
+    },
+    [updateParams],
+  );
+
+  const handleInputChange = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const value = event.target.value;
+      setInputValue(value);
+      setSelectedIndex(null);
+      syncQueryParam(value);
+    },
+    [syncQueryParam],
+  );
+
+  const clearQuery = useCallback(() => {
+    setInputValue("");
+    setSelectedIndex(null);
+    updateParams((next) => {
+      next.delete("q");
+    });
+    inputRef.current?.focus();
+  }, [updateParams]);
+
+  const runRecentSearch = useCallback(
+    (value: string) => {
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      setInputValue(value);
+      syncQueryParam(value);
+      setRecentSearches(recordRecentSearch(trimmed));
+      inputRef.current?.focus();
+    },
+    [syncQueryParam],
+  );
+
+  const selectTypeTab = useCallback(
+    (value: SearchType | "all") => {
+      updateParams((next) => {
+        if (value === "all") next.delete("type");
+        else next.set("type", value);
+      });
+    },
+    [updateParams],
+  );
+
+  const toggleNoteFilter = useCallback(() => {
+    updateParams((next) => {
+      const current = parseSearchTypeParam(next.get("type"));
+      if (current.length === 1 && current[0] === "note") next.delete("type");
+      else next.set("type", "note");
+    });
+  }, [updateParams]);
+
+  const activeTypeTab: SearchType | "all" = typeFilter.length === 1 ? typeFilter[0] : "all";
+
+  const filterTabItems = useMemo<ReadonlyArray<AnimatedTabItem<SearchType | "all">>>(
+    () =>
+      FILTER_OPTIONS.map((option) => {
+        const count =
+          data && hasQuery
+            ? option.value === "all"
+              ? data.total
+              : (data.counts[option.value] ?? 0)
+            : null;
+        return {
+          value: option.value,
+          label: option.label,
+          badge:
+            count !== null ? (
+              <span className="text-xs text-[var(--ink-muted)] tabular-nums">{count}</span>
+            ) : undefined,
+        };
+      }),
+    [data, hasQuery],
+  );
+
+  const rememberQuery = useCallback(() => {
+    if (!queryParam.trim()) return;
+    recordRecentSearch(queryParam);
+  }, [queryParam]);
+
+  const openEntry = useCallback(
+    (entry: SearchResultEntry, options: { detached?: boolean } = {}) => {
+      rememberQuery();
+      const href = searchItemHref(entry.type, entry.item);
+      if (!options.detached) {
+        navigate(href);
+        return;
+      }
+      const title = entry.item.title || SEARCH_TYPE_LABELS[entry.type];
+      void desktopBridge.window.openDetached(href, `KnowNexus · ${title}`).then((opened) => {
+        // Detached windows are best effort in the browser build; fall back to
+        // in-app navigation instead of silently doing nothing.
+        if (!opened) navigate(href);
+      });
+    },
+    [navigate, rememberQuery],
+  );
+
+  const moveSelection = useCallback(
+    (delta: number) => {
+      if (entries.length === 0) return;
+      setSelectedIndex((current) => {
+        if (current == null) return delta > 0 ? 0 : entries.length - 1;
+        return Math.min(entries.length - 1, Math.max(0, current + delta));
+      });
+    },
+    [entries.length],
+  );
+
+  const handleEscape = useCallback(() => {
+    if (inputValue.trim()) {
+      clearQuery();
+      return;
+    }
+    if (typeof window !== "undefined" && window.history.length > 1) navigate(-1);
+    else navigate("/");
+  }, [clearQuery, inputValue, navigate]);
+
+  const handleKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.nativeEvent.isComposing) return;
+      const target = event.target as HTMLElement | null;
+      const targetTag = target?.tagName ?? "";
+      const isTextInput = targetTag === "INPUT" || targetTag === "TEXTAREA";
+
+      if (event.key === "Escape") {
+        event.preventDefault();
+        handleEscape();
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        moveSelection(event.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
+      if (event.key !== "Enter") return;
+
+      const detached = event.ctrlKey || event.metaKey;
+      if (targetTag === "BUTTON") {
+        // Native button activation already opens the hovered hit; only the
+        // new-window modifier needs intercepting.
+        if (detached) {
+          event.preventDefault();
+          const entry = entries[selectedIndex ?? 0];
+          if (entry) openEntry(entry, { detached: true });
+        }
+        return;
+      }
+      if (!isTextInput) return;
+
+      event.preventDefault();
+      const entry = entries[selectedIndex ?? 0];
+      if (entry) openEntry(entry, { detached });
+      else rememberQuery();
+    },
+    [entries, handleEscape, moveSelection, openEntry, rememberQuery, selectedIndex],
+  );
+
+  const loadingFirstPage = hasQuery && isPending && !data;
+  const showNoMatches = hasQuery && !loadingFirstPage && !isError && data !== undefined && entries.length === 0;
+  const showErrorPanel = hasQuery && isError && !data;
+  const statusText = useMemo(() => {
+    if (!hasQuery) return "输入关键词，检索资料正文、随记、划线摘录、线索白板与空间。";
+    if (showErrorPanel) return "检索服务暂不可用";
+    if (loadingFirstPage || isFetching) return "正在检索…";
+    if (data) {
+      const shown = entries.length;
+      const suffix = shown < data.total ? `，已显示前 ${shown} 条` : "";
+      return `共 ${data.total} 条命中，用时 ${data.took_ms} 毫秒${suffix}`;
+    }
+    return "准备检索…";
+  }, [data, entries.length, hasQuery, isFetching, loadingFirstPage, showErrorPanel]);
+
+  const entryIndexByKey = useMemo(() => {
+    const index = new Map<string, number>();
+    entries.forEach((entry, position) => index.set(searchEntryKey(entry), position));
+    return index;
+  }, [entries]);
+
+  const visibleGroups: SearchGroup[] = useMemo(
+    () => (data?.groups ?? []).filter((group) => group.items.length > 0),
+    [data],
+  );
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0 bg-[var(--bg-surface)]" onKeyDown={handleKeyDown}>
+      <DesktopPageHeader
+        title="全文检索"
+        backTo="/"
+        actions={
+          <span className="hidden sm:inline text-xs text-[var(--ink-muted)]">
+            Ctrl K 唤出命令面板
+          </span>
+        }
+      />
+
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        <div className="mx-auto w-full max-w-4xl px-5 py-6 sm:px-8 space-y-5">
+          <div className="space-y-3">
+            <div
+              role="search"
+              aria-label="检索资料、随记、划线、白板与空间"
+              className="v2-glass-island flex h-12 items-center gap-2.5 rounded-full px-4"
+            >
+              <Search className="h-4 w-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+              <input
+                ref={inputRef}
+                autoFocus
+                type="text"
+                value={inputValue}
+                onChange={handleInputChange}
+                placeholder="搜索资料正文、随记、划线、白板或空间…"
+                aria-label="搜索关键词"
+                aria-describedby="search-status"
+                autoComplete="off"
+                spellCheck={false}
+                className="min-w-0 flex-1 bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              />
+              {inputValue ? (
+                <button
+                  type="button"
+                  onClick={clearQuery}
+                  aria-label="清空搜索关键词"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              ) : (
+                <kbd className="hidden shrink-0 rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-xs text-[var(--ink-muted)] sm:inline-flex">
+                  ESC
+                </kbd>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <AnimatedTabs<SearchType | "all">
+                value={activeTypeTab}
+                onValueChange={selectTypeTab}
+                items={filterTabItems}
+                ariaLabel="按结果类型筛选"
+                className="max-w-full overflow-x-auto"
+              />
+              {typeFilter.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={() => selectTypeTab("all")}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium tabular-nums"
+                >
+                  <span>已筛选 {typeFilter.length} 类</span>
+                  <X className="h-3 w-3" />
+                </button>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--ink-muted)]">
+              <span
+                id="search-status"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+                className="inline-flex items-center gap-1.5 tabular-nums"
+              >
+                {isFetching && hasQuery ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" aria-hidden="true" />
+                ) : null}
+                {statusText}
+              </span>
+              {hasQuery && debouncedQuery !== inputValue.trim() ? (
+                <span className="text-xs">输入已更新，即将检索…</span>
+              ) : null}
+            </div>
+
+            {data?.degraded ? (
+              <div className="flex items-start gap-2 rounded-xl bg-[var(--warn-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warn)]" aria-hidden="true" />
+                <span>全文索引暂不可用，已使用降级扫描，结果可能不完整。</span>
+              </div>
+            ) : null}
+
+            {data && data.indexing_count > 0 ? (
+              <div className="flex items-start gap-2 rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-secondary)] tabular-nums">
+                <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                <span>还有 {data.indexing_count} 份资料正在建立索引，稍后重新检索可覆盖更多正文。</span>
+              </div>
+            ) : null}
+
+            {isError && data ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-secondary)]"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--danger)]" aria-hidden="true" />
+                <span>本次检索失败，以下为上一次的结果。</span>
+                <button
+                  type="button"
+                  onClick={() => void refetch()}
+                  className="ml-auto shrink-0 font-medium text-[var(--accent)] hover:underline"
+                >
+                  重试
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {!hasQuery ? (
+            <div className="space-y-8">
+              <EmptyState
+                icon={<Search className="h-5 w-5" />}
+                title="检索整座知识库"
+                description="输入关键词即可同时检索资料正文、随记、划线摘录、线索白板与空间；↑↓ 选择，Enter 打开。"
+              />
+              {recentSearches.length > 0 ? (
+                <section aria-labelledby="recent-searches-heading" className="space-y-2.5">
+                  <h2
+                    id="recent-searches-heading"
+                    className="text-xs font-semibold uppercase tracking-wide text-[var(--ink-muted)]"
+                  >
+                    最近搜索
+                  </h2>
+                  <div className="flex flex-wrap gap-2">
+                    {recentSearches.map((value) => (
+                      <button
+                        key={value}
+                        type="button"
+                        onClick={() => runRecentSearch(value)}
+                        className="inline-flex h-8 max-w-full items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-3 text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors"
+                      >
+                        <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                        <span className="truncate">{value}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              ) : null}
+            </div>
+          ) : null}
+
+          {loadingFirstPage ? (
+            <div className="space-y-2.5" aria-hidden="true">
+              {[0, 1, 2, 3].map((index) => (
+                <div key={index} className="h-20 rounded-xl v2-skeleton" />
+              ))}
+            </div>
+          ) : null}
+
+          {showErrorPanel ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center gap-3 rounded-xl bg-[var(--danger-soft)] px-4 py-4"
+            >
+              <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--danger)]">
+                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium text-[var(--ink-primary)]">检索服务暂时不可用</p>
+                <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
+                  {errorMessage(error, "请确认本地服务正在运行后重试。")}
+                </p>
+              </div>
+              <Button size="sm" variant="outline" onClick={() => void refetch()}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                重试
+              </Button>
+            </div>
+          ) : null}
+
+          {showNoMatches ? (
+            <EmptyState
+              icon={<Search className="h-5 w-5" />}
+              title={`没有找到“${queryParam.trim().slice(0, 40)}”`}
+              description="可以换更短的关键词、切换筛选类型，或让伴读用语义方式检索整座资料库。"
+              action={
+                <>
+                  <Button size="sm" variant="secondary" onClick={clearQuery}>
+                    清空关键词
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => navigate(`/ask?question=${encodeURIComponent(queryParam.trim())}`)}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    问伴读
+                  </Button>
+                </>
+              }
+            />
+          ) : null}
+
+          {visibleGroups.length > 0 ? (
+            <div className="space-y-6">
+              {visibleGroups.map((group) => {
+                const Icon = TYPE_ICONS[group.type];
+                const groupCount = data?.counts[group.type] ?? group.items.length;
+                return (
+                  <section key={group.type} aria-labelledby={`search-group-${group.type}`}>
+                    <div className="mb-2 flex items-center gap-2 px-1">
+                      <Icon className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
+                      <h2
+                        id={`search-group-${group.type}`}
+                        className="text-xs font-semibold tracking-wide text-[var(--ink-secondary)]"
+                      >
+                        {SEARCH_TYPE_LABELS[group.type]}
+                      </h2>
+                      <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-xs tabular-nums text-[var(--ink-muted)]">
+                        {groupCount}
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {group.items.map((item) => {
+                        const entry: SearchResultEntry = { type: group.type, item };
+                        const index = entryIndexByKey.get(searchEntryKey(entry)) ?? -1;
+                        return (
+                          <SearchResultRow
+                            key={searchEntryKey(entry)}
+                            entry={entry}
+                            active={index >= 0 && index === selectedIndex}
+                            buttonRef={(element) => {
+                              itemRefs.current[index] = element;
+                            }}
+                            onOpen={() => openEntry(entry)}
+                          />
+                        );
+                      })}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {hasQuery && entries.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-default)] pt-4">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => navigate(`/ask?question=${encodeURIComponent(queryParam.trim())}`)}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                问伴读
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={toggleNoteFilter}
+                aria-pressed={typeFilter.length === 1 && typeFilter[0] === "note"}
+              >
+                <StickyNote className="h-3.5 w-3.5" />
+                在随记中搜索
+              </Button>
+              <span className="ml-auto inline-flex items-center gap-3 text-xs text-[var(--ink-muted)]">
+                <span>↑↓ 选择</span>
+                <span>Enter 打开</span>
+                <span className="inline-flex items-center gap-1">
+                  Ctrl + Enter
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </span>
+                <span>Esc 清空 / 返回</span>
+              </span>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}

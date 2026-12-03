@@ -136,7 +136,12 @@ function hasMigratableLocalData(payload: WorkspaceMigrateLocalPayload): boolean 
   );
 }
 
-export function applyWorkspaceSnapshot(snapshot: WorkspaceSnapshot, domain: SyncDomain = "all"): void {
+export function applyWorkspaceSnapshot(
+  snapshot: WorkspaceSnapshot,
+  domain: SyncDomain = "all",
+  options: { preserveLocalOnEmpty?: boolean } = {},
+): void {
+  const preserveLocalOnEmpty = options.preserveLocalOnEmpty === true;
   if (domain === "all" || domain === "spaces") {
     const collections: SourceCollection[] = (snapshot.spaces || []).map((spc) => ({
       id: spc.id,
@@ -146,7 +151,13 @@ export function applyWorkspaceSnapshot(snapshot: WorkspaceSnapshot, domain: Sync
         .filter((it) => it.item_type === "source")
         .map((it) => it.item_id),
     }));
-    useUiStore.getState().hydrateCollectionsFromWorkspace(collections);
+    // Never wipe local spaces with an empty server snapshot during startup; an
+    // empty database can mean the sidecar just started, not that the user
+    // deleted everything. Normal syncs still apply server truth.
+    const localCollections = useUiStore.getState().collections;
+    if (!(preserveLocalOnEmpty && collections.length === 0 && localCollections.length > 0)) {
+      useUiStore.getState().hydrateCollectionsFromWorkspace(collections);
+    }
   }
 
   if (domain === "all" || domain === "layouts") {
@@ -191,11 +202,25 @@ export function applyWorkspaceSnapshot(snapshot: WorkspaceSnapshot, domain: Sync
         createdAt: l.created_at,
       };
     });
-    useNotesExtensionStore.getState().hydrateFromWorkspace({
-      extensionsById,
-      standaloneNotes,
-      links,
-    });
+    const local = useNotesExtensionStore.getState();
+    const localNotesExist =
+      local.standaloneNotes.length > 0 ||
+      Object.keys(local.extensionsById).length > 0 ||
+      local.links.length > 0;
+    const serverNotesExist =
+      standaloneNotes.length > 0 ||
+      Object.keys(extensionsById).length > 0 ||
+      links.length > 0;
+    // Defensive startup guard: an empty server snapshot must not erase local
+    // notes that have not been migrated yet (for example after a data-dir
+    // change). Normal syncs still apply server truth, so deletions propagate.
+    if (!(preserveLocalOnEmpty && localNotesExist && !serverNotesExist)) {
+      useNotesExtensionStore.getState().hydrateFromWorkspace({
+        extensionsById,
+        standaloneNotes,
+        links,
+      });
+    }
   }
 
   if (domain === "all" || domain === "boards") {
@@ -289,8 +314,8 @@ export async function initWorkspaceHydration(): Promise<WorkspaceSnapshot | null
       }
 
       let snapshot: WorkspaceSnapshot;
+      const localPayload = buildLocalMigrationPayload();
       if (!alreadyMigrated) {
-        const localPayload = buildLocalMigrationPayload();
         if (hasMigratableLocalData(localPayload)) {
           const migrated = await api.workspaceMigrateLocal(localPayload);
           snapshot = migrated.snapshot;
@@ -304,9 +329,27 @@ export async function initWorkspaceHydration(): Promise<WorkspaceSnapshot | null
         }
       } else {
         snapshot = await api.workspaceSnapshot();
+        // Recovery: a migrated marker does not guarantee this data directory
+        // still contains the local rows (data-dir changes, resets, crashes).
+        // Re-import only rows the server does not have; INSERT OR IGNORE keeps
+        // this idempotent and never overwrites server edits.
+        const serverNoteIds = new Set(
+          (snapshot.standalone_notes || []).map((note) => note.id),
+        );
+        const serverSpaceIds = new Set((snapshot.spaces || []).map((space) => space.id));
+        const missingLocalNotes = (localPayload.standalone_notes || []).some(
+          (note) => !serverNoteIds.has(note.id),
+        );
+        const missingLocalSpaces = (localPayload.spaces || []).some(
+          (space) => !serverSpaceIds.has(space.id),
+        );
+        if (missingLocalNotes || missingLocalSpaces) {
+          const migrated = await api.workspaceMigrateLocal(localPayload);
+          snapshot = migrated.snapshot;
+        }
       }
 
-      applyWorkspaceSnapshot(snapshot, "all");
+      applyWorkspaceSnapshot(snapshot, "all", { preserveLocalOnEmpty: true });
 
       if (!syncUnsubscribe) {
         syncUnsubscribe = desktopBridge.window.onStateSync((ev) => {

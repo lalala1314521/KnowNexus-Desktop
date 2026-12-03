@@ -1,84 +1,51 @@
 import { create } from "zustand";
 import { api, ApiHttpError } from "../../api";
+import {
+  BOARD_SCHEMA_VERSION,
+  CLUE_EDGE_PRESETS,
+  EMPTY_BOARD_OVERLAY,
+  STAGE_COLORS,
+  computeAlignedPositions,
+  computeGroupBoundsFromItems,
+  emptyOverlay,
+  normalizeBoardOverlay,
+  pushBoardHistory,
+  redoBoardHistory,
+  snapToGridValue,
+  toAbsolutePoint,
+  undoBoardHistory,
+  type AlignKind,
+  type BoardCustomEdge,
+  type BoardGroup,
+  type BoardHistory,
+  type BoardNodeMeta,
+  type BoardPinnedNote,
+  type BoardPoint,
+  type BoardStageZone,
+  type BoxItem,
+  type GraphBoardOverlay,
+} from "../lib/boardOverlayUtils";
 import { desktopBridge } from "../lib/desktopBridge";
 
-export type BoardPoint = { x: number; y: number };
-
-export type BoardStageZone = {
-  id: string;
-  title: string;
-  color: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-};
-
-export type BoardCustomEdge = {
-  id: string;
-  from: string;
-  to: string;
-  label: string;
-  color: string;
-};
-
-export type BoardPinnedNote = {
-  id: string;
-  title: string;
-  body: string;
-  color: string;
-  x: number;
-  y: number;
-};
-
-export type GraphBoardOverlay = {
-  positions: Record<string, BoardPoint>;
-  stages: BoardStageZone[];
-  customEdges: BoardCustomEdge[];
-  pinnedNotes: BoardPinnedNote[];
+export {
+  BOARD_SCHEMA_VERSION,
+  CLUE_EDGE_PRESETS,
+  EMPTY_BOARD_OVERLAY,
+  STAGE_COLORS,
+  emptyOverlay,
+  normalizeBoardOverlay,
+  type AlignKind,
+  type BoardCustomEdge,
+  type BoardGroup,
+  type BoardNodeMeta,
+  type BoardPinnedNote,
+  type BoardPoint,
+  type BoardStageZone,
+  type BoxItem,
+  type GraphBoardOverlay,
 };
 
 const STORAGE_KEY = "nexus-v2-investigation-boards";
-
-export const STAGE_COLORS = [
-  "#1e56a0",
-  "#0f766e",
-  "#d97706",
-  "#7c3aed",
-  "#be185d",
-] as const;
-
-export const CLUE_EDGE_PRESETS = [
-  { label: "推演", color: "#1e56a0" },
-  { label: "支撑", color: "#16794c" },
-  { label: "矛盾", color: "#c23632" },
-  { label: "待证", color: "#d97706" },
-] as const;
-
-export const EMPTY_BOARD_OVERLAY: GraphBoardOverlay = Object.freeze({
-  positions: {},
-  stages: [],
-  customEdges: [],
-  pinnedNotes: [],
-});
-
-export function emptyOverlay(): GraphBoardOverlay {
-  return { positions: {}, stages: [], customEdges: [], pinnedNotes: [] };
-}
-
-export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return emptyOverlay();
-  const obj = raw as Partial<GraphBoardOverlay>;
-  return {
-    positions:
-      obj.positions && typeof obj.positions === "object" && !Array.isArray(obj.positions)
-        ? obj.positions
-        : {},
-    stages: Array.isArray(obj.stages) ? obj.stages : [],
-    customEdges: Array.isArray(obj.customEdges) ? obj.customEdges : [],
-    pinnedNotes: Array.isArray(obj.pinnedNotes) ? obj.pinnedNotes : [],
-  };
-}
 
 function loadBoards(): Record<string, GraphBoardOverlay> {
   if (typeof window === "undefined") return {};
@@ -87,7 +54,11 @@ function loadBoards(): Record<string, GraphBoardOverlay> {
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return parsed as Record<string, GraphBoardOverlay>;
+    const out: Record<string, GraphBoardOverlay> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      out[k] = normalizeBoardOverlay(v);
+    }
+    return out;
   } catch {
     return {};
   }
@@ -112,11 +83,58 @@ export function hasPendingBoardSync(graphId: string): boolean {
 type BoardStoreState = {
   byGraph: Record<string, GraphBoardOverlay>;
   versionByGraph: Record<string, number>;
+  historyByGraph: Record<string, BoardHistory>;
   setNodePosition: (graphId: string, nodeId: string, pos: BoardPoint) => void;
-  resetNodePositions: (graphId: string) => void;
+  setBatchPositions: (
+    graphId: string,
+    updates: {
+      nodePositions?: Record<string, BoardPoint>;
+      stagePositions?: Record<string, BoardPoint>;
+      groupPositions?: Record<string, BoardPoint>;
+      pinnedNotePositions?: Record<string, BoardPoint>;
+    },
+  ) => void;
+  resetNodePositions: (graphId: string, unlockedOnly?: boolean) => void;
   addStage: (graphId: string, title?: string) => BoardStageZone;
   moveStage: (graphId: string, stageId: string, pos: BoardPoint) => void;
   removeStage: (graphId: string, stageId: string) => void;
+  addGroup: (graphId: string, title?: string) => BoardGroup;
+  createGroupFromSelection: (graphId: string, items: BoxItem[], title?: string) => BoardGroup | null;
+  updateGroup: (
+    graphId: string,
+    groupId: string,
+    patch: Partial<Pick<BoardGroup, "title" | "color" | "x" | "y" | "width" | "height" | "collapsed">>,
+  ) => void;
+  removeGroup: (graphId: string, groupId: string) => void;
+  setNodeParent: (
+    graphId: string,
+    nodeId: string,
+    parentId: string | null,
+    nextPosition: BoardPoint,
+    isPinnedNote?: boolean,
+  ) => void;
+  detachNodesFromGroup: (
+    graphId: string,
+    nodeIds: string[],
+    currentPositions: Record<string, BoardPoint>,
+  ) => void;
+  updateNodeMeta: (graphId: string, nodeIds: string[], patch: Partial<BoardNodeMeta>) => void;
+  adjustNodeLayer: (graphId: string, nodeIds: string[], direction: "front" | "back") => void;
+  applyAlignment: (
+    graphId: string,
+    items: BoxItem[],
+    kind: AlignKind,
+    pinnedNoteIds: Set<string>,
+  ) => boolean;
+  deleteOverlaySelection: (
+    graphId: string,
+    selection: {
+      stageIds?: string[];
+      groupIds?: string[];
+      pinnedNoteIds?: string[];
+      customEdgeIds?: string[];
+    },
+  ) => void;
   addCustomEdge: (
     graphId: string,
     input: { from: string; to: string; label: string; color: string },
@@ -128,6 +146,8 @@ type BoardStoreState = {
   ) => BoardPinnedNote;
   movePinnedNote: (graphId: string, noteId: string, pos: BoardPoint) => void;
   removePinnedNote: (graphId: string, noteId: string) => void;
+  undo: (graphId: string) => boolean;
+  redo: (graphId: string) => boolean;
   hydrateFromWorkspace: (
     boards: Record<string, { overlay: GraphBoardOverlay; version: number }>,
   ) => void;
@@ -160,13 +180,11 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       }));
       desktopBridge.window.emitStateSync("boards", graphId);
     } catch (err) {
-      // Only reconcile from server on genuine 409 version conflict; preserve local state on offline/5xx.
       if (err instanceof ApiHttpError && err.status === 409) {
         try {
           const latest = await api.workspaceGetBoardOverlay(graphId);
           if (latest) {
             if (dirtyGraphs.has(graphId)) {
-              // User kept editing while conflict happened: adopt latest server version so next flush succeeds.
               set((state) => ({
                 versionByGraph: { ...state.versionByGraph, [graphId]: latest.version },
               }));
@@ -208,17 +226,28 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
   const patchGraph = (
     graphId: string,
     updater: (cur: GraphBoardOverlay) => GraphBoardOverlay,
+    recordHistory = true,
   ) => {
-    const cur = get().byGraph[graphId] ?? emptyOverlay();
-    const next = { ...get().byGraph, [graphId]: updater(cur) };
-    saveBoards(next);
-    set({ byGraph: next });
+    const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+    const updated = { ...updater(cur), schema_version: BOARD_SCHEMA_VERSION };
+    const nextByGraph = { ...get().byGraph, [graphId]: updated };
+    saveBoards(nextByGraph);
+    set((state) => ({
+      byGraph: nextByGraph,
+      historyByGraph: recordHistory
+        ? {
+            ...state.historyByGraph,
+            [graphId]: pushBoardHistory(state.historyByGraph[graphId], cur),
+          }
+        : state.historyByGraph,
+    }));
     scheduleSync(graphId);
   };
 
   return {
     byGraph: loadBoards(),
     versionByGraph: {},
+    historyByGraph: {},
 
     setNodePosition: (graphId, nodeId, pos) => {
       if (!graphId || !nodeId) return;
@@ -226,22 +255,78 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
         ...cur,
         positions: {
           ...cur.positions,
-          [nodeId]: { x: Math.round(pos.x), y: Math.round(pos.y) },
+          [nodeId]: { x: snapToGridValue(pos.x), y: snapToGridValue(pos.y) },
         },
       }));
     },
 
-    resetNodePositions: (graphId) => {
+    setBatchPositions: (graphId, updates) => {
       if (!graphId) return;
-      patchGraph(graphId, (cur) => ({ ...cur, positions: {} }));
+      const hasNodes = updates.nodePositions && Object.keys(updates.nodePositions).length > 0;
+      const hasStages = updates.stagePositions && Object.keys(updates.stagePositions).length > 0;
+      const hasGroups = updates.groupPositions && Object.keys(updates.groupPositions).length > 0;
+      const hasPinned =
+        updates.pinnedNotePositions && Object.keys(updates.pinnedNotePositions).length > 0;
+      if (!hasNodes && !hasStages && !hasGroups && !hasPinned) return;
+
+      patchGraph(graphId, (cur) => {
+        const nextPositions = { ...cur.positions };
+        if (updates.nodePositions) {
+          for (const [id, pt] of Object.entries(updates.nodePositions)) {
+            nextPositions[id] = { x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) };
+          }
+        }
+        const nextStages = updates.stagePositions
+          ? cur.stages.map((s) => {
+              const pt = updates.stagePositions?.[s.id];
+              return pt ? { ...s, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : s;
+            })
+          : cur.stages;
+        const nextGroups = updates.groupPositions
+          ? cur.groups.map((g) => {
+              const pt = updates.groupPositions?.[g.id];
+              return pt ? { ...g, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : g;
+            })
+          : cur.groups;
+        const nextPinned = updates.pinnedNotePositions
+          ? cur.pinnedNotes.map((n) => {
+              const pt = updates.pinnedNotePositions?.[n.id];
+              return pt ? { ...n, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : n;
+            })
+          : cur.pinnedNotes;
+        return {
+          ...cur,
+          positions: nextPositions,
+          stages: nextStages,
+          groups: nextGroups,
+          pinnedNotes: nextPinned,
+        };
+      });
+    },
+
+    resetNodePositions: (graphId, unlockedOnly = true) => {
+      if (!graphId) return;
+      patchGraph(graphId, (cur) => {
+        if (!unlockedOnly) {
+          return { ...cur, positions: {} };
+        }
+        const preserved: Record<string, BoardPoint> = {};
+        for (const [id, pt] of Object.entries(cur.positions)) {
+          const meta = cur.node_meta[id];
+          if (meta?.locked || meta?.parentId) {
+            preserved[id] = pt;
+          }
+        }
+        return { ...cur, positions: preserved };
+      });
     },
 
     addStage: (graphId, title) => {
-      const cur = get().byGraph[graphId] ?? emptyOverlay();
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
       const idx = cur.stages.length;
       const stage: BoardStageZone = {
         id: `stage-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        title: title?.trim() || `Stage ${idx + 1} · 推理分区`,
+        title: title?.trim() || `分区 ${idx + 1}`,
         color: STAGE_COLORS[idx % STAGE_COLORS.length],
         x: 40 + (idx % 3) * 340,
         y: 40 + Math.floor(idx / 3) * 260,
@@ -256,7 +341,7 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       patchGraph(graphId, (cur) => ({
         ...cur,
         stages: cur.stages.map((s) =>
-          s.id === stageId ? { ...s, x: Math.round(pos.x), y: Math.round(pos.y) } : s,
+          s.id === stageId ? { ...s, x: snapToGridValue(pos.x), y: snapToGridValue(pos.y) } : s,
         ),
       }));
     },
@@ -268,9 +353,305 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       }));
     },
 
+    addGroup: (graphId, title) => {
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+      const idx = cur.groups.length;
+      const group: BoardGroup = {
+        id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: title?.trim() || `主题分组 ${idx + 1}`,
+        color: STAGE_COLORS[idx % STAGE_COLORS.length],
+        x: snapToGridValue(48 + (idx % 3) * 380),
+        y: snapToGridValue(48 + Math.floor(idx / 3) * 280),
+        width: 360,
+        height: 256,
+        collapsed: false,
+      };
+      patchGraph(graphId, (c) => ({ ...c, groups: [...c.groups, group] }));
+      return group;
+    },
+
+    createGroupFromSelection: (graphId, items, title) => {
+      const movable = items.filter((it) => !it.locked);
+      const calc = computeGroupBoundsFromItems(movable);
+      if (!calc) return null;
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+      const idx = cur.groups.length;
+      const group: BoardGroup = {
+        id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: title?.trim() || `主题分组 ${idx + 1}`,
+        color: STAGE_COLORS[idx % STAGE_COLORS.length],
+        ...calc.bounds,
+        collapsed: false,
+      };
+      patchGraph(graphId, (c) => {
+        const nextPositions = { ...c.positions };
+        const nextMeta = { ...c.node_meta };
+        const pinnedIds = new Set(c.pinnedNotes.map((n) => n.id));
+        const nextPinned = c.pinnedNotes.map((n) => {
+          const rel = calc.relativePositions[n.id];
+          return rel ? { ...n, x: rel.x, y: rel.y } : n;
+        });
+        for (const [id, rel] of Object.entries(calc.relativePositions)) {
+          if (!pinnedIds.has(id)) {
+            nextPositions[id] = rel;
+          }
+          nextMeta[id] = { ...(nextMeta[id] ?? {}), parentId: group.id };
+        }
+        return {
+          ...c,
+          groups: [...c.groups, group],
+          positions: nextPositions,
+          pinnedNotes: nextPinned,
+          node_meta: nextMeta,
+        };
+      });
+      return group;
+    },
+
+    updateGroup: (graphId, groupId, patch) => {
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        groups: cur.groups.map((g) =>
+          g.id === groupId
+            ? {
+                ...g,
+                ...patch,
+                x: patch.x !== undefined ? snapToGridValue(patch.x) : g.x,
+                y: patch.y !== undefined ? snapToGridValue(patch.y) : g.y,
+                width: patch.width !== undefined ? Math.max(220, snapToGridValue(patch.width)) : g.width,
+                height: patch.height !== undefined ? Math.max(120, snapToGridValue(patch.height)) : g.height,
+              }
+            : g,
+        ),
+      }));
+    },
+
+    removeGroup: (graphId, groupId) => {
+      patchGraph(graphId, (cur) => {
+        const group = cur.groups.find((g) => g.id === groupId);
+        if (!group) return cur;
+        const nextPositions = { ...cur.positions };
+        const nextMeta = { ...cur.node_meta };
+        const pinnedIds = new Set(cur.pinnedNotes.map((n) => n.id));
+        const nextPinned = cur.pinnedNotes.map((n) => {
+          if (cur.node_meta[n.id]?.parentId === groupId) {
+            return { ...n, x: group.x + n.x, y: group.y + n.y };
+          }
+          return n;
+        });
+        for (const [nodeId, meta] of Object.entries(cur.node_meta)) {
+          if (meta.parentId === groupId) {
+            if (!pinnedIds.has(nodeId) && nextPositions[nodeId]) {
+              nextPositions[nodeId] = {
+                x: group.x + nextPositions[nodeId].x,
+                y: group.y + nextPositions[nodeId].y,
+              };
+            }
+            const rest = { ...meta };
+            delete rest.parentId;
+            if (Object.keys(rest).length === 0) {
+              delete nextMeta[nodeId];
+            } else {
+              nextMeta[nodeId] = rest;
+            }
+          }
+        }
+        return {
+          ...cur,
+          groups: cur.groups.filter((g) => g.id !== groupId),
+          positions: nextPositions,
+          pinnedNotes: nextPinned,
+          node_meta: nextMeta,
+        };
+      });
+    },
+
+    setNodeParent: (graphId, nodeId, parentId, nextPosition, isPinnedNote = false) => {
+      patchGraph(graphId, (cur) => {
+        const snapped = { x: snapToGridValue(nextPosition.x), y: snapToGridValue(nextPosition.y) };
+        const nextMeta = { ...cur.node_meta };
+        const existing = { ...(nextMeta[nodeId] ?? {}) };
+        if (parentId) {
+          existing.parentId = parentId;
+          nextMeta[nodeId] = existing;
+        } else {
+          delete existing.parentId;
+          if (Object.keys(existing).length === 0) delete nextMeta[nodeId];
+          else nextMeta[nodeId] = existing;
+        }
+        if (isPinnedNote) {
+          return {
+            ...cur,
+            pinnedNotes: cur.pinnedNotes.map((n) =>
+              n.id === nodeId ? { ...n, x: snapped.x, y: snapped.y } : n,
+            ),
+            node_meta: nextMeta,
+          };
+        }
+        return {
+          ...cur,
+          positions: { ...cur.positions, [nodeId]: snapped },
+          node_meta: nextMeta,
+        };
+      });
+    },
+
+    detachNodesFromGroup: (graphId, nodeIds, currentPositions) => {
+      if (!graphId || nodeIds.length === 0) return;
+      patchGraph(graphId, (cur) => {
+        const nextPositions = { ...cur.positions };
+        const nextMeta = { ...cur.node_meta };
+        const pinnedIds = new Set(cur.pinnedNotes.map((n) => n.id));
+        const pinnedUpdates: Record<string, BoardPoint> = {};
+
+        for (const id of nodeIds) {
+          const meta = nextMeta[id];
+          if (!meta?.parentId) continue;
+          const relPos = currentPositions[id] ?? cur.positions[id] ?? { x: 16, y: 48 };
+          const abs = toAbsolutePoint(relPos, meta.parentId, cur.groups);
+          if (pinnedIds.has(id)) {
+            pinnedUpdates[id] = abs;
+          } else {
+            nextPositions[id] = abs;
+          }
+          const cleaned = { ...meta };
+          delete cleaned.parentId;
+          if (Object.keys(cleaned).length === 0) delete nextMeta[id];
+          else nextMeta[id] = cleaned;
+        }
+
+        const nextPinned =
+          Object.keys(pinnedUpdates).length > 0
+            ? cur.pinnedNotes.map((n) =>
+                pinnedUpdates[n.id] ? { ...n, ...pinnedUpdates[n.id] } : n,
+              )
+            : cur.pinnedNotes;
+
+        return {
+          ...cur,
+          positions: nextPositions,
+          pinnedNotes: nextPinned,
+          node_meta: nextMeta,
+        };
+      });
+    },
+
+    updateNodeMeta: (graphId, nodeIds, patch) => {
+      if (!graphId || nodeIds.length === 0) return;
+      patchGraph(graphId, (cur) => {
+        const nextMeta = { ...cur.node_meta };
+        for (const id of nodeIds) {
+          nextMeta[id] = { ...(nextMeta[id] ?? {}), ...patch };
+        }
+        return { ...cur, node_meta: nextMeta };
+      });
+    },
+
+    adjustNodeLayer: (graphId, nodeIds, direction) => {
+      if (!graphId || nodeIds.length === 0) return;
+      patchGraph(graphId, (cur) => {
+        const existingZ = Object.values(cur.node_meta)
+          .map((m) => m.zIndex)
+          .filter((z): z is number => typeof z === "number");
+        const maxZ = existingZ.length > 0 ? Math.max(...existingZ, 1) : 1;
+        const minZ = existingZ.length > 0 ? Math.min(...existingZ, 0) : 0;
+        const targetZ = direction === "front" ? maxZ + 1 : Math.max(-2, minZ - 1);
+        const nextMeta = { ...cur.node_meta };
+        for (const id of nodeIds) {
+          nextMeta[id] = { ...(nextMeta[id] ?? {}), zIndex: targetZ };
+        }
+        return { ...cur, node_meta: nextMeta };
+      });
+    },
+
+    applyAlignment: (graphId, items, kind, pinnedNoteIds) => {
+      const aligned = computeAlignedPositions(items, kind);
+      const keys = Object.keys(aligned);
+      if (keys.length === 0) return false;
+      patchGraph(graphId, (cur) => {
+        const nextPositions = { ...cur.positions };
+        const pinnedUpdates: Record<string, BoardPoint> = {};
+        for (const [id, pt] of Object.entries(aligned)) {
+          if (pinnedNoteIds.has(id)) {
+            pinnedUpdates[id] = pt;
+          } else {
+            nextPositions[id] = pt;
+          }
+        }
+        const nextPinned =
+          Object.keys(pinnedUpdates).length > 0
+            ? cur.pinnedNotes.map((n) =>
+                pinnedUpdates[n.id] ? { ...n, x: pinnedUpdates[n.id].x, y: pinnedUpdates[n.id].y } : n,
+              )
+            : cur.pinnedNotes;
+        return {
+          ...cur,
+          positions: nextPositions,
+          pinnedNotes: nextPinned,
+        };
+      });
+      return true;
+    },
+
+    deleteOverlaySelection: (graphId, selection) => {
+      const stageSet = new Set(selection.stageIds ?? []);
+      const groupSet = new Set(selection.groupIds ?? []);
+      const pinnedSet = new Set(selection.pinnedNoteIds ?? []);
+      const edgeSet = new Set(selection.customEdgeIds ?? []);
+      if (stageSet.size === 0 && groupSet.size === 0 && pinnedSet.size === 0 && edgeSet.size === 0) {
+        return;
+      }
+      patchGraph(graphId, (cur) => {
+        const nextPositions = { ...cur.positions };
+        const nextMeta = { ...cur.node_meta };
+        const groupMap = new Map(cur.groups.map((g) => [g.id, g]));
+        const pinnedIds = new Set(cur.pinnedNotes.map((n) => n.id));
+
+        // Convert children of deleted groups back to absolute coords
+        const promotedPinned: Record<string, BoardPoint> = {};
+        for (const [nodeId, meta] of Object.entries(cur.node_meta)) {
+          if (meta.parentId && groupSet.has(meta.parentId)) {
+            const grp = groupMap.get(meta.parentId);
+            if (grp) {
+              if (pinnedIds.has(nodeId)) {
+                const pn = cur.pinnedNotes.find((n) => n.id === nodeId);
+                if (pn) promotedPinned[nodeId] = { x: grp.x + pn.x, y: grp.y + pn.y };
+              } else if (nextPositions[nodeId]) {
+                nextPositions[nodeId] = {
+                  x: grp.x + nextPositions[nodeId].x,
+                  y: grp.y + nextPositions[nodeId].y,
+                };
+              }
+            }
+            const cleaned = { ...meta };
+            delete cleaned.parentId;
+            if (Object.keys(cleaned).length === 0) delete nextMeta[nodeId];
+            else nextMeta[nodeId] = cleaned;
+          }
+        }
+        for (const pnId of pinnedSet) {
+          delete nextMeta[pnId];
+        }
+
+        return {
+          ...cur,
+          positions: nextPositions,
+          node_meta: nextMeta,
+          stages: cur.stages.filter((s) => !stageSet.has(s.id)),
+          groups: cur.groups.filter((g) => !groupSet.has(g.id)),
+          pinnedNotes: cur.pinnedNotes
+            .filter((n) => !pinnedSet.has(n.id))
+            .map((n) => (promotedPinned[n.id] ? { ...n, ...promotedPinned[n.id] } : n)),
+          customEdges: cur.customEdges.filter(
+            (e) => !edgeSet.has(e.id) && !pinnedSet.has(e.from) && !pinnedSet.has(e.to),
+          ),
+        };
+      });
+    },
+
     addCustomEdge: (graphId, { from, to, label, color }) => {
       if (!graphId || !from || !to || from === to) return null;
-      const cur = get().byGraph[graphId] ?? emptyOverlay();
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
       const exists = cur.customEdges.some(
         (e) => e.from === from && e.to === to && e.label === label,
       );
@@ -294,15 +675,15 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
     },
 
     addPinnedNote: (graphId, { title, body, color = "#d97706", x, y }) => {
-      const cur = get().byGraph[graphId] ?? emptyOverlay();
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
       const idx = cur.pinnedNotes.length;
       const note: BoardPinnedNote = {
         id: `pnote-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         title: title.trim() || "推理便签",
         body: body.trim(),
         color,
-        x: x ?? 80 + (idx % 3) * 260,
-        y: y ?? 80 + Math.floor(idx / 3) * 160,
+        x: snapToGridValue(x ?? 80 + (idx % 3) * 260),
+        y: snapToGridValue(y ?? 80 + Math.floor(idx / 3) * 160),
       };
       patchGraph(graphId, (c) => ({ ...c, pinnedNotes: [...c.pinnedNotes, note] }));
       return note;
@@ -312,17 +693,50 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       patchGraph(graphId, (cur) => ({
         ...cur,
         pinnedNotes: cur.pinnedNotes.map((n) =>
-          n.id === noteId ? { ...n, x: Math.round(pos.x), y: Math.round(pos.y) } : n,
+          n.id === noteId ? { ...n, x: snapToGridValue(pos.x), y: snapToGridValue(pos.y) } : n,
         ),
       }));
     },
 
     removePinnedNote: (graphId, noteId) => {
-      patchGraph(graphId, (cur) => ({
-        ...cur,
-        pinnedNotes: cur.pinnedNotes.filter((n) => n.id !== noteId),
-        customEdges: cur.customEdges.filter((e) => e.from !== noteId && e.to !== noteId),
+      patchGraph(graphId, (cur) => {
+        const nextMeta = { ...cur.node_meta };
+        delete nextMeta[noteId];
+        return {
+          ...cur,
+          node_meta: nextMeta,
+          pinnedNotes: cur.pinnedNotes.filter((n) => n.id !== noteId),
+          customEdges: cur.customEdges.filter((e) => e.from !== noteId && e.to !== noteId),
+        };
+      });
+    },
+
+    undo: (graphId) => {
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+      const result = undoBoardHistory(get().historyByGraph[graphId], cur);
+      if (!result) return false;
+      const nextByGraph = { ...get().byGraph, [graphId]: result.overlay };
+      saveBoards(nextByGraph);
+      set((state) => ({
+        byGraph: nextByGraph,
+        historyByGraph: { ...state.historyByGraph, [graphId]: result.history },
       }));
+      scheduleSync(graphId);
+      return true;
+    },
+
+    redo: (graphId) => {
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+      const result = redoBoardHistory(get().historyByGraph[graphId], cur);
+      if (!result) return false;
+      const nextByGraph = { ...get().byGraph, [graphId]: result.overlay };
+      saveBoards(nextByGraph);
+      set((state) => ({
+        byGraph: nextByGraph,
+        historyByGraph: { ...state.historyByGraph, [graphId]: result.history },
+      }));
+      scheduleSync(graphId);
+      return true;
     },
 
     hydrateFromWorkspace: (boards) => {
@@ -337,7 +751,6 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
           nextByGraph[graphId] = normalizeBoardOverlay(entry.overlay);
         }
       }
-      // Preserve any local-only board that still has an uncommitted edit in progress.
       for (const [graphId, overlay] of Object.entries(current.byGraph)) {
         if (!nextByGraph[graphId] && hasPendingBoardSync(graphId)) {
           nextByGraph[graphId] = overlay;

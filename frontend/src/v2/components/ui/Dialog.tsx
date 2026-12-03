@@ -22,11 +22,11 @@ export function DialogContent({
 }) {
   return (
     <RadixDialog.Portal>
-      <RadixDialog.Overlay className="fixed inset-0 z-50 bg-black/30 v2-backdrop-blur" />
+      <RadixDialog.Overlay className="v2-dialog-overlay fixed inset-0 z-50 bg-black/30 v2-backdrop-blur" />
       <RadixDialog.Content
         style={{ maxHeight: "88dvh" }}
         className={cn(
-          "v2-glass-island fixed left-1/2 top-1/2 z-50 w-11/12 max-w-xl -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-2xl text-[var(--ink-primary)] overflow-hidden focus:outline-none v2-spotlight-enter",
+          "v2-dialog-content v2-glass-surface fixed left-1/2 top-1/2 z-50 w-11/12 max-w-xl -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-2xl text-[var(--ink-primary)] overflow-hidden focus:outline-none",
           className,
         )}
       >
@@ -48,7 +48,7 @@ export function DialogContent({
               <button
                 type="button"
                 aria-label="关闭窗口"
-                className="h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
               >
                 <X className="h-4 w-4" />
               </button>

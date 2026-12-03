@@ -1,4 +1,4 @@
-import type { Achievement, AskResult, AskScope, AskScopePreview, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, MemorySnapshot, ModelProfile, ModelProfileInput, ModelProfileState, NewModelProfileInput, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, ReviewAnswerResult, ReviewSession, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemRuntimeInfo, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
+import type { Achievement, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProfile, ModelProfileInput, ModelProfileState, NewModelProfileInput, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
 
 export const SIDECAR_TOKEN_HEADER = "X-KnowNexus-Token";
 
@@ -47,20 +47,39 @@ function withAuthHeaders(headers?: HeadersInit, includeJson = false): Record<str
   return merged;
 }
 
+const API_REQUEST_TIMEOUT_MS = 30_000;
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const includeJson = !(init?.body instanceof URLSearchParams || init?.body instanceof FormData);
-  const response = await fetch(`${apiRoot}${path}`, {
-    ...init,
-    headers: withAuthHeaders(init?.headers, includeJson),
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload.ok === false) {
-    throw new ApiHttpError(
-      typeof payload.error === "string" && payload.error ? payload.error : `请求失败（${response.status}）`,
-      response.status,
-    );
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), API_REQUEST_TIMEOUT_MS);
+  const external = init?.signal;
+  const signal =
+    external && typeof AbortSignal !== "undefined" && "any" in AbortSignal
+      ? AbortSignal.any([controller.signal, external])
+      : controller.signal;
+  try {
+    const response = await fetch(`${apiRoot}${path}`, {
+      ...init,
+      signal,
+      headers: withAuthHeaders(init?.headers, includeJson),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.ok === false) {
+      throw new ApiHttpError(
+        typeof payload.error === "string" && payload.error ? payload.error : `请求失败（${response.status}）`,
+        response.status,
+      );
+    }
+    return payload.data as T;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new ApiHttpError("本地服务响应超时（30 秒），请重启服务后重试。", 0);
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return payload.data as T;
 }
 
 export class ApiHttpError extends Error {
@@ -377,20 +396,53 @@ export const api = {
     const safeLimit = Math.max(1, Math.min(limit, 1000));
     return request<SourceSummary[]>(`/sources?limit=${safeLimit}${query ? `&q=${encodeURIComponent(query)}` : ""}${includeArchived ? "&include_archived=true" : ""}`, { signal });
   },
+  sourcesPage: (
+    options: {
+      q?: string;
+      limit?: number;
+      offset?: number;
+      type?: string;
+      spaceId?: string;
+      tag?: string;
+      includeArchived?: boolean;
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams();
+    params.set("limit", String(Math.max(1, Math.min(options.limit ?? 100, 1000))));
+    if (options.offset && options.offset > 0) params.set("offset", String(Math.floor(options.offset)));
+    if (options.q?.trim()) params.set("q", options.q.trim());
+    if (options.type && options.type !== "全部") params.set("type", options.type);
+    if (options.spaceId && options.spaceId !== "all") params.set("space_id", options.spaceId);
+    if (options.tag?.trim()) params.set("tag", options.tag.trim());
+    if (options.includeArchived) params.set("include_archived", "true");
+    return request<SourceSummary[]>(`/sources?${params.toString()}`, { signal });
+  },
+  libraryOverview: (signal?: AbortSignal) => request<LibraryOverview>("/library/overview", { signal }),
   archiveSource: (id: string) => request<{ id: string; archived: boolean }>(`/sources/${encodeURIComponent(id)}/archive`, { method: "POST" }),
   restoreSource: (id: string) => request<{ id: string; archived: boolean }>(`/sources/${encodeURIComponent(id)}/restore`, { method: "POST" }),
   importVault: (path: string, limit?: number) => request<{ imported: number; duplicate_skipped: number; files_found: number; errors: string[] }>("/sources/import-vault", {
     method: "POST",
     body: JSON.stringify({ path, ...(limit ? { limit } : {}) }),
   }),
-  downloadAnki: async () => {
-    const response = await fetch(`${apiRoot}/export/anki.apkg`, { headers: withAuthHeaders() });
-    if (!response.ok) {
-      const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.error || `导出失败（${response.status}）`);
-    }
-    return response.blob();
-  },
+  importStaged: (stagedId: string, originalName?: string) =>
+    request<{
+      source_id: string;
+      version_id: string;
+      version: number;
+      title: string;
+      source_name: string;
+      deduplicated: boolean;
+      parse_status: string;
+      parse_error: string;
+      index_state: SourceIndexStatus | null;
+    }>("/sources/import-staged", {
+      method: "POST",
+      body: JSON.stringify({
+        staged_id: stagedId,
+        ...(originalName ? { original_name: originalName } : {}),
+      }),
+    }),
   downloadSource: async (sourceId: string, versionId: string) => {
     const response = await fetch(
       `${apiRoot}/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/download`,
@@ -434,6 +486,8 @@ export const api = {
       color?: SourceAnnotationColor;
       char_start?: number | null;
       char_end?: number | null;
+      page?: number | null;
+      rects?: Array<{ x: number; y: number; w: number; h: number }> | null;
     },
   ) =>
     request<SourceAnnotation>(`/sources/${encodeURIComponent(sourceId)}/annotations`, {
@@ -513,18 +567,59 @@ export const api = {
   cancelJob: (id: string) => request<Pick<JobSnapshot, "id" | "status" | "stage" | "cancellation_blocked">>(`/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   retryJob: (id: string) => request<{ id: string }>(`/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   resumeJob: (id: string, input: ResumeJobInput, signal?: AbortSignal) => requestResumeJob(id, input, signal),
-  reviewSession: (mode = "feynman", count = 6) => request<ReviewSession>("/review/session", {
-    method: "POST", body: JSON.stringify({ mode, count }),
-  }),
-  reviewSessionGet: (sessionId: string) => request<ReviewSession>(`/review/session/${encodeURIComponent(sessionId)}`),
-  reviewBrief: () => request<{ date: string; narrative: string; concepts: Array<{ label?: string; id?: string; mastery?: string }> }>("/review/brief"),
-  answerReview: (sessionId: string, response: Record<string, unknown>) => request<ReviewAnswerResult>(`/review/session/${sessionId}/answer`, {
-    method: "POST", body: JSON.stringify({ response: { ...response, semantic_evaluate: true } }),
-  }),
   systemInfo: () => request<SystemRuntimeInfo>("/system/info"),
+  systemDiagnostics: () => request<SystemDiagnostics>("/system/diagnostics"),
   systemSourceObjectPath: (sourceId: string, versionId?: string) =>
     request<{ source_id: string; version_id: string; path: string; filename: string }>(
       `/system/source-object-path?source_id=${encodeURIComponent(sourceId)}${versionId ? `&version_id=${encodeURIComponent(versionId)}` : ""}`,
+    ),
+  trash: (limit = 100) =>
+    request<TrashList>(`/trash?limit=${Math.max(1, Math.min(limit, 200))}`),
+  trashSettings: () => request<TrashSettings>("/trash/settings"),
+  updateTrashSettings: (retentionDays: number) =>
+    request<TrashSettings>("/trash/settings", {
+      method: "PUT",
+      body: JSON.stringify({ retention_days: retentionDays }),
+    }),
+  search: (
+    query: string,
+    options: { types?: string[]; limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams({ q: query });
+    if (options.types && options.types.length > 0) params.set("types", options.types.join(","));
+    params.set("limit", String(Math.max(1, Math.min(options.limit ?? 20, 50))));
+    params.set("offset", String(Math.max(0, Math.min(options.offset ?? 0, 1000))));
+    return request<SearchResponse>(`/search?${params.toString()}`, { signal });
+  },
+  createBackup: (label?: string) =>
+    request<BackupCreateResult>("/system/backup", {
+      method: "POST",
+      body: JSON.stringify(label ? { label } : {}),
+    }),
+  listBackups: (signal?: AbortSignal) =>
+    request<BackupRecord[]>("/system/backups", { signal }),
+  verifyBackup: (backupId: string) =>
+    request<BackupVerifyResult>(
+      `/system/backups/${encodeURIComponent(backupId)}/verify`,
+      { method: "POST" },
+    ),
+  restoreTrashItem: (itemType: TrashItemType, itemId: string) =>
+    request<{ type: TrashItemType; id: string; restored: boolean }>(
+      `/trash/${encodeURIComponent(itemType)}/${encodeURIComponent(itemId)}/restore`,
+      { method: "POST" },
+    ),
+  purgeTrashItem: (itemType: TrashItemType, itemId: string) =>
+    request<{ type: TrashItemType; id: string; deleted: boolean }>(
+      `/trash/${encodeURIComponent(itemType)}/${encodeURIComponent(itemId)}`,
+      { method: "DELETE" },
+    ),
+  emptyTrash: () =>
+    request<{ purged: number }>("/trash?confirm=true", { method: "DELETE" }),
+  purgeExpiredTrash: (days = 30) =>
+    request<{ purged: number; days: number }>(
+      `/trash/purge-expired?days=${Math.max(1, Math.min(days, 3650))}`,
+      { method: "POST" },
     ),
   workspaceSnapshot: () => request<WorkspaceSnapshot>("/workspace/snapshot"),
   workspaceMigrateLocal: (payload: WorkspaceMigrateLocalPayload) =>
@@ -567,6 +662,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ items }),
     }),
+  workspaceReorderSpaces: (spaceIds: string[]) =>
+    request<{ spaces: WorkspaceSpaceRecord[] }>("/workspace/spaces/order", {
+      method: "PUT",
+      body: JSON.stringify({ space_ids: spaceIds }),
+    }),
   workspaceCreateNote: (input: {
     id?: string;
     title?: string;
@@ -575,6 +675,7 @@ export const api = {
     tags?: string[];
     pinned?: boolean;
     source_id?: string | null;
+    space_id?: string | null;
   }) =>
     request<WorkspaceStandaloneNoteRecord>("/workspace/notes", {
       method: "POST",

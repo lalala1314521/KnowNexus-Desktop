@@ -6,8 +6,9 @@ import {
   type ReactNode,
 } from "react";
 import { GripHorizontal, PanelRight, PictureInPicture2, X } from "lucide-react";
+import { Sheet, SheetContent, SheetTitle } from "../../components/ui/Sheet";
+import { SimpleTooltip } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
 import { useIslandStore, type IslandPluginId } from "../../stores/islandStore";
 
 /**
@@ -132,8 +133,8 @@ export function FloatingIslandContainer({
       >
         <div
           data-tauri-drag-region=""
-          className="h-10 px-3 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0"
-          style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 124 : undefined }}
+          className="h-11 pl-3 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0"
+          style={{ paddingRight: "max(0.75rem, var(--win-controls-inset-right, 0px))" }}
         >
           <div className="flex items-center gap-1.5 min-w-0">
             {icon}
@@ -141,24 +142,26 @@ export function FloatingIslandContainer({
           </div>
           <div className="flex items-center gap-1 shrink-0">
             {headerExtra}
-            <button
-              type="button"
-              title="切换为雾化玻璃浮空岛"
-              aria-label="切换为浮空岛"
-              onClick={() => setIslandMode(id, "floating")}
-              className="h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-            >
-              <PictureInPicture2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              title="收起插件"
-              aria-label="收起插件"
-              onClick={() => closeIsland(id)}
-              className="h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <SimpleTooltip label="切换为雾化玻璃浮空岛">
+              <button
+                type="button"
+                aria-label="切换为浮空岛"
+                onClick={() => setIslandMode(id, "floating")}
+                className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                <PictureInPicture2 className="h-3.5 w-3.5" />
+              </button>
+            </SimpleTooltip>
+            <SimpleTooltip label="收起插件">
+              <button
+                type="button"
+                aria-label="收起插件"
+                onClick={() => closeIsland(id)}
+                className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </SimpleTooltip>
           </div>
         </div>
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
@@ -169,29 +172,38 @@ export function FloatingIslandContainer({
   // Responsive Mobile Sheet Fallback (< 1024px)
   if (isMobile) {
     return (
-      <div className="fixed inset-0 z-40 flex flex-col justify-end bg-black/25 v2-backdrop-blur">
-        <div
-          aria-label={title}
+      <Sheet
+        open
+        onOpenChange={(open) => {
+          if (!open) closeIsland(id);
+        }}
+      >
+        <SheetContent
+          side="bottom"
+          showClose={false}
+          aria-describedby={undefined}
           style={{ height: "78dvh" }}
-          className="v2-glass-island rounded-t-2xl flex flex-col overflow-hidden v2-spotlight-enter"
+          className="p-0"
         >
           <div className="h-11 px-4 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               {icon}
-              <span className="text-sm font-semibold text-[var(--ink-primary)] truncate">{title}</span>
+              <SheetTitle className="text-sm font-semibold text-[var(--ink-primary)] truncate">
+                {title}
+              </SheetTitle>
             </div>
             <button
               type="button"
               aria-label="关闭"
               onClick={() => closeIsland(id)}
-              className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              className="v2-pressable h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
-        </div>
-      </div>
+        </SheetContent>
+      </Sheet>
     );
   }
 
@@ -206,7 +218,7 @@ export function FloatingIslandContainer({
         height: `${island.height}px`,
         zIndex: island.zIndex,
       }}
-      className={cn("v2-glass-island v2-island-window v2-spotlight-enter")}
+      className={cn("v2-glass-surface v2-island-window v2-spotlight-enter")}
     >
       <div onPointerDown={startDrag} className="v2-island-header">
         <div className="flex items-center gap-2 min-w-0">
@@ -216,24 +228,26 @@ export function FloatingIslandContainer({
         </div>
         <div className="flex items-center gap-1 shrink-0">
           {headerExtra}
-          <button
-            type="button"
-            title="停靠到右侧分屏"
-            aria-label="停靠到右侧分屏"
-            onClick={() => setIslandMode(id, "docked-right")}
-            className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-          >
-            <PanelRight className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            title="收起浮空岛"
-            aria-label="收起浮空岛"
-            onClick={() => closeIsland(id)}
-            className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+          <SimpleTooltip label="停靠到右侧分屏">
+            <button
+              type="button"
+              aria-label="停靠到右侧分屏"
+              onClick={() => setIslandMode(id, "docked-right")}
+              className="v2-pressable h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+            </button>
+          </SimpleTooltip>
+          <SimpleTooltip label="收起浮空岛">
+            <button
+              type="button"
+              aria-label="收起浮空岛"
+              onClick={() => closeIsland(id)}
+              className="v2-pressable h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </SimpleTooltip>
         </div>
       </div>
 

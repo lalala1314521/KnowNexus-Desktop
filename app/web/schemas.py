@@ -91,33 +91,6 @@ class GraphUpdate(BaseModel):
     description: Optional[str] = None
 
 
-class QuizCreate(BaseModel):
-    graph_id: str
-    node_id: str
-    question: str = Field(..., min_length=1)
-    answer: str = Field(..., min_length=1)
-    question_type: str = "short_answer"
-    difficulty: int = 1
-
-
-class ReviewSubmit(BaseModel):
-    rating: int = Field(..., ge=0, le=3)
-    cycle_id: Optional[str] = Field(None, min_length=1, max_length=80)
-
-
-class ReviewSessionCreate(BaseModel):
-    mode: Optional[str] = Field(
-        None,
-        pattern="^(flashcard|graph_recall|matching|feynman|socratic|cross_doc)$",
-    )
-    count: int = Field(8, ge=1, le=30)
-    graph_id: str = ""
-
-
-class ReviewSessionAnswer(BaseModel):
-    response: dict = {}
-
-
 class LearningTimeRecord(BaseModel):
     duration_seconds: int = Field(..., ge=1, le=86400)
     route: str = Field("", max_length=120)
@@ -191,13 +164,33 @@ class VideoSubtitleRequest(BaseModel):
     url: str
 
 
+class ImportStagedRequest(BaseModel):
+    staged_id: str = Field(..., min_length=1, max_length=128)
+    original_name: Optional[str] = Field(None, max_length=255)
+
+
+class PdfAnnotationRect(BaseModel):
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    w: float = Field(..., gt=0.0, le=1.0)
+    h: float = Field(..., gt=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def within_normalized_page(self):
+        if self.x + self.w > 1.001 or self.y + self.h > 1.001:
+            raise ValueError("标注矩形坐标超出归一化页面范围 [0, 1]")
+        return self
+
+
 class SourceAnnotationCreate(BaseModel):
     source_version_id: str = Field(..., min_length=1, max_length=64)
-    quote: str = Field(..., min_length=1, max_length=4000)
+    quote: str = Field("", max_length=4000)
     note: str = Field("", max_length=4000)
     color: str = Field("amber", pattern="^(amber|emerald|sky|rose)$")
     char_start: Optional[int] = Field(None, ge=0)
     char_end: Optional[int] = Field(None, ge=1)
+    page: Optional[int] = Field(None, ge=1, le=50000)
+    rects: Optional[list[PdfAnnotationRect]] = Field(None, max_length=200)
 
     @model_validator(mode="after")
     def offsets_consistent(self):
@@ -205,6 +198,13 @@ class SourceAnnotationCreate(BaseModel):
             raise ValueError("char_start 和 char_end 必须同时提供或同时省略")
         if self.char_start is not None and self.char_end is not None and self.char_end <= self.char_start:
             raise ValueError("char_end 必须大于 char_start")
+        if self.rects is not None:
+            if len(self.rects) == 0:
+                raise ValueError("rects 不能为空数组")
+            if self.page is None:
+                raise ValueError("提供 rects 时必须同时指定 page")
+        if not (self.quote or "").strip() and not self.rects:
+            raise ValueError("划线摘录不能为空")
         return self
 
 
@@ -239,6 +239,10 @@ class SpaceItemsReplaceRequest(BaseModel):
     items: list[SpaceItemRef] = Field(default_factory=list, max_length=2000)
 
 
+class SpaceOrderUpdateRequest(BaseModel):
+    space_ids: list[str] = Field(default_factory=list, max_length=500)
+
+
 class StandaloneNoteCreateRequest(BaseModel):
     id: Optional[str] = Field(None, max_length=64)
     title: str = Field("", max_length=200)
@@ -247,6 +251,7 @@ class StandaloneNoteCreateRequest(BaseModel):
     tags: list[str] = Field(default_factory=list, max_length=64)
     pinned: bool = False
     source_id: Optional[str] = Field(None, max_length=64)
+    space_id: Optional[str] = Field(None, max_length=64)
 
 
 class StandaloneNoteUpdateRequest(BaseModel):

@@ -1,0 +1,821 @@
+"""统一检索服务：版本化资料正文 + 随记/划线/白板/空间标题。
+
+资料正文复用既有 ``source_index`` 的 CJK 二元组分词与 ``source_index_fts``
+（BM25 排序）。FTS 候选必须再经过归一化子串后验，避免 bigram 误召回；FTS
+不可用或查询过短时退回有界 ``instr`` 扫描，并在响应中如实标记
+``degraded=True``。其他类型只做参数化 LIKE 标题/正文匹配，并统一排除软删除
+数据。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import time
+import unicodedata
+from datetime import datetime, timezone
+from typing import Any, Iterable, Sequence
+
+from app.memory.database import get_connection
+from app.memory.repos import source_index_repo
+from app.services import source_index
+
+logger = logging.getLogger(__name__)
+
+# 对外契约：类型顺序即响应分组顺序。
+SEARCH_TYPES: tuple[str, ...] = ("source", "note", "annotation", "graph", "space")
+TYPE_WEIGHTS: dict[str, float] = {
+    "source": 1.0,
+    "note": 1.2,
+    "annotation": 1.1,
+    "graph": 0.8,
+    "space": 0.6,
+}
+TYPE_ORDER: dict[str, int] = {name: index for index, name in enumerate(SEARCH_TYPES)}
+
+MAX_QUERY_CHARS = 100
+DEFAULT_LIMIT = 20
+MAX_LIMIT = 50
+DEFAULT_OFFSET = 0
+MAX_OFFSET = 1000
+
+PER_TYPE_LIMIT = 50
+FTS_CANDIDATE_LIMIT = 300
+FALLBACK_CANDIDATE_LIMIT = 300
+FALLBACK_TIME_BUDGET_SECONDS = 1.5
+SNIPPET_CONTEXT_CHARS = 40
+MAX_SNIPPETS_PER_ITEM = 2
+MAX_RANGES_PER_SNIPPET = 8
+TITLE_BONUS = 0.8
+MAX_FRESHNESS_BONUS = 0.3
+FRESHNESS_HALF_LIFE_DAYS = 30.0
+MAX_FTS_QUERY_TOKENS = int(getattr(source_index, "MAX_FTS_QUERY_TOKENS", 64))
+
+# LIKE 转义字符固定为 '!'，避免反斜杠在不同驱动/字面量中产生歧义。
+LIKE_ESCAPE_CHAR = "!"
+_CJK_RUN = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+$")
+_SCAN_BATCH_SIZE = 64
+
+
+class SearchQueryError(ValueError):
+    """检索参数不合法；路由层转换为 400 错误包。"""
+
+
+# ---------------------------------------------------------------------------
+# 参数校验
+# ---------------------------------------------------------------------------
+
+
+def normalize_query(raw: Any) -> str:
+    """校验并返回去除首尾空白的检索词。"""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        raise SearchQueryError("搜索词不能为空")
+    if len(text) > MAX_QUERY_CHARS:
+        raise SearchQueryError(f"搜索词最多 {MAX_QUERY_CHARS} 个字符")
+    if any(unicodedata.category(char) == "Cc" for char in text):
+        raise SearchQueryError("搜索词不能包含控制字符")
+    return text
+
+
+def resolve_types(raw: Any) -> tuple[str, ...]:
+    """解析 ``types=a,b`` 白名单参数，按契约顺序去重返回。"""
+    if raw is None:
+        return SEARCH_TYPES
+    if isinstance(raw, (list, tuple, set)):
+        return _normalize_types(raw)
+    text = str(raw).strip()
+    if not text:
+        return SEARCH_TYPES
+    parts = [part.strip() for part in text.split(",")]
+    if any(not part for part in parts):
+        raise SearchQueryError("types 参数不合法")
+    return _normalize_types(parts)
+
+
+def parse_limit(raw: Any) -> int:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise SearchQueryError("limit 必须是整数") from None
+    if not 1 <= value <= MAX_LIMIT:
+        raise SearchQueryError(f"limit 必须在 1 到 {MAX_LIMIT} 之间")
+    return value
+
+
+def parse_offset(raw: Any) -> int:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise SearchQueryError("offset 必须是整数") from None
+    if not 0 <= value <= MAX_OFFSET:
+        raise SearchQueryError(f"offset 必须在 0 到 {MAX_OFFSET} 之间")
+    return value
+
+
+def _normalize_types(types: Iterable[str]) -> tuple[str, ...]:
+    requested: set[str] = set()
+    for name in types:
+        candidate = str(name or "").strip()
+        if candidate not in SEARCH_TYPES:
+            raise SearchQueryError(f"不支持的检索类型：{candidate or '(空)'}")
+        requested.add(candidate)
+    return tuple(name for name in SEARCH_TYPES if name in requested)
+
+
+# ---------------------------------------------------------------------------
+# 公共入口
+# ---------------------------------------------------------------------------
+
+
+def search(
+    query: str,
+    *,
+    types: Sequence[str] | None = None,
+    limit: int = DEFAULT_LIMIT,
+    offset: int = DEFAULT_OFFSET,
+) -> dict:
+    """执行一次统一检索并返回 ``ok.data`` 载荷。"""
+    started = time.perf_counter()
+    clean_query = normalize_query(query)
+    selected = _normalize_types(types) if types is not None else SEARCH_TYPES
+    page_limit = parse_limit(limit)
+    page_offset = parse_offset(offset)
+    normalized_query = _normalize_text(clean_query)
+
+    results: dict[str, list[dict]] = {name: [] for name in SEARCH_TYPES}
+    degraded = False
+    if "source" in selected:
+        results["source"], degraded = _search_sources(clean_query, normalized_query)
+    if "note" in selected:
+        results["note"] = _search_notes(clean_query, normalized_query)
+    if "annotation" in selected:
+        results["annotation"] = _search_annotations(clean_query, normalized_query)
+    if "graph" in selected:
+        results["graph"] = _search_graphs(clean_query, normalized_query)
+    if "space" in selected:
+        results["space"] = _search_spaces(clean_query, normalized_query)
+
+    entries: list[tuple[str, dict]] = [
+        (type_name, item)
+        for type_name in SEARCH_TYPES
+        if type_name in selected
+        for item in results[type_name]
+    ]
+    entries.sort(key=_entry_sort_key)
+    page = entries[page_offset:page_offset + page_limit]
+    counts = {type_name: len(results[type_name]) for type_name in selected}
+    groups = [
+        {
+            "type": type_name,
+            "items": [item for entry_type, item in page if entry_type == type_name],
+        }
+        for type_name in selected
+    ]
+    took_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+    if took_ms > 500:
+        logger.warning(
+            "检索耗时 %sms（query=%r, types=%s）", took_ms, clean_query, ",".join(selected)
+        )
+    return {
+        "query": clean_query,
+        "took_ms": took_ms,
+        "total": sum(counts.values()),
+        "counts": counts,
+        "degraded": bool(degraded),
+        "indexing_count": _count_indexing_sources(),
+        "groups": groups,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 资料正文
+# ---------------------------------------------------------------------------
+
+
+def _search_sources(query: str, normalized_query: str) -> tuple[list[dict], bool]:
+    """检索资料正文，返回（按源聚合的结果, 是否降级）。"""
+    tokens = source_index._lexical_tokens(query)
+    if not normalized_query or not tokens:
+        return [], False
+
+    short_query = _is_short_query(query)
+    degraded = False
+    rows: list[dict] | None = None
+    if short_query:
+        # CJK 单字/拉丁 1–2 字符无法可靠使用二元组 FTS，直接走有界扫描。
+        degraded = True
+    else:
+        try:
+            if _fts_available():
+                rows = source_index_repo.search_fts(
+                    _fts_and_query(tokens),
+                    source_index.CHUNK_SPEC,
+                    FTS_CANDIDATE_LIMIT,
+                    None,
+                )
+                if rows is None:
+                    degraded = True
+            else:
+                degraded = True
+        except Exception:
+            logger.exception("资料正文 FTS 检索失败，退回有界扫描")
+            rows = None
+            degraded = True
+
+    if rows is None:
+        probe = normalized_query if short_query else _longest_token(tokens)
+        rows = _scan_active_chunks(probe)
+        degraded = True
+
+    matched = [
+        row for row in rows
+        if normalized_query and normalized_query in _normalize_text(row.get("text") or "")
+    ]
+    if not matched:
+        return [], degraded
+
+    verified = _verify_source_rows(matched)
+    grouped: dict[str, list[dict]] = {}
+    for row in verified:
+        grouped.setdefault(row["source_id"], []).append(row)
+
+    items: list[dict] = []
+    for source_id, chunks in grouped.items():
+        chunks.sort(
+            key=lambda row: (
+                -_occurrence_count(row.get("text") or "", normalized_query),
+                int(row.get("chunk_index") or 0),
+                str(row.get("id") or ""),
+            )
+        )
+        snippets: list[dict] = []
+        for chunk in chunks:
+            remaining = MAX_SNIPPETS_PER_ITEM - len(snippets)
+            if remaining <= 0:
+                break
+            snippets.extend(_chunk_snippets(chunk, normalized_query, remaining))
+        if not snippets:
+            continue
+        first = chunks[0]
+        title = str(first.get("title") or "").strip()
+        title_hit = bool(normalized_query) and normalized_query in _normalize_text(title)
+        items.append(
+            {
+                "id": source_id,
+                "title": title or "未命名资料",
+                "subtitle": _source_subtitle(first, title),
+                "score": _item_score("source", first.get("source_updated_at"), title_hit),
+                "updated_at": first.get("source_updated_at"),
+                "snippets": snippets[:MAX_SNIPPETS_PER_ITEM],
+            }
+        )
+    items.sort(key=_item_sort_key)
+    return items[:PER_TYPE_LIMIT], degraded
+
+
+def _fts_available() -> bool:
+    conn = get_connection()
+    try:
+        return source_index_repo.fts5_available(conn)
+    finally:
+        conn.close()
+
+
+def _fts_and_query(tokens: list[str]) -> str:
+    quoted = [
+        '"' + token.replace('"', '""') + '"'
+        for token in tokens[:MAX_FTS_QUERY_TOKENS]
+    ]
+    return " AND ".join(quoted)
+
+
+def _longest_token(tokens: list[str]) -> str:
+    return max(tokens, key=lambda token: (len(token), token))
+
+
+def _scan_active_chunks(probe: str) -> list[dict]:
+    """有界扫描：instr 预筛 + LIMIT + 1.5s 预算，供 FTS 不可用时降级。"""
+    safe_probe = probe.casefold()
+    deadline = time.perf_counter() + FALLBACK_TIME_BUDGET_SECONDS
+    rows: list[dict] = []
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            """SELECT c.id, c.source_version_id, c.generation_id, c.chunk_index,
+                      c.text, c.char_start, c.char_end,
+                      d.id AS source_id, d.title, d.source_name,
+                      d.updated_at AS source_updated_at, v.version_number
+               FROM source_index_chunks c
+               JOIN source_index_states s
+                 ON s.source_version_id = c.source_version_id
+                AND s.active_generation_id = c.generation_id
+               JOIN source_index_generations g
+                 ON g.id = c.generation_id AND g.status = 'ready'
+               JOIN source_versions v
+                 ON v.id = c.source_version_id AND v.parse_status = 'ready'
+               JOIN source_documents d
+                 ON d.id = v.source_id AND d.archived_at IS NULL
+               WHERE g.content_sha256 = s.current_content_sha256
+                 AND g.chunk_spec = ?
+                 AND v.id = (
+                     SELECT newest.id FROM source_versions newest
+                     WHERE newest.source_id = v.source_id
+                     ORDER BY newest.version_number DESC, newest.id DESC
+                     LIMIT 1
+                 )
+                 AND instr(lower(c.text), ?) > 0
+               ORDER BY d.id, c.chunk_index, c.id
+               LIMIT ?""",
+            (source_index.CHUNK_SPEC, safe_probe, FALLBACK_CANDIDATE_LIMIT),
+        )
+        while len(rows) < FALLBACK_CANDIDATE_LIMIT:
+            batch = cursor.fetchmany(_SCAN_BATCH_SIZE)
+            if not batch:
+                break
+            rows.extend(dict(row) for row in batch)
+            if time.perf_counter() >= deadline:
+                break
+        cursor.close()
+    finally:
+        conn.close()
+    return rows
+
+
+def _verify_source_rows(rows: list[dict]) -> list[dict]:
+    """只保留当前正文散列、活动代与精确切片都一致的片段。"""
+    version_ids = sorted({str(row["source_version_id"]) for row in rows})
+    metadata = _load_version_metadata(version_ids)
+    verified: list[dict] = []
+    for row in rows:
+        info = metadata.get(str(row["source_version_id"]))
+        if not info:
+            continue
+        if info["parse_status"] != "ready":
+            continue
+        if info["active_generation_id"] != row.get("generation_id"):
+            continue
+        if info["generation_status"] != "ready":
+            continue
+        # 活动代索引的散列必须等于当前正文的实际散列，避免正文已改但未重建时
+        # 用旧片段冒充当前内容。
+        if info["generation_content_sha256"] != info["content_sha256"]:
+            continue
+        try:
+            char_start = int(row["char_start"])
+            char_end = int(row["char_end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        content = info["parsed_content"]
+        if not 0 <= char_start < char_end <= len(content):
+            continue
+        if content[char_start:char_end] != (row.get("text") or ""):
+            continue
+        verified.append({**row, "source_updated_at": info["source_updated_at"]})
+    return verified
+
+
+def _load_version_metadata(version_ids: list[str]) -> dict[str, dict]:
+    if not version_ids:
+        return {}
+    placeholders = ",".join("?" for _ in version_ids)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            f"""SELECT v.id AS source_version_id, v.parse_status, v.parsed_content,
+                       d.archived_at, d.updated_at AS source_updated_at,
+                       s.active_generation_id, g.id AS generation_id,
+                       g.status AS generation_status, g.content_sha256
+                FROM source_versions v
+                JOIN source_documents d ON d.id = v.source_id
+                LEFT JOIN source_index_states s ON s.source_version_id = v.id
+                LEFT JOIN source_index_generations g ON g.id = s.active_generation_id
+                WHERE v.id IN ({placeholders})
+                  AND d.archived_at IS NULL
+                  AND v.id = (
+                      SELECT newest.id FROM source_versions newest
+                      WHERE newest.source_id = v.source_id
+                      ORDER BY newest.version_number DESC, newest.id DESC
+                      LIMIT 1
+                  )""",
+            version_ids,
+        ).fetchall()
+    finally:
+        conn.close()
+    metadata: dict[str, dict] = {}
+    for row in rows:
+        parsed_content = row["parsed_content"] or ""
+        metadata[str(row["source_version_id"])] = {
+            "parse_status": row["parse_status"],
+            "parsed_content": parsed_content,
+            "content_sha256": hashlib.sha256(parsed_content.encode("utf-8")).hexdigest(),
+            "source_updated_at": row["source_updated_at"],
+            "active_generation_id": row["active_generation_id"],
+            "generation_id": row["generation_id"],
+            "generation_status": row["generation_status"],
+            "generation_content_sha256": row["content_sha256"],
+        }
+    return metadata
+
+
+def _chunk_snippets(chunk: dict, normalized_query: str, max_count: int) -> list[dict]:
+    return _snippet_windows(
+        chunk.get("text") or "",
+        normalized_query,
+        max_count,
+        source_meta={
+            "source_id": chunk.get("source_id"),
+            "version_id": chunk.get("source_version_id"),
+            "chunk_id": chunk.get("id"),
+        },
+        char_base=int(chunk.get("char_start") or 0),
+    )
+
+
+def _source_subtitle(row: dict, title: str) -> str:
+    source_name = str(row.get("source_name") or "").strip()
+    if not source_name or source_name == title:
+        return "资料正文"
+    return source_name
+
+
+def _occurrence_count(text: str, normalized_query: str) -> int:
+    if not text or not normalized_query:
+        return 0
+    return _normalize_text(text).count(normalized_query)
+
+
+# ---------------------------------------------------------------------------
+# 随记 / 划线 / 白板 / 空间
+# ---------------------------------------------------------------------------
+
+
+def _search_notes(query: str, normalized_query: str) -> list[dict]:
+    pattern = _like_pattern(query)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, title, content, updated_at
+               FROM standalone_notes
+               WHERE deleted_at IS NULL
+                 AND (title LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')
+               ORDER BY (CASE WHEN title LIKE ? ESCAPE '!' THEN 0 ELSE 1 END),
+                        updated_at DESC, id ASC
+               LIMIT ?""",
+            (pattern, pattern, pattern, PER_TYPE_LIMIT),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    items: list[dict] = []
+    for row in rows:
+        title = str(row["title"] or "").strip()
+        content = row["content"] or ""
+        title_hit = bool(normalized_query) and normalized_query in _normalize_text(title)
+        content_hit = bool(normalized_query) and normalized_query in _normalize_text(content)
+        display_title = title or _preview(content, 60) or "未命名随记"
+        snippets: list[dict] = []
+        if content_hit:
+            snippets = _text_snippets(content, normalized_query)
+        if not snippets and title_hit:
+            snippets = _text_snippets(title, normalized_query)
+        if not snippets:
+            snippets = [{"text": display_title, "ranges": _find_occurrences(display_title, normalized_query, MAX_RANGES_PER_SNIPPET)}]
+        items.append(
+            {
+                "id": row["id"],
+                "title": display_title,
+                "subtitle": "随记",
+                "score": _item_score("note", row["updated_at"], title_hit),
+                "updated_at": row["updated_at"],
+                "snippets": snippets,
+            }
+        )
+    items.sort(key=_item_sort_key)
+    return items[:PER_TYPE_LIMIT]
+
+
+def _search_annotations(query: str, normalized_query: str) -> list[dict]:
+    pattern = _like_pattern(query)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT a.id, a.source_id, a.source_version_id, a.quote, a.note,
+                      a.char_start, a.char_end, a.updated_at,
+                      d.title AS source_title, d.source_name
+               FROM source_annotations a
+               LEFT JOIN source_documents d ON d.id = a.source_id
+               WHERE a.deleted_at IS NULL
+                 AND (a.quote LIKE ? ESCAPE '!' OR a.note LIKE ? ESCAPE '!')
+               ORDER BY (CASE WHEN a.quote LIKE ? ESCAPE '!' THEN 0 ELSE 1 END),
+                        a.updated_at DESC, a.id ASC
+               LIMIT ?""",
+            (pattern, pattern, pattern, PER_TYPE_LIMIT),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    items: list[dict] = []
+    for row in rows:
+        quote = row["quote"] or ""
+        note = row["note"] or ""
+        quote_hit = bool(normalized_query) and normalized_query in _normalize_text(quote)
+        note_hit = bool(normalized_query) and normalized_query in _normalize_text(note)
+        title = _preview(quote, 60) or "划线摘录"
+        snippets: list[dict] = []
+        if quote_hit:
+            snippets = _text_snippets(quote, normalized_query)
+            for snippet in snippets:
+                _attach_annotation_span(snippet, row)
+        if not snippets and note_hit:
+            snippets = _text_snippets(note, normalized_query)
+            for snippet in snippets:
+                snippet["source_id"] = row["source_id"]
+                snippet["version_id"] = row["source_version_id"]
+        if not snippets:
+            snippets = [{"text": title, "ranges": _find_occurrences(title, normalized_query, MAX_RANGES_PER_SNIPPET)}]
+        subtitle = str(row["source_title"] or row["source_name"] or "").strip() or "资料划线"
+        items.append(
+            {
+                "id": row["id"],
+                "title": title,
+                "subtitle": subtitle,
+                "score": _item_score("annotation", row["updated_at"], quote_hit),
+                "updated_at": row["updated_at"],
+                "snippets": snippets,
+            }
+        )
+    items.sort(key=_item_sort_key)
+    return items[:PER_TYPE_LIMIT]
+
+
+def _attach_annotation_span(snippet: dict, row: dict) -> None:
+    snippet["source_id"] = row["source_id"]
+    snippet["version_id"] = row["source_version_id"]
+    char_start = row["char_start"]
+    char_end = row["char_end"]
+    if isinstance(char_start, int) and isinstance(char_end, int) and 0 <= char_start < char_end:
+        snippet["start"] = char_start
+        snippet["end"] = char_end
+
+
+def _search_graphs(query: str, normalized_query: str) -> list[dict]:
+    pattern = _like_pattern(query)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, title, updated_at
+               FROM knowledge_graphs
+               WHERE archived_at IS NULL AND title LIKE ? ESCAPE '!'
+               ORDER BY updated_at DESC, id ASC
+               LIMIT ?""",
+            (pattern, PER_TYPE_LIMIT),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    items: list[dict] = []
+    for row in rows:
+        title = str(row["title"] or "").strip()
+        display_title = title or "未命名白板"
+        title_hit = bool(normalized_query) and normalized_query in _normalize_text(title)
+        snippets = _text_snippets(title, normalized_query) if title else []
+        if not snippets:
+            snippets = [{"text": display_title, "ranges": _find_occurrences(display_title, normalized_query, MAX_RANGES_PER_SNIPPET)}]
+        items.append(
+            {
+                "id": row["id"],
+                "title": display_title,
+                "subtitle": "白板",
+                "score": _item_score("graph", row["updated_at"], title_hit),
+                "updated_at": row["updated_at"],
+                "snippets": snippets,
+            }
+        )
+    items.sort(key=_item_sort_key)
+    return items[:PER_TYPE_LIMIT]
+
+
+def _search_spaces(query: str, normalized_query: str) -> list[dict]:
+    pattern = _like_pattern(query)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, name, updated_at
+               FROM spaces
+               WHERE deleted_at IS NULL AND name LIKE ? ESCAPE '!'
+               ORDER BY updated_at DESC, id ASC
+               LIMIT ?""",
+            (pattern, PER_TYPE_LIMIT),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    items: list[dict] = []
+    for row in rows:
+        name = str(row["name"] or "").strip()
+        display_title = name or "未命名空间"
+        title_hit = bool(normalized_query) and normalized_query in _normalize_text(name)
+        snippets = _text_snippets(name, normalized_query) if name else []
+        if not snippets:
+            snippets = [{"text": display_title, "ranges": _find_occurrences(display_title, normalized_query, MAX_RANGES_PER_SNIPPET)}]
+        items.append(
+            {
+                "id": row["id"],
+                "title": display_title,
+                "subtitle": "空间",
+                "score": _item_score("space", row["updated_at"], title_hit),
+                "updated_at": row["updated_at"],
+                "snippets": snippets,
+            }
+        )
+    items.sort(key=_item_sort_key)
+    return items[:PER_TYPE_LIMIT]
+
+
+# ---------------------------------------------------------------------------
+# 片段、归一化与排序
+# ---------------------------------------------------------------------------
+
+
+def _normalized_with_offsets(text: str) -> tuple[str, list[int]]:
+    """NFKC + casefold + 仅保留字母数字，并记录每个归一化字符的原文下标。"""
+    normalized_chars: list[str] = []
+    offsets: list[int] = []
+    for index, char in enumerate(text or ""):
+        for normalized_char in unicodedata.normalize("NFKC", char).casefold():
+            if normalized_char.isalnum():
+                normalized_chars.append(normalized_char)
+                offsets.append(index)
+    return "".join(normalized_chars), offsets
+
+
+def _normalize_text(text: str) -> str:
+    return _normalized_with_offsets(text)[0]
+
+
+def _find_occurrences(text: str, normalized_query: str, limit: int) -> list[list[int]]:
+    """返回归一化命中在原文 ``text`` 中的非重叠字符区间。"""
+    if not text or not normalized_query:
+        return []
+    normalized_text, offsets = _normalized_with_offsets(text)
+    occurrences: list[list[int]] = []
+    position = normalized_text.find(normalized_query)
+    while position != -1 and len(occurrences) < limit:
+        start = offsets[position]
+        end = offsets[position + len(normalized_query) - 1] + 1
+        occurrences.append([start, end])
+        position = normalized_text.find(normalized_query, position + len(normalized_query))
+    return occurrences
+
+
+def _snippet_windows(
+    text: str,
+    normalized_query: str,
+    max_count: int,
+    *,
+    source_meta: dict | None = None,
+    char_base: int | None = None,
+) -> list[dict]:
+    if not text or not normalized_query or max_count <= 0:
+        return []
+    occurrences = _find_occurrences(text, normalized_query, max_count * 4)
+    snippets: list[dict] = []
+    used_windows: list[tuple[int, int]] = []
+    for match_start, match_end in occurrences:
+        if len(snippets) >= max_count:
+            break
+        window_start = max(0, match_start - SNIPPET_CONTEXT_CHARS)
+        window_end = min(len(text), match_end + SNIPPET_CONTEXT_CHARS)
+        if any(
+            not (window_end <= used_start or window_start >= used_end)
+            for used_start, used_end in used_windows
+        ):
+            continue
+        snippet_text = text[window_start:window_end]
+        ranges = _find_occurrences(snippet_text, normalized_query, MAX_RANGES_PER_SNIPPET)
+        if not ranges:
+            continue
+        snippet: dict = {"text": snippet_text, "ranges": ranges}
+        if source_meta:
+            for key in ("source_id", "version_id", "chunk_id"):
+                value = source_meta.get(key)
+                if value:
+                    snippet[key] = value
+            if char_base is not None:
+                snippet["start"] = char_base + window_start
+                snippet["end"] = char_base + window_end
+        snippets.append(snippet)
+        used_windows.append((window_start, window_end))
+    return snippets
+
+
+def _text_snippets(
+    text: str, normalized_query: str, max_count: int = MAX_SNIPPETS_PER_ITEM
+) -> list[dict]:
+    return _snippet_windows(text, normalized_query, max_count)
+
+
+def _is_short_query(query: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", query or "").casefold().strip()
+    if not normalized:
+        return False
+    if _CJK_RUN.fullmatch(normalized):
+        return len(normalized) == 1
+    return bool(re.fullmatch(r"[a-z0-9]{1,2}", normalized))
+
+
+def _like_pattern(value: str) -> str:
+    escaped = value.replace(LIKE_ESCAPE_CHAR, LIKE_ESCAPE_CHAR * 2)
+    escaped = escaped.replace("%", LIKE_ESCAPE_CHAR + "%")
+    escaped = escaped.replace("_", LIKE_ESCAPE_CHAR + "_")
+    return f"%{escaped}%"
+
+
+def _preview(text: str, limit: int = 80) -> str:
+    return " ".join((text or "").split())[:limit]
+
+
+def _timestamp(value: Any) -> float:
+    if not value:
+        return 0.0
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return float(parsed.timestamp())
+    except (OverflowError, OSError, ValueError):
+        return 0.0
+
+
+def _freshness_bonus(updated_at: Any) -> float:
+    stamp = _timestamp(updated_at)
+    if stamp <= 0:
+        return 0.0
+    age_days = max(0.0, (time.time() - stamp) / 86400.0)
+    return MAX_FRESHNESS_BONUS / (1.0 + age_days / FRESHNESS_HALF_LIFE_DAYS)
+
+
+def _item_score(type_name: str, updated_at: Any, title_hit: bool) -> float:
+    score = TYPE_WEIGHTS[type_name]
+    if title_hit:
+        score += TITLE_BONUS
+    score += _freshness_bonus(updated_at)
+    return round(score, 6)
+
+
+def _item_sort_key(item: dict) -> tuple:
+    return (
+        -float(item.get("score") or 0.0),
+        -_timestamp(item.get("updated_at")),
+        str(item.get("id") or ""),
+    )
+
+
+def _entry_sort_key(entry: tuple[str, dict]) -> tuple:
+    type_name, item = entry
+    return (
+        -float(item.get("score") or 0.0),
+        -_timestamp(item.get("updated_at")),
+        str(item.get("id") or ""),
+        TYPE_ORDER[type_name],
+    )
+
+
+def _count_indexing_sources() -> int:
+    """统计解析成功但当前活动索引不可用的最新资料版本数。"""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """SELECT COUNT(*) FROM (
+                   SELECT v.id AS version_id, s.active_generation_id,
+                          g.status AS generation_status,
+                          g.content_sha256 AS generation_sha256,
+                          s.current_content_sha256 AS state_sha256,
+                          g.chunk_spec AS chunk_spec
+                   FROM source_documents d
+                   JOIN source_versions v ON v.id = (
+                       SELECT newest.id FROM source_versions newest
+                       WHERE newest.source_id = d.id
+                       ORDER BY newest.version_number DESC, newest.id DESC
+                       LIMIT 1
+                   )
+                   LEFT JOIN source_index_states s ON s.source_version_id = v.id
+                   LEFT JOIN source_index_generations g ON g.id = s.active_generation_id
+                   WHERE d.archived_at IS NULL AND v.parse_status = 'ready'
+               )
+               WHERE NOT (
+                   active_generation_id IS NOT NULL
+                   AND generation_status = 'ready'
+                   AND generation_sha256 = state_sha256
+                   AND chunk_spec = ?
+               )""",
+            (source_index.CHUNK_SPEC,),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+    finally:
+        conn.close()

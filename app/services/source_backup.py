@@ -4,6 +4,7 @@
 恢复只写入全新的目标目录，绝不覆盖现有数据库或对象目录。
 可手动运行：``uv run python -m app.services.source_backup create <目录>``；
 ``uv run python -m app.services.source_backup restore <备份目录> <新目录>``。
+也可由 ``/api/v1/system/backup*`` 路由复用创建、列表与校验能力（恢复编排不在服务内）。
 """
 
 import argparse
@@ -13,16 +14,23 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from app.config import config
+from app.config import PROJECT_ROOT, config
 
 
 MANIFEST_NAME = "manifest.json"
+VERIFY_STATE_NAME = "verify_state.json"
 BACKUP_SCHEMA_VERSION = 1
+BACKUP_DIR_ENV = "KNOWNEXUS_BACKUP_DIR"
+BACKUP_LABEL_MAX_LENGTH = 120
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_BACKUP_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class BackupError(ValueError):
@@ -32,6 +40,92 @@ class BackupError(ValueError):
 def _hash_file(path: Path) -> str:
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _normalize_label(label: str | None) -> str | None:
+    """规范化用户提供的备份标签；空标签按未命名处理，非法标签直接拒绝。"""
+    if label is None:
+        return None
+    if not isinstance(label, str):
+        raise BackupError("备份标签必须是字符串")
+    normalized = label.strip()
+    if not normalized:
+        return None
+    if len(normalized) > BACKUP_LABEL_MAX_LENGTH:
+        raise BackupError(f"备份标签不能超过 {BACKUP_LABEL_MAX_LENGTH} 个字符")
+    if any(ord(char) < 32 or ord(char) == 127 for char in normalized):
+        raise BackupError("备份标签不能包含控制字符")
+    return normalized
+
+
+def _file_mtime_iso(path: Path) -> str:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
+    except OSError:
+        return _utc_now_iso()
+
+
+def _directory_size(directory: Path) -> int:
+    """统计目录内普通文件总字节数；不跟随符号链接，避免越界读取。"""
+    total = 0
+    for current, dirnames, filenames in os.walk(directory, followlinks=False):
+        current_path = Path(current)
+        dirnames[:] = [
+            name for name in dirnames if not (current_path / name).is_symlink()
+        ]
+        for name in filenames:
+            file_path = current_path / name
+            if file_path.is_symlink():
+                continue
+            try:
+                total += file_path.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def is_link_like(path: Path) -> bool:
+    """判断路径是否符号链接或 Windows 重解析点（目录联接），备份边界不得跟随。"""
+    try:
+        if path.is_symlink():
+            return True
+        attributes = path.lstat().st_file_attributes
+    except (AttributeError, OSError):
+        return False
+    return bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def resolve_backup_dir() -> Path:
+    """解析联合备份根目录：显式 ``KNOWNEXUS_BACKUP_DIR`` 优先，开发态回退 <repo>/data/backups。
+
+    备份根目录独立于数据目录，恢复替换数据目录时不会连带丢失备份历史。
+    本函数只解析路径，不创建目录、不读取用户数据。
+    """
+    raw = (os.getenv(BACKUP_DIR_ENV, "") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return PROJECT_ROOT / "data" / "backups"
+
+
+def new_backup_id(moment: datetime | None = None) -> str:
+    """生成按时序可排序且全局唯一的备份目录 ID。"""
+    precise = moment or datetime.now(timezone.utc)
+    if precise.tzinfo is None:
+        precise = precise.replace(tzinfo=timezone.utc)
+    return f"backup-{precise.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
+
+
+def is_safe_backup_id(backup_id: str) -> bool:
+    """备份 ID 只允许备份根目录内的一级目录名，拒绝路径分隔符与 ``.``/``..``。"""
+    return bool(
+        isinstance(backup_id, str)
+        and backup_id not in {".", ".."}
+        and _BACKUP_ID_PATTERN.fullmatch(backup_id)
+    )
 
 
 def _sqlite_check(path: Path) -> None:
@@ -73,8 +167,15 @@ def _database_objects(database: Path) -> dict[str, dict]:
     return objects
 
 
-def create_backup(destination: str | Path, *, database_path: str | Path | None = None) -> dict:
+def create_backup(
+    destination: str | Path,
+    *,
+    database_path: str | Path | None = None,
+    label: str | None = None,
+) -> dict:
     """创建新目录形式的联合备份；源数据库及对象缺失/损坏时拒绝生成不完整备份。"""
+    normalized_label = _normalize_label(label)
+    created_at = _utc_now_iso()
     database = Path(database_path or config.DATABASE_PATH).expanduser().resolve()
     if not database.is_file():
         raise BackupError("找不到 SQLite 数据库")
@@ -136,6 +237,8 @@ def create_backup(destination: str | Path, *, database_path: str | Path | None =
 
         manifest = {
             "schema_version": BACKUP_SCHEMA_VERSION,
+            "created_at": created_at,
+            "label": normalized_label,
             "database_name": database.name,
             "database_sha256": _hash_file(db_snapshot),
             "objects": copied_objects,
@@ -153,6 +256,8 @@ def create_backup(destination: str | Path, *, database_path: str | Path | None =
         "database": database.name,
         "object_count": len(stored_objects),
         "database_sha256": manifest["database_sha256"],
+        "created_at": created_at,
+        "label": normalized_label,
     }
 
 
@@ -192,6 +297,232 @@ def _read_manifest(backup: Path) -> tuple[dict, Path, Path]:
             raise BackupError("备份清单含有无效或重复的对象项")
         seen.add(key)
     return manifest, backup / database_name, backup / "source_objects"
+
+
+def inspect_backup(backup_path: str | Path) -> dict:
+    """严格读取备份清单，返回创建接口所需的元数据（不逐字节校验对象文件）。"""
+    backup = Path(backup_path).expanduser().resolve()
+    manifest, database_file, _objects_dir = _read_manifest(backup)
+    created_at = manifest.get("created_at")
+    label = manifest.get("label")
+    try:
+        database_bytes = (
+            database_file.stat().st_size
+            if database_file.is_file() and not is_link_like(database_file)
+            else 0
+        )
+        manifest_sha256 = _hash_file(backup / MANIFEST_NAME)
+    except OSError as exc:
+        raise BackupError(f"读取备份元数据失败：{exc}") from exc
+    return {
+        "database_name": manifest["database_name"],
+        "database_sha256": manifest["database_sha256"],
+        "database_bytes": database_bytes,
+        "object_count": len(manifest["objects"]),
+        "manifest_sha256": manifest_sha256,
+        "created_at": created_at if isinstance(created_at, str) and created_at.strip() else None,
+        "label": label if isinstance(label, str) and label.strip() else None,
+    }
+
+
+def verify_backup(backup_path: str | Path) -> dict:
+    """校验备份清单结构、数据库与全部原件对象的散列，返回可读错误而不是抛异常。
+
+    该结果同时用于“校验”接口和后续离线恢复的门禁。``checked_files`` 表示实际完成
+    散列比对的文件数量；``ok`` 仅在没有任何错误时为真。
+    """
+    backup = Path(backup_path).expanduser().resolve()
+    errors: list[str] = []
+    report: dict = {
+        "ok": False,
+        "errors": errors,
+        "checked_files": 0,
+        "object_count": 0,
+        "database_bytes": 0,
+        "created_at": None,
+        "manifest_sha256": None,
+    }
+    try:
+        manifest, database_file, objects_dir = _read_manifest(backup)
+    except BackupError as exc:
+        errors.append(str(exc))
+        return report
+
+    report["object_count"] = len(manifest["objects"])
+    created_at = manifest.get("created_at")
+    if isinstance(created_at, str) and created_at.strip():
+        report["created_at"] = created_at.strip()
+    try:
+        report["manifest_sha256"] = _hash_file(backup / MANIFEST_NAME)
+    except OSError as exc:
+        errors.append(f"无法读取备份清单文件：{exc}")
+
+    database_hash_matches = False
+    if is_link_like(database_file) or not database_file.is_file():
+        errors.append("备份数据库文件缺失或不是普通文件")
+    else:
+        try:
+            actual_database_hash = _hash_file(database_file)
+            report["database_bytes"] = database_file.stat().st_size
+        except OSError as exc:
+            errors.append(f"备份数据库文件无法读取：{exc}")
+        else:
+            report["checked_files"] += 1
+            database_hash_matches = actual_database_hash == manifest["database_sha256"]
+            if not database_hash_matches:
+                errors.append("备份数据库散列与清单不一致")
+
+    manifest_objects = {
+        item["key"]: {"sha256": item["sha256"], "size": item["size"]}
+        for item in manifest["objects"]
+    }
+    if manifest_objects:
+        if is_link_like(objects_dir) or not objects_dir.is_dir():
+            errors.append("备份缺少原件对象目录")
+        else:
+            try:
+                entries = {entry.name: entry for entry in objects_dir.iterdir()}
+            except OSError as exc:
+                errors.append(f"备份对象目录无法读取：{exc}")
+                entries = {}
+            for name in sorted(entries):
+                if name not in manifest_objects:
+                    errors.append(f"备份对象目录含有清单未列出的文件：{name}")
+            for key, record in manifest_objects.items():
+                path = objects_dir / key
+                if is_link_like(path) or not path.is_file():
+                    errors.append(f"备份原件对象缺失或不是普通文件：{key}")
+                    continue
+                try:
+                    size = path.stat().st_size
+                    digest = _hash_file(path)
+                except OSError as exc:
+                    errors.append(f"备份原件对象无法读取：{key}（{exc}）")
+                    continue
+                report["checked_files"] += 1
+                if size != record["size"]:
+                    errors.append(f"备份原件对象大小与清单不一致：{key}")
+                if digest != record["sha256"]:
+                    errors.append(f"备份原件对象散列与清单不一致：{key}")
+
+    if database_hash_matches:
+        # 数据库引用与清单一致性属于恢复前置条件；数据库散列不可信时不再叠加判断。
+        try:
+            references = _database_objects(database_file)
+        except BackupError as exc:
+            errors.append(str(exc))
+        else:
+            for key, record in references.items():
+                if manifest_objects.get(key) != record:
+                    errors.append(f"备份清单缺少数据库引用的原件对象或散列不一致：{key}")
+
+    report["ok"] = not errors
+    report["verified_at"] = None
+    if report["ok"] and report.get("manifest_sha256"):
+        verified_at = _utc_now_iso()
+        _write_verified_at(backup, str(report["manifest_sha256"]), verified_at)
+        report["verified_at"] = verified_at
+    return report
+
+
+def _write_verified_at(backup: Path, manifest_sha256: str, verified_at: str) -> None:
+    """Persist last successful verification timestamp outside manifest.json."""
+    state_path = backup / VERIFY_STATE_NAME
+    if is_link_like(state_path):
+        return
+    try:
+        payload = {
+            "verified_at": verified_at,
+            "manifest_sha256": manifest_sha256,
+        }
+        tmp = backup / f".{VERIFY_STATE_NAME}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, state_path)
+    except OSError:
+        # Read-only backup media must not turn a valid verification into an error.
+        return
+
+
+def _read_verified_at(backup: Path, manifest_path: Path) -> str | None:
+    state_path = backup / VERIFY_STATE_NAME
+    if is_link_like(state_path) or not state_path.is_file():
+        return None
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            return None
+        recorded_hash = state.get("manifest_sha256")
+        verified_at = state.get("verified_at")
+        if not isinstance(recorded_hash, str) or not isinstance(verified_at, str) or not verified_at.strip():
+            return None
+        if _hash_file(manifest_path) != recorded_hash:
+            return None
+        return verified_at.strip()
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def list_backups(root: str | Path | None = None) -> list[dict]:
+    """列出备份根目录中的联合备份，按创建时间倒序返回大小与时间。
+
+    只扫描一层子目录；隐藏目录、符号链接与非备份目录被跳过。清单损坏的目录仍会
+    列出（大小/时间取文件系统信息，对象数按可解析字段得出），交由校验接口报告错误。
+    """
+    backup_root = (
+        Path(root).expanduser().resolve() if root is not None else resolve_backup_dir()
+    )
+    try:
+        if not backup_root.is_dir():
+            return []
+        entries = sorted(backup_root.iterdir(), key=lambda entry: entry.name)
+    except OSError as exc:
+        raise BackupError(f"读取备份目录失败：{exc}") from exc
+
+    items: list[dict] = []
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        if is_link_like(entry) or not entry.is_dir():
+            continue
+        manifest_path = entry / MANIFEST_NAME
+        if is_link_like(manifest_path) or not manifest_path.is_file():
+            continue
+        created_at: str | None = None
+        label: str | None = None
+        object_count = 0
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = None
+        if isinstance(manifest, dict):
+            raw_created_at = manifest.get("created_at")
+            if isinstance(raw_created_at, str) and raw_created_at.strip():
+                created_at = raw_created_at.strip()
+            raw_label = manifest.get("label")
+            if isinstance(raw_label, str) and raw_label.strip():
+                label = raw_label.strip()
+            objects = manifest.get("objects")
+            if isinstance(objects, list):
+                object_count = len(objects)
+        if created_at is None:
+            created_at = _file_mtime_iso(manifest_path)
+        try:
+            size_bytes = _directory_size(entry)
+        except OSError:
+            size_bytes = 0
+        verified_at = _read_verified_at(entry, manifest_path)
+        items.append({
+            "id": entry.name,
+            "path": str(entry),
+            "created_at": created_at,
+            "size_bytes": size_bytes,
+            "verified_at": verified_at,
+            "label": label,
+            "object_count": object_count,
+        })
+
+    items.sort(key=lambda item: (item["created_at"] or "", item["id"]), reverse=True)
+    return items
 
 
 def restore_backup(backup_path: str | Path, destination: str | Path) -> dict:
@@ -252,6 +583,98 @@ def restore_backup(backup_path: str | Path, destination: str | Path) -> dict:
         "database_path": str(target / manifest["database_name"]),
         "object_count": len(manifest_objects),
         "database_sha256": manifest["database_sha256"],
+    }
+
+
+def prepare_restore_staging(
+    backup_path: str | Path,
+    data_dir: str | Path,
+    *,
+    progress_cb=None,
+) -> dict:
+    """校验备份、检查磁盘空间并解包到与 data_dir 同级的 `.knownexus-restore-<ts>` 目录。
+
+    不改动现有 data_dir；保留 data_dir/secrets（若存在且非符号链接）使已加密密钥在替换后仍可解密。
+    """
+    def _emit(phase: str, bytes_done: int, bytes_total: int, message: str) -> None:
+        if progress_cb is not None:
+            progress_cb(phase, bytes_done, bytes_total, message)
+
+    backup = Path(backup_path).expanduser().resolve()
+    target_data_dir = Path(data_dir).expanduser().resolve()
+    parent = target_data_dir.parent
+
+    _emit("verifying", 0, 0, "正在校验备份清单、数据库与全部原件散列…")
+    report = verify_backup(backup)
+    if not report.get("ok"):
+        first_err = (report.get("errors") or ["备份校验失败"])[0]
+        raise BackupError(f"备份校验未通过，已取消恢复：{first_err}")
+
+    manifest, source_db, source_objects = _read_manifest(backup)
+    manifest_objects = {
+        item["key"]: {"sha256": item["sha256"], "size": item["size"]}
+        for item in manifest["objects"]
+    }
+    db_size = source_db.stat().st_size
+    total_bytes = db_size + sum(item["size"] for item in manifest_objects.values())
+    required_bytes = int(total_bytes * 1.2) + 4 * 1024 * 1024
+
+    parent.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(parent).free
+    if free_bytes < required_bytes:
+        raise BackupError(
+            f"磁盘可用空间不足（需要至少 {required_bytes // (1024 * 1024)} MB，当前可用 {free_bytes // (1024 * 1024)} MB）"
+        )
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    staging = parent / f".knownexus-restore-{ts}-{uuid4().hex[:8]}"
+    staging.mkdir(parents=False, exist_ok=False)
+
+    bytes_done = 0
+    files_copied = 0
+    try:
+        _emit("staging", bytes_done, total_bytes, "正在复制数据库快照到暂存目录…")
+        staged_db = staging / manifest["database_name"]
+        shutil.copyfile(source_db, staged_db)
+        bytes_done += db_size
+        files_copied += 1
+
+        staged_objects = staging / "source_objects"
+        staged_objects.mkdir()
+        for key, record in manifest_objects.items():
+            _emit("staging", bytes_done, total_bytes, f"正在复制原件对象 ({files_copied}/{len(manifest_objects) + 1})…")
+            src_obj = source_objects / key
+            dst_obj = staged_objects / key
+            shutil.copyfile(src_obj, dst_obj)
+            if dst_obj.stat().st_size != record["size"] or _hash_file(dst_obj) != record["sha256"]:
+                raise BackupError(f"暂存原件校验失败：{key}")
+            bytes_done += record["size"]
+            files_copied += 1
+
+        # Preserve local vault encryption key so restored model_profiles remain decryptable.
+        existing_secrets = target_data_dir / "secrets"
+        if existing_secrets.is_dir() and not is_link_like(existing_secrets):
+            staged_secrets = staging / "secrets"
+            staged_secrets.mkdir(exist_ok=True)
+            for secret_file in existing_secrets.iterdir():
+                if secret_file.is_file() and not is_link_like(secret_file):
+                    shutil.copyfile(secret_file, staged_secrets / secret_file.name)
+
+        _emit("checking", bytes_done, total_bytes, "正在复核暂存数据库完整性…")
+        _sqlite_check(staged_db)
+        references = _database_objects(staged_db)
+        if any(manifest_objects.get(key) != record for key, record in references.items()):
+            raise BackupError("暂存数据库的原件对象索引与清单不一致")
+        _emit("staged", total_bytes, total_bytes, "恢复暂存目录已就绪，等待重启切换…")
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    return {
+        "staging": str(staging),
+        "bytes": bytes_done,
+        "files": files_copied,
+        "database_name": manifest["database_name"],
     }
 
 

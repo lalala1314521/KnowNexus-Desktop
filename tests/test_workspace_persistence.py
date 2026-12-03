@@ -134,32 +134,65 @@ class WorkspacePersistenceTests(unittest.TestCase):
         self.assertEqual(len(snap["ask_ui_sessions"]), 1)
         self.assertEqual(len(snap["watched_vaults"]), 1)
 
-        # Deleting parent annotation cascades to annotation_extensions and polymorphic note_links
+        # Soft-deleting an annotation hides it from active reads but keeps
+        # extension metadata and polymorphic rows so it can be restored.
         self.assertTrue(repository.delete_source_annotation(ann["id"]))
         self.assertNotIn(ann["id"], repository.list_annotation_extensions())
         self.assertEqual(repository.list_note_links(), [])
+        self.assertEqual(repository.list_source_annotations(source_id), [])
+        self.assertTrue(repository.restore_source_annotation(ann["id"]))
+        self.assertIn(ann["id"], repository.list_annotation_extensions())
+        self.assertEqual(
+            [item["id"] for item in repository.list_source_annotations(source_id)],
+            [ann["id"]],
+        )
+
+        # Purge is the irreversible step and removes extension + links.
+        self.assertTrue(repository.delete_source_annotation(ann["id"]))
+        self.assertTrue(repository.purge_source_annotation(ann["id"]))
+        self.assertNotIn(ann["id"], repository.list_annotation_extensions())
 
         # update_standalone_note rejects clearing both title and content
         with self.assertRaises(ValueError):
             repository.update_standalone_note(note["id"], title="  ", content="  ")
 
-        # Deleting standalone_note cleans polymorphic space_items & note_links
+        # Soft-deleting a note hides its space membership but keeps the row for restore.
         repository.replace_space_items(
             space["id"],
             [{"item_type": "note", "item_id": note["id"]}],
         )
         self.assertTrue(repository.delete_standalone_note(note["id"]))
+        snap = repository.get_workspace_snapshot()
+        active_space = next(item for item in snap["spaces"] if item["id"] == space["id"])
+        self.assertNotIn(note["id"], [item["item_id"] for item in active_space["items"]])
         conn = get_connection()
         try:
             note_items = conn.execute(
                 "SELECT COUNT(*) FROM space_items WHERE item_type = 'note'"
             ).fetchone()[0]
-            self.assertEqual(note_items, 0)
+            self.assertEqual(note_items, 1)
         finally:
             conn.close()
 
-        # Deleting parent space cascades to space_items
+        self.assertTrue(repository.restore_standalone_note(note["id"]))
+        snap = repository.get_workspace_snapshot()
+        active_space = next(item for item in snap["spaces"] if item["id"] == space["id"])
+        self.assertIn(note["id"], [item["item_id"] for item in active_space["items"]])
+
+        # Soft-deleting a space keeps its items for restore; purge cascades them.
         self.assertTrue(repository.delete_space(space["id"]))
+        self.assertNotIn(space["id"], [item["id"] for item in repository.list_spaces()])
+        conn = get_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM space_items").fetchone()[0]
+            self.assertEqual(count, 1)
+        finally:
+            conn.close()
+        self.assertTrue(repository.restore_space(space["id"]))
+        self.assertIn(space["id"], [item["id"] for item in repository.list_spaces()])
+
+        self.assertTrue(repository.delete_space(space["id"]))
+        self.assertTrue(repository.purge_space(space["id"]))
         conn = get_connection()
         try:
             count = conn.execute("SELECT COUNT(*) FROM space_items").fetchone()[0]
@@ -299,6 +332,50 @@ class WorkspacePersistenceTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM standalone_notes").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM annotation_extensions").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM board_overlays").fetchone()[0], 1)
+
+    def test_create_note_with_space_id_is_transactional(self) -> None:
+        space = workspace_create_space(SpaceCreateRequest(name="快速捕获空间"))["data"]
+        created = workspace_create_note(
+            StandaloneNoteCreateRequest(
+                title="带空间的随记",
+                content="一条灵感",
+                space_id=space["id"],
+            )
+        )["data"]
+        self.assertEqual(created.get("space_id"), space["id"])
+
+        snap = workspace_snapshot()["data"]
+        matched_space = next(s for s in snap["spaces"] if s["id"] == space["id"])
+        self.assertTrue(
+            any(i["item_type"] == "note" and i["item_id"] == created["id"] for i in matched_space["items"])
+        )
+
+        # Invalid space_id must roll back so no orphan note is created.
+        notes_before = len(snap["standalone_notes"])
+        with self.assertRaises(ApiError):
+            workspace_create_note(
+                StandaloneNoteCreateRequest(
+                    title="无效空间随记",
+                    content="不应入库",
+                    space_id="space-does-not-exist",
+                )
+            )
+        notes_after = len(workspace_snapshot()["data"]["standalone_notes"])
+        self.assertEqual(notes_after, notes_before)
+
+    def test_reorder_spaces_updates_sort_order_atomically(self) -> None:
+        from app.web.routers.workspace import workspace_reorder_spaces
+        from app.web.schemas import SpaceOrderUpdateRequest
+
+        s1 = workspace_create_space(SpaceCreateRequest(name="第一空间", sort_order=0))["data"]
+        s2 = workspace_create_space(SpaceCreateRequest(name="第二空间", sort_order=1))["data"]
+        s3 = workspace_create_space(SpaceCreateRequest(name="第三空间", sort_order=2))["data"]
+
+        reordered = workspace_reorder_spaces(
+            SpaceOrderUpdateRequest(space_ids=[s3["id"], s1["id"], s2["id"]])
+        )["data"]["spaces"]
+        self.assertEqual([s["id"] for s in reordered[:3]], [s3["id"], s1["id"], s2["id"]])
+        self.assertEqual([s["sort_order"] for s in reordered[:3]], [0, 1, 2])
 
 
 if __name__ == "__main__":

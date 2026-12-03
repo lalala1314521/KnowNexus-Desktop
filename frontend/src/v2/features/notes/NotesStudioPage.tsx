@@ -1,11 +1,16 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
+  type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -23,27 +28,38 @@ import {
   Hash,
   Highlighter,
   Info,
-  Link2,
-  ListTree,
+  LayoutGrid,
   MoreHorizontal,
   PenLine,
   Pencil,
   Pin,
   Plus,
   Search,
-  Settings,
   StickyNote,
   Trash2,
   X,
 } from "lucide-react";
 import { useGalaxyQuery, useSourcesQuery } from "../../api/queries";
+import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { ThemeToggleIcon } from "../../components/ui/ThemeToggleIcon";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
+import { CompactSelect } from "../../components/ui/Select";
+import { AnimatedTabs } from "../../components/ui/Tabs";
+import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { copyPlainText, desktopBridge, isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
+import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
 import { cleanDisplayTitle, formatShortDate } from "../../lib/format";
+import {
+  autoLinkPaste,
+  continueList,
+  indentLines,
+  toggleLinePrefix,
+  wrapSelection,
+  type EditResult,
+} from "../../lib/markdownEdit";
+import { useFlipList } from "../../lib/motion";
 import {
   extractNoteTags,
   extractObjectEmbeds,
@@ -70,7 +86,6 @@ import {
   type HighlightColor,
 } from "../../stores/annotationStore";
 import { useContextMenuStore } from "../../stores/contextMenuStore";
-import { useDesktopTabStore } from "../../stores/desktopTabStore";
 import {
   getAnnotationStyle,
   HIGHLIGHT_STYLE_OPTIONS,
@@ -81,6 +96,7 @@ import {
   type StandaloneNote,
 } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
+import { deleteAnnotationWithUndo, deleteNoteWithUndo } from "../../lib/trashActions";
 import "../../styles/notes-studio.css";
 import {
   buildWikiLinkCandidates,
@@ -88,9 +104,14 @@ import {
   type WikiLinkCandidate,
 } from "./WikiLinkPopover";
 
+const LazyNotesWallView = lazy(() =>
+  import("../library/NotesWallView").then((m) => ({ default: m.NotesWallView })),
+);
+
 type SmartFilter = "all" | "standalone" | "annotation" | "pinned" | "untagged";
+type StudioViewMode = "studio" | "wall";
 type EditorViewMode = "edit" | "split" | "preview";
-type InfoPopoverTab = "outline" | "links" | "relations";
+type InfoPopoverTab = "overview" | "outline" | "links";
 
 type StudioNoteItem =
   | {
@@ -126,7 +147,7 @@ function colorMeta(color: HighlightColor) {
   return HIGHLIGHT_COLORS.find((c) => c.id === color) ?? HIGHLIGHT_COLORS[0];
 }
 
-function annotationStyleCss(style: HighlightStyle, swatch: string): React.CSSProperties {
+function annotationStyleCss(style: HighlightStyle, swatch: string): CSSProperties {
   if (style === "highlight") {
     return { backgroundColor: `${swatch}2c`, padding: "2px 5px", borderRadius: 4 };
   }
@@ -141,7 +162,7 @@ function annotationStyleCss(style: HighlightStyle, swatch: string): React.CSSPro
   };
 }
 
-function BearTagBranch({
+function StudioTagBranch({
   node,
   depth,
   activeTag,
@@ -165,7 +186,9 @@ function BearTagBranch({
       <div
         className={cn(
           "flex items-center gap-1 h-7 rounded-lg pr-2 text-xs transition-colors",
-          active ? "ns-bear-tag-active" : "ns-bear-rail-item",
+          active
+            ? "ns-tag-active"
+            : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
         )}
         style={{ paddingLeft: 8 + depth * 12 }}
       >
@@ -201,7 +224,7 @@ function BearTagBranch({
       {hasChildren && isOpen ? (
         <div className="space-y-0.5 mt-0.5">
           {node.children.map((child) => (
-            <BearTagBranch
+            <StudioTagBranch
               key={child.fullPath}
               node={child}
               depth={depth + 1}
@@ -218,11 +241,11 @@ function BearTagBranch({
 }
 
 /**
- * Bear x Capacities Three-Pane Native Desktop Notes Studio:
- * - Left: Iconic Bear dark graphite tag rail (`#23252A`) with nested `#parent/child#` tree.
- * - Middle: Pure gallery white note stream with Bear's 3px coral active bar.
- * - Right: Zero fixed top formatting ribbon — pure centered editorial paper,
- *   one floating `[Aa | [[ | ⓘ | ⋯]` pill, and floating Bear TOC / Backlinks Popover.
+ * Two-Pane Native Desktop Notes Studio + Lazy Card Wall:
+ * - Global DesktopSidebar provides unified navigation & nested `#tag#` tree (no duplicate dark rail).
+ * - Top DesktopPageHeader switches between `studio` and `?view=wall` (NotesWallView).
+ * - Left pane: Compact smart filter, tag popover, color swatches, and FLIP-animated note stream.
+ * - Right pane: Pure centered editorial paper with floating pill & Radix Info Popover.
  */
 export default function NotesStudioPage() {
   const navigate = useNavigate();
@@ -236,28 +259,64 @@ export default function NotesStudioPage() {
   const hydrateMultipleFromServer = useAnnotationStore((s) => s.hydrateMultipleFromServer);
   const updateAnnotationNote = useAnnotationStore((s) => s.updateNote);
   const updateAnnotationColor = useAnnotationStore((s) => s.updateColor);
-  const removeAnnotation = useAnnotationStore((s) => s.removeAnnotation);
 
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const extensionsById = useNotesExtensionStore((s) => s.extensionsById);
   const links = useNotesExtensionStore((s) => s.links);
   const addStandaloneNote = useNotesExtensionStore((s) => s.addStandaloneNote);
   const updateStandaloneNote = useNotesExtensionStore((s) => s.updateStandaloneNote);
-  const removeStandaloneNote = useNotesExtensionStore((s) => s.removeStandaloneNote);
   const setAnnotationStyle = useNotesExtensionStore((s) => s.setAnnotationStyle);
   const setAnnotationTags = useNotesExtensionStore((s) => s.setAnnotationTags);
   const toggleAnnotationPinned = useNotesExtensionStore((s) => s.toggleAnnotationPinned);
   const toggleStandalonePinned = useNotesExtensionStore((s) => s.toggleStandalonePinned);
-  const removeAnnotationMetadata = useNotesExtensionStore((s) => s.removeAnnotationMetadata);
   const addNoteLink = useNotesExtensionStore((s) => s.addNoteLink);
   const removeNoteLink = useNotesExtensionStore((s) => s.removeNoteLink);
 
-  const activeTagFilter = useDesktopTabStore((s) => s.activeTagFilter);
-  const setActiveTagFilter = useDesktopTabStore((s) => s.setActiveTagFilter);
   const openContextMenu = useContextMenuStore((s) => s.openMenu);
   const pushToast = useUiStore((s) => s.pushToast);
-  const resolvedTheme = useUiStore((s) => s.resolvedTheme);
-  const toggleTheme = useUiStore((s) => s.toggleTheme);
+
+  // URL search params are the single source of truth for tag, view, note id, and ?new=1
+  const urlNew = params.get("new");
+  const urlId = params.get("id");
+  const urlTag = params.get("tag");
+  const urlView = params.get("view");
+
+  const viewMode: StudioViewMode = urlView === "wall" ? "wall" : "studio";
+  const activeTagFilter = useMemo(() => {
+    const clean = urlTag ? normalizeTagPath(urlTag) : "";
+    return clean || null;
+  }, [urlTag]);
+
+  const setActiveTagFilter = useCallback(
+    (tag: string | null) => {
+      const clean = tag ? normalizeTagPath(tag) : "";
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (clean) next.set("tag", clean);
+          else next.delete("tag");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setParams],
+  );
+
+  const setViewMode = useCallback(
+    (nextView: StudioViewMode) => {
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (nextView === "wall") next.set("view", "wall");
+          else next.delete("view");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setParams],
+  );
 
   const [smartFilter, setSmartFilter] = useState<SmartFilter>("all");
   const [colorFilter, setColorFilter] = useState<HighlightColor | "all">("all");
@@ -267,13 +326,11 @@ export default function NotesStudioPage() {
   const [mobilePane, setMobilePane] = useState<"list" | "editor">(() =>
     params.get("id") ? "editor" : "list",
   );
-  const [mobileTagDrawerOpen, setMobileTagDrawerOpen] = useState(false);
+  const [tagPopoverOpen, setTagPopoverOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
-  const [infoTab, setInfoTab] = useState<InfoPopoverTab>("outline");
+  const [infoTab, setInfoTab] = useState<InfoPopoverTab>("overview");
   const [editorMode, setEditorMode] = useState<EditorViewMode>("edit");
   const [expandedTags, setExpandedTags] = useState<Record<string, boolean>>({});
-  const infoPopoverRef = useRef<HTMLElement>(null);
-  const infoToggleRef = useRef<HTMLButtonElement>(null);
 
   // Buffered local draft state for standalone notes
   const [draftNoteId, setDraftNoteId] = useState<string | null>(null);
@@ -305,36 +362,6 @@ export default function NotesStudioPage() {
   const titleInputRef = useRef<HTMLInputElement>(null);
   const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
   const hydratedKeysRef = useRef<Set<string>>(new Set());
-
-  const reserveWinControls = isTauriDesktop() && !isMacPlatform();
-  const reserveMacTrafficLights = isTauriDesktop() && isMacPlatform();
-
-  // Dismiss Bear glass Info popover on outside click or Escape, and mobile tag drawer on Escape.
-  useEffect(() => {
-    if (!infoOpen && !mobileTagDrawerOpen) return;
-    const onMouseDown = (ev: MouseEvent) => {
-      if (!infoOpen) return;
-      const target = ev.target as Node | null;
-      if (
-        target &&
-        !infoPopoverRef.current?.contains(target) &&
-        !infoToggleRef.current?.contains(target)
-      ) {
-        setInfoOpen(false);
-      }
-    };
-    const onKeyDown = (ev: globalThis.KeyboardEvent) => {
-      if (ev.key !== "Escape") return;
-      if (infoOpen) setInfoOpen(false);
-      if (mobileTagDrawerOpen) setMobileTagDrawerOpen(false);
-    };
-    window.addEventListener("mousedown", onMouseDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", onMouseDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [infoOpen, mobileTagDrawerOpen]);
 
   useEffect(() => {
     if (sources.length === 0) return;
@@ -441,19 +468,35 @@ export default function NotesStudioPage() {
     });
   }, [allItems, smartFilter, colorFilter, activeTagFilter, searchQuery]);
 
+  const filteredItemKeys = useMemo(() => filteredItems.map((item) => item.id), [filteredItems]);
+  const bindNoteCardRef = useFlipList<HTMLDivElement>(filteredItemKeys);
+
+  const [saveState, setSaveState] = useState<"idle" | "dirty" | "saving" | "saved" | "error">("idle");
+  const [savedAt, setSavedAt] = useState("");
+
+  const formatSaveClock = () =>
+    new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+
   const flushDraftNow = useCallback(
-    (targetId: string | null, titleVal: string, bodyVal: string) => {
+    (targetId: string | null, titleVal: string, bodyVal: string, force = false) => {
       if (commitTimerRef.current !== null) {
         window.clearTimeout(commitTimerRef.current);
         commitTimerRef.current = null;
       }
-      if (!targetId || !dirtyRef.current) return;
+      if (!targetId || (!dirtyRef.current && !force)) return;
       dirtyRef.current = false;
       const existing = useNotesExtensionStore
         .getState()
         .standaloneNotes.find((n) => n.id === targetId);
       if (!existing) return;
-      updateStandaloneNote(targetId, { title: titleVal, body: bodyVal });
+      setSaveState("saving");
+      try {
+        updateStandaloneNote(targetId, { title: titleVal, body: bodyVal });
+        setSaveState("saved");
+        setSavedAt(formatSaveClock());
+      } catch {
+        setSaveState("error");
+      }
     },
     [updateStandaloneNote],
   );
@@ -499,7 +542,7 @@ export default function NotesStudioPage() {
       lastUrlIdRef.current = created.id;
       setSelectedId(created.id);
       setMobilePane("editor");
-      setMobileTagDrawerOpen(false);
+      setTagPopoverOpen(false);
       setDraftNoteId(created.id);
       setDraftTitle(created.title);
       setDraftBody(created.body);
@@ -509,6 +552,7 @@ export default function NotesStudioPage() {
         (prev) => {
           const next = new URLSearchParams(prev);
           next.delete("new");
+          next.delete("view");
           next.set("id", created.id);
           return next;
         },
@@ -532,14 +576,6 @@ export default function NotesStudioPage() {
       setParams,
     ],
   );
-
-  const urlNew = params.get("new");
-  const urlId = params.get("id");
-  const urlTag = params.get("tag");
-
-  useEffect(() => {
-    if (urlTag) setActiveTagFilter(normalizeTagPath(urlTag));
-  }, [urlTag, setActiveTagFilter]);
 
   useEffect(() => {
     if (urlNew !== "1") {
@@ -590,6 +626,7 @@ export default function NotesStudioPage() {
         setDraftTitle(activeItem.raw.title);
         setDraftBody(activeItem.raw.body);
         dirtyRef.current = false;
+        setSaveState("idle");
         setWikiTrigger(null);
       } else if (
         !dirtyRef.current &&
@@ -618,13 +655,21 @@ export default function NotesStudioPage() {
   const scheduleStandaloneSave = useCallback(
     (noteId: string, nextTitle: string, nextBody: string) => {
       dirtyRef.current = true;
+      setSaveState("dirty");
       if (commitTimerRef.current !== null) {
         window.clearTimeout(commitTimerRef.current);
       }
       commitTimerRef.current = window.setTimeout(() => {
         commitTimerRef.current = null;
         dirtyRef.current = false;
-        updateStandaloneNote(noteId, { title: nextTitle, body: nextBody });
+        setSaveState("saving");
+        try {
+          updateStandaloneNote(noteId, { title: nextTitle, body: nextBody });
+          setSaveState("saved");
+          setSavedAt(formatSaveClock());
+        } catch {
+          setSaveState("error");
+        }
       }, 350);
     },
     [updateStandaloneNote],
@@ -739,28 +784,184 @@ export default function NotesStudioPage() {
     }, 0);
   };
 
+  const applyTextareaEdit = (el: HTMLTextAreaElement, result: EditResult) => {
+    const prev = el.value;
+    if (result.text !== prev) {
+      // Replace only the minimal differing slice via execCommand so native Ctrl+Z undo keeps working.
+      let prefixLen = 0;
+      const minLen = Math.min(prev.length, result.text.length);
+      while (prefixLen < minLen && prev[prefixLen] === result.text[prefixLen]) {
+        prefixLen += 1;
+      }
+      let suffixLen = 0;
+      while (
+        suffixLen < minLen - prefixLen &&
+        prev[prev.length - 1 - suffixLen] === result.text[result.text.length - 1 - suffixLen]
+      ) {
+        suffixLen += 1;
+      }
+      const oldEnd = prev.length - suffixLen;
+      const inserted = result.text.slice(prefixLen, result.text.length - suffixLen);
+      let appliedNative = false;
+      try {
+        el.focus();
+        el.setSelectionRange(prefixLen, oldEnd);
+        appliedNative = document.execCommand("insertText", false, inserted);
+      } catch {
+        appliedNative = false;
+      }
+      if (!appliedNative || el.value !== result.text) {
+        handleBodyChange(result.text, result.selectionEnd);
+      }
+    }
+    window.requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(result.selectionStart, result.selectionEnd);
+    });
+  };
+
+  const handleEditorPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (items) {
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          e.preventDefault();
+          pushToast({
+            kind: "info",
+            title: "暂不支持直接粘贴图片",
+            description: "可先通过「放入资料」导入本地图片文件，再用 [[ 双链引用。",
+          });
+          return;
+        }
+      }
+    }
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    if (start === end) return;
+    const pasted = e.clipboardData?.getData("text/uri-list") || e.clipboardData?.getData("text/plain") || "";
+    const selected = el.value.slice(start, end);
+    const linked = autoLinkPaste(selected, pasted.split(/\r?\n/)[0] || "");
+    if (!linked) return;
+    e.preventDefault();
+    const nextText = el.value.slice(0, start) + linked + el.value.slice(end);
+    applyTextareaEdit(el, {
+      text: nextText,
+      selectionStart: start,
+      selectionEnd: start + linked.length,
+    });
+  };
+
   const handleEditorKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (!wikiTrigger) return;
-    if (e.key === "Escape") {
+    // Protect Chinese/CJK IME composition completely.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+    if (wikiTrigger) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setWikiTrigger(null);
+        return;
+      }
+      if (wikiCandidates.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setWikiActiveIdx((idx) => (idx + 1) % wikiCandidates.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setWikiActiveIdx((idx) => (idx - 1 + wikiCandidates.length) % wikiCandidates.length);
+          return;
+        }
+        if (e.key === "Enter" || e.key === "Tab") {
+          e.preventDefault();
+          const target = wikiCandidates[wikiActiveIdx] ?? wikiCandidates[0];
+          if (target) handleInsertWikiCandidate(target);
+          return;
+        }
+      }
+    }
+
+    const el = e.currentTarget;
+    const mod = e.ctrlKey || e.metaKey;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    const value = el.value;
+
+    if (mod && !e.altKey) {
+      const lower = e.key.toLowerCase();
+      if (lower === "s") {
+        e.preventDefault();
+        const latest = draftLatestRef.current;
+        flushDraftNow(latest.id, latest.title, latest.body, true);
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const latest = draftLatestRef.current;
+        flushDraftNow(latest.id, latest.title, latest.body, true);
+        el.blur();
+        return;
+      }
+      if (!e.shiftKey && lower === "b") {
+        e.preventDefault();
+        applyTextareaEdit(el, wrapSelection(value, start, end, "**"));
+        return;
+      }
+      if (!e.shiftKey && lower === "i") {
+        e.preventDefault();
+        applyTextareaEdit(el, wrapSelection(value, start, end, "*"));
+        return;
+      }
+      if (e.shiftKey && lower === "k") {
+        e.preventDefault();
+        applyTextareaEdit(el, wrapSelection(value, start, end, "[", "](https://)"));
+        return;
+      }
+      if (!e.shiftKey && (e.key === "`" || e.code === "Backquote")) {
+        e.preventDefault();
+        applyTextareaEdit(el, wrapSelection(value, start, end, "`"));
+        return;
+      }
+      if (!e.shiftKey && (e.key === "1" || e.key === "2" || e.key === "3")) {
+        e.preventDefault();
+        applyTextareaEdit(el, toggleLinePrefix(value, start, end, `${"#".repeat(Number(e.key))} `));
+        return;
+      }
+      if (e.shiftKey && (e.key === "7" || e.code === "Digit7")) {
+        e.preventDefault();
+        applyTextareaEdit(el, toggleLinePrefix(value, start, end, "1. "));
+        return;
+      }
+      if (e.shiftKey && (e.key === "8" || e.code === "Digit8")) {
+        e.preventDefault();
+        applyTextareaEdit(el, toggleLinePrefix(value, start, end, "- "));
+        return;
+      }
+      if (e.shiftKey && (e.key === "." || e.key === ">" || e.code === "Period")) {
+        e.preventDefault();
+        applyTextareaEdit(el, toggleLinePrefix(value, start, end, "> "));
+        return;
+      }
+    }
+
+    if (e.key === "Tab" && !mod && !e.altKey && editorMode !== "preview") {
       e.preventDefault();
-      setWikiTrigger(null);
+      applyTextareaEdit(el, indentLines(value, start, end, e.shiftKey ? -1 : 1));
       return;
     }
-    if (wikiCandidates.length === 0) return;
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setWikiActiveIdx((idx) => (idx + 1) % wikiCandidates.length);
+
+    if (e.key === "Escape" && !mod && !e.altKey && !e.shiftKey) {
+      el.blur();
       return;
     }
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setWikiActiveIdx((idx) => (idx - 1 + wikiCandidates.length) % wikiCandidates.length);
-      return;
-    }
-    if (e.key === "Enter" || e.key === "Tab") {
-      e.preventDefault();
-      const target = wikiCandidates[wikiActiveIdx] ?? wikiCandidates[0];
-      if (target) handleInsertWikiCandidate(target);
+
+    if (e.key === "Enter" && !mod && !e.altKey && !e.shiftKey && start === end) {
+      const continued = continueList(value, start);
+      if (continued) {
+        e.preventDefault();
+        applyTextareaEdit(el, continued);
+      }
     }
   };
 
@@ -787,20 +988,23 @@ export default function NotesStudioPage() {
     );
   };
 
-  const handleDeleteItem = (item: StudioNoteItem) => {
+  const handleDeleteItem = async (item: StudioNoteItem) => {
     if (commitTimerRef.current !== null && draftLatestRef.current.id === item.id) {
       window.clearTimeout(commitTimerRef.current);
       commitTimerRef.current = null;
     }
     if (item.kind === "standalone") {
       if (draftLatestRef.current.id === item.id) dirtyRef.current = false;
-      removeStandaloneNote(item.id);
-      pushToast({ kind: "info", title: `已删除随记「${item.title}」` });
+      const removed = await deleteNoteWithUndo({ id: item.id, title: item.title });
+      if (!removed) return;
     } else {
       annDirtyRef.current = false;
-      removeAnnotation(item.raw.sourceId, item.raw.versionId, item.id);
-      removeAnnotationMetadata(item.id);
-      pushToast({ kind: "info", title: "已删除原文划线" });
+      const removed = await deleteAnnotationWithUndo({
+        id: item.id,
+        sourceId: item.raw.sourceId,
+        versionId: item.raw.versionId,
+      });
+      if (!removed) return;
     }
     if (selectedId === item.id || params.get("id") === item.id) {
       lastUrlIdRef.current = null;
@@ -1000,7 +1204,7 @@ export default function NotesStudioPage() {
     }
   };
 
-  const openNoteMoreMenu = (e: React.MouseEvent, item: StudioNoteItem) => {
+  const openNoteMoreMenu = (e: ReactMouseEvent, item: StudioNoteItem) => {
     e.preventDefault();
     const rect = e.currentTarget.getBoundingClientRect();
     openContextMenu(
@@ -1076,784 +1280,918 @@ export default function NotesStudioPage() {
     );
   };
 
+  const smartFilterOptions = useMemo(
+    () => [
+      { value: "all" as SmartFilter, label: `全部笔记 (${smartCounts.all})` },
+      { value: "standalone" as SmartFilter, label: `独立随记 (${smartCounts.standalone})` },
+      { value: "annotation" as SmartFilter, label: `原文划线 (${smartCounts.annotation})` },
+      { value: "pinned" as SmartFilter, label: `置顶收藏 (${smartCounts.pinned})` },
+      { value: "untagged" as SmartFilter, label: `未加标签 (${smartCounts.untagged})` },
+    ],
+    [smartCounts],
+  );
+
+  const relationTargetOptions = useMemo(
+    () => [
+      { value: "", label: "选择关联的目标笔记…" },
+      ...allItems
+        .filter((it) => it.id !== activeItem?.id)
+        .slice(0, 60)
+        .map((it) => ({
+          value: it.id,
+          label: it.title.slice(0, 30),
+        })),
+    ],
+    [allItems, activeItem?.id],
+  );
+
+  const safeRelTargetId = useMemo(
+    () => (relationTargetOptions.some((opt) => opt.value === relTargetId) ? relTargetId : ""),
+    [relationTargetOptions, relTargetId],
+  );
+
   return (
-    <div className="relative flex-1 h-full min-h-0 flex overflow-hidden bg-[var(--bg-surface)]">
-      {/* Mobile Backdrop for Slide-Out Bear Tag Rail (< md only) */}
-      {mobileTagDrawerOpen ? (
-        <div
-          aria-hidden="true"
-          onClick={() => setMobileTagDrawerOpen(false)}
-          className="md:hidden fixed inset-0 z-30 bg-black/40"
-        />
-      ) : null}
-
-      {/* Pane 1: Iconic Bear High-Contrast Dark Graphite Tag Rail */}
-      <aside
-        aria-label="Bear 标签与视图导航"
-        className={cn(
-          "ns-bear-rail flex-col shrink-0 h-full select-none",
-          mobileTagDrawerOpen
-            ? "fixed inset-y-0 left-0 z-40 flex shadow-2xl md:static md:z-auto md:shadow-none"
-            : "hidden md:flex",
-        )}
-        style={{ width: 204 }}
-      >
-        {/* Top Seamless Window Drag Area + Return to Spaces */}
-        <div
-          data-tauri-drag-region=""
-          className="px-3.5 pt-3.5 pb-3 flex items-center justify-between shrink-0"
-          style={{ paddingTop: reserveMacTrafficLights ? 34 : undefined }}
-        >
-          <button
-            type="button"
-            onClick={() => navigate("/")}
-            className="inline-flex items-center gap-1.5 text-xs opacity-75 hover:opacity-100 transition-opacity"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>返回空间</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleCreateNote(true)}
-            title="新建独立笔记"
-            aria-label="新建独立笔记"
-            className="h-6 w-6 inline-flex items-center justify-center rounded-md opacity-80 hover:opacity-100 hover:bg-white/10 transition-colors"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-2.5 pb-4 space-y-5">
-          {/* Smart Filters */}
-          <div className="space-y-0.5">
-            {(
-              [
-                { id: "all", label: "全部笔记", count: smartCounts.all },
-                { id: "standalone", label: "独立随记", count: smartCounts.standalone },
-                { id: "annotation", label: "原文划线", count: smartCounts.annotation },
-                { id: "pinned", label: "置顶收藏", count: smartCounts.pinned },
-                { id: "untagged", label: "未加标签", count: smartCounts.untagged },
-              ] as const
-            ).map((entry) => {
-              const active = smartFilter === entry.id && !activeTagFilter;
-              return (
-                <button
-                  key={entry.id}
-                  type="button"
-                  data-active={active ? "true" : "false"}
-                  onClick={() => {
-                    setSmartFilter(entry.id);
-                    if (activeTagFilter) setActiveTagFilter(null);
-                    setMobileTagDrawerOpen(false);
-                    setMobilePane("list");
-                  }}
-                  className="ns-bear-rail-item w-full h-7 px-2.5 rounded-lg flex items-center justify-between text-xs"
-                >
-                  <span>{entry.label}</span>
-                  <span className="tabular-nums text-[11px] opacity-65">{entry.count}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Subtle Color Filter Swatches */}
-          <div className="px-2 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider opacity-55">
-                色彩标记
-              </span>
-              {colorFilter !== "all" ? (
-                <button
-                  type="button"
-                  onClick={() => setColorFilter("all")}
-                  className="text-[11px] opacity-80 hover:opacity-100 underline"
-                >
-                  全部
-                </button>
-              ) : null}
-            </div>
-            <div className="flex items-center gap-2.5">
-              {HIGHLIGHT_COLORS.map((c) => {
-                const active = colorFilter === c.id;
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    title={c.label}
-                    aria-label={`按${c.label}筛选`}
-                    onClick={() => setColorFilter(active ? "all" : c.id)}
-                    className="h-4 w-4 rounded-full transition-transform"
-                    style={{
-                      backgroundColor: c.swatch,
-                      transform: active ? "scale(1.25)" : undefined,
-                      boxShadow: active ? "0 0 0 2px #23252a, 0 0 0 3.5px #ffffff" : undefined,
-                    }}
+    <TooltipProvider>
+      <div className="relative flex-1 h-full min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
+        <DesktopPageHeader
+          title="笔记库"
+          subtitle={
+            activeTagFilter
+              ? viewMode === "wall"
+                ? `#${activeTagFilter}`
+                : `#${activeTagFilter} · ${filteredItems.length} 条`
+              : `${allItems.length} 条笔记`
+          }
+          actions={
+            <>
+              {viewMode === "wall" ? (
+                <div className="relative hidden sm:block">
+                  <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="筛选卡片墙…"
+                    aria-label="筛选笔记"
+                    className="h-7 w-40 pl-7 pr-6 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                   />
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Bear Nested #Tag# Tree */}
-          <div className="space-y-1">
-            <div className="px-2 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider opacity-55">
-                嵌套标签树
-              </span>
-              {activeTagFilter ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveTagFilter(null)}
-                  className="text-[11px] opacity-80 hover:opacity-100 underline"
-                >
-                  清除
-                </button>
-              ) : null}
-            </div>
-            {tagTree.length === 0 ? (
-              <p className="px-2 py-1 text-xs opacity-50 leading-relaxed">
-                在正文写 #主题/子主题# 自动归类
-              </p>
-            ) : (
-              <div className="space-y-0.5">
-                {tagTree.map((node) => (
-                  <BearTagBranch
-                    key={node.fullPath}
-                    node={node}
-                    depth={0}
-                    activeTag={activeTagFilter}
-                    expanded={expandedTags}
-                    onToggleExpand={(path, currentOpen) =>
-                      setExpandedTags((prev) => ({ ...prev, [path]: !currentOpen }))
-                    }
-                    onSelect={(path) => {
-                      setActiveTagFilter(activeTagFilter === path ? null : path);
-                      setMobileTagDrawerOpen(false);
-                      setMobilePane("list");
-                    }}
-                  />
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Quiet Bear Rail Footer */}
-        <div
-          className="px-3 py-2.5 flex items-center justify-between shrink-0"
-          style={{ borderTop: "1px solid rgba(255,255,255,0.08)" }}
-        >
-          <button
-            type="button"
-            onClick={() => navigate("/sources")}
-            className="text-xs opacity-65 hover:opacity-100 transition-opacity"
-          >
-            书架
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate("/knowledge")}
-            className="text-xs opacity-65 hover:opacity-100 transition-opacity"
-          >
-            线索网
-          </button>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={toggleTheme}
-              title="切换主题"
-              aria-label="切换主题"
-              className="h-6 w-6 inline-flex items-center justify-center rounded opacity-70 hover:opacity-100"
-            >
-              <ThemeToggleIcon dark={resolvedTheme === "dark"} />
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate("/settings")}
-              title="设置"
-              aria-label="工作台设置"
-              className="h-6 w-6 inline-flex items-center justify-center rounded opacity-70 hover:opacity-100"
-            >
-              <Settings className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      </aside>
-
-      {/* Pane 2: Bear Pure Crisp White Middle Note Stream */}
-      <section
-        aria-label="笔记列表"
-        className={cn(
-          "ns-list-pane flex-col shrink-0 h-full border-r border-[var(--border-default)] bg-[var(--bg-surface)]",
-          mobilePane === "editor" ? "hidden md:flex" : "flex",
-        )}
-      >
-        <div
-          data-tauri-drag-region=""
-          className="px-4 h-12 flex items-center justify-between gap-2 shrink-0"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileTagDrawerOpen((v) => !v)}
-              aria-label="打开 Bear 标签栏"
-              className="md:hidden h-7 w-7 rounded-full bg-[var(--bg-subtle)] text-[var(--ink-secondary)] inline-flex items-center justify-center shrink-0"
-            >
-              <Hash className="h-3.5 w-3.5" />
-            </button>
-            <span className="text-sm font-semibold text-[var(--ink-primary)] truncate">
-              {activeTagFilter ? `#${activeTagFilter}` : "笔记"}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => handleCreateNote(true)}
-              title="新建笔记"
-              aria-label="新建笔记"
-              className="h-7 w-7 rounded-full bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center justify-center transition-colors"
-            >
-              <PenLine className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setSearchOpen((v) => !v)}
-              title="搜索笔记"
-              aria-label="搜索笔记"
-              className={cn(
-                "h-7 w-7 rounded-full inline-flex items-center justify-center transition-colors",
-                searchOpen || searchQuery
-                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-              )}
-            >
-              <Search className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-
-        {searchOpen || searchQuery ? (
-          <div className="px-3 pb-2.5 shrink-0">
-            <div className="relative">
-              <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                autoFocus
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="搜标题、摘录或 #标签…"
-                aria-label="搜索笔记"
-                className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
-              />
-              {searchQuery ? (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => setSearchQuery("")}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
-
-        <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-2.5 pb-4 space-y-1">
-          {filteredItems.length === 0 ? (
-            <div className="py-12 px-4 text-center space-y-2.5">
-              <p className="text-xs font-medium text-[var(--ink-secondary)]">
-                {allItems.length === 0 ? "还没有任何笔记" : "暂无匹配结果"}
-              </p>
-              <Button size="sm" variant="secondary" onClick={() => handleCreateNote(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                写第一篇笔记
-              </Button>
-            </div>
-          ) : (
-            filteredItems.map((item) => {
-              const active = activeItem?.id === item.id;
-              return (
-                <div
-                  key={item.id}
-                  role="button"
-                  tabIndex={0}
-                  data-active={active ? "true" : "false"}
-                  onClick={() => handleSelectItem(item.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      handleSelectItem(item.id);
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    openContextMenu(
-                      e.clientX,
-                      e.clientY,
-                      [
-                        {
-                          id: "pin",
-                          label: item.pinned ? "取消置顶" : "置顶收藏",
-                          onSelect: () => {
-                            if (item.kind === "standalone") {
-                              toggleStandalonePinned(item.id);
-                            } else {
-                              toggleAnnotationPinned(item.id);
-                            }
-                          },
-                        },
-                        ...(item.kind === "annotation"
-                          ? [
-                              {
-                                id: "open-src",
-                                label: "跳回原文定位",
-                                onSelect: () => openAnnotationInReader(item.raw, false),
-                              },
-                            ]
-                          : []),
-                        {
-                          id: "copy-link",
-                          label: "复制 [[笔记双链]]",
-                          onSelect: () => {
-                            void copyPlainText(formatObjectEmbed("note", item.id, item.title));
-                            pushToast({ kind: "success", title: "已复制双链引用" });
-                          },
-                        },
-                        {
-                          id: "detach-note",
-                          label: "在独立桌面窗口打开",
-                          onSelect: () =>
-                            openDetachedWithFeedback(
-                              `/notes?id=${encodeURIComponent(item.id)}`,
-                              item.title,
-                            ),
-                        },
-                        { id: "sep-del", separator: true },
-                        {
-                          id: "delete",
-                          label: item.kind === "standalone" ? "删除此随记" : "删除此划线",
-                          danger: true,
-                          onSelect: () => handleDeleteItem(item),
-                        },
-                      ],
-                      item.title,
-                    );
-                  }}
-                  className="ns-note-card p-3 pl-4 cursor-pointer select-none"
-                >
-                  {/* Bear's Signature 3px Coral Left Active Bar */}
-                  {active ? (
-                    <span
-                      aria-hidden="true"
-                      className="absolute left-0 top-2.5 bottom-2.5 rounded-r-full"
-                      style={{ width: 3, backgroundColor: "var(--coral)" }}
-                    />
+                  {searchQuery ? (
+                    <button
+                      type="button"
+                      aria-label="清空搜索"
+                      onClick={() => setSearchQuery("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
                   ) : null}
-
-                  <div className="flex items-start justify-between gap-1.5">
-                    <p className="text-[13px] font-semibold text-[var(--ink-primary)] truncate">
-                      {item.title}
-                    </p>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {item.pinned ? <Pin className="h-3 w-3 text-[var(--coral)]" /> : null}
-                      {item.kind === "annotation" ? (
-                        <Highlighter className="h-3 w-3 text-[var(--ink-muted)]" />
-                      ) : null}
-                    </div>
-                  </div>
-                  <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                    {item.snippet}
-                  </p>
-                  <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
-                    <span className="truncate">
-                      {item.kind === "annotation"
-                        ? item.sourceTitle
-                        : item.tags[0]
-                          ? `#${item.tags[0]}`
-                          : "随记"}
-                    </span>
-                    <span className="tabular-nums shrink-0">
-                      {formatShortDate(item.updatedAt || item.createdAt)}
-                    </span>
-                  </div>
                 </div>
-              );
-            })
-          )}
-        </div>
-      </section>
+              ) : null}
 
-      {/* Pane 3: Bear Pure Gallery Editorial Writing Canvas (ZERO Fixed Top Ribbon!) */}
-      <main
-        className={cn(
-          "flex-1 min-w-0 h-full relative flex-col overflow-hidden",
-          mobilePane === "list" ? "hidden md:flex" : "flex",
-        )}
-        style={{ backgroundColor: "var(--bg-paper)" }}
-      >
-        <button
-          type="button"
-          onClick={() => setMobilePane("list")}
-          className="md:hidden absolute top-3 left-4 z-20 inline-flex items-center gap-1 h-8 px-2.5 rounded-full bg-[var(--bg-subtle)] text-xs font-medium text-[var(--ink-secondary)]"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>列表</span>
-        </button>
-        {!activeItem ? (
-          <div className="flex-1 flex items-center justify-center p-8">
-            <EmptyState
-              icon={<StickyNote className="h-5 w-5 text-[var(--accent)]" />}
-              title="静谧写作纸面"
-              description="支持 #父标签/子标签# 自动归类、输入 [[ 实时双链资料与概念，以及 Bear 浮层目录与反链。"
-              action={
-                <Button variant="primary" size="sm" onClick={() => handleCreateNote(true)}>
-                  <Plus className="h-4 w-4" />
-                  新建一篇笔记
-                </Button>
-              }
-            />
+              <AnimatedTabs<StudioViewMode>
+                value={viewMode}
+                onValueChange={setViewMode}
+                ariaLabel="切换笔记视图"
+                items={[
+                  { value: "studio", label: "精编", icon: <PenLine className="h-3 w-3" /> },
+                  { value: "wall", label: "卡片墙", icon: <LayoutGrid className="h-3 w-3" /> },
+                ]}
+              />
+
+              <Button
+                size="sm"
+                variant="primary"
+                className="h-7 px-2.5 text-xs"
+                onClick={() => handleCreateNote(true)}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">新建笔记</span>
+              </Button>
+            </>
+          }
+        />
+
+        {viewMode === "wall" ? (
+          <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-4 sm:px-6 py-4">
+            <div className="max-w-6xl mx-auto space-y-3">
+              {activeTagFilter ? (
+                <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[var(--accent-soft)] text-xs text-[var(--accent)]">
+                  <span className="truncate">当前标签过滤：#{activeTagFilter}</span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTagFilter(null)}
+                    className="inline-flex items-center gap-1 font-medium hover:underline shrink-0"
+                  >
+                    <X className="h-3 w-3" />
+                    清除标签
+                  </button>
+                </div>
+              ) : null}
+              <Suspense
+                fallback={
+                  <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
+                    正在加载笔记卡片墙…
+                  </div>
+                }
+              >
+                <LazyNotesWallView
+                  sources={sources}
+                  searchQuery={searchQuery}
+                  mode="wall"
+                  activeTag={activeTagFilter}
+                  onTagChange={setActiveTagFilter}
+                />
+              </Suspense>
+            </div>
           </div>
         ) : (
-          <>
-            {/* ONE Compact Floating Bear Pill in Top-Right (Leaves pure gallery canvas!) */}
-            <div
-              className="ns-floating-pill absolute top-3 z-20 inline-flex items-center gap-0.5 px-1.5 h-8 rounded-full select-none"
-              style={{ right: reserveWinControls ? 124 : 20 }}
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {/* Pane 1: Pure Crisp White Note Stream with Compact Smart Filter Bar */}
+            <section
+              aria-label="笔记列表"
+              className={cn(
+                "ns-list-pane flex-col shrink-0 h-full border-r border-[var(--border-default)] bg-[var(--bg-surface)]",
+                mobilePane === "editor" ? "hidden md:flex" : "flex",
+              )}
             >
-              {activeItem.kind === "standalone" ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEditorMode((m) => (m === "edit" ? "split" : m === "split" ? "preview" : "edit"))
-                  }
-                  title={`切换视图（当前：${editorMode === "edit" ? "纯编辑" : editorMode === "split" ? "分栏" : "预览"}）`}
-                  className="h-6 px-2 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 transition-colors"
-                >
-                  {editorMode === "edit" ? (
-                    <Pencil className="h-3 w-3" />
-                  ) : editorMode === "split" ? (
-                    <Columns2 className="h-3 w-3" />
-                  ) : (
-                    <Eye className="h-3 w-3" />
-                  )}
-                  <span>Aa</span>
-                </button>
-              ) : null}
+              <div className="px-3 pt-2.5 pb-2 space-y-2 border-b border-[var(--border-default)] shrink-0">
+                <div className="flex items-center gap-1.5">
+                  <CompactSelect<SmartFilter>
+                    value={smartFilter}
+                    onValueChange={(next) => {
+                      setSmartFilter(next);
+                      setMobilePane("list");
+                    }}
+                    ariaLabel="按智能分组筛选笔记"
+                    options={smartFilterOptions}
+                    className="h-7 flex-1 min-w-0 px-2.5 text-xs bg-[var(--bg-subtle)] border-transparent shadow-none"
+                  />
 
-              <button
-                type="button"
-                onClick={handleTriggerWikiButton}
-                title="在光标处插入 [[知识对象双链]]"
-                className="h-6 px-2 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)] transition-colors"
-              >
-                [[
-              </button>
+                  <Popover open={tagPopoverOpen} onOpenChange={setTagPopoverOpen}>
+                    <SimpleTooltip
+                      label={activeTagFilter ? `标签筛选：#${activeTagFilter}` : "按嵌套标签筛选"}
+                    >
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label="按嵌套标签筛选"
+                          className={cn(
+                            "v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors",
+                            activeTagFilter || tagPopoverOpen
+                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                          )}
+                        >
+                          <Hash className="h-3.5 w-3.5" />
+                        </button>
+                      </PopoverTrigger>
+                    </SimpleTooltip>
+                    <PopoverContent
+                      align="start"
+                      sideOffset={6}
+                      className="w-60 p-2.5 rounded-xl flex flex-col max-h-80"
+                    >
+                      <div className="flex items-center justify-between gap-2 px-1 pb-2 border-b border-[var(--border-default)] shrink-0">
+                        <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                          嵌套标签树
+                        </span>
+                        {activeTagFilter ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveTagFilter(null);
+                              setTagPopoverOpen(false);
+                            }}
+                            className="text-xs text-[var(--accent)] hover:underline"
+                          >
+                            清除
+                          </button>
+                        ) : null}
+                      </div>
+                      <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll pt-1.5 space-y-0.5">
+                        {tagTree.length === 0 ? (
+                          <p className="px-2 py-2 text-xs text-[var(--ink-muted)] leading-relaxed">
+                            在正文写 #主题/子主题# 自动归类
+                          </p>
+                        ) : (
+                          tagTree.map((node) => (
+                            <StudioTagBranch
+                              key={node.fullPath}
+                              node={node}
+                              depth={0}
+                              activeTag={activeTagFilter}
+                              expanded={expandedTags}
+                              onToggleExpand={(path, currentOpen) =>
+                                setExpandedTags((prev) => ({ ...prev, [path]: !currentOpen }))
+                              }
+                              onSelect={(path) => {
+                                setActiveTagFilter(activeTagFilter === path ? null : path);
+                                setTagPopoverOpen(false);
+                                setMobilePane("list");
+                              }}
+                            />
+                          ))
+                        )}
+                      </div>
+                    </PopoverContent>
+                  </Popover>
 
-              <button
-                ref={infoToggleRef}
-                type="button"
-                onClick={() => setInfoOpen((v) => !v)}
-                title="Bear 信息浮层（统计 / 大纲 / 反链与串联）"
-                aria-label="切换信息浮层"
-                className={cn(
-                  "h-6 w-6 rounded-full inline-flex items-center justify-center transition-colors",
-                  infoOpen
-                    ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-xs"
-                    : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                )}
-              >
-                <Info className="h-3.5 w-3.5" />
-              </button>
+                  <SimpleTooltip label="搜索笔记">
+                    <button
+                      type="button"
+                      onClick={() => setSearchOpen((v) => !v)}
+                      aria-label="搜索笔记"
+                      className={cn(
+                        "v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors",
+                        searchOpen || searchQuery
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                      )}
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                    </button>
+                  </SimpleTooltip>
+                </div>
 
-              <button
-                type="button"
-                onClick={(e) => openNoteMoreMenu(e, activeItem)}
-                title="更多选项（颜色 / 双链 / 拆出独立窗口 / 删除）"
-                aria-label="更多操作"
-                className="h-6 w-6 rounded-full text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center justify-center transition-colors"
-              >
-                <MoreHorizontal className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            {/* Bear Floating Rounded Info / TOC / Backlinks Popover (NOT a cramped 4th column!) */}
-            {infoOpen ? (
-              <aside
-                ref={infoPopoverRef}
-                aria-label="Bear 浮层大纲与反链"
-                className="ns-info-popover absolute top-14 z-30 rounded-2xl p-3.5 flex flex-col v2-spotlight-enter"
-                style={{
-                  right: 20,
-                  width: 268,
-                  maxHeight: "calc(100% - 76px)",
-                }}
-              >
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] mb-3 shrink-0">
-                  {(
-                    [
-                      { id: "outline", label: "大纲", icon: ListTree },
-                      { id: "links", label: `反链 ${backlinks.length}`, icon: Link2 },
-                      { id: "relations", label: `串联 ${itemRelations.length}`, icon: Compass },
-                    ] as const
-                  ).map((t) => {
-                    const Icon = t.icon;
-                    const active = infoTab === t.id;
-                    return (
+                {/* Color Filter Swatches + Active Tag Chip */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {HIGHLIGHT_COLORS.map((c) => {
+                      const active = colorFilter === c.id;
+                      return (
+                        <SimpleTooltip
+                          key={c.id}
+                          label={active ? `取消${c.label}筛选` : `按${c.label}筛选`}
+                        >
+                          <button
+                            type="button"
+                            aria-label={`按${c.label}筛选`}
+                            onClick={() => setColorFilter(active ? "all" : c.id)}
+                            className={cn(
+                              "h-3.5 w-3.5 rounded-full transition-transform",
+                              active
+                                ? "ring-2 ring-offset-1 ring-[var(--ink-primary)] scale-110"
+                                : "opacity-65 hover:opacity-100",
+                            )}
+                            style={{ backgroundColor: c.swatch }}
+                          />
+                        </SimpleTooltip>
+                      );
+                    })}
+                    {colorFilter !== "all" ? (
                       <button
-                        key={t.id}
                         type="button"
-                        onClick={() => setInfoTab(t.id)}
+                        onClick={() => setColorFilter("all")}
+                        className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] ml-0.5"
+                      >
+                        全部
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {activeTagFilter ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium max-w-36">
+                      <span className="truncate">#{activeTagFilter}</span>
+                      <button
+                        type="button"
+                        aria-label="清除标签过滤"
+                        onClick={() => setActiveTagFilter(null)}
+                        className="hover:opacity-75 shrink-0"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                      {filteredItems.length} 条
+                    </span>
+                  )}
+                </div>
+
+                {searchOpen || searchQuery ? (
+                  <div className="relative">
+                    <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      autoFocus
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="搜标题、摘录或 #标签…"
+                      aria-label="搜索笔记"
+                      className="w-full h-8 pl-8 pr-7 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                    />
+                    {searchQuery ? (
+                      <button
+                        type="button"
+                        aria-label="清空搜索"
+                        onClick={() => setSearchQuery("")}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-2.5 py-2 space-y-1">
+                {filteredItems.length === 0 ? (
+                  <div className="py-12 px-4 text-center space-y-2.5">
+                    <p className="text-xs font-medium text-[var(--ink-secondary)]">
+                      {allItems.length === 0 ? "还没有任何笔记" : "暂无匹配结果"}
+                    </p>
+                    <Button size="sm" variant="secondary" onClick={() => handleCreateNote(true)}>
+                      <Plus className="h-3.5 w-3.5" />
+                      写第一篇笔记
+                    </Button>
+                  </div>
+                ) : (
+                  filteredItems.map((item) => {
+                    const active = activeItem?.id === item.id;
+                    return (
+                      <div
+                        key={item.id}
+                        ref={bindNoteCardRef(item.id)}
+                        role="button"
+                        tabIndex={0}
+                        data-active={active ? "true" : "false"}
+                        onClick={() => handleSelectItem(item.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            handleSelectItem(item.id);
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          openContextMenu(
+                            e.clientX,
+                            e.clientY,
+                            [
+                              {
+                                id: "pin",
+                                label: item.pinned ? "取消置顶" : "置顶收藏",
+                                onSelect: () => {
+                                  if (item.kind === "standalone") {
+                                    toggleStandalonePinned(item.id);
+                                  } else {
+                                    toggleAnnotationPinned(item.id);
+                                  }
+                                },
+                              },
+                              ...(item.kind === "annotation"
+                                ? [
+                                    {
+                                      id: "open-src",
+                                      label: "跳回原文定位",
+                                      onSelect: () => openAnnotationInReader(item.raw, false),
+                                    },
+                                  ]
+                                : []),
+                              {
+                                id: "copy-link",
+                                label: "复制 [[笔记双链]]",
+                                onSelect: () => {
+                                  void copyPlainText(
+                                    formatObjectEmbed("note", item.id, item.title),
+                                  );
+                                  pushToast({ kind: "success", title: "已复制双链引用" });
+                                },
+                              },
+                              {
+                                id: "detach-note",
+                                label: "在独立桌面窗口打开",
+                                onSelect: () =>
+                                  openDetachedWithFeedback(
+                                    `/notes?id=${encodeURIComponent(item.id)}`,
+                                    item.title,
+                                  ),
+                              },
+                              { id: "sep-del", separator: true },
+                              {
+                                id: "delete",
+                                label: item.kind === "standalone" ? "删除此随记" : "删除此划线",
+                                danger: true,
+                                onSelect: () => handleDeleteItem(item),
+                              },
+                            ],
+                            item.title,
+                          );
+                        }}
+                        className="ns-note-card p-3 pl-4 cursor-pointer select-none"
+                      >
+                        {/* Signature 3px Coral Left Active Bar */}
+                        {active ? (
+                          <span
+                            aria-hidden="true"
+                            className="absolute left-0 top-2.5 bottom-2.5 rounded-r-full"
+                            style={{ width: 3, backgroundColor: "var(--coral)" }}
+                          />
+                        ) : null}
+
+                        <div className="flex items-start justify-between gap-1.5">
+                          <p className="text-[13px] font-semibold text-[var(--ink-primary)] truncate">
+                            {item.title}
+                          </p>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {item.pinned ? <Pin className="h-3 w-3 text-[var(--coral)]" /> : null}
+                            {item.kind === "annotation" ? (
+                              <Highlighter className="h-3 w-3 text-[var(--ink-muted)]" />
+                            ) : null}
+                          </div>
+                        </div>
+                        <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
+                          {item.snippet}
+                        </p>
+                        <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                          <span className="truncate">
+                            {item.kind === "annotation"
+                              ? item.sourceTitle
+                              : item.tags[0]
+                                ? `#${item.tags[0]}`
+                                : "随记"}
+                          </span>
+                          <span className="tabular-nums shrink-0">
+                            {formatShortDate(item.updatedAt || item.createdAt)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Pane 2: Pure Gallery Editorial Writing Canvas */}
+            <section
+              aria-label="笔记写作纸面"
+              className={cn(
+                "flex-1 min-w-0 h-full relative flex-col overflow-hidden",
+                mobilePane === "list" ? "hidden md:flex" : "flex",
+              )}
+              style={{ backgroundColor: "var(--bg-paper)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setMobilePane("list")}
+                className="md:hidden absolute top-3 left-4 z-20 inline-flex items-center gap-1 h-8 px-2.5 rounded-full bg-[var(--bg-subtle)] text-xs font-medium text-[var(--ink-secondary)]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>列表</span>
+              </button>
+              {!activeItem ? (
+                <div className="flex-1 flex items-center justify-center p-8">
+                  <EmptyState
+                    icon={<StickyNote className="h-5 w-5 text-[var(--accent)]" />}
+                    title="静谧写作纸面"
+                    description="支持 #父标签/子标签# 自动归类、输入 [[ 实时双链资料与概念，以及笔记浮层概览、大纲与反链。"
+                    action={
+                      <Button variant="primary" size="sm" onClick={() => handleCreateNote(true)}>
+                        <Plus className="h-4 w-4" />
+                        新建一篇笔记
+                      </Button>
+                    }
+                  />
+                </div>
+              ) : (
+                <>
+                  {/* Compact Floating Pill in Top-Right (uses CSS var(--win-controls-inset-right)) */}
+                  <div className="ns-floating-pill absolute top-3 z-20 inline-flex items-center gap-0.5 px-1.5 h-8 rounded-full select-none">
+                    {activeItem.kind === "standalone" ? (
+                      <SimpleTooltip
+                        label={`切换视图（当前：${editorMode === "edit" ? "纯编辑" : editorMode === "split" ? "分栏" : "预览"}）`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditorMode((m) =>
+                              m === "edit" ? "split" : m === "split" ? "preview" : "edit",
+                            )
+                          }
+                          aria-label="切换编辑与预览视图"
+                          className="v2-pressable h-6 px-2 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 transition-colors"
+                        >
+                          {editorMode === "edit" ? (
+                            <Pencil className="h-3 w-3" />
+                          ) : editorMode === "split" ? (
+                            <Columns2 className="h-3 w-3" />
+                          ) : (
+                            <Eye className="h-3 w-3" />
+                          )}
+                          <span>Aa</span>
+                        </button>
+                      </SimpleTooltip>
+                    ) : null}
+
+                    {activeItem.kind === "standalone" && saveState !== "idle" ? (
+                      <span
+                        aria-live="polite"
                         className={cn(
-                          "h-7 px-1.5 rounded-lg text-[11px] inline-flex items-center justify-center gap-1 transition-colors truncate",
-                          active
-                            ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold shadow-xs"
-                            : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                          "px-2 text-xs tabular-nums select-none",
+                          saveState === "error"
+                            ? "text-[var(--danger)]"
+                            : saveState === "dirty" || saveState === "saving"
+                              ? "text-[var(--ink-muted)]"
+                              : "text-[var(--ink-secondary)]",
                         )}
                       >
-                        <Icon className="h-3 w-3 shrink-0" />
-                        <span className="truncate">{t.label}</span>
+                        {saveState === "dirty"
+                          ? "未保存"
+                          : saveState === "saving"
+                            ? "保存中…"
+                            : saveState === "error"
+                              ? "保存失败"
+                              : savedAt
+                                ? `已保存 ${savedAt}`
+                                : "已保存"}
+                      </span>
+                    ) : null}
+
+                    <SimpleTooltip label="在光标处插入 [[知识对象双链]]">
+                      <button
+                        type="button"
+                        onClick={handleTriggerWikiButton}
+                        aria-label="插入知识对象双链"
+                        className="v2-pressable h-6 px-2 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)] transition-colors"
+                      >
+                        [[
                       </button>
-                    );
-                  })}
-                </div>
+                    </SimpleTooltip>
 
-                <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll space-y-3.5">
-                  {infoTab === "outline" ? (
-                    <>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
-                          <p className="text-[11px] text-[var(--ink-muted)]">字数</p>
-                          <p className="text-sm font-semibold tabular-nums mt-0.5">{metrics.words}</p>
-                        </div>
-                        <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
-                          <p className="text-[11px] text-[var(--ink-muted)]">预计阅读</p>
-                          <p className="text-sm font-semibold tabular-nums mt-0.5">
-                            {metrics.readingMinutes} 分钟
-                          </p>
-                        </div>
-                      </div>
+                    <Popover open={infoOpen} onOpenChange={setInfoOpen}>
+                      <SimpleTooltip label="笔记信息（概览 / 大纲 / 反链）">
+                        <PopoverTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label="切换信息浮层"
+                            className={cn(
+                              "v2-pressable h-6 w-6 rounded-full inline-flex items-center justify-center transition-colors",
+                              infoOpen
+                                ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-xs"
+                                : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                            )}
+                          >
+                            <Info className="h-3.5 w-3.5" />
+                          </button>
+                        </PopoverTrigger>
+                      </SimpleTooltip>
 
-                      <div className="space-y-1">
-                        <p className="text-[11px] font-semibold text-[var(--ink-muted)] px-1">
-                          文档目录 · TOC
-                        </p>
-                        {headings.length === 0 ? (
-                          <p className="text-xs text-[var(--ink-muted)] px-1">
-                            在正文使用 # / ## 标题自动生成目录
-                          </p>
-                        ) : (
-                          <ul className="space-y-0.5">
-                            {headings.map((h) => (
-                              <li key={`${h.line}-${h.text}`}>
-                                <button
-                                  type="button"
-                                  onClick={() => jumpToHeadingLine(h.line)}
-                                  className="w-full text-left py-1 rounded-lg text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] truncate"
-                                  style={{ paddingLeft: 8 + (h.level - 1) * 10, paddingRight: 8 }}
-                                >
-                                  {h.text}
-                                </button>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    </>
-                  ) : infoTab === "links" ? (
-                    <>
-                      <div className="space-y-1.5">
-                        <p className="text-[11px] font-semibold text-[var(--ink-muted)] px-1">
-                          反向链接 ({backlinks.length})
-                        </p>
-                        {backlinks.length === 0 ? (
-                          <p className="text-xs text-[var(--ink-muted)] px-1">
-                            暂无其他笔记引用此条目
-                          </p>
-                        ) : (
-                          <ul className="space-y-1.5">
-                            {backlinks.map(({ item, reason }) => (
-                              <li key={item.id}>
-                                <button
-                                  type="button"
-                                  onClick={() => handleSelectItem(item.id)}
-                                  className="w-full text-left p-2 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] transition-colors space-y-0.5"
-                                >
-                                  <p className="text-xs font-medium text-[var(--ink-primary)] truncate">
-                                    {item.title}
-                                  </p>
-                                  <p className="text-[11px] text-[var(--ink-muted)] truncate">
-                                    {reason}
-                                  </p>
-                                </button>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-
-                      <div className="space-y-1.5 pt-2 border-t border-[var(--border-default)]">
-                        <p className="text-[11px] font-semibold text-[var(--ink-muted)] px-1">
-                          本文出链 ({outgoingEmbeds.length})
-                        </p>
-                        {outgoingEmbeds.length === 0 ? (
-                          <p className="text-xs text-[var(--ink-muted)] px-1">
-                            输入 [[ 即可引用资料、概念或随记
-                          </p>
-                        ) : (
-                          <ul className="space-y-1">
-                            {outgoingEmbeds.map((em, idx) => (
-                              <li key={`${em.kind}-${em.id}-${idx}`}>
-                                <button
-                                  type="button"
-                                  onClick={() => handleObjectEmbedClick(em)}
-                                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs text-left"
-                                >
-                                  {em.kind === "source" ? (
-                                    <FileText className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                                  ) : em.kind === "concept" ? (
-                                    <Compass className="h-3.5 w-3.5 text-[var(--ok)] shrink-0" />
-                                  ) : (
-                                    <StickyNote className="h-3.5 w-3.5 text-[var(--warm)] shrink-0" />
-                                  )}
-                                  <span className="truncate flex-1">{em.label}</span>
-                                </button>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    </>
-                  ) : (
-                    <div className="space-y-3">
-                      <form onSubmit={handleCreateRelation} className="space-y-2">
-                        <select
-                          value={relTargetId}
-                          onChange={(e) => setRelTargetId(e.target.value)}
-                          aria-label="选择串联目标笔记"
-                          className="w-full h-8 px-2 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] focus:outline-none"
-                        >
-                          <option value="">选择关联的目标笔记…</option>
-                          {allItems
-                            .filter((it) => it.id !== activeItem.id)
-                            .slice(0, 60)
-                            .map((it) => (
-                              <option key={it.id} value={it.id}>
-                                {it.title.slice(0, 30)}
-                              </option>
-                            ))}
-                        </select>
-                        <div className="flex items-center gap-1">
-                          {NOTE_RELATION_OPTIONS.map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => setRelKind(opt.id)}
-                              className={cn(
-                                "flex-1 h-7 rounded-lg text-[11px] font-medium transition-colors",
-                                relKind === opt.id
-                                  ? "text-white"
-                                  : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)]",
-                              )}
-                              style={relKind === opt.id ? { backgroundColor: opt.color } : undefined}
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
-                        </div>
-                        <input
-                          value={relLabel}
-                          onChange={(e) => setRelLabel(e.target.value)}
-                          placeholder="可选说明…"
-                          className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                      <PopoverContent
+                        align="end"
+                        sideOffset={8}
+                        aria-label="笔记浮层概览、大纲与反链"
+                        className="ns-info-popover p-3.5 rounded-2xl flex flex-col"
+                      >
+                        <AnimatedTabs<InfoPopoverTab>
+                          value={infoTab}
+                          onValueChange={setInfoTab}
+                          ariaLabel="笔记信息标签页"
+                          className="ns-info-tabs mb-3 shrink-0"
+                          items={[
+                            { value: "overview", label: "概览" },
+                            { value: "outline", label: "大纲" },
+                            {
+                              value: "links",
+                              label: "反链",
+                              badge:
+                                backlinks.length + itemRelations.length > 0 ? (
+                                  <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
+                                    {backlinks.length + itemRelations.length}
+                                  </span>
+                                ) : undefined,
+                            },
+                          ]}
                         />
-                        <Button
-                          type="submit"
-                          size="sm"
-                          variant="primary"
-                          disabled={!relTargetId}
-                          className="w-full"
-                        >
-                          建立串联
-                        </Button>
-                      </form>
 
-                      {itemRelations.length > 0 ? (
-                        <ul className="space-y-1.5 pt-2 border-t border-[var(--border-default)]">
-                          {itemRelations.map(({ link, peer, kindMeta }) => (
-                            <li
-                              key={link.id}
-                              className="p-2 rounded-xl bg-[var(--bg-subtle)] flex items-start justify-between gap-2"
-                            >
-                              <button
-                                type="button"
-                                disabled={!peer}
-                                onClick={() => peer && handleSelectItem(peer.id)}
-                                className="min-w-0 flex-1 text-left space-y-1"
-                              >
-                                <span
-                                  className="inline-block px-1.5 py-0.5 rounded text-[10px] text-white"
-                                  style={{ backgroundColor: kindMeta.color }}
-                                >
-                                  {kindMeta.label}
-                                  {link.label ? ` · ${link.label}` : ""}
-                                </span>
-                                <p className="text-xs text-[var(--ink-primary)] truncate">
-                                  {peer ? peer.title : "已删除条目"}
+                        <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll space-y-3.5">
+                          {infoTab === "overview" ? (
+                            <>
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
+                                  <p className="text-[11px] text-[var(--ink-muted)]">字数</p>
+                                  <p className="text-sm font-semibold tabular-nums mt-0.5">
+                                    {metrics.words}
+                                  </p>
+                                </div>
+                                <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
+                                  <p className="text-[11px] text-[var(--ink-muted)]">预计阅读</p>
+                                  <p className="text-sm font-semibold tabular-nums mt-0.5">
+                                    {metrics.readingMinutes} 分钟
+                                  </p>
+                                </div>
+                                <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
+                                  <p className="text-[11px] text-[var(--ink-muted)]">段落数</p>
+                                  <p className="text-sm font-semibold tabular-nums mt-0.5">
+                                    {metrics.paragraphs}
+                                  </p>
+                                </div>
+                                <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
+                                  <p className="text-[11px] text-[var(--ink-muted)]">关联与反链</p>
+                                  <p className="text-sm font-semibold tabular-nums mt-0.5">
+                                    {backlinks.length + itemRelations.length}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)] space-y-2 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--ink-muted)]">条目类型</span>
+                                  <span className="font-medium text-[var(--ink-primary)]">
+                                    {activeItem.kind === "standalone" ? "独立随记" : "原文划线"}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--ink-muted)]">最近更新</span>
+                                  <span className="tabular-nums text-[var(--ink-secondary)]">
+                                    {formatShortDate(activeItem.updatedAt || activeItem.createdAt)}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)]">
+                                  <span className="text-[var(--ink-muted)]">色彩标记</span>
+                                  <div className="flex items-center gap-1.5">
+                                    {HIGHLIGHT_COLORS.map((c) => (
+                                      <button
+                                        key={c.id}
+                                        type="button"
+                                        aria-label={`设为${c.label}`}
+                                        onClick={() => {
+                                          if (activeItem.kind === "standalone") {
+                                            updateStandaloneNote(activeItem.id, { color: c.id });
+                                          } else {
+                                            updateAnnotationColor(
+                                              activeItem.raw.sourceId,
+                                              activeItem.raw.versionId,
+                                              activeItem.id,
+                                              c.id,
+                                            );
+                                          }
+                                        }}
+                                        className={cn(
+                                          "h-3.5 w-3.5 rounded-full transition-transform",
+                                          activeItem.color === c.id
+                                            ? "ring-2 ring-offset-1 ring-[var(--ink-primary)] scale-110"
+                                            : "opacity-65 hover:opacity-100",
+                                        )}
+                                        style={{ backgroundColor: c.swatch }}
+                                      />
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+                            </>
+                          ) : infoTab === "outline" ? (
+                            <div className="space-y-1">
+                              <p className="text-[11px] font-semibold text-[var(--ink-muted)] px-1">
+                                文档目录 · TOC ({headings.length})
+                              </p>
+                              {headings.length === 0 ? (
+                                <p className="text-xs text-[var(--ink-muted)] px-1 leading-relaxed">
+                                  在正文使用 # / ## 标题自动生成目录
                                 </p>
-                              </button>
-                              <button
-                                type="button"
-                                aria-label="删除串联"
-                                onClick={() => removeNoteLink(link.id)}
-                                className="p-1 text-[var(--ink-muted)] hover:text-[var(--danger)]"
-                              >
-                                <X className="h-3 w-3" />
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : null}
-                    </div>
-                  )}
-                </div>
+                              ) : (
+                                <ul className="space-y-0.5">
+                                  {headings.map((h) => (
+                                    <li key={`${h.line}-${h.text}`}>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          jumpToHeadingLine(h.line);
+                                          setInfoOpen(false);
+                                        }}
+                                        className="w-full text-left py-1 rounded-lg text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] truncate"
+                                        style={{
+                                          paddingLeft: 8 + (h.level - 1) * 10,
+                                          paddingRight: 8,
+                                        }}
+                                      >
+                                        {h.text}
+                                      </button>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
+                          ) : (
+                            <>
+                              <div className="space-y-1.5">
+                                <p className="text-[11px] font-semibold text-[var(--ink-muted)] px-1">
+                                  反向链接 ({backlinks.length})
+                                </p>
+                                {backlinks.length === 0 ? (
+                                  <p className="text-xs text-[var(--ink-muted)] px-1">
+                                    暂无其他笔记引用此条目
+                                  </p>
+                                ) : (
+                                  <ul className="space-y-1.5">
+                                    {backlinks.map(({ item, reason }) => (
+                                      <li key={item.id}>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            handleSelectItem(item.id);
+                                            setInfoOpen(false);
+                                          }}
+                                          className="w-full text-left p-2 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] transition-colors space-y-0.5"
+                                        >
+                                          <p className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                                            {item.title}
+                                          </p>
+                                          <p className="text-[11px] text-[var(--ink-muted)] truncate">
+                                            {reason}
+                                          </p>
+                                        </button>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
 
-                {/* Quick Footer Actions inside Popover */}
-                <div className="pt-2.5 mt-2.5 border-t border-[var(--border-default)] flex items-center justify-between text-[11px] text-[var(--ink-muted)] shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void copyPlainText(formatObjectEmbed("note", activeItem.id, activeItem.title));
-                      pushToast({ kind: "success", title: "已复制 [[笔记双链]]" });
-                    }}
-                    className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)]"
-                  >
-                    <Copy className="h-3 w-3" />
-                    复制双链
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      openDetachedWithFeedback(
-                        `/notes?id=${encodeURIComponent(activeItem.id)}`,
-                        activeItem.title,
-                      )
-                    }
-                    className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)]"
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                    独立窗
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteItem(activeItem)}
-                    className="inline-flex items-center gap-1 hover:text-[var(--danger)]"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    删除
-                  </button>
-                </div>
-              </aside>
-            ) : null}
+                              <div className="space-y-1.5 pt-2 border-t border-[var(--border-default)]">
+                                <p className="text-[11px] font-semibold text-[var(--ink-muted)] px-1">
+                                  本文出链 ({outgoingEmbeds.length})
+                                </p>
+                                {outgoingEmbeds.length === 0 ? (
+                                  <p className="text-xs text-[var(--ink-muted)] px-1">
+                                    输入 [[ 即可引用资料、概念或随记
+                                  </p>
+                                ) : (
+                                  <ul className="space-y-1">
+                                    {outgoingEmbeds.map((em, idx) => (
+                                      <li key={`${em.kind}-${em.id}-${idx}`}>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            handleObjectEmbedClick(em);
+                                            setInfoOpen(false);
+                                          }}
+                                          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs text-left"
+                                        >
+                                          {em.kind === "source" ? (
+                                            <FileText className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                                          ) : em.kind === "concept" ? (
+                                            <Compass className="h-3.5 w-3.5 text-[var(--ok)] shrink-0" />
+                                          ) : (
+                                            <StickyNote className="h-3.5 w-3.5 text-[var(--warm)] shrink-0" />
+                                          )}
+                                          <span className="truncate flex-1">{em.label}</span>
+                                        </button>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+
+                              <div className="space-y-2.5 pt-2 border-t border-[var(--border-default)]">
+                                <p className="text-[11px] font-semibold text-[var(--ink-muted)] px-1">
+                                  跨笔记串联 ({itemRelations.length})
+                                </p>
+                                <form onSubmit={handleCreateRelation} className="space-y-2">
+                                  <CompactSelect
+                                    value={safeRelTargetId}
+                                    onValueChange={setRelTargetId}
+                                    options={relationTargetOptions}
+                                    placeholder="选择关联的目标笔记…"
+                                    ariaLabel="选择串联目标笔记"
+                                    className="h-8 px-2.5 text-xs bg-[var(--bg-subtle)] border-transparent shadow-none"
+                                  />
+                                  <div className="flex items-center gap-1">
+                                    {NOTE_RELATION_OPTIONS.map((opt) => (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        onClick={() => setRelKind(opt.id)}
+                                        className={cn(
+                                          "flex-1 h-7 rounded-lg text-[11px] font-medium transition-colors",
+                                          relKind === opt.id
+                                            ? "text-white"
+                                            : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)]",
+                                        )}
+                                        style={
+                                          relKind === opt.id
+                                            ? { backgroundColor: opt.color }
+                                            : undefined
+                                        }
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <input
+                                    value={relLabel}
+                                    onChange={(e) => setRelLabel(e.target.value)}
+                                    placeholder="可选说明…"
+                                    className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                                  />
+                                  <Button
+                                    type="submit"
+                                    size="sm"
+                                    variant="primary"
+                                    disabled={!safeRelTargetId}
+                                    className="w-full"
+                                  >
+                                    建立串联
+                                  </Button>
+                                </form>
+
+                                {itemRelations.length > 0 ? (
+                                  <ul className="space-y-1.5">
+                                    {itemRelations.map(({ link, peer, kindMeta }) => (
+                                      <li
+                                        key={link.id}
+                                        className="p-2 rounded-xl bg-[var(--bg-subtle)] flex items-start justify-between gap-2"
+                                      >
+                                        <button
+                                          type="button"
+                                          disabled={!peer}
+                                          onClick={() => {
+                                            if (peer) {
+                                              handleSelectItem(peer.id);
+                                              setInfoOpen(false);
+                                            }
+                                          }}
+                                          className="min-w-0 flex-1 text-left space-y-1"
+                                        >
+                                          <span
+                                            className="inline-block px-1.5 py-0.5 rounded text-[10px] text-white"
+                                            style={{ backgroundColor: kindMeta.color }}
+                                          >
+                                            {kindMeta.label}
+                                            {link.label ? ` · ${link.label}` : ""}
+                                          </span>
+                                          <p className="text-xs text-[var(--ink-primary)] truncate">
+                                            {peer ? peer.title : "已删除条目"}
+                                          </p>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          aria-label="删除串联"
+                                          onClick={() => removeNoteLink(link.id)}
+                                          className="p-1 text-[var(--ink-muted)] hover:text-[var(--danger)]"
+                                        >
+                                          <X className="h-3 w-3" />
+                                        </button>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : null}
+                              </div>
+                            </>
+                          )}
+                        </div>
+
+                        {/* Quick Footer Actions inside Popover */}
+                        <div className="pt-2.5 mt-2.5 border-t border-[var(--border-default)] flex items-center justify-between text-[11px] text-[var(--ink-muted)] shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void copyPlainText(
+                                formatObjectEmbed("note", activeItem.id, activeItem.title),
+                              );
+                              pushToast({ kind: "success", title: "已复制 [[笔记双链]]" });
+                            }}
+                            className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)]"
+                          >
+                            <Copy className="h-3 w-3" />
+                            复制双链
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              openDetachedWithFeedback(
+                                `/notes?id=${encodeURIComponent(activeItem.id)}`,
+                                activeItem.title,
+                              );
+                              setInfoOpen(false);
+                            }}
+                            className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)]"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            独立窗
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInfoOpen(false);
+                              void handleDeleteItem(activeItem);
+                            }}
+                            className="inline-flex items-center gap-1 hover:text-[var(--danger)]"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            删除
+                          </button>
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+
+                    <SimpleTooltip label="更多操作（颜色 / 双链 / 独立窗口 / 删除）">
+                      <button
+                        type="button"
+                        onClick={(e) => openNoteMoreMenu(e, activeItem)}
+                        aria-label="更多操作"
+                        className="v2-pressable h-6 w-6 rounded-full text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center justify-center transition-colors"
+                      >
+                        <MoreHorizontal className="h-3.5 w-3.5" />
+                      </button>
+                    </SimpleTooltip>
+                  </div>
 
             {/* Pure Centered Bear Writing Surface */}
             {activeItem.kind === "standalone" ? (
@@ -1954,6 +2292,7 @@ export default function NotesStudioPage() {
                             setWikiTrigger(detectWikiLinkTrigger(el.value, el.selectionStart ?? 0));
                           }}
                           onKeyDown={handleEditorKeyDown}
+                          onPaste={handleEditorPaste}
                           onBlur={() => {
                             setWikiTrigger(null);
                             const latest = draftLatestRef.current;
@@ -2109,9 +2448,12 @@ export default function NotesStudioPage() {
                 </div>
               </div>
             )}
-          </>
+                </>
+              )}
+            </section>
+          </div>
         )}
-      </main>
-    </div>
+      </div>
+    </TooltipProvider>
   );
 }

@@ -4,23 +4,80 @@ import { cn } from "../../lib/cn";
 
 export const DropdownMenu = RadixDropdown.Root;
 export const DropdownMenuTrigger = RadixDropdown.Trigger;
+export const DropdownMenuSub = RadixDropdown.Sub;
 
 export function DropdownMenuContent({
   className,
   sideOffset = 6,
+  style,
   ...props
 }: ComponentPropsWithoutRef<typeof RadixDropdown.Content>) {
   return (
     <RadixDropdown.Portal>
       <RadixDropdown.Content
         sideOffset={sideOffset}
+        style={{
+          transformOrigin: "var(--radix-dropdown-menu-content-transform-origin)",
+          ...style,
+        }}
         className={cn(
-          "z-50 min-w-44 p-1.5 rounded-xl bg-[var(--bg-elevated)] text-[var(--ink-primary)] border border-[var(--border-strong)] shadow-lg v2-spotlight-enter",
+          "v2-popover-content v2-glass-surface z-50 min-w-44 p-1.5 rounded-xl text-[var(--ink-primary)] focus:outline-none",
           className,
         )}
         {...props}
       />
     </RadixDropdown.Portal>
+  );
+}
+
+export function DropdownMenuSubTrigger({
+  className,
+  ...props
+}: ComponentPropsWithoutRef<typeof RadixDropdown.SubTrigger>) {
+  return (
+    <RadixDropdown.SubTrigger
+      className={cn(
+        "flex items-center justify-between gap-2 px-2.5 py-1.5 text-sm rounded-lg outline-none select-none cursor-pointer text-[var(--ink-primary)] transition-colors focus:bg-[var(--bg-hover)] data-[disabled]:opacity-40 data-[disabled]:pointer-events-none",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function DropdownMenuSubContent({
+  className,
+  sideOffset = 6,
+  style,
+  ...props
+}: ComponentPropsWithoutRef<typeof RadixDropdown.SubContent>) {
+  return (
+    <RadixDropdown.Portal>
+      <RadixDropdown.SubContent
+        sideOffset={sideOffset}
+        style={{
+          transformOrigin: "var(--radix-dropdown-menu-content-transform-origin)",
+          ...style,
+        }}
+        className={cn(
+          "v2-popover-content v2-glass-surface z-50 min-w-44 p-1.5 rounded-xl text-[var(--ink-primary)] focus:outline-none",
+          className,
+        )}
+        {...props}
+      />
+    </RadixDropdown.Portal>
+  );
+}
+
+export function DropdownMenuLabel({
+  className,
+  ...props
+}: ComponentPropsWithoutRef<typeof RadixDropdown.Label>) {
+  return (
+    <RadixDropdown.Label
+      className={cn("px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)]", className)}
+      {...props}
+    />
   );
 }
 

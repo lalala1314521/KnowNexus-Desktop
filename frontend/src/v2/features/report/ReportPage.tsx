@@ -14,27 +14,29 @@ import {
   RefreshCw,
   Stamp,
 } from "lucide-react";
-import { api } from "../../../api";
-import type { WeeklyReport } from "../../../types";
+import type { LibraryOverview, WeeklyReport } from "../../../types";
 import {
   useAchievementsQuery,
   useGraphsQuery,
+  useLibraryOverviewQuery,
   useSourcesQuery,
   useWeeklyReportQuery,
 } from "../../api/queries";
+import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../../components/ui/DropdownMenu";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { AnimatedTabs } from "../../components/ui/Tabs";
+import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
-import { cleanDisplayTitle, errorMessage, masteryLabel } from "../../lib/format";
+import { cleanDisplayTitle, errorMessage, formatShortDate } from "../../lib/format";
+import { buildKnowledgeHref } from "../../lib/navigation";
 import { buildStudyHeatmap, toLocalDateKey } from "../../lib/studioLogic";
 import { useUiStore } from "../../stores/uiStore";
 
@@ -54,18 +56,25 @@ function formatNum(value?: number | null): string {
   return new Intl.NumberFormat("zh-CN").format(value);
 }
 
-function buildMarkdownReport(report: WeeklyReport, range: DayRange): string {
+function buildMarkdownReport(
+  report: WeeklyReport,
+  range: DayRange,
+  overview?: LibraryOverview,
+  fallbackSourceCount = 0,
+): string {
   const days = (report.activity ?? []).slice(-range);
   const lines = [
-    `# 脉络学习纪念周报（截至 ${report.week_end || "今日"}）`,
+    `# 脉络知识库周报（截至 ${report.week_end || "今日"}）`,
     "",
     `- 近 7 天新增概念：${formatNum(report.new_concepts)}`,
     `- 近 7 天新增关系：${formatNum(report.new_links)}`,
     `- 知识概念总量：${formatNum(report.total_concepts)}`,
-    `- 当前待复习项：${formatNum(report.next_week_review_pressure)}`,
+    `- 收录资料总量：${formatNum(overview?.sources ?? fallbackSourceCount)}`,
   ];
-  if (typeof report.review_events === "number") lines.push(`- 复习事件：${report.review_events} 次`);
-  if (typeof report.learning_minutes === "number") lines.push(`- 学习时长：${report.learning_minutes} 分钟`);
+  if (overview) {
+    lines.push(`- 独立随记与划线：${formatNum(overview.notes)} 条随记 · ${formatNum(overview.annotations)} 条划线`);
+  }
+  if (typeof report.learning_minutes === "number") lines.push(`- 专注研读时长：${report.learning_minutes} 分钟`);
   if (days.length > 0) {
     lines.push("", `## 近 ${range} 天活动`, "", "| 日期 | 新增概念 | 新增关系 |", "| --- | ---: | ---: |");
     for (const d of days) lines.push(`| ${d.date} | ${d.new_concepts} | ${d.new_links} |`);
@@ -73,8 +82,7 @@ function buildMarkdownReport(report: WeeklyReport, range: DayRange): string {
   if (report.active_domains.length > 0) {
     lines.push("", "## 活跃领域", "");
     for (const dom of report.active_domains) {
-      const ratio = dom.mastery_ratio != null ? `${Math.round(dom.mastery_ratio * 100)}%` : "—";
-      lines.push(`- **${dom.name}**：${dom.concept_count ?? 0} 个概念（掌握率 ${ratio}）`);
+      lines.push(`- **${dom.name}**：${dom.concept_count ?? 0} 个概念`);
     }
   }
   return lines.join("\n");
@@ -82,9 +90,9 @@ function buildMarkdownReport(report: WeeklyReport, range: DayRange): string {
 
 function buildCsvReport(report: WeeklyReport, range: DayRange): string {
   const days = (report.activity ?? []).slice(-range);
-  const header = "date,new_concepts,new_links,review,minutes";
+  const header = "date,new_concepts,new_links,minutes";
   const rows = days.map(
-    (d) => `${d.date},${d.new_concepts},${d.new_links},${d.review ?? ""},${d.minutes ?? ""}`,
+    (d) => `${d.date},${d.new_concepts},${d.new_links},${d.minutes ?? ""}`,
   );
   return [header, ...rows].join("\n");
 }
@@ -115,10 +123,10 @@ export default function ReportPage() {
   const { data: achievements = [] } = useAchievementsQuery();
   const { data: graphs = [] } = useGraphsQuery(false);
   const { data: sources = [] } = useSourcesQuery(false);
+  const { data: overview } = useLibraryOverviewQuery();
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [range, setRange] = useState<DayRange>(7);
-  const [exportingAnki, setExportingAnki] = useState(false);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
 
   const days = useMemo(() => (report?.activity ?? []).slice(-range), [report?.activity, range]);
@@ -135,7 +143,6 @@ export default function ReportPage() {
       const score =
         (d.new_concepts ?? 0) +
         (d.new_links ?? 0) +
-        (d.review ?? 0) +
         (d.minutes && d.minutes > 0 ? 1 : 0);
       bump(d.date, score);
     }
@@ -162,7 +169,9 @@ export default function ReportPage() {
     const stamp = report.week_end || new Date().toISOString().slice(0, 10);
     if (format === "md") {
       downloadBlob(
-        new Blob([buildMarkdownReport(report, range)], { type: "text/markdown;charset=utf-8" }),
+        new Blob([buildMarkdownReport(report, range, overview, sources.length)], {
+          type: "text/markdown;charset=utf-8",
+        }),
         `knownexus-report-${stamp}.md`,
       );
     } else if (format === "csv") {
@@ -179,78 +188,62 @@ export default function ReportPage() {
     pushToast({ kind: "success", title: `已导出 ${format.toUpperCase()} 知识统计报告` });
   };
 
-  const handleExportAnki = async () => {
-    setExportingAnki(true);
-    try {
-      const blob = await api.downloadAnki();
-      downloadBlob(blob, `knownexus-deck-${new Date().toISOString().slice(0, 10)}.apkg`);
-      pushToast({ kind: "success", title: "已导出 Anki 卡片包 (.apkg)" });
-    } catch (err) {
-      pushToast({ kind: "error", title: "Anki 导出失败", description: errorMessage(err) });
-    } finally {
-      setExportingAnki(false);
-    }
-  };
-
   return (
-    <div className="flex flex-col h-full min-h-0">
-      {/* Studio Editorial Header */}
-      <header
-        data-tauri-drag-region=""
-        className="h-12 px-5 flex items-center justify-between gap-3 border-b border-[var(--border-default)] shrink-0"
-        style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 132 : undefined }}
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <h1 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">统计与导出</h1>
-          {report?.week_end ? (
-            <span className="hidden sm:inline text-xs text-[var(--ink-muted)] tabular-nums">
-              截至 {report.week_end}
-            </span>
-          ) : null}
-        </div>
+    <TooltipProvider>
+      <div className="flex flex-col h-full min-h-0">
+        {/* Unified Desktop Page Header */}
+        <DesktopPageHeader
+          title="统计与导出"
+          subtitle={report?.week_end ? `截至 ${report.week_end}` : undefined}
+          backTo="/"
+          center={
+            <AnimatedTabs
+              value={String(range)}
+              onValueChange={(val) => setRange(Number(val) as DayRange)}
+              ariaLabel="切换统计天数范围"
+              items={[
+                { value: "7", label: "近 7 天" },
+                { value: "5", label: "近 5 天" },
+                { value: "3", label: "近 3 天" },
+              ]}
+            />
+          }
+          actions={
+            <>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button size="sm" variant="outline" disabled={!report}>
+                    <Download className="h-3.5 w-3.5" />
+                    导出
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => handleExportText("md")}>
+                    导出 Markdown (.md)
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => handleExportText("csv")}>
+                    导出活动明细 (.csv)
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => handleExportText("json")}>
+                    导出原始数据 (.json)
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
 
-        <div className="flex items-center gap-2">
-          <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-default)]">
-            {([7, 5, 3] as DayRange[]).map((val) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setRange(val)}
-                className={cn(
-                  "px-2.5 h-7 rounded-full text-xs font-medium transition-colors tabular-nums",
-                  range === val
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                    : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                近 {val} 天
-              </button>
-            ))}
-          </div>
-
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="sm" variant="outline" disabled={!report || exportingAnki}>
-                {exportingAnki ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                导出
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => handleExportText("md")}>导出 Markdown (.md)</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => handleExportText("csv")}>导出活动明细 (.csv)</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => handleExportText("json")}>导出原始数据 (.json)</DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => void handleExportAnki()}>
-                导出 Anki 卡片包 (.apkg)
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-
-          <Button size="icon" variant="ghost" aria-label="刷新周报" onClick={() => void refetch()} disabled={isFetching}>
-            <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
-          </Button>
-        </div>
-      </header>
+              <SimpleTooltip label="刷新周报" side="bottom">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label="刷新周报"
+                  onClick={() => void refetch()}
+                  disabled={isFetching}
+                >
+                  <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
+                </Button>
+              </SimpleTooltip>
+            </>
+          }
+        />
 
       <div className="flex-1 overflow-y-auto px-5 sm:px-8 py-6 sm:py-8">
         {isLoading ? (
@@ -272,7 +265,7 @@ export default function ReportPage() {
         ) : (
           <div className="max-w-5xl mx-auto space-y-6">
             {/* Editorial Weekly Magazine Masthead */}
-            <section className="v2-paper-card rounded-2xl p-6 sm:p-7 space-y-5">
+            <section className="v2-section-group p-6 sm:p-7 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)]">
                   <CalendarDays className="h-3.5 w-3.5" />
@@ -290,26 +283,32 @@ export default function ReportPage() {
                 {buildWeeklyStory(report, heatmap.streak)}
               </h2>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-[var(--border-default)]">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 border-t border-[var(--border-default)]">
                 {[
                   { label: "本周新概念", value: formatNum(report.new_concepts), hint: "近 7 天写入" },
                   { label: "本周新连线", value: formatNum(report.new_links), hint: "近 7 天建立" },
                   { label: "知识总量", value: formatNum(report.total_concepts), hint: "全局概念快照" },
-                  { label: "待整理条目", value: formatNum(report.next_week_review_pressure), hint: "建议回溯梳理" },
+                  {
+                    label: "收录资料",
+                    value: formatNum(overview?.sources ?? sources.length),
+                    hint: overview
+                      ? `${formatNum(overview.notes)} 随记 · ${formatNum(overview.annotations)} 划线`
+                      : "个人资料库总量",
+                  },
                 ].map((kpi) => (
-                  <div key={kpi.label} className="rounded-xl bg-[var(--bg-subtle)] px-3.5 py-3">
+                  <div key={kpi.label} className="space-y-1">
                     <p className="text-xs text-[var(--ink-secondary)]">{kpi.label}</p>
-                    <p className="reader-serif mt-1 text-2xl font-semibold text-[var(--ink-primary)] tabular-nums leading-none">
+                    <p className="reader-serif text-2xl font-semibold text-[var(--ink-primary)] tabular-nums leading-none">
                       {kpi.value}
                     </p>
-                    <p className="mt-1.5 text-xs text-[var(--ink-muted)]">{kpi.hint}</p>
+                    <p className="text-xs text-[var(--ink-muted)] tabular-nums">{kpi.hint}</p>
                   </div>
                 ))}
               </div>
             </section>
 
             {/* Interactive 90-Day Footprint Heatmap */}
-            <section className="v2-paper-card p-5 sm:p-6 rounded-2xl space-y-4">
+            <section className="v2-section-group p-5 sm:p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">
@@ -344,19 +343,19 @@ export default function ReportPage() {
                         title={`${cell.date} · ${cell.count > 0 ? `${cell.count} 项学习记录` : "无记录"}`}
                         onClick={() => setSelectedDate(cell.date)}
                         className={cn(
-                          "h-3 w-3 rounded-xs transition-transform hover:scale-110",
+                          "h-3 w-3 rounded-xs transition-opacity hover:opacity-85",
                           active && "ring-2 ring-[var(--warm)] ring-offset-1",
                         )}
                         style={{
                           backgroundColor:
                             cell.level === 0
-                              ? "var(--bg-subtle)"
+                              ? "var(--bg-surface)"
                               : cell.level === 1
-                                ? "color-mix(in srgb, var(--accent) 28%, var(--bg-subtle))"
+                                ? "color-mix(in srgb, var(--accent) 28%, var(--bg-surface))"
                                 : cell.level === 2
-                                  ? "color-mix(in srgb, var(--accent) 52%, var(--bg-subtle))"
+                                  ? "color-mix(in srgb, var(--accent) 52%, var(--bg-surface))"
                                   : cell.level === 3
-                                    ? "color-mix(in srgb, var(--accent) 78%, var(--bg-subtle))"
+                                    ? "color-mix(in srgb, var(--accent) 78%, var(--bg-surface))"
                                     : "var(--accent)",
                         }}
                       />
@@ -367,7 +366,7 @@ export default function ReportPage() {
 
               {/* Selected Day Footprint Detail */}
               {dayFootprint ? (
-                <div className="rounded-xl bg-[var(--bg-subtle)] p-4 space-y-2.5">
+                <div className="pt-3.5 border-t border-[var(--border-default)] space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-[var(--ink-primary)] tabular-nums">
                       {dayFootprint.date} · 当日知识足迹
@@ -378,16 +377,10 @@ export default function ReportPage() {
                           <span>新增概念 {dayFootprint.activityRow.new_concepts}</span>
                           <span>·</span>
                           <span>新增关系 {dayFootprint.activityRow.new_links}</span>
-                          {dayFootprint.activityRow.review ? (
-                            <>
-                              <span>·</span>
-                              <span>复习 {dayFootprint.activityRow.review} 次</span>
-                            </>
-                          ) : null}
                           {dayFootprint.activityRow.minutes ? (
                             <>
                               <span>·</span>
-                              <span>学习 {dayFootprint.activityRow.minutes} 分钟</span>
+                              <span>研读 {dayFootprint.activityRow.minutes} 分钟</span>
                             </>
                           ) : null}
                         </>
@@ -407,7 +400,7 @@ export default function ReportPage() {
                               ? `/sources/${encodeURIComponent(src.id)}?version_id=${encodeURIComponent(src.latest_version_id)}`
                               : `/sources/${encodeURIComponent(src.id)}`
                           }
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
+                          className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
                         >
                           <BookOpen className="h-3 w-3 text-[var(--warm)]" />
                           <span className="max-w-xs truncate">{cleanDisplayTitle(src.title || src.source_name)}</span>
@@ -416,8 +409,8 @@ export default function ReportPage() {
                       {dayFootprint.dayGraphs.map((g) => (
                         <Link
                           key={g.id}
-                          to={`/knowledge?graph=${encodeURIComponent(g.id)}`}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
+                          to={buildKnowledgeHref({ graph: g.id })}
+                          className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
                         >
                           <GitBranch className="h-3 w-3 text-[var(--accent)]" />
                           <span className="max-w-xs truncate">{cleanDisplayTitle(g.title)}</span>
@@ -437,13 +430,13 @@ export default function ReportPage() {
                     style={{
                       backgroundColor:
                         lv === 0
-                          ? "var(--bg-subtle)"
+                          ? "var(--bg-surface)"
                           : lv === 1
-                            ? "color-mix(in srgb, var(--accent) 28%, var(--bg-subtle))"
+                            ? "color-mix(in srgb, var(--accent) 28%, var(--bg-surface))"
                             : lv === 2
-                              ? "color-mix(in srgb, var(--accent) 52%, var(--bg-subtle))"
+                              ? "color-mix(in srgb, var(--accent) 52%, var(--bg-surface))"
                               : lv === 3
-                                ? "color-mix(in srgb, var(--accent) 78%, var(--bg-subtle))"
+                                ? "color-mix(in srgb, var(--accent) 78%, var(--bg-surface))"
                                 : "var(--accent)",
                     }}
                   />
@@ -453,18 +446,17 @@ export default function ReportPage() {
             </section>
 
             {/* Activity Chart */}
-            <section className="v2-paper-card p-5 sm:p-6 rounded-2xl space-y-4">
+            <section className="v2-section-group p-5 sm:p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">
+                  <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)] tabular-nums">
                     每日知识生长（近 {range} 天）
                   </h2>
                   <div className="mt-1 flex items-center gap-3 text-xs text-[var(--ink-muted)] tabular-nums">
-                    {typeof report.review_events === "number" ? <span>复习事件 {report.review_events} 次</span> : null}
                     {typeof report.learning_minutes === "number" ? (
                       <span className="inline-flex items-center gap-1">
                         <Clock className="h-3 w-3" />
-                        累计专注 {report.learning_minutes} 分钟
+                        累计专注 {formatNum(report.learning_minutes)} 分钟
                       </span>
                     ) : null}
                   </div>
@@ -486,7 +478,7 @@ export default function ReportPage() {
               ) : (
                 <div className="py-10 text-center text-sm text-[var(--ink-muted)] flex flex-col items-center gap-2">
                   <BarChart3 className="h-5 w-5" />
-                  <span>近 {range} 天暂无活动记录</span>
+                  <span className="tabular-nums">近 {range} 天暂无活动记录</span>
                 </div>
               )}
             </section>
@@ -494,7 +486,7 @@ export default function ReportPage() {
             {/* Bottom Two Columns: Domains + Top Concepts & Ex-Libris Stamp Wall */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               {/* Active Domains */}
-              <section className="v2-paper-card p-5 sm:p-6 rounded-2xl space-y-4">
+              <section className="v2-section-group p-5 sm:p-6 space-y-4">
                 <div className="flex items-center justify-between">
                   <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">活跃领域版图</h2>
                   <Link to="/galaxy" className="text-xs font-medium text-[var(--accent)] hover:underline">
@@ -506,53 +498,62 @@ export default function ReportPage() {
                   <p className="py-6 text-center text-sm text-[var(--ink-muted)]">暂无已归类领域</p>
                 ) : (
                   <ul className="space-y-3.5">
-                    {report.active_domains.map((dom) => {
-                      const pct = dom.mastery_ratio != null ? Math.round(dom.mastery_ratio * 100) : null;
-                      return (
-                        <li key={dom.id} className="space-y-1.5">
-                          <div className="flex items-center justify-between text-sm">
-                            <span className="font-medium text-[var(--ink-primary)] truncate">{dom.name}</span>
-                            <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
-                              {dom.concept_count ?? 0} 概念{pct != null ? ` · 掌握 ${pct}%` : ""}
-                            </span>
-                          </div>
-                          <div className="h-2 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-[var(--accent)]"
-                              style={{ width: `${pct ?? 0}%` }}
-                            />
-                          </div>
-                        </li>
+                    {(() => {
+                      const maxCount = Math.max(
+                        1,
+                        ...report.active_domains.map((d) => d.concept_count ?? 0),
                       );
-                    })}
+                      return report.active_domains.map((dom) => {
+                        const count = dom.concept_count ?? 0;
+                        const widthPct = Math.max(4, Math.round((count / maxCount) * 100));
+                        return (
+                          <li key={dom.id} className="space-y-1.5">
+                            <div className="flex items-center justify-between text-sm">
+                              <span className="font-medium text-[var(--ink-primary)] truncate">{dom.name}</span>
+                              <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
+                                {formatNum(count)} 个概念
+                              </span>
+                            </div>
+                            <div className="h-2 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-[var(--accent)]"
+                                style={{ width: `${widthPct}%` }}
+                              />
+                            </div>
+                          </li>
+                        );
+                      });
+                    })()}
                   </ul>
                 )}
               </section>
 
-              {/* Top 5 Retrievability + Ex-Libris Stamp Achievements */}
+              {/* Recent Knowledge Boards + Ex-Libris Stamp Achievements */}
               <div className="space-y-5">
-                <section className="v2-paper-card p-5 sm:p-6 rounded-2xl space-y-3">
-                  <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">核心稳固概念 Top 5</h2>
-                  {report.mastery_top5.length === 0 ? (
+                <section className="v2-section-group p-5 sm:p-6 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">近期沉淀白板</h2>
+                    <Link to="/knowledge" className="text-xs font-medium text-[var(--accent)] hover:underline">
+                      全部白板 →
+                    </Link>
+                  </div>
+                  {graphs.length === 0 ? (
                     <p className="py-4 text-center text-sm text-[var(--ink-muted)]">
-                      随着资料研读与标注沉淀，这里会汇总理解最稳固的核心概念。
+                      导入资料并生成知识脉络后，这里会汇总你近期整理的线索白板。
                     </p>
                   ) : (
                     <ul className="divide-y divide-[var(--border-default)]">
-                      {report.mastery_top5.map((item) => (
-                        <li key={item.concept_id} className="py-2.5 flex items-center justify-between gap-2">
+                      {graphs.slice(0, 5).map((g) => (
+                        <li key={g.id} className="py-2.5 flex items-center justify-between gap-2">
                           <Link
-                            to={`/galaxy?concept=${encodeURIComponent(item.concept_id)}`}
+                            to={buildKnowledgeHref({ graph: g.id })}
                             className="text-sm font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] truncate"
                           >
-                            {item.label}
+                            {cleanDisplayTitle(g.title)}
                           </Link>
-                          <div className="flex items-center gap-2 shrink-0">
-                            {item.mastery ? <Badge variant="neutral">{masteryLabel(item.mastery)}</Badge> : null}
-                            <span className="text-xs font-semibold tabular-nums text-[var(--accent)]">
-                              {item.retrievability != null ? `${Math.round(item.retrievability * 100)}%` : "—"}
-                            </span>
-                          </div>
+                          <span className="text-xs tabular-nums text-[var(--ink-muted)] shrink-0">
+                            {formatShortDate(g.updated_at || g.created_at)}
+                          </span>
                         </li>
                       ))}
                     </ul>
@@ -560,7 +561,7 @@ export default function ReportPage() {
                 </section>
 
                 {achievements.length > 0 ? (
-                  <section className="v2-paper-card p-5 sm:p-6 rounded-2xl space-y-3.5">
+                  <section className="v2-section-group p-5 sm:p-6 space-y-3.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Award className="h-4 w-4 text-[var(--warm)]" />
@@ -577,10 +578,10 @@ export default function ReportPage() {
                           <div
                             key={ach.id}
                             className={cn(
-                              "relative rounded-xl border border-dashed p-3 flex items-center justify-between gap-2.5 transition-colors",
+                              "relative rounded-xl p-3 flex items-center justify-between gap-2.5 transition-colors",
                               ach.unlocked
-                                ? "border-[var(--warm)] bg-[var(--warm-soft)] text-[var(--ink-primary)]"
-                                : "border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]",
+                                ? "bg-[var(--warm-soft)] text-[var(--ink-primary)]"
+                                : "bg-[var(--bg-surface)] text-[var(--ink-secondary)]",
                             )}
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
@@ -589,7 +590,7 @@ export default function ReportPage() {
                                   "h-7 w-7 rounded-full inline-flex items-center justify-center shrink-0",
                                   ach.unlocked
                                     ? "bg-[var(--warm)] text-[var(--accent-ink)]"
-                                    : "bg-[var(--bg-surface)] text-[var(--ink-muted)]",
+                                    : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]",
                                 )}
                               >
                                 <Stamp className="h-3.5 w-3.5" />
@@ -612,7 +613,8 @@ export default function ReportPage() {
           </div>
         )}
       </div>
-    </div>
+      </div>
+    </TooltipProvider>
   );
 }
 

@@ -12,14 +12,18 @@ import {
 } from "lucide-react";
 import type { SourceSummary } from "../../../types";
 import { Button } from "../../components/ui/Button";
+import { CompactSelect, type SelectOption } from "../../components/ui/Select";
 import { cn } from "../../lib/cn";
 import { cleanDisplayTitle, formatShortDate } from "../../lib/format";
+import { useFlipList } from "../../lib/motion";
 import {
   extractNoteTags,
   formatObjectEmbed,
   parseNoteTokens,
   type NoteObjectEmbed,
 } from "../../lib/noteSyntax";
+import { matchesTagPrefix } from "../../lib/tagTree";
+import { deleteAnnotationWithUndo, deleteNoteWithUndo } from "../../lib/trashActions";
 import {
   getAllAnnotations,
   HIGHLIGHT_COLORS,
@@ -33,6 +37,7 @@ import {
   type StandaloneNote,
 } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
+import "../../styles/library.css";
 
 type UnifiedNoteCard =
   | {
@@ -64,12 +69,25 @@ type UnifiedNoteCard =
       raw: StandaloneNote;
     };
 
+type NoteColorFilter = HighlightColor | "all";
+type NoteSortMode = "updated" | "pinned";
+
 const STYLE_LABELS: Record<string, string> = {
   highlight: "荧光高亮",
   "solid-underline": "实线下划",
   "wavy-underline": "波浪下划",
   "dashed-underline": "虚线下划",
 };
+
+const COLOR_FILTER_OPTIONS: ReadonlyArray<SelectOption<NoteColorFilter>> = [
+  { value: "all", label: "全部标记" },
+  ...HIGHLIGHT_COLORS.map((c) => ({ value: c.id, label: c.label })),
+];
+
+const SORT_OPTIONS: ReadonlyArray<SelectOption<NoteSortMode>> = [
+  { value: "updated", label: "最近更新" },
+  { value: "pinned", label: "置顶优先" },
+];
 
 function renderInlineRichText(
   text: string,
@@ -116,27 +134,38 @@ export function NotesWallView({
   sources,
   searchQuery,
   mode = "wall",
+  activeTag,
+  onTagChange,
 }: {
   sources: SourceSummary[];
   searchQuery: string;
   mode?: "wall" | "serendipity";
+  activeTag?: string | null;
+  onTagChange?: (tag: string | null) => void;
 }) {
   const navigate = useNavigate();
   const pushToast = useUiStore((s) => s.pushToast);
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
-  const removeAnnotation = useAnnotationStore((s) => s.removeAnnotation);
   const extensionsById = useNotesExtensionStore((s) => s.extensionsById);
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const links = useNotesExtensionStore((s) => s.links);
   const addStandaloneNote = useNotesExtensionStore((s) => s.addStandaloneNote);
   const updateStandaloneNote = useNotesExtensionStore((s) => s.updateStandaloneNote);
   const setAnnotationPinned = useNotesExtensionStore((s) => s.setAnnotationPinned);
-  const removeStandaloneNote = useNotesExtensionStore((s) => s.removeStandaloneNote);
-  const removeAnnotationMetadata = useNotesExtensionStore((s) => s.removeAnnotationMetadata);
 
-  const [colorFilter, setColorFilter] = useState<HighlightColor | "all">("all");
-  const [tagFilter, setTagFilter] = useState<string>("");
+  const [colorFilter, setColorFilter] = useState<NoteColorFilter>("all");
+  const [sortMode, setSortMode] = useState<NoteSortMode>("updated");
+  const [localTagFilter, setLocalTagFilter] = useState<string>("");
+  const isTagControlled = onTagChange !== undefined;
+  const tagFilter = isTagControlled ? (activeTag ?? "") : localTagFilter;
+  const applyTagFilter = (next: string) => {
+    if (isTagControlled) {
+      onTagChange(next || null);
+    } else {
+      setLocalTagFilter(next);
+    }
+  };
   const [linkedOnly, setLinkedOnly] = useState(false);
 
   // New standalone note quick composer state
@@ -216,9 +245,9 @@ export function NotesWallView({
 
   const filtered = useMemo(() => {
     const needle = searchQuery.trim().toLowerCase();
-    return allCards.filter((card) => {
+    const list = allCards.filter((card) => {
       if (colorFilter !== "all" && card.color !== colorFilter) return false;
-      if (tagFilter && !card.tags.includes(tagFilter)) return false;
+      if (tagFilter && !matchesTagPrefix(card.tags, tagFilter)) return false;
       if (linkedOnly && card.linkCount === 0) return false;
       if (!needle) return true;
       return (
@@ -228,7 +257,26 @@ export function NotesWallView({
         card.tags.some((t) => t.toLowerCase().includes(needle))
       );
     });
-  }, [allCards, colorFilter, tagFilter, linkedOnly, searchQuery]);
+    if (sortMode === "pinned") {
+      return [...list].sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+    }
+    return list;
+  }, [allCards, colorFilter, tagFilter, linkedOnly, searchQuery, sortMode]);
+
+  const embedOptions = useMemo<ReadonlyArray<SelectOption<string>>>(
+    () =>
+      sources.slice(0, 15).map((s) => ({
+        value: s.id,
+        label: cleanDisplayTitle(s.title || s.source_name).slice(0, 32),
+      })),
+    [sources],
+  );
+
+  const flipKeys = useMemo(() => filtered.map((card) => card.id), [filtered]);
+  const getCardFlipRef = useFlipList<HTMLElement>(flipKeys);
 
   const openAnnotationInDoc = (hl: DocumentAnnotation) => {
     const q = new URLSearchParams();
@@ -275,7 +323,7 @@ export function NotesWallView({
     setComposerExpanded(true);
   };
 
-  // Serendipity Focus Mode (mymind inspired)
+  // Serendipity Focus Mode
   if (mode === "serendipity") {
     if (allCards.length === 0) {
       return (
@@ -283,13 +331,13 @@ export function NotesWallView({
           <div className="v2-serendipity-card text-center space-y-3">
             <StickyNote className="h-6 w-6 mx-auto text-[var(--accent)]" />
             <h2 className="text-lg font-semibold text-[var(--ink-primary)]">
-              重逢漫游还没有素材
+              随机重温还没有素材
             </h2>
             <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-              在阅读文档时划下重点，或在随记墙写下灵感；这里会在柔焦画布中为你随机唤醒旧日笔记。
+              在阅读文档时划下重点，或在笔记库写下灵感；这里会在安静画布中为你随机唤醒旧日笔记。
             </p>
             <Button size="sm" variant="primary" onClick={() => navigate("/notes")}>
-              去随记墙写第一条
+              去笔记库写第一条
             </Button>
           </div>
         </div>
@@ -302,39 +350,39 @@ export function NotesWallView({
 
     return (
       <div className="v2-serendipity-stage">
-        {/* Softly Blurred Ambient Memory Cards Field (mymind Serendipity) */}
+        {/* Subtle Neutral Ambient Card Silhouettes */}
         <div aria-hidden="true" className="v2-serendipity-blur-layer">
           <div
-            className="absolute rounded-2xl bg-[var(--bg-elevated)] shadow-lg"
+            className="v2-serendipity-ghost"
             style={{ width: 160, height: 190, top: "8%", left: "6%" }}
           />
           <div
-            className="absolute rounded-2xl shadow-lg"
-            style={{ width: 170, height: 140, top: "10%", right: "8%", backgroundColor: "rgba(253, 230, 138, 0.72)" }}
+            className="v2-serendipity-ghost"
+            style={{ width: 170, height: 140, top: "10%", right: "8%" }}
           />
           <div
-            className="absolute rounded-2xl shadow-lg"
-            style={{ width: 150, height: 180, bottom: "10%", left: "10%", backgroundColor: "rgba(191, 219, 254, 0.72)" }}
+            className="v2-serendipity-ghost"
+            style={{ width: 150, height: 180, bottom: "10%", left: "10%" }}
           />
           <div
-            className="absolute rounded-2xl shadow-lg"
-            style={{ width: 165, height: 170, bottom: "8%", right: "9%", backgroundColor: "rgba(254, 205, 211, 0.72)" }}
+            className="v2-serendipity-ghost"
+            style={{ width: 165, height: 170, bottom: "8%", right: "9%" }}
           />
         </div>
 
-        {/* Luminous Razor-Sharp Center Memory Card */}
+        {/* Clean Center Memory Card */}
         <div className="v2-serendipity-card space-y-5">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
-            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)] min-w-0">
               <span
-                className="h-2.5 w-2.5 rounded-full"
+                className="h-2 w-2 rounded-full shrink-0"
                 style={{ backgroundColor: colorInfo.swatch }}
               />
-              {current.sourceTitle}
+              <span className="truncate">{current.sourceTitle}</span>
             </span>
-            <span className="tabular-nums inline-flex items-center gap-2">
+            <span className="tabular-nums inline-flex items-center gap-2 shrink-0">
               {current.pinned ? (
-                <span className="px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium">
+                <span className="px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium">
                   已留存
                 </span>
               ) : null}
@@ -344,31 +392,29 @@ export function NotesWallView({
             </span>
           </div>
 
-          <div className="reader-serif text-3xl leading-none" style={{ color: "var(--coral)" }}>
+          <div className="reader-serif text-3xl leading-none text-[var(--border-strong)] select-none">
             “
           </div>
 
           <blockquote className="reader-serif text-lg sm:text-xl leading-9 text-[var(--ink-primary)]">
             {renderInlineRichText(current.primaryText, handleEmbedClick, (tag) => {
-              setTagFilter(tag);
               navigate(`/notes?tag=${encodeURIComponent(tag)}`);
             })}
           </blockquote>
 
-          <div className="reader-serif text-3xl leading-none" style={{ color: "var(--coral)" }}>
+          <div className="reader-serif text-3xl leading-none text-[var(--border-strong)] select-none">
             ”
           </div>
 
           {current.secondaryText ? (
             <p className="rounded-xl bg-[var(--bg-subtle)] px-4 py-3 text-sm text-[var(--ink-secondary)] leading-relaxed text-left">
               {renderInlineRichText(current.secondaryText, handleEmbedClick, (tag) => {
-                setTagFilter(tag);
                 navigate(`/notes?tag=${encodeURIComponent(tag)}`);
               })}
             </p>
           ) : null}
 
-          <div className="pt-2 flex items-center justify-center gap-3 text-xs text-[var(--ink-muted)]">
+          <div className="pt-2 flex items-center justify-center gap-4 text-xs text-[var(--ink-muted)]">
             {current.kind === "annotation" ? (
               <button
                 type="button"
@@ -394,12 +440,12 @@ export function NotesWallView({
           </div>
         </div>
 
-        {/* mymind Frosted Circular Glass Orbs (放回 / 留存) */}
-        <div className="relative z-10 mt-8 flex items-center gap-6">
+        {/* Restrained Action Pills (放回 / 留存) */}
+        <div className="relative z-10 mt-7 flex items-center gap-4">
           <button
             type="button"
             onClick={() => setSerendipityIdx((n) => (n + 1) % allCards.length)}
-            className="v2-serendipity-orb text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+            className="v2-serendipity-orb v2-pressable text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
           >
             放回
           </button>
@@ -414,12 +460,12 @@ export function NotesWallView({
               pushToast({
                 kind: "success",
                 title: current.pinned
-                  ? "已在置顶收藏中保留，切换下一条记忆重逢"
-                  : "已留存至置顶收藏，切换下一条记忆重逢",
+                  ? "已在置顶收藏中保留，切换下一条"
+                  : "已留存至置顶收藏，切换下一条",
               });
               setSerendipityIdx((n) => (n + 1) % allCards.length);
             }}
-            className="v2-serendipity-orb text-[var(--ink-primary)] font-semibold"
+            className="v2-serendipity-orb v2-pressable text-[var(--ink-primary)] font-semibold"
           >
             {current.pinned ? "已留存" : "留存"}
           </button>
@@ -429,11 +475,11 @@ export function NotesWallView({
   }
 
   return (
-    <div className="p-5 sm:p-6 max-w-6xl mx-auto space-y-6">
-      {/* Zero-Friction Standalone Note Composer (Bear + Capacities Syntax) */}
+    <div className="p-5 sm:p-6 max-w-6xl mx-auto space-y-5">
+      {/* Zero-Friction Standalone Note Composer */}
       <form
         onSubmit={handleSaveStandalone}
-        className="rounded-2xl bg-[var(--bg-app)] p-4 space-y-3 transition-colors"
+        className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-4 space-y-3 transition-colors"
       >
         {composerExpanded ? (
           <input
@@ -464,9 +510,9 @@ export function NotesWallView({
                     aria-label={c.label}
                     onClick={() => setComposerColor(c.id)}
                     className={cn(
-                      "h-4 w-4 rounded-full transition-transform",
+                      "h-4 w-4 rounded-full transition-opacity",
                       composerColor === c.id
-                        ? "ring-2 ring-offset-1 ring-[var(--ink-primary)] scale-110"
+                        ? "ring-2 ring-offset-1 ring-[var(--ink-primary)]"
                         : "opacity-65 hover:opacity-100",
                     )}
                     style={{ backgroundColor: c.swatch }}
@@ -474,24 +520,18 @@ export function NotesWallView({
                 ))}
               </div>
 
-              {sources.length > 0 ? (
-                <select
-                  aria-label="嵌入资料引用"
-                  defaultValue=""
-                  onChange={(e) => {
-                    const src = sources.find((s) => s.id === e.target.value);
+              {embedOptions.length > 0 ? (
+                <CompactSelect<string>
+                  value=""
+                  onValueChange={(sourceId) => {
+                    const src = sources.find((s) => s.id === sourceId);
                     if (src) insertSourceEmbed(src);
-                    e.target.value = "";
                   }}
-                  className="h-7 px-2.5 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-secondary)] border border-[var(--border-default)] focus:outline-none"
-                >
-                  <option value="">+ 嵌入资料对象…</option>
-                  {sources.slice(0, 15).map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {cleanDisplayTitle(s.title || s.source_name).slice(0, 32)}
-                    </option>
-                  ))}
-                </select>
+                  options={embedOptions}
+                  placeholder="+ 嵌入资料对象…"
+                  ariaLabel="嵌入资料引用"
+                  className="h-7 w-44 text-xs"
+                />
               ) : null}
             </div>
 
@@ -516,45 +556,35 @@ export function NotesWallView({
         ) : null}
       </form>
 
-      {/* Lightweight Filter Bar: Color + #Tags + Linked */}
+      {/* Restrained Filter & Sort Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+            共 {filtered.length} / {allCards.length} 条
+          </span>
+          <CompactSelect<NoteColorFilter>
+            value={colorFilter}
+            onValueChange={setColorFilter}
+            options={COLOR_FILTER_OPTIONS}
+            ariaLabel="按颜色筛选随记"
+            className="h-7 w-28 text-xs"
+          />
+          <CompactSelect<NoteSortMode>
+            value={sortMode}
+            onValueChange={setSortMode}
+            options={SORT_OPTIONS}
+            ariaLabel="随记排序方式"
+            className="h-7 w-28 text-xs"
+          />
           <button
             type="button"
-            onClick={() => setColorFilter("all")}
-            className={cn(
-              "h-7 px-3 rounded-full text-xs font-medium transition-colors",
-              colorFilter === "all"
-                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-            )}
-          >
-            全部 ({allCards.length})
-          </button>
-          {HIGHLIGHT_COLORS.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => setColorFilter((cur) => (cur === c.id ? "all" : c.id))}
-              className={cn(
-                "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full text-xs transition-colors",
-                colorFilter === c.id
-                  ? "bg-[var(--bg-subtle)] text-[var(--ink-primary)] font-medium"
-                  : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-              )}
-            >
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: c.swatch }} />
-              {c.label}
-            </button>
-          ))}
-          <button
-            type="button"
+            aria-pressed={linkedOnly}
             onClick={() => setLinkedOnly((v) => !v)}
             className={cn(
-              "inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs transition-colors",
+              "inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border text-xs transition-colors",
               linkedOnly
-                ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]",
             )}
           >
             <Link2 className="h-3 w-3" />
@@ -569,9 +599,9 @@ export function NotesWallView({
               <button
                 key={tag}
                 type="button"
-                onClick={() => setTagFilter((cur) => (cur === tag ? "" : tag))}
+                onClick={() => applyTagFilter(tagFilter === tag ? "" : tag)}
                 className={cn(
-                  "h-6 px-2.5 rounded-full text-xs transition-colors",
+                  "h-6 px-2.5 rounded-full text-xs tabular-nums transition-colors",
                   tagFilter === tag
                     ? "bg-[var(--accent)] text-[var(--accent-ink)]"
                     : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
@@ -584,7 +614,7 @@ export function NotesWallView({
               <button
                 type="button"
                 aria-label="清除标签筛选"
-                onClick={() => setTagFilter("")}
+                onClick={() => applyTagFilter("")}
                 className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
               >
                 <X className="h-3.5 w-3.5" />
@@ -594,9 +624,9 @@ export function NotesWallView({
         ) : null}
       </div>
 
-      {/* Content-First Notes Stream */}
+      {/* Content-First Notes Stream with FLIP smooth reflow */}
       {filtered.length === 0 ? (
-        <div className="rounded-2xl bg-[var(--bg-app)] p-10 text-center space-y-2">
+        <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-10 text-center space-y-2">
           <p className="text-sm font-medium text-[var(--ink-primary)]">
             {allCards.length === 0 ? "随记墙还是空的" : "当前筛选条件下没有匹配的随记"}
           </p>
@@ -614,16 +644,22 @@ export function NotesWallView({
             return (
               <article
                 key={card.id}
+                ref={getCardFlipRef(card.id)}
                 className="v2-content-card group p-4 flex flex-col justify-between gap-3"
               >
                 <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                  <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
                     <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)]">
                       <span
-                        className="h-2 w-2 rounded-full"
+                        className="h-2 w-2 rounded-full shrink-0"
                         style={{ backgroundColor: colorInfo.swatch }}
                       />
-                      {card.styleLabel}
+                      <span>{card.styleLabel}</span>
+                      {card.pinned ? (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)]">
+                          置顶
+                        </span>
+                      ) : null}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {card.linkCount > 0 ? (
@@ -637,47 +673,95 @@ export function NotesWallView({
                         aria-label="删除随记"
                         onClick={() => {
                           if (card.kind === "annotation") {
-                            removeAnnotation(card.raw.sourceId, card.raw.versionId, card.id);
-                            removeAnnotationMetadata(card.id);
+                            void deleteAnnotationWithUndo({
+                              id: card.id,
+                              sourceId: card.raw.sourceId,
+                              versionId: card.raw.versionId,
+                            });
                           } else {
-                            removeStandaloneNote(card.id);
+                            void deleteNoteWithUndo({
+                              id: card.id,
+                              title: card.primaryText.slice(0, 40),
+                            });
                           }
                         }}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity"
+                        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>
 
-                  <p
-                    className="pl-3 border-l-2 text-sm leading-relaxed text-[var(--ink-primary)] line-clamp-5"
-                    style={{ borderLeftColor: colorInfo.swatch }}
-                  >
-                    {renderInlineRichText(card.primaryText, handleEmbedClick, setTagFilter)}
+                  <p className="pl-3 border-l-2 border-[var(--border-strong)] text-sm leading-relaxed text-[var(--ink-primary)] line-clamp-5">
+                    {renderInlineRichText(card.primaryText, handleEmbedClick, applyTagFilter)}
                   </p>
 
                   {card.secondaryText ? (
                     <p className="text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-4">
-                      {renderInlineRichText(card.secondaryText, handleEmbedClick, setTagFilter)}
+                      {renderInlineRichText(card.secondaryText, handleEmbedClick, applyTagFilter)}
                     </p>
                   ) : null}
                 </div>
 
                 <div className="pt-2 flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
-                  <span className="truncate">
+                  <span className="truncate tabular-nums">
                     {card.sourceTitle} · {formatShortDate(card.updatedAt)}
                   </span>
-                  {card.kind === "annotation" ? (
-                    <button
-                      type="button"
-                      onClick={() => openAnnotationInDoc(card.raw)}
-                      className="shrink-0 inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
-                    >
-                      原文
-                      <ArrowUpRight className="h-3 w-3" />
-                    </button>
-                  ) : null}
+                  <div className="shrink-0 inline-flex items-center gap-2">
+                    {(() => {
+                      const conceptEmbed = parseNoteTokens(
+                        `${card.primaryText} ${card.secondaryText}`,
+                      ).find((t) => t.type === "embed" && t.embed.kind === "concept");
+                      const targetUrl =
+                        conceptEmbed && conceptEmbed.type === "embed"
+                          ? `/galaxy?concept=${encodeURIComponent(conceptEmbed.embed.id)}`
+                          : "/galaxy";
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => navigate(targetUrl)}
+                          title="在概念星图中查看关联概念"
+                          className="inline-flex items-center gap-0.5 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
+                        >
+                          星图
+                        </button>
+                      );
+                    })()}
+                    {card.kind === "annotation" ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            navigate(`/sources?highlight=${encodeURIComponent(card.raw.sourceId)}`)
+                          }
+                          title="在书架中高亮对应资料"
+                          className="inline-flex items-center gap-0.5 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
+                        >
+                          书架
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openAnnotationInDoc(card.raw)}
+                          className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
+                        >
+                          原文
+                          <ArrowUpRight className="h-3 w-3" />
+                        </button>
+                      </>
+                    ) : card.raw.sourceId ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(`/sources?highlight=${encodeURIComponent(card.raw.sourceId!)}`)
+                        }
+                        title="在书架中高亮关联资料"
+                        className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
+                      >
+                        书架
+                        <ArrowUpRight className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </article>
             );

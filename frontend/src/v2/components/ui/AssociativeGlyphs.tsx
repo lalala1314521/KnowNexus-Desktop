@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { cn } from "../../lib/cn";
 
 export type AssociativeGlyphKind =
@@ -12,9 +13,101 @@ export type AssociativeGlyphKind =
   | "idea"
   | "paper";
 
+const ACTIVE_FILL = "color-mix(in srgb, var(--accent) 12%, transparent)";
+const CRISP_EASING = "var(--ease-out-crisp, cubic-bezier(0.16, 1, 0.3, 1))";
+
+function renderGlyphShapes(kind: AssociativeGlyphKind, activeFill: string) {
+  switch (kind) {
+    case "explore":
+      return (
+        <>
+          <circle cx="9" cy="9" r="6.5" fill={activeFill} />
+          <path d="M11.6 6.4L10.1 10.1L6.4 11.6L7.9 7.9L11.6 6.4Z" />
+        </>
+      );
+    case "library":
+      return (
+        <>
+          <rect x="2.5" y="3.5" width="4" height="11" rx="0.9" fill={activeFill} />
+          <rect x="6.5" y="2.5" width="4" height="12" rx="0.9" fill={activeFill} />
+          <path d="M12.6 4.2l2.6 10.3" />
+        </>
+      );
+    case "notes":
+      return (
+        <>
+          <rect x="3.25" y="2.5" width="11.5" height="13" rx="2" fill={activeFill} />
+          <path d="M6.25 6.5h5.5M6.25 9.25h5.5M6.25 12h3.5" />
+        </>
+      );
+    case "reader":
+      return (
+        <>
+          <path
+            d="M9 4.5C7.8 3.6 6.2 3.25 4.25 3.25H3.75A1 1 0 0 0 2.75 4.25V12.5A1 1 0 0 0 3.75 13.5H4.25C6.2 13.5 7.8 13.85 9 14.75C10.2 13.85 11.8 13.5 13.75 13.5H14.25A1 1 0 0 0 15.25 12.5V4.25A1 1 0 0 0 14.25 3.25H13.75C11.8 3.25 10.2 3.6 9 4.5Z"
+            fill={activeFill}
+          />
+          <path d="M9 4.5V14.75" />
+        </>
+      );
+    case "board":
+      return (
+        <>
+          <rect x="2.5" y="3" width="5" height="4.25" rx="1" fill={activeFill} />
+          <rect x="10.5" y="3" width="5" height="4.25" rx="1" fill={activeFill} />
+          <rect x="6" y="10.75" width="6" height="4.25" rx="1" fill={activeFill} />
+          <path d="M7.5 5.1h3M5.25 7.25l2.25 3.5M12.75 7.25l-2.25 3.5" />
+        </>
+      );
+    case "galaxy":
+      return (
+        <>
+          <path d="M7.7 7L5.2 11M10.4 6.4l1.9 1.4M12.7 10.2l-1.6 2.3M6 12.9l2.8.5" />
+          <circle cx="8.75" cy="5.25" r="2" fill={activeFill} />
+          <circle cx="4.25" cy="12.5" r="1.75" fill={activeFill} />
+          <circle cx="13.75" cy="8.75" r="1.75" fill={activeFill} />
+          <circle cx="10.25" cy="13.75" r="1.5" fill={activeFill} />
+        </>
+      );
+    case "serendipity":
+      return (
+        <path
+          d="M9 2.5l1.6 4.9 4.9 1.6-4.9 1.6L9 15.5l-1.6-4.9L2.5 9l4.9-1.6L9 2.5Z"
+          fill={activeFill}
+        />
+      );
+    case "idea":
+      return (
+        <>
+          <path
+            d="M6.75 11.75v-.75c0-.55-.3-1.1-.75-1.55a4.25 4.25 0 1 1 6 0c-.45.45-.75 1-.75 1.55v.75H6.75Z"
+            fill={activeFill}
+          />
+          <path d="M7.25 13.75h3.5M8 15.5h2" />
+        </>
+      );
+    case "paper":
+      return (
+        <>
+          <path d="M4.25 2.5h6l3.5 3.5v9.5h-9.5V2.5Z" fill={activeFill} />
+          <path d="M10.25 2.5V6h3.5M6.75 9.25h4.5M6.75 12h3" />
+        </>
+      );
+    case "topic":
+    default:
+      return (
+        <path
+          d="M2.75 5.25c0-.83.67-1.5 1.5-1.5h3.1l1.3 1.5h5.1c.83 0 1.5.67 1.5 1.5v6.5c0 .83-.67 1.5-1.5 1.5h-9.5c-.83 0-1.5-.67-1.5-1.5v-8Z"
+          fill={activeFill}
+        />
+      );
+  }
+}
+
 /**
- * Craft-inspired intuitive colored micro-icons for primary spaces and topic tags.
- * Pure local inline SVG, zero external assets.
+ * Restrained neutral linear micro-icons for primary spaces and topic tags.
+ * Pure local inline SVG, zero external assets; inherits currentColor and accents
+ * active states with var(--accent) and a subtle tinted fill.
  */
 export function AssociativeGlyph({
   kind,
@@ -25,122 +118,35 @@ export function AssociativeGlyph({
   active?: boolean;
   className?: string;
 }) {
-  const base = cn("inline-flex shrink-0 items-center justify-center", className);
-  const dim = active ? 1 : 0.86;
+  const activeFill = active ? ACTIVE_FILL : "none";
+  const style: CSSProperties = {
+    opacity: active ? 1 : 0.85,
+    transitionProperty: "color, opacity",
+    transitionDuration: "160ms",
+    transitionTimingFunction: CRISP_EASING,
+    ...(active ? { color: "var(--accent)" } : {}),
+  };
 
-  switch (kind) {
-    case "explore":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <circle cx="9" cy="9" r="6.8" fill="#dbeafe" stroke="#2563eb" strokeWidth="1.35" />
-            <path d="M11.9 6.1L10.3 10.3L6.1 11.9L7.7 7.7L11.9 6.1Z" fill="#2563eb" />
-          </svg>
-        </span>
-      );
-    case "library":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <rect x="2.6" y="3.4" width="4.4" height="11.2" rx="1.2" fill="#fed7aa" stroke="#ea580c" strokeWidth="1.25" />
-            <rect x="7.8" y="2.4" width="4.4" height="12.2" rx="1.2" fill="#fde68a" stroke="#d97706" strokeWidth="1.25" />
-            <path d="M13.2 4.6l2.4 9.7" stroke="#b45309" strokeWidth="1.6" strokeLinecap="round" />
-          </svg>
-        </span>
-      );
-    case "notes":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <rect x="3" y="2.5" width="12" height="13" rx="2.6" fill="#fef3c7" stroke="#d97706" strokeWidth="1.25" />
-            <path d="M6 6.8h6M6 9.6h5M6 12.4h3.5" stroke="#b45309" strokeWidth="1.3" strokeLinecap="round" />
-          </svg>
-        </span>
-      );
-    case "reader":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <path
-              d="M3 4.5C3 3.7 3.7 3 4.5 3h4c1.3 0 2.5.8 3 1.9.5-1.1 1.7-1.9 3-1.9h.5c.8 0 1.5.7 1.5 1.5v8.8c0 .8-.7 1.5-1.5 1.5h-.5c-1.4 0-2.6.6-3 1.5-.4-.9-1.6-1.5-3-1.5h-4c-.8 0-1.5-.7-1.5-1.5V4.5Z"
-              fill="#d1fae5"
-              stroke="#059669"
-              strokeWidth="1.25"
-              strokeLinejoin="round"
-            />
-            <path d="M11.5 5v9.8" stroke="#059669" strokeWidth="1.15" />
-          </svg>
-        </span>
-      );
-    case "board":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <rect x="2.2" y="3" width="5.4" height="4.4" rx="1.2" fill="#e0e7ff" stroke="#4f46e5" strokeWidth="1.2" />
-            <rect x="10.4" y="2.6" width="5.4" height="4.4" rx="1.2" fill="#fae8ff" stroke="#9333ea" strokeWidth="1.2" />
-            <rect x="6.6" y="11" width="6.2" height="4.4" rx="1.2" fill="#dbeafe" stroke="#2563eb" strokeWidth="1.2" />
-            <path d="M7.6 5.2h2.8M5 7.4l2.8 3.6M13 7l-1.5 4" stroke="#6366f1" strokeWidth="1.2" strokeLinecap="round" />
-          </svg>
-        </span>
-      );
-    case "galaxy":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <path d="M4.2 12.6L8.8 5.2L14 8.8L10.4 13.8Z" stroke="#0ea5e9" strokeWidth="1.15" opacity="0.7" />
-            <circle cx="8.8" cy="5.2" r="2.1" fill="#0284c7" />
-            <circle cx="4.2" cy="12.6" r="1.7" fill="#6366f1" />
-            <circle cx="14" cy="8.8" r="1.8" fill="#14b8a6" />
-            <circle cx="10.4" cy="13.8" r="1.5" fill="#f59e0b" />
-          </svg>
-        </span>
-      );
-    case "serendipity":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <path
-              d="M9 2.2l1.6 4.4 4.4 1.6-4.4 1.6L9 14.2l-1.6-4.4L3 8.2l4.4-1.6L9 2.2Z"
-              fill="#fce7f3"
-              stroke="#db2777"
-              strokeWidth="1.25"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </span>
-      );
-    case "idea":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <circle cx="9" cy="7.5" r="4.2" fill="#fef3c7" stroke="#d97706" strokeWidth="1.25" />
-            <path d="M7.2 13.5h3.6M7.8 15.3h2.4" stroke="#d97706" strokeWidth="1.3" strokeLinecap="round" />
-          </svg>
-        </span>
-      );
-    case "paper":
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <path d="M4.5 2.5h6.2l3.3 3.3v9.7H4.5V2.5Z" fill="#eff6ff" stroke="#1e56a0" strokeWidth="1.25" strokeLinejoin="round" />
-            <path d="M6.8 9h4.6M6.8 11.6h3.2" stroke="#1e56a0" strokeWidth="1.25" strokeLinecap="round" />
-          </svg>
-        </span>
-      );
-    case "topic":
-    default:
-      return (
-        <span className={base} aria-hidden="true" style={{ opacity: dim }}>
-          <svg viewBox="0 0 18 18" className="h-4 w-4" fill="none">
-            <path
-              d="M3 5.2c0-1 .8-1.7 1.7-1.7h3l1.4 1.6h4.2c1 0 1.7.8 1.7 1.7v6.5c0 1-.8 1.7-1.7 1.7H4.7c-1 0-1.7-.8-1.7-1.7V5.2Z"
-              fill="#e0f2fe"
-              stroke="#0284c7"
-              strokeWidth="1.25"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </span>
-      );
-  }
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center justify-center motion-reduce:transition-none",
+        className,
+      )}
+      aria-hidden="true"
+      style={style}
+    >
+      <svg
+        viewBox="0 0 18 18"
+        className="h-4 w-4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        {renderGlyphShapes(kind, activeFill)}
+      </svg>
+    </span>
+  );
 }

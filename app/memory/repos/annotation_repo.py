@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 import uuid
 from datetime import datetime, timezone
@@ -16,7 +18,82 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _parse_rects_json(raw: Any) -> list[dict[str, float]] | None:
+    if not raw:
+        return None
+    if isinstance(raw, list):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+    except Exception:
+        return None
+    if not isinstance(parsed, list) or not parsed:
+        return None
+    out: list[dict[str, float]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        try:
+            x = float(item["x"])
+            y = float(item["y"])
+            w = float(item["w"])
+            h = float(item["h"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append({"x": x, "y": y, "w": w, "h": h})
+    return out or None
+
+
+def _validate_pdf_anchor(
+    page: int | None,
+    rects: list[dict[str, Any]] | None,
+) -> tuple[int | None, list[dict[str, float]] | None]:
+    clean_page: int | None = None
+    if page is not None:
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1 or page > 50000:
+            raise ValueError("page 必须为 1 到 50000 之间的正整数")
+        clean_page = page
+
+    if rects is None:
+        return clean_page, None
+
+    if not isinstance(rects, list) or len(rects) == 0:
+        raise ValueError("rects 不能为空")
+    if len(rects) > 200:
+        raise ValueError("单条标注矩形数量不能超过 200")
+    if clean_page is None:
+        raise ValueError("提供 rects 时必须同时指定 page")
+
+    clean_rects: list[dict[str, float]] = []
+    for item in rects:
+        if not isinstance(item, dict):
+            raise ValueError("rects 元素必须为包含 x, y, w, h 的对象")
+        try:
+            x = float(item["x"])
+            y = float(item["y"])
+            w = float(item["w"])
+            h = float(item["h"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("rects 元素缺少有效的 x, y, w, h 数值") from None
+        if not all(math.isfinite(v) for v in (x, y, w, h)):
+            raise ValueError("rects 坐标必须为有限数值")
+        if x < 0.0 or x > 1.0 or y < 0.0 or y > 1.0 or w <= 0.0 or w > 1.0 or h <= 0.0 or h > 1.0:
+            raise ValueError("rects 坐标必须在归一化范围 [0, 1] 内且宽高大于 0")
+        if x + w > 1.001 or y + h > 1.001:
+            raise ValueError("rects 边界超出页面范围 [0, 1]")
+        clean_rects.append({
+            "x": round(min(1.0, max(0.0, x)), 6),
+            "y": round(min(1.0, max(0.0, y)), 6),
+            "w": round(min(1.0, w), 6),
+            "h": round(min(1.0, h), 6),
+        })
+    return clean_page, clean_rects
+
+
 def _row_to_dict(row: Any) -> dict[str, Any]:
+    keys = row.keys() if hasattr(row, "keys") else ()
+    page_val = row["page"] if "page" in keys else None
+    rects_raw = row["rects_json"] if "rects_json" in keys else None
     return {
         "id": row["id"],
         "source_id": row["source_id"],
@@ -26,6 +103,8 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
         "color": row["color"] or "amber",
         "char_start": row["char_start"],
         "char_end": row["char_end"],
+        "page": int(page_val) if page_val is not None else None,
+        "rects": _parse_rects_json(rects_raw),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -42,9 +121,9 @@ def list_source_annotations(
         if source_version_id:
             rows = conn.execute(
                 """SELECT id, source_id, source_version_id, quote, note, color,
-                          char_start, char_end, created_at, updated_at
+                          char_start, char_end, page, rects_json, created_at, updated_at
                    FROM source_annotations
-                   WHERE source_id = ? AND source_version_id = ?
+                   WHERE source_id = ? AND source_version_id = ? AND deleted_at IS NULL
                    ORDER BY created_at DESC, id DESC
                    LIMIT ?""",
                 (source_id, source_version_id, limit),
@@ -52,9 +131,9 @@ def list_source_annotations(
         else:
             rows = conn.execute(
                 """SELECT id, source_id, source_version_id, quote, note, color,
-                          char_start, char_end, created_at, updated_at
+                          char_start, char_end, page, rects_json, created_at, updated_at
                    FROM source_annotations
-                   WHERE source_id = ?
+                   WHERE source_id = ? AND deleted_at IS NULL
                    ORDER BY created_at DESC, id DESC
                    LIMIT ?""",
                 (source_id, limit),
@@ -69,9 +148,9 @@ def get_source_annotation(annotation_id: str) -> dict[str, Any] | None:
     try:
         row = conn.execute(
             """SELECT id, source_id, source_version_id, quote, note, color,
-                      char_start, char_end, created_at, updated_at
+                      char_start, char_end, page, rects_json, created_at, updated_at
                FROM source_annotations
-               WHERE id = ?""",
+               WHERE id = ? AND deleted_at IS NULL""",
             (annotation_id,),
         ).fetchone()
         return _row_to_dict(row) if row else None
@@ -88,12 +167,19 @@ def create_source_annotation(
     color: str = "amber",
     char_start: int | None = None,
     char_end: int | None = None,
+    page: int | None = None,
+    rects: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    clean_page, clean_rects = _validate_pdf_anchor(page, rects)
     clean_quote = (quote or "").strip()
     if not clean_quote:
-        raise ValueError("划线摘录不能为空")
+        if clean_rects is not None and clean_page is not None:
+            clean_quote = f"[第 {clean_page} 页框选区域]"
+        else:
+            raise ValueError("划线摘录不能为空")
     clean_color = color if color in _VALID_COLORS else "amber"
     clean_note = (note or "").strip()
+    rects_json = json.dumps(clean_rects, ensure_ascii=False) if clean_rects is not None else None
     now = _now()
     annotation_id = f"ann_{uuid.uuid4().hex[:12]}"
 
@@ -102,8 +188,8 @@ def create_source_annotation(
         conn.execute(
             """INSERT INTO source_annotations
                    (id, source_id, source_version_id, quote, note, color,
-                    char_start, char_end, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    char_start, char_end, page, rects_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 annotation_id,
                 source_id,
@@ -113,6 +199,8 @@ def create_source_annotation(
                 clean_color,
                 char_start,
                 char_end,
+                clean_page,
+                rects_json,
                 now,
                 now,
             ),
@@ -130,6 +218,8 @@ def create_source_annotation(
         "color": clean_color,
         "char_start": char_start,
         "char_end": char_end,
+        "page": clean_page,
+        "rects": clean_rects,
         "created_at": now,
         "updated_at": now,
     }
@@ -162,7 +252,7 @@ def update_source_annotation(
     conn = get_connection()
     try:
         cursor = conn.execute(
-            f"UPDATE source_annotations SET {', '.join(updates)} WHERE id = ?",
+            f"UPDATE source_annotations SET {', '.join(updates)} WHERE id = ? AND deleted_at IS NULL",
             params,
         )
         conn.commit()
@@ -170,9 +260,9 @@ def update_source_annotation(
             return None
         row = conn.execute(
             """SELECT id, source_id, source_version_id, quote, note, color,
-                      char_start, char_end, created_at, updated_at
+                      char_start, char_end, page, rects_json, created_at, updated_at
                FROM source_annotations
-               WHERE id = ?""",
+               WHERE id = ? AND deleted_at IS NULL""",
             (annotation_id,),
         ).fetchone()
         return _row_to_dict(row) if row else None
@@ -185,33 +275,105 @@ def delete_source_annotation(annotation_id: str, *, source_id: str | None = None
     try:
         if source_id:
             cursor = conn.execute(
-                "DELETE FROM source_annotations WHERE id = ? AND source_id = ?",
-                (annotation_id, source_id),
+                """UPDATE source_annotations SET deleted_at = ?, updated_at = ?
+                   WHERE id = ? AND source_id = ? AND deleted_at IS NULL""",
+                (_now(), _now(), annotation_id, source_id),
             )
         else:
             cursor = conn.execute(
-                "DELETE FROM source_annotations WHERE id = ?",
-                (annotation_id,),
+                """UPDATE source_annotations SET deleted_at = ?, updated_at = ?
+                   WHERE id = ? AND deleted_at IS NULL""",
+                (_now(), _now(), annotation_id),
             )
-        if cursor.rowcount > 0:
-            for sql, params in (
-                (
-                    """DELETE FROM note_links
-                       WHERE (from_type = 'annotation' AND from_id = ?)
-                          OR (to_type = 'annotation' AND to_id = ?)""",
-                    (annotation_id, annotation_id),
-                ),
-                (
-                    "DELETE FROM space_items WHERE item_type = 'annotation' AND item_id = ?",
-                    (annotation_id,),
-                ),
-            ):
-                try:
-                    conn.execute(sql, params)
-                except Exception:
-                    pass
+        # Extension metadata, links and space membership are preserved; active
+        # readers exclude links whose endpoint is soft-deleted.
         conn.commit()
         return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def restore_source_annotation(annotation_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            """UPDATE source_annotations SET deleted_at = NULL, updated_at = ?
+               WHERE id = ? AND deleted_at IS NOT NULL""",
+            (_now(), annotation_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_deleted_source_annotations(*, limit: int = 200) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT a.id, a.source_id, a.source_version_id, a.quote, a.note, a.color,
+                      a.char_start, a.char_end, a.created_at, a.updated_at, a.deleted_at,
+                      d.title AS source_title
+               FROM source_annotations a
+               LEFT JOIN source_documents d ON d.id = a.source_id
+               WHERE a.deleted_at IS NOT NULL
+               ORDER BY a.deleted_at DESC, a.id DESC
+               LIMIT ?""",
+            (int(limit),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def purge_source_annotation(annotation_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM source_annotations WHERE id = ? AND deleted_at IS NOT NULL",
+            (annotation_id,),
+        )
+        if cursor.rowcount > 0:
+            conn.execute(
+                """DELETE FROM note_links
+                   WHERE (from_type = 'annotation' AND from_id = ?)
+                      OR (to_type = 'annotation' AND to_id = ?)""",
+                (annotation_id, annotation_id),
+            )
+            conn.execute(
+                "DELETE FROM space_items WHERE item_type = 'annotation' AND item_id = ?",
+                (annotation_id,),
+            )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def purge_expired_source_annotations(cutoff_iso: str) -> int:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id FROM source_annotations WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+            (cutoff_iso,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """DELETE FROM note_links
+                   WHERE (from_type = 'annotation' AND from_id = ?)
+                      OR (to_type = 'annotation' AND to_id = ?)""",
+                (row["id"], row["id"]),
+            )
+            conn.execute(
+                "DELETE FROM space_items WHERE item_type = 'annotation' AND item_id = ?",
+                (row["id"],),
+            )
+        cursor = conn.execute(
+            "DELETE FROM source_annotations WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+            (cutoff_iso,),
+        )
+        conn.commit()
+        return int(cursor.rowcount)
     finally:
         conn.close()
 
@@ -256,6 +418,7 @@ def search_source_annotations(
                      ON m.scope_id = ? AND m.source_version_id = a.source_version_id
                    JOIN source_documents d ON d.id = a.source_id
                    JOIN source_versions v ON v.id = a.source_version_id
+                   WHERE a.deleted_at IS NULL
                    ORDER BY a.updated_at DESC
                    LIMIT 200""",
                 (source_scope_id,),
@@ -270,6 +433,7 @@ def search_source_annotations(
                     JOIN source_documents d ON d.id = a.source_id
                     JOIN source_versions v ON v.id = a.source_version_id
                     WHERE a.source_version_id IN ({placeholders})
+                      AND a.deleted_at IS NULL
                     ORDER BY a.updated_at DESC
                     LIMIT 200""",
                 tuple(source_version_ids),
@@ -282,6 +446,7 @@ def search_source_annotations(
                    FROM source_annotations a
                    JOIN source_documents d ON d.id = a.source_id AND d.archived_at IS NULL
                    JOIN source_versions v ON v.id = a.source_version_id
+                   WHERE a.deleted_at IS NULL
                    ORDER BY a.updated_at DESC
                    LIMIT 200"""
             ).fetchall()

@@ -15,6 +15,7 @@ from app.web.schemas import (
     NoteLinkCreateRequest,
     SpaceCreateRequest,
     SpaceItemsReplaceRequest,
+    SpaceOrderUpdateRequest,
     SpaceUpdateRequest,
     StandaloneNoteCreateRequest,
     StandaloneNoteUpdateRequest,
@@ -94,6 +95,13 @@ def workspace_delete_space(space_id: str):
     return ok({"deleted": True, "id": space_id})
 
 
+@router.put("/workspace/spaces/order")
+def workspace_reorder_spaces(payload: SpaceOrderUpdateRequest):
+    init_db()
+    ordered = repository.reorder_spaces(payload.space_ids)
+    return ok({"spaces": ordered})
+
+
 @router.put("/workspace/spaces/{space_id}/items")
 def workspace_replace_space_items(space_id: str, payload: SpaceItemsReplaceRequest):
     init_db()
@@ -128,6 +136,7 @@ def workspace_create_note(payload: StandaloneNoteCreateRequest):
             tags=payload.tags,
             pinned=payload.pinned,
             source_id=payload.source_id,
+            space_id=payload.space_id,
             note_id=payload.id,
         )
     except ValueError as exc:

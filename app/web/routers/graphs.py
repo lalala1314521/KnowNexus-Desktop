@@ -1081,11 +1081,3 @@ def create_link(payload: GraphLinkCreate):
 def delete_link(link_id: str):
     repository.delete_link(link_id)
     return ok({"id": link_id})
-
-
-@router.post("/graphs/{graph_id}/quiz/generate")
-def generate_quiz_for_graph(graph_id: str):
-    if not repository.get_graph(graph_id):
-        raise ApiError("脉络图不存在", status=404)
-    count = generate_quiz(graph_id, repository.get_nodes(graph_id))
-    return ok({"generated": count})

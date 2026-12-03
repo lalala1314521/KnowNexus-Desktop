@@ -48,14 +48,19 @@ test("route-level and KaTeX lazy chunks are emitted separately from entry bundle
   const files = fs.readdirSync(ASSETS_DIR);
   for (const prefix of [
     "HomePage-",
+    "SearchPage-",
     "LibraryPage-",
+    "NotesWallView-",
     "NotesStudioPage-",
     "WorkspacePage-",
     "KnowledgePage-",
     "GalaxyPage-",
-    "ReviewPage-",
     "ReportPage-",
     "SettingsPage-",
+    "TrashPage-",
+    "FirstRunTour-",
+    "ImportDialog-",
+    "PdfOriginalViewer-",
     "RelationGraphCanvas-",
     "MathMarkdownPlugin-",
   ]) {
@@ -66,8 +71,29 @@ test("route-level and KaTeX lazy chunks are emitted separately from entry bundle
   }
 });
 
-test("legacy UI shells are removed from frontend/src", () => {
+test("zero external CDN URLs appear across all built HTML, JS, and CSS assets", () => {
+  const forbidden = /fonts\.googleapis\.com|fonts\.gstatic\.com|cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com|unpkg\.com|cloudfront\.net|images\.higgs\.ai/i;
+  const html = fs.readFileSync(path.join(DIST_DIR, "index.html"), "utf8");
+  assert.doesNotMatch(html, forbidden, "index.html must not reference external CDN URLs");
+
+  for (const file of fs.readdirSync(ASSETS_DIR)) {
+    if (!file.endsWith(".js") && !file.endsWith(".css")) continue;
+    // Skip pdfjs worker / vendor bundles only if they contain benign comments? No, check everything!
+    const text = fs.readFileSync(path.join(ASSETS_DIR, file), "utf8");
+    assert.doesNotMatch(text, forbidden, `asset ${file} must not reference external CDN URLs`);
+  }
+});
+
+test("legacy UI shells and removed review module are absent from frontend/src and dist", () => {
   assert.ok(!fs.existsSync(path.join(SRC_DIR, "study-ui")), "study-ui should be removed");
   assert.ok(!fs.existsSync(path.join(SRC_DIR, "nexus")), "nexus should be removed");
   assert.ok(!fs.existsSync(path.join(SRC_DIR, "App.tsx")), "legacy App.tsx should be removed");
+  assert.ok(!fs.existsSync(path.join(SRC_DIR, "v2/features/review")), "removed review feature directory should not exist");
+  assert.ok(!fs.existsSync(path.join(SRC_DIR, "v2/styles/review.css")), "removed review.css should not exist");
+  assert.ok(!fs.existsSync(path.join(SRC_DIR, "v2/stores/desktopTabStore.ts")), "removed dead desktopTabStore should not exist");
+  const files = fs.readdirSync(ASSETS_DIR);
+  assert.ok(
+    !files.some((f) => f.startsWith("ReviewPage-")),
+    "ReviewPage bundle chunk must not be emitted in production assets",
+  );
 });

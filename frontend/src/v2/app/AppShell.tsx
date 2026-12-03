@@ -1,7 +1,19 @@
-import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type ReactNode,
+} from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
-import { BarChart3, FileUp, Plus, Search, Settings } from "lucide-react";
+import { BarChart3, FileUp, PanelLeft, Plus, Search, Settings } from "lucide-react";
+import { AppMenuBar } from "../components/desktop/AppMenuBar";
 import { DesktopContextMenu } from "../components/desktop/DesktopContextMenu";
+import { PageHeaderRegistrationContext } from "../components/desktop/DesktopPageHeader";
 import { DesktopSidebar } from "../components/desktop/DesktopSidebar";
 import { FloatingWindowControls } from "../components/desktop/FloatingWindowControls";
 import { AssociativeGlyph, type AssociativeGlyphKind } from "../components/ui/AssociativeGlyphs";
@@ -9,11 +21,34 @@ import { BrandMark } from "../components/ui/BrandMark";
 import { ThemeToggleIcon } from "../components/ui/ThemeToggleIcon";
 import { Toaster } from "../components/ui/Toaster";
 import { cn } from "../lib/cn";
+import { desktopBridge, isDetachedWindow } from "../lib/desktopBridge";
+import { useLibraryOverviewQuery } from "../api/queries";
+import { LAST_ROUTE_KEY, shouldPersistLastRoute } from "../lib/lastRoute";
 import { useUiStore } from "../stores/uiStore";
-import { CommandPalette } from "./CommandPalette";
-import { ShortcutSheet } from "./ShortcutSheet";
+import {
+  CHORD_PREFIX,
+  dispatchKeyboardCommand,
+  findChordCommand,
+  isTypingTarget,
+  runCommand,
+  runCommandById,
+  subscribeMenuCommandEvents,
+  type CommandContext,
+} from "./commands";
 import { TaskTray } from "./TaskTray";
+import { ServiceStatusBanner } from "./ServiceStatusBanner";
 import { useLearningTime } from "./useLearningTime";
+import { useOpenFiles } from "./useOpenFiles";
+
+const CommandPalette = lazy(() =>
+  import("./CommandPalette").then((module) => ({ default: module.CommandPalette })),
+);
+const ShortcutSheet = lazy(() =>
+  import("./ShortcutSheet").then((module) => ({ default: module.ShortcutSheet })),
+);
+const FirstRunTour = lazy(() =>
+  import("./FirstRunTour").then((module) => ({ default: module.FirstRunTour })),
+);
 
 const MOBILE_NAV_ITEMS: Array<{
   to: string;
@@ -27,16 +62,29 @@ const MOBILE_NAV_ITEMS: Array<{
   { to: "/ask", shortLabel: "伴读", glyph: "reader" },
 ];
 
-function isTypingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+const MAIN_WINDOW_HUB_ROUTES = new Set([
+  "/",
+  "/sources",
+  "/notes",
+  "/ask",
+  "/knowledge",
+  "/galaxy",
+  "/search",
+  "/report",
+  "/trash",
+  "/settings",
+]);
+
+function shouldHandOffToMainWindow(path: string): boolean {
+  const pathname = path.split(/[?#]/, 1)[0] || "/";
+  return MAIN_WINDOW_HUB_ROUTES.has(pathname);
 }
 
 /**
  * Frameless Native Desktop Shell (Things 3 / Bear / Craft / Heptabase aesthetic):
  * - Zero browser tab strip, zero bottom IDE status bar.
  * - Full-height translucent left sidebar + pure open canvas + floating native window controls.
+ * - Detached focus windows omit global sidebar/menu chrome and hand off global routes to main window.
  */
 export function AppShell({
   children,
@@ -45,28 +93,107 @@ export function AppShell({
   children: ReactNode;
   importModal?: ReactNode;
 }) {
+  const detached = isDetachedWindow();
   const zenMode = useUiStore((s) => s.zenMode);
   const setZenMode = useUiStore((s) => s.setZenMode);
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const toggleTheme = useUiStore((s) => s.toggleTheme);
-  const toggleSidebar = useUiStore((s) => s.toggleSidebar);
   const syncSystemTheme = useUiStore((s) => s.syncSystemTheme);
   const setCommandOpen = useUiStore((s) => s.setCommandOpen);
-  const setShortcutSheetOpen = useUiStore((s) => s.setShortcutSheetOpen);
+  const commandOpen = useUiStore((s) => s.commandOpen);
   const shortcutSheetOpen = useUiStore((s) => s.shortcutSheetOpen);
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const importOpen = useUiStore((s) => s.importOpen);
+  const onboardingOpen = useUiStore((s) => s.onboardingOpen);
+  const setOnboardingOpen = useUiStore((s) => s.setOnboardingOpen);
+  const droppedFile = useUiStore((s) => s.droppedFile);
   const setDroppedFile = useUiStore((s) => s.setDroppedFile);
+  const hydrateCloseAction = useUiStore((s) => s.hydrateCloseAction);
+  const { data: libraryOverview } = useLibraryOverviewQuery();
+  const onboardingCheckedRef = useRef(false);
+
+  useEffect(() => {
+    if (detached || onboardingCheckedRef.current || !libraryOverview) return;
+    onboardingCheckedRef.current = true;
+    let alreadyOnboarded = false;
+    try {
+      alreadyOnboarded = window.localStorage.getItem("nexus-v2:onboarded") === "1";
+    } catch {
+      alreadyOnboarded = false;
+    }
+    if (libraryOverview.sources === 0 && libraryOverview.notes === 0 && !alreadyOnboarded) {
+      setOnboardingOpen(true);
+    }
+  }, [detached, libraryOverview, setOnboardingOpen]);
 
   const location = useLocation();
   const navigate = useNavigate();
 
   const [windowDragging, setWindowDragging] = useState(false);
+  const [pageHeaderCount, setPageHeaderCount] = useState(0);
   const dragDepthRef = useRef(0);
   const gChordTimerRef = useRef<number | null>(null);
   const gChordActiveRef = useRef(false);
 
+  const registerPageHeader = useCallback(() => {
+    setPageHeaderCount((count) => count + 1);
+    return () => {
+      setPageHeaderCount((count) => Math.max(0, count - 1));
+    };
+  }, []);
+
+  const commandNavigate = useCallback(
+    (path: string) => {
+      if (detached && shouldHandOffToMainWindow(path)) {
+        const safeRoute = path.split("#", 1)[0] || "/";
+        void desktopBridge.window.focusMainWindow(safeRoute).then((focused) => {
+          if (!focused) navigate(path);
+        });
+        return;
+      }
+      navigate(path);
+    },
+    [detached, navigate],
+  );
+
+  const commandContext = useMemo<CommandContext>(
+    () => ({ navigate: commandNavigate, pathname: location.pathname }),
+    [commandNavigate, location.pathname],
+  );
+
+  // Hold latest router/command handles in refs so native Tauri listeners and global
+  // key handlers remain stably bound across HashRouter route transitions.
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+  const commandContextRef = useRef(commandContext);
+  commandContextRef.current = commandContext;
+
   useLearningTime();
+  useOpenFiles();
+
+  useEffect(() => {
+    void desktopBridge.app
+      .getPreferences()
+      .then((prefs) => hydrateCloseAction(prefs.closeAction))
+      .catch(() => {
+        // Defaults to quit; the setting remains readable but unchanged.
+      });
+  }, [hydrateCloseAction]);
+
+  useEffect(() => {
+    if (detached) return;
+    return desktopBridge.window.onNavigate((path) => navigateRef.current(path));
+  }, [detached]);
+
+  useEffect(() => {
+    const route = `${location.pathname}${location.search}`;
+    if (!shouldPersistLastRoute(route, detached)) return;
+    try {
+      window.localStorage.setItem(LAST_ROUTE_KEY, route);
+    } catch {
+      // Restricted storage: last-route restoration is optional.
+    }
+  }, [location.pathname, location.search, detached]);
 
   const isWorkspaceRoute =
     location.pathname.startsWith("/sources/") || location.pathname === "/ask";
@@ -85,6 +212,12 @@ export function AppShell({
   }, [syncSystemTheme]);
 
   useEffect(() => {
+    return subscribeMenuCommandEvents((commandId) => {
+      runCommandById(commandId, commandContextRef.current);
+    });
+  }, []);
+
+  useEffect(() => {
     const clearChord = () => {
       gChordActiveRef.current = false;
       if (gChordTimerRef.current) {
@@ -94,81 +227,44 @@ export function AppShell({
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-      const key = event.key;
-      const lower = key.toLowerCase();
+      const ctx = commandContextRef.current;
 
-      if ((event.metaKey || event.ctrlKey) && lower === "k") {
-        event.preventDefault();
+      // `g` 和弦：只有无修饰键、非输入焦点时才匹配第二段按键。
+      if (gChordActiveRef.current) {
+        const plainKey = !event.ctrlKey && !event.metaKey && !event.altKey;
+        const chordCommand = findChordCommand(event.key);
+        if (chordCommand && plainKey && !isTypingTarget(event.target)) {
+          event.preventDefault();
+          clearChord();
+          runCommand(chordCommand, ctx);
+          return;
+        }
         clearChord();
-        setCommandOpen(true);
-        return;
-      }
-      if ((event.metaKey || event.ctrlKey) && lower === "u") {
-        event.preventDefault();
-        clearChord();
-        setImportOpen(true);
-        return;
-      }
-      if ((event.metaKey || event.ctrlKey) && key === "\\") {
-        event.preventDefault();
-        clearChord();
-        toggleSidebar();
-        return;
-      }
-      if (key === "Escape" && zenMode) {
-        setZenMode(false);
-        return;
       }
 
-      if (isTypingTarget(event.target)) {
-        return;
-      }
+      // 命令中枢：菜单、快捷键与后续命令面板共享同一份 COMMANDS 定义。
+      if (dispatchKeyboardCommand(event, ctx)) return;
+
+      if (isTypingTarget(event.target)) return;
 
       if (event.altKey && !event.ctrlKey && !event.metaKey) {
-        if (key === "ArrowLeft") {
+        if (event.key === "ArrowLeft") {
           event.preventDefault();
-          navigate(-1);
+          navigateRef.current(-1);
           return;
         }
-        if (key === "ArrowRight") {
+        if (event.key === "ArrowRight") {
           event.preventDefault();
-          navigate(1);
+          navigateRef.current(1);
           return;
         }
       }
 
-      if (event.metaKey || event.ctrlKey || event.altKey) {
-        return;
-      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-      if (gChordActiveRef.current) {
-        clearChord();
-        const routeMap: Record<string, string> = {
-          h: "/",
-          l: "/sources",
-          n: "/notes",
-          a: "/ask",
-          k: "/knowledge",
-          g: "/galaxy",
-          p: "/report",
-          s: "/settings",
-        };
-        const dest = routeMap[lower];
-        if (dest) {
-          event.preventDefault();
-          navigate(dest);
-        }
-        return;
-      }
-
-      if (lower === "g") {
+      if (event.key.toLowerCase() === CHORD_PREFIX) {
         gChordActiveRef.current = true;
         gChordTimerRef.current = window.setTimeout(clearChord, 900);
-        return;
-      }
-      if (key === "?") {
-        event.preventDefault();
-        setShortcutSheetOpen(!shortcutSheetOpen);
       }
     };
 
@@ -177,16 +273,7 @@ export function AppShell({
       window.removeEventListener("keydown", onKeyDown);
       clearChord();
     };
-  }, [
-    navigate,
-    setCommandOpen,
-    setImportOpen,
-    setShortcutSheetOpen,
-    shortcutSheetOpen,
-    zenMode,
-    setZenMode,
-    toggleSidebar,
-  ]);
+  }, []);
 
   const handleShellDragEnter = (event: DragEvent<HTMLDivElement>) => {
     if (importOpen || !event.dataTransfer?.types.includes("Files")) return;
@@ -224,15 +311,15 @@ export function AppShell({
 
   const isNavActive = (to: string) => {
     if (to === "/") return location.pathname === "/";
-    if (to === "/sources") return location.pathname === "/sources";
-    if (to === "/notes") return location.pathname === "/notes";
-    if (to === "/ask") {
-      return location.pathname === "/ask" || location.pathname.startsWith("/sources/");
+    if (to === "/sources") {
+      return location.pathname === "/sources" || location.pathname.startsWith("/sources/");
     }
+    if (to === "/notes") return location.pathname === "/notes";
+    if (to === "/ask") return location.pathname === "/ask";
     return location.pathname === to || location.pathname.startsWith(`${to}/`);
   };
 
-  const hideChrome = zenMode && isWorkspaceRoute;
+  const hideChrome = detached || (zenMode && isWorkspaceRoute);
 
   return (
     <div
@@ -297,12 +384,34 @@ export function AppShell({
 
       {/* Main Seamless Open Canvas */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col relative overflow-hidden">
+        {!hideChrome ? <AppMenuBar /> : null}
         <FloatingWindowControls />
         <TaskTray />
 
         <main className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
-          {children}
+          <PageHeaderRegistrationContext.Provider value={registerPageHeader}>
+            {children}
+          </PageHeaderRegistrationContext.Provider>
         </main>
+
+        {/* Restrained fallback indicator for detached windows whose page has no DesktopPageHeader yet */}
+        {detached && pageHeaderCount === 0 ? (
+          <button
+            type="button"
+            onClick={() => {
+              void desktopBridge.window.focusMainWindow(`${location.pathname}${location.search}`);
+            }}
+            title="在主窗口中打开当前页面"
+            style={{
+              right: "calc(var(--win-controls-inset-right, 0px) + 10px)",
+              top: 8,
+            }}
+            className="v2-glass-bar fixed z-40 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-lg text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors v2-pressable"
+          >
+            <PanelLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>回到主窗口</span>
+          </button>
+        ) : null}
       </div>
 
       {/* Mobile Bottom Tab Navigation (< md only) */}
@@ -348,10 +457,26 @@ export function AppShell({
         </div>
       ) : null}
 
-      {importModal}
-      <CommandPalette />
-      <ShortcutSheet />
+      {importOpen || droppedFile ? (
+        <Suspense fallback={null}>{importModal}</Suspense>
+      ) : null}
+      {commandOpen ? (
+        <Suspense fallback={null}>
+          <CommandPalette />
+        </Suspense>
+      ) : null}
+      {shortcutSheetOpen ? (
+        <Suspense fallback={null}>
+          <ShortcutSheet />
+        </Suspense>
+      ) : null}
+      {onboardingOpen ? (
+        <Suspense fallback={null}>
+          <FirstRunTour />
+        </Suspense>
+      ) : null}
       <Toaster />
+      <ServiceStatusBanner />
       <DesktopContextMenu />
     </div>
   );

@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Archive,
   ArchiveRestore,
+  ArrowUpRight,
   BookOpen,
   Check,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   FolderOpen,
   FolderPlus,
@@ -27,8 +29,15 @@ import {
 } from "lucide-react";
 import { api } from "../../../api";
 import type { SourceSummary } from "../../../types";
-import { useGraphsQuery, useInvalidateWorkspace, useSourcesQuery } from "../../api/queries";
-import { AssociativeGlyph, type AssociativeGlyphKind } from "../../components/ui/AssociativeGlyphs";
+import {
+  useGraphsQuery,
+  useInvalidateWorkspace,
+  useLibraryOverviewQuery,
+  useLibraryPageQuery,
+} from "../../api/queries";
+import { useDebouncedValue } from "../search/useSearchQuery";
+import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { AssociativeGlyph } from "../../components/ui/AssociativeGlyphs";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import {
@@ -40,9 +49,18 @@ import {
 } from "../../components/ui/DropdownMenu";
 import { LibraryEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { EmptyState } from "../../components/ui/EmptyState";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "../../components/ui/Sheet";
 import { LibrarySkeleton } from "../../components/ui/Skeleton";
+import { AnimatedTabs, type AnimatedTabItem } from "../../components/ui/Tabs";
+import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { copyPlainText, desktopBridge, isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
+import { copyPlainText, desktopBridge, isTauriDesktop } from "../../lib/desktopBridge";
 import {
   cleanDisplayTitle,
   errorMessage,
@@ -51,26 +69,21 @@ import {
   sourceChunkCount,
   sourceTypeLabel,
 } from "../../lib/format";
+import { scrollIntoViewSafe, useFlipList } from "../../lib/motion";
 import { formatObjectEmbed } from "../../lib/noteSyntax";
 import { matchesReadingFlow, type ReadingFlowKey } from "../../lib/studioLogic";
 import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationStore";
 import { useContextMenuStore } from "../../stores/contextMenuStore";
-import { useDesktopTabStore } from "../../stores/desktopTabStore";
-import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useTaskStore } from "../../stores/taskStore";
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/library.css";
 import { BookCoverCard, getBookCoverStyle } from "./BookCoverCard";
-import { NotesWallView } from "./NotesWallView";
 
-type LibrarySpaceTab = "all" | "notes" | "collections" | "serendipity";
+const LazyNotesWallView = lazy(() =>
+  import("./NotesWallView").then((m) => ({ default: m.NotesWallView })),
+);
 
-const SPACE_TABS: Array<{ id: LibrarySpaceTab; label: string; glyph: AssociativeGlyphKind }> = [
-  { id: "all", label: "全部资料", glyph: "library" },
-  { id: "notes", label: "笔记工作室", glyph: "notes" },
-  { id: "collections", label: "专题便签", glyph: "topic" },
-  { id: "serendipity", label: "重逢漫游", glyph: "serendipity" },
-];
+type LibrarySpaceTab = "all" | "collections" | "serendipity";
 
 const BASE_TYPES = ["全部", "PDF", "MD", "DOCX", "URL", "TXT"];
 
@@ -113,28 +126,150 @@ function groupSourcesByRecency(list: SourceSummary[]): Array<{ label: string; it
 
 export default function LibraryPage() {
   const navigate = useNavigate();
-  const location = useLocation();
   const [params, setParams] = useSearchParams();
-  const includeArchived = params.get("include_archived") === "true";
 
-  const tabParam = params.get("tab") as LibrarySpaceTab | null;
-  const activeSpace: LibrarySpaceTab =
-    tabParam === "all" || tabParam === "notes" || tabParam === "collections" || tabParam === "serendipity"
-      ? tabParam
-      : location.pathname === "/notes"
-        ? "notes"
-        : "all";
+  // Decision 2A: redirect legacy `?tab=notes` deep links to canonical `/notes?view=wall`
+  const rawTabParam = params.get("tab")?.trim().toLowerCase() ?? "";
+  const isLegacyNotesTab = rawTabParam === "notes";
 
-  const setActiveSpace = (tab: LibrarySpaceTab) => {
+  useEffect(() => {
+    if (!isLegacyNotesTab) return;
     const next = new URLSearchParams(params);
-    if (tab === "all" || tab === "notes") next.delete("tab");
-    else next.set("tab", tab);
-    const basePath = tab === "notes" ? "/notes" : "/sources";
+    next.delete("tab");
+    next.set("view", "wall");
     const qs = next.toString();
-    navigate(qs ? `${basePath}?${qs}` : basePath, { replace: true });
-  };
+    navigate(qs ? `/notes?${qs}` : "/notes?view=wall", { replace: true });
+  }, [isLegacyNotesTab, navigate, params]);
 
-  const { data: sources = [], isLoading, isError, error, refetch, isFetching } = useSourcesQuery(includeArchived);
+  // URL is the single source of truth for tab, space, type, q, tag, include_archived, highlight
+  const includeArchived = params.get("include_archived") === "true";
+  const activeSpace: LibrarySpaceTab =
+    rawTabParam === "collections" || rawTabParam === "serendipity" ? rawTabParam : "all";
+  const spaceParam = params.get("space")?.trim() || "";
+  const tagParam = params.get("tag")?.trim() || "";
+  const activeType = params.get("type")?.trim() || "全部";
+  const queryParam = params.get("q") ?? "";
+  const highlightParam = params.get("highlight")?.trim() || "";
+
+  const [query, setQuery] = useState(queryParam);
+  const lastUrlQueryRef = useRef(queryParam);
+  const [readingFlow, setReadingFlow] = useState<ReadingFlowKey>("all");
+  const debouncedQuery = useDebouncedValue(query.trim(), 220);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const updateParams = useCallback(
+    (mutate: (next: URLSearchParams) => void) => {
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          mutate(next);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setParams],
+  );
+
+  // Sync controlled search box when URL changes via history navigation or external links
+  useEffect(() => {
+    if (lastUrlQueryRef.current === queryParam) return;
+    lastUrlQueryRef.current = queryParam;
+    setQuery(queryParam);
+  }, [queryParam]);
+
+  const handleQueryChange = useCallback(
+    (nextValue: string) => {
+      setQuery(nextValue);
+      lastUrlQueryRef.current = nextValue;
+      updateParams((next) => {
+        if (nextValue.trim()) next.set("q", nextValue);
+        else next.delete("q");
+      });
+    },
+    [updateParams],
+  );
+
+  const setActiveSpace = useCallback(
+    (tab: LibrarySpaceTab) => {
+      updateParams((next) => {
+        if (tab === "all") next.delete("tab");
+        else next.set("tab", tab);
+        if (tab === "serendipity") {
+          next.delete("space");
+          next.delete("type");
+          next.delete("highlight");
+        }
+      });
+    },
+    [updateParams],
+  );
+
+  const setActiveType = useCallback(
+    (nextType: string) => {
+      updateParams((next) => {
+        if (!nextType || nextType === "全部") next.delete("type");
+        else next.set("type", nextType);
+      });
+    },
+    [updateParams],
+  );
+
+  const selectSpaceFilter = useCallback(
+    (nextSpaceId: string) => {
+      updateParams((next) => {
+        if (!nextSpaceId || nextSpaceId === "all") next.delete("space");
+        else next.set("space", nextSpaceId);
+      });
+    },
+    [updateParams],
+  );
+
+  const openCollectionInLibrary = useCallback(
+    (collectionId: string) => {
+      updateParams((next) => {
+        next.delete("tab");
+        next.set("space", collectionId);
+      });
+    },
+    [updateParams],
+  );
+
+  const clearTagFilter = useCallback(() => {
+    updateParams((next) => {
+      next.delete("tag");
+    });
+  }, [updateParams]);
+
+  const toggleIncludeArchived = useCallback(() => {
+    updateParams((next) => {
+      if (next.get("include_archived") === "true") next.delete("include_archived");
+      else next.set("include_archived", "true");
+    });
+  }, [updateParams]);
+
+  const libraryPage = useLibraryPageQuery({
+    q: activeSpace === "all" ? debouncedQuery || undefined : undefined,
+    type: activeSpace === "all" && activeType !== "全部" ? activeType : undefined,
+    spaceId: activeSpace === "all" ? spaceParam || undefined : undefined,
+    tag: activeSpace === "all" ? tagParam || undefined : undefined,
+    includeArchived,
+  });
+  const { data: overview } = useLibraryOverviewQuery();
+  const sources = useMemo(() => {
+    const seen = new Set<string>();
+    const out: SourceSummary[] = [];
+    for (const page of libraryPage.data?.pages ?? []) {
+      for (const item of page) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        out.push(item);
+      }
+    }
+    return out;
+  }, [libraryPage.data]);
+  const { isLoading, isError, error, refetch, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
+    libraryPage;
   const { data: allGraphs = [] } = useGraphsQuery(false);
   const invalidateWorkspace = useInvalidateWorkspace();
   const setImportOpen = useUiStore((s) => s.setImportOpen);
@@ -149,7 +284,6 @@ export default function LibraryPage() {
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
   const hydrateMultipleFromServer = useAnnotationStore((s) => s.hydrateMultipleFromServer);
-  const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
 
   const addTask = useTaskStore((s) => s.addTask);
   const updateTask = useTaskStore((s) => s.updateTask);
@@ -162,7 +296,7 @@ export default function LibraryPage() {
   useEffect(() => {
     if (sources.length === 0) return;
     const existing = useAnnotationStore.getState().byDoc;
-    const limit = activeSpace === "notes" || activeSpace === "serendipity" ? 24 : 12;
+    const limit = activeSpace === "serendipity" ? 24 : 12;
     const pending: Array<{ sourceId: string; versionId: string }> = [];
     for (const s of sources.slice(0, limit)) {
       if (!s.latest_version_id) continue;
@@ -186,6 +320,14 @@ export default function LibraryPage() {
     return map;
   }, [tasks]);
 
+  const graphIdBySource = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of allGraphs) {
+      if (g.source_id && !map.has(g.source_id)) map.set(g.source_id, g.id);
+    }
+    return map;
+  }, [allGraphs]);
+
   const graphCountBySource = useMemo(() => {
     const map = new Map<string, number>();
     for (const g of allGraphs) {
@@ -204,17 +346,44 @@ export default function LibraryPage() {
     return counts;
   }, [allAnnotations]);
 
-  const [query, setQuery] = useState("");
-  const [readingFlow, setReadingFlow] = useState<ReadingFlowKey>("all");
-  const [activeType, setActiveType] = useState("全部");
-  const activeCollectionId = useDesktopTabStore((s) => s.activeSpaceId);
-  const setActiveCollectionId = useDesktopTabStore((s) => s.setActiveSpaceId);
   const openContextMenu = useContextMenuStore((s) => s.openMenu);
   const [creatingCollection, setCreatingCollection] = useState(false);
   const [newCollectionName, setNewCollectionName] = useState("");
   const [studySelectMode, setStudySelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [peekId, setPeekId] = useState<string | null>(null);
+  const [flashHighlightId, setFlashHighlightId] = useState<string | null>(null);
+  const handledHighlightRef = useRef<string>("");
+
+  // Restore scroll position on return to the library (skip when deep-linking via ?highlight=)
+  useEffect(() => {
+    const el = listScrollRef.current;
+    if (!el || isLoading || highlightParam) return;
+    try {
+      const saved = Number(window.sessionStorage.getItem("nexus-v2:library-scroll") || "0");
+      if (Number.isFinite(saved) && saved > 0) {
+        el.scrollTop = saved;
+      }
+    } catch {
+      // Non-fatal in restricted storage.
+    }
+  }, [isLoading, activeSpace, highlightParam]);
+
+  const handleLibraryScroll = () => {
+    const el = listScrollRef.current;
+    if (!el) return;
+    try {
+      window.sessionStorage.setItem("nexus-v2:library-scroll", String(Math.round(el.scrollTop)));
+    } catch {
+      // Ignore storage errors.
+    }
+    if (hasNextPage && !isFetchingNextPage) {
+      const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (remaining < 320) {
+        void fetchNextPage();
+      }
+    }
+  };
 
   const getGraphCount = (source: SourceSummary): number =>
     typeof source.graph_count === "number" ? source.graph_count : (graphCountBySource.get(source.id) ?? 0);
@@ -227,14 +396,14 @@ export default function LibraryPage() {
   }, [sources]);
 
   const activeCollection = useMemo(
-    () => collections.find((c) => c.id === activeCollectionId) ?? null,
-    [collections, activeCollectionId],
+    () => (spaceParam ? collections.find((c) => c.id === spaceParam) ?? null : null),
+    [collections, spaceParam],
   );
 
+  // Server already filters by q / type / space_id / tag; keep light client refinement for unsynced local state.
   const scopedSources = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return sources.filter((source) => {
-      if (activeCollection && !activeCollection.sourceIds.includes(source.id)) return false;
       const t = sourceTypeLabel(source.type);
       if (activeType !== "全部" && t !== activeType) return false;
       if (!needle) return true;
@@ -242,7 +411,7 @@ export default function LibraryPage() {
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(needle));
     });
-  }, [sources, query, activeType, activeCollection]);
+  }, [sources, query, activeType]);
 
   const flowCounts = useMemo<Record<ReadingFlowKey, number>>(() => {
     const counts: Record<ReadingFlowKey, number> = {
@@ -277,13 +446,77 @@ export default function LibraryPage() {
   }, [scopedSources, readingFlow, readingProgress, graphCountBySource, annotationCountBySource]);
 
   const groupedFiltered = useMemo(() => groupSourcesByRecency(filtered), [filtered]);
+
+  // Smooth FLIP reflow on filter / archive / restore in both grid and list views
+  const sourceFlipKeys = useMemo(
+    () => filtered.map((s) => `${libraryView}:${s.id}`),
+    [filtered, libraryView],
+  );
+  const getSourceFlipRef = useFlipList<HTMLDivElement>(sourceFlipKeys);
+
+  const collectionFlipKeys = useMemo(() => collections.map((c) => c.id), [collections]);
+  const getCollectionFlipRef = useFlipList<HTMLElement>(collectionFlipKeys);
+
+  // Scroll to and briefly highlight matching source card when arriving via ?highlight=<id>
+  useEffect(() => {
+    if (!highlightParam) {
+      handledHighlightRef.current = "";
+      setFlashHighlightId(null);
+      return;
+    }
+    if (activeSpace !== "all") return;
+    if (!filtered.some((s) => s.id === highlightParam)) return;
+    const token = `${highlightParam}:${libraryView}`;
+    if (handledHighlightRef.current === token) return;
+    const container = listScrollRef.current;
+    if (!container) return;
+    const targetNode = Array.from(container.querySelectorAll<HTMLElement>("[data-source-id]")).find(
+      (node) => node.dataset.sourceId === highlightParam,
+    );
+    if (!targetNode) return;
+    handledHighlightRef.current = token;
+    scrollIntoViewSafe(targetNode, { block: "center" });
+    setFlashHighlightId(highlightParam);
+    const timer = window.setTimeout(() => {
+      setFlashHighlightId((cur) => (cur === highlightParam ? null : cur));
+    }, 2600);
+    return () => window.clearTimeout(timer);
+  }, [highlightParam, activeSpace, filtered, libraryView]);
+
   const peekSource = useMemo(
-    () => filtered.find((s) => s.id === peekId) ?? filtered[0] ?? null,
-    [filtered, peekId],
+    () => (peekId ? filtered.find((s) => s.id === peekId) ?? sources.find((s) => s.id === peekId) ?? null : null),
+    [filtered, sources, peekId],
   );
   const peekGraphs = useMemo(
     () => (peekSource ? allGraphs.filter((g) => g.source_id === peekSource.id) : []),
     [allGraphs, peekSource],
+  );
+  const peekCollections = useMemo(
+    () => (peekSource ? collections.filter((c) => c.sourceIds.includes(peekSource.id)) : []),
+    [collections, peekSource],
+  );
+
+  const spaceTabItems = useMemo<ReadonlyArray<AnimatedTabItem<LibrarySpaceTab>>>(
+    () => [
+      {
+        value: "all",
+        label: "全部资料",
+        icon: <AssociativeGlyph kind="library" active={activeSpace === "all"} />,
+        badge: <span className="text-xs text-[var(--ink-muted)] tabular-nums">{sources.length}</span>,
+      },
+      {
+        value: "collections",
+        label: "专题集合",
+        icon: <AssociativeGlyph kind="topic" active={activeSpace === "collections"} />,
+        badge: <span className="text-xs text-[var(--ink-muted)] tabular-nums">{collections.length}</span>,
+      },
+      {
+        value: "serendipity",
+        label: "随机重温",
+        icon: <AssociativeGlyph kind="serendipity" active={activeSpace === "serendipity"} />,
+      },
+    ],
+    [activeSpace, sources.length, collections.length],
   );
 
   const toggleSelect = (id: string) => {
@@ -353,6 +586,11 @@ export default function LibraryPage() {
           onSelect: () => openWorkspace(source),
         },
         {
+          id: "peek",
+          label: "右侧资料速览",
+          onSelect: () => setPeekId(source.id),
+        },
+        {
           id: "detach",
           label: "拆出为独立桌面窗口",
           onSelect: () => openDetachedSource(source, title),
@@ -374,6 +612,19 @@ export default function LibraryPage() {
               },
             ]
           : []),
+        {
+          id: "open-board",
+          label: graphIdBySource.has(source.id) ? "在白板中打开" : "前往线索白板",
+          onSelect: () => {
+            const gid = graphIdBySource.get(source.id);
+            navigate(gid ? `/knowledge?graph=${encodeURIComponent(gid)}` : "/knowledge");
+          },
+        },
+        {
+          id: "open-galaxy",
+          label: "在星图中查看",
+          onSelect: () => navigate("/galaxy"),
+        },
         {
           id: "gen-graph",
           label: "生成线索脉络",
@@ -413,16 +664,18 @@ export default function LibraryPage() {
     });
   };
 
-  const handleCreateCollection = () => {
+  const handleCreateCollection = async () => {
     const name = newCollectionName.trim();
     if (!name) return;
-    const created = createCollection(name, undefined, selectedIds);
+    const hadSelection = selectedIds.length > 0;
+    const created = await createCollection(name, undefined, selectedIds);
+    if (!created) return;
     setNewCollectionName("");
     setCreatingCollection(false);
-    setActiveCollectionId(created.id);
-    if (selectedIds.length > 0) {
+    if (hadSelection) {
       setSelectedIds([]);
       setStudySelectMode(false);
+      openCollectionInLibrary(created.id);
     }
     pushToast({ kind: "success", title: `已创建专题「${created.name}」` });
   };
@@ -436,6 +689,7 @@ export default function LibraryPage() {
       } else {
         await api.archiveSource(source.id);
         setSelectedIds((prev) => prev.filter((id) => id !== source.id));
+        if (peekId === source.id) setPeekId(null);
         pushToast({ kind: "info", title: `已归档「${source.title}」` });
       }
       invalidateWorkspace();
@@ -500,13 +754,6 @@ export default function LibraryPage() {
     }
   };
 
-  const toggleIncludeArchived = () => {
-    const next = new URLSearchParams(params);
-    if (includeArchived) next.delete("include_archived");
-    else next.set("include_archived", "true");
-    setParams(next, { replace: true });
-  };
-
   const renderSourceActionsMenu = (source: SourceSummary, title: string, isArchived: boolean) => {
     const chunks = sourceChunkCount(source);
     return (
@@ -521,9 +768,26 @@ export default function LibraryPage() {
             <FileText className="h-3.5 w-3.5" />
             打开阅读与伴读
           </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setPeekId(source.id)}>
+            <Eye className="h-3.5 w-3.5" />
+            资料速览
+          </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => openDetachedSource(source, title)}>
             <ExternalLink className="h-3.5 w-3.5" />
             拆出独立桌面窗口
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            onSelect={() => {
+              const gid = graphIdBySource.get(source.id);
+              navigate(gid ? `/knowledge?graph=${encodeURIComponent(gid)}` : "/knowledge");
+            }}
+          >
+            <GitBranch className="h-3.5 w-3.5" />
+            {graphIdBySource.has(source.id) ? "在白板中打开" : "前往线索白板"}
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => navigate("/galaxy")}>
+            <Layers className="h-3.5 w-3.5" />
+            在星图中查看
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => void handleGenerateGraph(source)}>
             <Sparkles className="h-3.5 w-3.5" />
@@ -574,451 +838,486 @@ export default function LibraryPage() {
     );
   };
 
-  const notesTotal = allAnnotations.length + standaloneNotes.length;
+  if (isLegacyNotesTab) {
+    return null;
+  }
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-[var(--bg-surface)]">
-      {/* Record-Sleeve Space Switcher + Clean Search Bar (safe right padding for frameless desktop captions) */}
-      <header
-        data-tauri-drag-region=""
-        className="px-6 sm:px-8 pt-6 pb-3 flex flex-wrap items-center justify-between gap-3 shrink-0"
-        style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 132 : undefined }}
-      >
-        <div role="tablist" aria-label="资料与笔记空间" className="v2-sleeve-tabs overflow-x-auto">
-          {SPACE_TABS.map((tab) => {
-            const active = activeSpace === tab.id;
-            const badgeCount =
-              tab.id === "all"
-                ? sources.length
-                : tab.id === "notes"
-                  ? notesTotal
-                  : tab.id === "collections"
-                    ? collections.length
-                    : null;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-active={active ? "true" : "false"}
-                onClick={() => setActiveSpace(tab.id)}
-                className="v2-sleeve-tab"
-              >
-                <AssociativeGlyph kind={tab.glyph} active={active} />
-                <span>{tab.label}</span>
-                {badgeCount !== null ? (
-                  <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">
-                    {badgeCount}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          {activeSpace !== "serendipity" ? (
-            <label className="relative w-44 sm:w-56">
-              <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={activeSpace === "notes" ? "搜随记、摘录或 #标签…" : "搜标题、摘要或格式…"}
-                aria-label="筛选资料与随记"
-                className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-surface)] focus:ring-1 focus:ring-[var(--accent)] focus:outline-none transition-colors"
+    <TooltipProvider>
+      <div className="flex flex-col flex-1 min-h-0 bg-[var(--bg-surface)]">
+        {/* Unified Desktop Page Header with Safe Window-Control Insets */}
+        <DesktopPageHeader
+          title={activeSpace === "all" && activeCollection ? activeCollection.name : "资料库"}
+          breadcrumbs={
+            activeSpace === "all" && activeCollection
+              ? [{ label: "资料库", to: "/sources" }, { label: activeCollection.name }]
+              : undefined
+          }
+          center={
+            <div className="hidden md:flex items-center">
+              <AnimatedTabs<LibrarySpaceTab>
+                value={activeSpace}
+                onValueChange={setActiveSpace}
+                items={spaceTabItems}
+                ariaLabel="资料库视角"
               />
-              {query ? (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => setQuery("")}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              ) : null}
-            </label>
-          ) : null}
-
-          {activeSpace === "all" ? (
+            </div>
+          }
+          actions={
             <>
-              <button
-                type="button"
-                aria-pressed={studySelectMode}
-                onClick={() => {
-                  setStudySelectMode((prev) => {
-                    if (prev) setSelectedIds([]);
-                    return !prev;
-                  });
-                }}
-                className={cn(
-                  "inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium transition-colors whitespace-nowrap",
-                  studySelectMode
-                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                <Layers className="h-3.5 w-3.5" />
-                <span>多篇联读</span>
-                {studySelectMode && selectedIds.length > 0 ? (
-                  <span className="tabular-nums px-1.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)]">
-                    {selectedIds.length}
-                  </span>
-                ) : null}
-              </button>
-
-              <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)]">
-                <button
-                  type="button"
-                  aria-label="网格视图"
-                  aria-pressed={libraryView === "grid"}
-                  onClick={() => setLibraryView("grid")}
-                  className={cn(
-                    "h-7 w-7 inline-flex items-center justify-center rounded-full transition-colors",
-                    libraryView === "grid"
-                      ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
-                  )}
+              <SimpleTooltip label="前往笔记库">
+                <Button size="sm" variant="ghost" onClick={() => navigate("/notes")}>
+                  <AssociativeGlyph kind="notes" />
+                  <span className="hidden lg:inline">前往笔记库</span>
+                  <ArrowUpRight className="h-3.5 w-3.5 text-[var(--ink-muted)] hidden lg:inline" />
+                </Button>
+              </SimpleTooltip>
+              <SimpleTooltip label="刷新资料库">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label="刷新"
+                  onClick={() => void refetch()}
+                  disabled={isFetching}
                 >
-                  <LayoutGrid className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="列表视图"
-                  aria-pressed={libraryView === "list"}
-                  onClick={() => setLibraryView("list")}
-                  className={cn(
-                    "h-7 w-7 inline-flex items-center justify-center rounded-full transition-colors",
-                    libraryView === "list"
-                      ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  <ListIcon className="h-3.5 w-3.5" />
-                </button>
-              </div>
+                  <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
+                </Button>
+              </SimpleTooltip>
+              <Button size="sm" variant="primary" onClick={() => setImportOpen(true)}>
+                <Plus className="h-3.5 w-3.5" />
+                <span>放入资料</span>
+              </Button>
             </>
-          ) : null}
+          }
+        />
 
-          <Button
-            size="icon"
-            variant="ghost"
-            title="刷新"
-            aria-label="刷新"
-            onClick={() => void refetch()}
-            disabled={isFetching}
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
-          </Button>
-          <Button size="sm" variant="primary" onClick={() => setImportOpen(true)}>
-            <Plus className="h-3.5 w-3.5" />
-            放入资料
-          </Button>
-        </div>
-      </header>
-
-      {/* First-Class Notes Wall or Serendipity Mode */}
-      {activeSpace === "notes" || activeSpace === "serendipity" ? (
-        <div className="flex-1 min-h-0 overflow-y-auto">
-          <NotesWallView
-            sources={sources}
-            searchQuery={query}
-            mode={activeSpace === "serendipity" ? "serendipity" : "wall"}
+        {/* Compact Mobile / Narrow-Window View Switcher */}
+        <div className="md:hidden px-4 py-2 border-b border-[var(--border-default)] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+          <AnimatedTabs<LibrarySpaceTab>
+            value={activeSpace}
+            onValueChange={setActiveSpace}
+            items={spaceTabItems}
+            ariaLabel="资料库视角"
           />
         </div>
-      ) : activeSpace === "collections" ? (
-        /* Craft-style Associative Topic Shelves View */
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 max-w-6xl w-full mx-auto space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-[var(--ink-primary)]">专题便签</h2>
-              <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
-                按研究课题、课程或项目聚合资料，支持一键对整个专题发起 AI 联读问答。
-              </p>
-            </div>
-            {creatingCollection ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleCreateCollection();
-                }}
-                className="inline-flex items-center gap-1.5"
-              >
-                <input
-                  value={newCollectionName}
-                  onChange={(e) => setNewCollectionName(e.target.value)}
-                  placeholder="输入专题名…"
-                  autoFocus
-                  className="h-8 w-40 px-3 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
-                />
-                <Button size="sm" variant="primary" type="submit">
-                  创建
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    setCreatingCollection(false);
-                    setNewCollectionName("");
-                  }}
-                >
-                  取消
-                </Button>
-              </form>
-            ) : (
-              <Button size="sm" variant="secondary" onClick={() => setCreatingCollection(true)}>
-                <FolderPlus className="h-3.5 w-3.5" />
-                新建专题
-              </Button>
-            )}
-          </div>
 
-          {collections.length === 0 ? (
-            <div className="rounded-2xl bg-[var(--bg-app)] p-10 text-center space-y-3">
-              <div className="flex justify-center">
-                <AssociativeGlyph kind="topic" className="scale-150" />
+        {/* Serendipity Mode (Lazy-Loaded NotesWallView) */}
+        {activeSpace === "serendipity" ? (
+          <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                  正在准备随机重温…
+                </div>
+              }
+            >
+              <LazyNotesWallView sources={sources} searchQuery="" mode="serendipity" />
+            </Suspense>
+          </div>
+        ) : activeSpace === "collections" ? (
+          /* Thematic Collections View */
+          <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 max-w-6xl w-full mx-auto space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-[var(--ink-primary)]">专题集合</h2>
+                <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                  按研究课题、课程或项目聚合资料，支持一键对整个专题发起 AI 联读问答。
+                </p>
               </div>
-              <p className="text-sm font-medium text-[var(--ink-primary)]">还没有创建专题</p>
-              <p className="text-xs text-[var(--ink-secondary)]">
-                建立“论文综述”“课程精读”或“项目调研”等专题，把分散的资料收束在一起。
-              </p>
-              <Button size="sm" variant="primary" onClick={() => setCreatingCollection(true)}>
-                <FolderPlus className="h-3.5 w-3.5" />
-                新建第一个专题
-              </Button>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {collections.map((col) => {
-                const members = sources.filter((s) => col.sourceIds.includes(s.id));
-                return (
-                  <article
-                    key={col.id}
-                    className="v2-content-card p-5 flex flex-col justify-between gap-4"
+              {creatingCollection ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleCreateCollection();
+                  }}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  <input
+                    value={newCollectionName}
+                    onChange={(e) => setNewCollectionName(e.target.value)}
+                    placeholder="输入专题名…"
+                    autoFocus
+                    className="h-8 w-40 px-3 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <Button size="sm" variant="primary" type="submit">
+                    创建
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setCreatingCollection(false);
+                      setNewCollectionName("");
+                    }}
                   >
-                    <div className="space-y-3">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <span
-                            className="h-8 w-8 rounded-xl inline-flex items-center justify-center shrink-0"
-                            style={{ backgroundColor: `${col.color}18`, color: col.color }}
-                          >
-                            <AssociativeGlyph kind="topic" />
-                          </span>
-                          <div className="min-w-0">
-                            <h3 className="text-sm font-semibold text-[var(--ink-primary)] truncate">
-                              {col.name}
-                            </h3>
-                            <p className="text-xs text-[var(--ink-muted)] tabular-nums">
-                              {members.length} 份资料
-                            </p>
+                    取消
+                  </Button>
+                </form>
+              ) : (
+                <Button size="sm" variant="secondary" onClick={() => setCreatingCollection(true)}>
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  新建专题
+                </Button>
+              )}
+            </div>
+
+            {collections.length === 0 ? (
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-10 text-center space-y-3">
+                <div className="flex justify-center text-[var(--ink-muted)]">
+                  <AssociativeGlyph kind="topic" className="scale-150" />
+                </div>
+                <p className="text-sm font-medium text-[var(--ink-primary)]">还没有创建专题</p>
+                <p className="text-xs text-[var(--ink-secondary)]">
+                  建立“论文综述”“课程精读”或“项目调研”等专题，把分散的资料收束在一起。
+                </p>
+                <Button size="sm" variant="primary" onClick={() => setCreatingCollection(true)}>
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  新建第一个专题
+                </Button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {collections.map((col) => {
+                  const members = sources.filter((s) => col.sourceIds.includes(s.id));
+                  return (
+                    <article
+                      key={col.id}
+                      ref={getCollectionFlipRef(col.id)}
+                      className="v2-content-card p-5 flex flex-col justify-between gap-4"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className="h-8 w-8 rounded-lg inline-flex items-center justify-center shrink-0"
+                              style={{ backgroundColor: `${col.color}18`, color: col.color }}
+                            >
+                              <AssociativeGlyph kind="topic" />
+                            </span>
+                            <div className="min-w-0">
+                              <h3 className="text-sm font-semibold text-[var(--ink-primary)] truncate">
+                                {col.name}
+                              </h3>
+                              <p className="text-xs text-[var(--ink-muted)] tabular-nums">
+                                {members.length} 份资料
+                              </p>
+                            </div>
                           </div>
+                          <SimpleTooltip label={`删除专题「${col.name}」`}>
+                            <button
+                              type="button"
+                              aria-label={`删除专题 ${col.name}`}
+                              onClick={async () => {
+                                const ok = await deleteCollection(col.id);
+                                if (!ok) return;
+                                if (spaceParam === col.id) selectSpaceFilter("");
+                                pushToast({ kind: "info", title: `已删除专题「${col.name}」` });
+                              }}
+                              className="p-1 rounded-lg text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--danger)] transition-colors"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </SimpleTooltip>
                         </div>
-                        <button
-                          type="button"
-                          aria-label={`删除专题 ${col.name}`}
-                          onClick={() => {
-                            deleteCollection(col.id);
-                            if (activeCollectionId === col.id) setActiveCollectionId("all");
-                            pushToast({ kind: "info", title: `已删除专题「${col.name}」` });
-                          }}
-                          className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+
+                        {members.length > 0 ? (
+                          <ul className="space-y-1.5">
+                            {members.slice(0, 4).map((m) => (
+                              <li key={m.id}>
+                                <button
+                                  type="button"
+                                  onClick={() => openWorkspace(m)}
+                                  className="w-full text-left text-xs text-[var(--ink-secondary)] hover:text-[var(--accent)] truncate flex items-center gap-1.5"
+                                >
+                                  <FileText className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                                  <span className="truncate">
+                                    {cleanDisplayTitle(m.title || m.source_name)}
+                                  </span>
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="text-xs text-[var(--ink-muted)]">
+                            在资料卡片菜单或「多篇联读」中可将资料加入此专题。
+                          </p>
+                        )}
                       </div>
 
-                      {members.length > 0 ? (
-                        <ul className="space-y-1.5">
-                          {members.slice(0, 4).map((m) => (
-                            <li key={m.id}>
-                              <button
-                                type="button"
-                                onClick={() => openWorkspace(m)}
-                                className="w-full text-left text-xs text-[var(--ink-secondary)] hover:text-[var(--accent)] truncate flex items-center gap-1.5"
-                              >
-                                <FileText className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
-                                <span className="truncate">
-                                  {cleanDisplayTitle(m.title || m.source_name)}
-                                </span>
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <p className="text-xs text-[var(--ink-muted)]">
-                          在资料卡片菜单或「多篇联读」中可将资料加入此专题。
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2 pt-2">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        className="flex-1"
-                        onClick={() => {
-                          setActiveCollectionId(col.id);
-                          setActiveSpace("all");
-                        }}
-                      >
-                        筛选查看
-                      </Button>
-                      {members.length > 0 ? (
+                      <div className="flex items-center gap-2 pt-2">
                         <Button
                           size="sm"
-                          variant="primary"
+                          variant="secondary"
                           className="flex-1"
-                          onClick={() => askSources(members, `专题：${col.name}`)}
+                          onClick={() => openCollectionInLibrary(col.id)}
                         >
-                          <MessageSquare className="h-3.5 w-3.5" />
-                          专题联读
+                          筛选查看
                         </Button>
-                      ) : null}
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ) : (
-        /* Primary All Sources Space */
-        <>
-          {/* Quiet Filter Ribbon (No stacked heavy horizontal borders) */}
-          <div className="px-5 sm:px-6 pb-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {READING_FLOW_TABS.map((tab) => {
-                const active = readingFlow === tab.key;
-                return (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    onClick={() => setReadingFlow(tab.key)}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 h-7 px-3 rounded-full text-xs font-medium transition-colors whitespace-nowrap",
-                      active
-                        ? "v2-nav-active"
-                        : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    <span>{tab.label}</span>
-                    <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">
-                      {flowCounts[tab.key]}
-                    </span>
-                  </button>
-                );
-              })}
-
-              {activeCollection ? (
-                <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium">
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: activeCollection.color }}
-                  />
-                  {activeCollection.name}
-                  <button
-                    type="button"
-                    aria-label="清除专题筛选"
-                    onClick={() => setActiveCollectionId("all")}
-                    className="hover:opacity-75"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
-              ) : null}
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <div className="hidden md:flex items-center gap-0.5 p-0.5 rounded-full bg-[var(--bg-subtle)]">
-                {typeFilters.map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => setActiveType(t)}
-                    className={cn(
-                      "h-6 px-2.5 rounded-full text-xs font-medium transition-colors whitespace-nowrap",
-                      activeType === t
-                        ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {t}
-                  </button>
-                ))}
+                        {members.length > 0 ? (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            className="flex-1"
+                            onClick={() => askSources(members, `专题：${col.name}`)}
+                          >
+                            <MessageSquare className="h-3.5 w-3.5" />
+                            专题联读
+                          </Button>
+                        ) : null}
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
-
-              <button
-                type="button"
-                aria-pressed={includeArchived}
-                onClick={toggleIncludeArchived}
-                className={cn(
-                  "inline-flex items-center gap-1.5 h-7 px-3 rounded-full text-xs transition-colors whitespace-nowrap",
-                  includeArchived
-                    ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                    : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                )}
-              >
-                <Archive className="h-3.5 w-3.5" />
-                含归档
-              </button>
-            </div>
+            )}
           </div>
+        ) : (
+          /* Primary All Sources Space */
+          <>
+            {/* Compact Search & Filter Ribbon */}
+            <div className="px-5 sm:px-6 py-2.5 border-b border-[var(--border-default)] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {READING_FLOW_TABS.map((tab) => {
+                  const active = readingFlow === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setReadingFlow(tab.key)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap",
+                        active
+                          ? "v2-nav-active"
+                          : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      <span>{tab.label}</span>
+                      <span className="tabular-nums text-xs text-[var(--ink-muted)]">
+                        {flowCounts[tab.key]}
+                      </span>
+                    </button>
+                  );
+                })}
 
-          {/* Multi-Select Study Action Bar */}
-          {studySelectMode || selectedIds.length > 0 ? (
-            <div className="mx-5 sm:mx-6 mb-2 px-4 py-2 rounded-xl bg-[var(--accent-soft)] flex flex-wrap items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-2 text-xs sm:text-sm text-[var(--accent)]">
-                <Layers className="h-4 w-4 shrink-0" />
-                {selectedIds.length > 0 ? (
-                  <span className="font-medium tabular-nums">已选择 {selectedIds.length} 份资料</span>
-                ) : (
-                  <span>点选多份资料，发起跨文档 AI 联合问答或归入专题</span>
-                )}
+                {activeCollection ? (
+                  <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium">
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: activeCollection.color }}
+                    />
+                    <span>{activeCollection.name}</span>
+                    <button
+                      type="button"
+                      aria-label="清除专题筛选"
+                      onClick={() => selectSpaceFilter("")}
+                      className="hover:opacity-75"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ) : null}
+
+                {tagParam ? (
+                  <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[var(--bg-subtle)] text-[var(--ink-primary)] text-xs font-medium">
+                    <span>#{tagParam}</span>
+                    <button
+                      type="button"
+                      aria-label="清除标签筛选"
+                      onClick={clearTagFilter}
+                      className="hover:opacity-75"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ) : null}
+
+                {(activeCollection || tagParam) && overview ? (
+                  <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                    全库共 {overview.sources} 份
+                  </span>
+                ) : null}
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={selectedIds.length === 0}
-                  onClick={() => {
-                    const chosen = sources.filter((s) => selectedIds.includes(s.id));
-                    askSources(chosen, `已选 ${chosen.length} 份资料`);
-                  }}
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <label className="relative w-44 sm:w-52">
+                  <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    value={query}
+                    onChange={(e) => handleQueryChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing && query.trim()) {
+                        e.preventDefault();
+                        navigate(`/search?q=${encodeURIComponent(query.trim())}`);
+                      }
+                    }}
+                    placeholder="筛选标题或回车全局检索…"
+                    aria-label="筛选资料"
+                    className="w-full h-7 pl-8 pr-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-surface)] focus:border-[var(--accent)] focus:outline-none transition-colors"
+                  />
+                  {query ? (
+                    <button
+                      type="button"
+                      aria-label="清空搜索"
+                      onClick={() => handleQueryChange("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  ) : null}
+                </label>
+
+                <div className="hidden lg:flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)]">
+                  {typeFilters.map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setActiveType(t)}
+                      className={cn(
+                        "h-6 px-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap",
+                        activeType === t
+                          ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
+                          : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  aria-pressed={includeArchived}
+                  onClick={toggleIncludeArchived}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border text-xs transition-colors whitespace-nowrap",
+                    includeArchived
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                      : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]",
+                  )}
                 >
-                  <MessageSquare className="h-3.5 w-3.5" />
-                  针对所选提问
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={selectedIds.length === 0}
+                  <Archive className="h-3.5 w-3.5" />
+                  含归档
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={studySelectMode}
                   onClick={() => {
-                    setActiveSpace("collections");
-                    setCreatingCollection(true);
+                    setStudySelectMode((prev) => {
+                      if (prev) setSelectedIds([]);
+                      return !prev;
+                    });
                   }}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap",
+                    studySelectMode
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]",
+                  )}
                 >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  归入专题
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    setStudySelectMode(false);
-                    setSelectedIds([]);
-                  }}
-                >
-                  退出
-                </Button>
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>多篇联读</span>
+                  {studySelectMode && selectedIds.length > 0 ? (
+                    <span className="tabular-nums px-1.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)]">
+                      {selectedIds.length}
+                    </span>
+                  ) : null}
+                </button>
+
+                <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)]">
+                  <SimpleTooltip label="网格视图">
+                    <button
+                      type="button"
+                      aria-label="网格视图"
+                      aria-pressed={libraryView === "grid"}
+                      onClick={() => setLibraryView("grid")}
+                      className={cn(
+                        "h-6 w-6 inline-flex items-center justify-center rounded-md transition-colors",
+                        libraryView === "grid"
+                          ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                    </button>
+                  </SimpleTooltip>
+                  <SimpleTooltip label="列表视图">
+                    <button
+                      type="button"
+                      aria-label="列表视图"
+                      aria-pressed={libraryView === "list"}
+                      onClick={() => setLibraryView("list")}
+                      className={cn(
+                        "h-6 w-6 inline-flex items-center justify-center rounded-md transition-colors",
+                        libraryView === "list"
+                          ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      <ListIcon className="h-3.5 w-3.5" />
+                    </button>
+                  </SimpleTooltip>
+                </div>
               </div>
             </div>
-          ) : null}
 
-          {/* Main Grid / List Stream */}
-          <div className="flex-1 min-h-0 flex overflow-hidden">
-            <div className="flex-1 min-w-0 overflow-y-auto">
+            {/* Multi-Select Study Action Bar */}
+            {studySelectMode || selectedIds.length > 0 ? (
+              <div className="mx-5 sm:mx-6 mt-2.5 px-4 py-2 rounded-xl bg-[var(--accent-soft)] flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2 text-xs sm:text-sm text-[var(--accent)]">
+                  <Layers className="h-4 w-4 shrink-0" />
+                  {selectedIds.length > 0 ? (
+                    <span className="font-medium tabular-nums">已选择 {selectedIds.length} 份资料</span>
+                  ) : (
+                    <span>点选多份资料，发起跨文档 AI 联合问答或归入专题</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={selectedIds.length === 0}
+                    onClick={() => {
+                      const chosen = sources.filter((s) => selectedIds.includes(s.id));
+                      askSources(chosen, `已选 ${chosen.length} 份资料`);
+                    }}
+                  >
+                    <MessageSquare className="h-3.5 w-3.5" />
+                    针对所选提问
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={selectedIds.length === 0}
+                    onClick={() => {
+                      setActiveSpace("collections");
+                      setCreatingCollection(true);
+                    }}
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" />
+                    归入专题
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setStudySelectMode(false);
+                      setSelectedIds([]);
+                    }}
+                  >
+                    退出
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {/* Main Grid / List Stream */}
+            <div
+              ref={listScrollRef}
+              onScroll={handleLibraryScroll}
+              className="flex-1 min-h-0 overflow-y-auto"
+            >
               {isLoading ? (
                 <LibrarySkeleton grid={libraryView === "grid"} />
               ) : isError ? (
@@ -1032,7 +1331,7 @@ export default function LibraryPage() {
                     </Button>
                   }
                 />
-              ) : sources.length === 0 ? (
+              ) : sources.length === 0 && !debouncedQuery && activeType === "全部" && !spaceParam && !tagParam ? (
                 <EmptyState
                   illustration={<LibraryEmptyArt />}
                   title="资料库还是空的"
@@ -1048,15 +1347,16 @@ export default function LibraryPage() {
                 <EmptyState
                   icon={<Search className="h-5 w-5" />}
                   title="没有匹配的资料"
-                  description="调整搜索词、阅读状态或格式筛选即可查看全部资料。"
+                  description="调整搜索词、阅读状态、专题空间或格式筛选即可查看全部资料。"
                   action={
                     <Button
                       size="sm"
                       onClick={() => {
-                        setQuery("");
+                        handleQueryChange("");
                         setReadingFlow("all");
                         setActiveType("全部");
-                        setActiveCollectionId("all");
+                        selectSpaceFilter("");
+                        if (tagParam) clearTagFilter();
                       }}
                     >
                       显示全部资料
@@ -1069,9 +1369,14 @@ export default function LibraryPage() {
                     const title = cleanDisplayTitle(source.title || source.source_name);
                     const isSelected = selectedIds.includes(source.id);
                     const isArchived = Boolean(source.archived_at);
+                    const isHighlighted = flashHighlightId === source.id;
+                    const flipKey = `grid:${source.id}`;
                     return (
                       <div
                         key={source.id}
+                        ref={getSourceFlipRef(flipKey)}
+                        data-source-id={source.id}
+                        className={cn(isHighlighted && "v2-source-highlighted")}
                         onContextMenu={(e) => openSourceContextMenu(e, source, title, isArchived)}
                       >
                         <BookCoverCard
@@ -1094,9 +1399,9 @@ export default function LibraryPage() {
                   })}
                 </div>
               ) : (
-                <div className="py-2 px-3 sm:px-5">
+                <div className="py-3 px-4 sm:px-6 max-w-5xl mx-auto">
                   {groupedFiltered.map((group) => (
-                    <section key={group.label} className="mb-4">
+                    <section key={group.label} className="mb-5">
                       <div className="px-2.5 py-1.5 flex items-center justify-between text-xs font-medium text-[var(--ink-muted)]">
                         <span>{group.label}</span>
                         <span className="tabular-nums">{group.items.length}</span>
@@ -1107,19 +1412,23 @@ export default function LibraryPage() {
                           const type = sourceTypeLabel(source.type);
                           const { palette } = getBookCoverStyle(source.id, source.type);
                           const isSelected = selectedIds.includes(source.id);
-                          const isPeeked = peekSource?.id === source.id;
+                          const isPeeked = peekId === source.id;
+                          const isHighlighted = flashHighlightId === source.id;
                           const isArchived = Boolean(source.archived_at);
                           const runningTask = activeTaskBySource.get(source.id);
                           const readPct = readingProgress[source.id] ?? 0;
                           const graphCount = getGraphCount(source);
                           const annotationCount = getAnnotationCount(source.id);
+                          const flipKey = `list:${source.id}`;
 
                           return (
                             <div
                               key={source.id}
+                              ref={getSourceFlipRef(flipKey)}
+                              data-source-id={source.id}
                               onClick={() => {
-                                setPeekId(source.id);
                                 if (studySelectMode) toggleSelect(source.id);
+                                else setPeekId(source.id);
                               }}
                               onDoubleClick={() => {
                                 if (!studySelectMode) openWorkspace(source);
@@ -1129,6 +1438,7 @@ export default function LibraryPage() {
                               }
                               className={cn(
                                 "group px-3 py-2.5 rounded-xl flex items-center gap-3 transition-colors cursor-pointer",
+                                isHighlighted && "v2-source-highlighted",
                                 isSelected
                                   ? "bg-[var(--accent-soft)]"
                                   : isPeeked
@@ -1187,7 +1497,7 @@ export default function LibraryPage() {
                                   ) : null}
                                   {annotationCount > 0 ? (
                                     <span className="inline-flex items-center gap-1">
-                                      · <Highlighter className="h-3 w-3 text-[var(--warm)]" /> {annotationCount}
+                                      · <Highlighter className="h-3 w-3 text-[var(--ink-muted)]" /> {annotationCount}
                                     </span>
                                   ) : null}
                                   {source.captured_at ? <span>· {formatShortDate(source.captured_at)}</span> : null}
@@ -1202,7 +1512,7 @@ export default function LibraryPage() {
                                       e.stopPropagation();
                                       focusTask(runningTask.id);
                                     }}
-                                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium"
+                                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium tabular-nums"
                                   >
                                     <Loader2 className="h-3 w-3 animate-spin" />
                                     {Math.round(runningTask.progress ?? 0)}%
@@ -1211,7 +1521,7 @@ export default function LibraryPage() {
                                 <Button
                                   size="sm"
                                   variant="ghost"
-                                  className="opacity-0 group-hover:opacity-100 transition-opacity"
+                                  className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     openWorkspace(source);
@@ -1232,33 +1542,68 @@ export default function LibraryPage() {
                   ))}
                 </div>
               )}
-            </div>
 
-            {/* Clean Right Peek Inspector in List View */}
-            {libraryView === "list" && peekSource && !isLoading && !isError ? (() => {
-              const pTitle = cleanDisplayTitle(peekSource.title || peekSource.source_name);
-              const pChunks = sourceChunkCount(peekSource);
-              return (
-                <aside
-                  aria-label="资料速览"
-                  className="hidden xl:flex flex-col w-80 shrink-0 h-full bg-[var(--bg-app)] overflow-y-auto p-5 space-y-5"
-                >
-                  <div className="space-y-2">
-                    <span className="text-xs font-medium text-[var(--accent)]">
-                      {sourceTypeLabel(peekSource.type)}
-                    </span>
-                    <h2 className="text-base font-semibold text-[var(--ink-primary)] leading-snug">
-                      {pTitle}
-                    </h2>
-                    {peekSource.summary ? (
-                      <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
-                        {peekSource.summary}
-                      </p>
+              {hasNextPage ? (
+                <div className="py-5 flex justify-center">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={isFetchingNextPage}
+                    onClick={() => void fetchNextPage()}
+                  >
+                    {isFetchingNextPage ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : null}
-                  </div>
+                    {isFetchingNextPage ? "正在加载更多…" : "加载更多资料"}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          </>
+        )}
+
+        {/* Right-Sliding Source Peek Sheet */}
+        <Sheet
+          open={Boolean(peekSource)}
+          onOpenChange={(open) => {
+            if (!open) setPeekId(null);
+          }}
+        >
+          {peekSource ? (() => {
+            const pTitle = cleanDisplayTitle(peekSource.title || peekSource.source_name);
+            const pChunks = sourceChunkCount(peekSource);
+            const pAnnotations = getAnnotationCount(peekSource.id);
+            const pReadPct = readingProgress[peekSource.id] ?? 0;
+            return (
+              <SheetContent side="right" aria-label="资料速览">
+                <SheetHeader className="pr-10">
+                  <span className="text-xs font-medium text-[var(--accent)]">
+                    {sourceTypeLabel(peekSource.type)}
+                    {peekSource.archived_at ? " · 已归档" : ""}
+                  </span>
+                  <SheetTitle className="leading-snug">{pTitle}</SheetTitle>
+                  <SheetDescription className="tabular-nums">
+                    第 {peekSource.version || 1} 版 · {pChunks} 片段
+                    {pReadPct > 0 ? ` · 已读 ${pReadPct}%` : ""}
+                  </SheetDescription>
+                </SheetHeader>
+
+                <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+                  {peekSource.summary ? (
+                    <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
+                      {peekSource.summary}
+                    </p>
+                  ) : null}
 
                   <div className="space-y-2">
-                    <Button variant="primary" className="w-full" onClick={() => openWorkspace(peekSource)}>
+                    <Button
+                      variant="primary"
+                      className="w-full"
+                      onClick={() => {
+                        setPeekId(null);
+                        openWorkspace(peekSource);
+                      }}
+                    >
                       <BookOpen className="h-4 w-4" />
                       打开阅读与伴读
                     </Button>
@@ -1276,17 +1621,29 @@ export default function LibraryPage() {
                         size="sm"
                         variant="secondary"
                         className="w-full"
-                        onClick={() => askSources([peekSource], pTitle)}
+                        onClick={() => {
+                          setPeekId(null);
+                          askSources([peekSource], pTitle);
+                        }}
                       >
                         <MessageSquare className="h-3.5 w-3.5" />
                         发起问答
                       </Button>
                     </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="w-full"
+                      onClick={() => openDetachedSource(peekSource, pTitle)}
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      拆出为独立桌面窗口
+                    </Button>
                   </div>
 
                   {peekGraphs.length > 0 ? (
                     <div className="space-y-2">
-                      <p className="text-xs font-medium text-[var(--ink-secondary)]">
+                      <p className="text-xs font-medium text-[var(--ink-secondary)] tabular-nums">
                         关联线索白板（{peekGraphs.length}）
                       </p>
                       <ul className="space-y-1.5">
@@ -1294,8 +1651,11 @@ export default function LibraryPage() {
                           <li key={g.id}>
                             <button
                               type="button"
-                              onClick={() => navigate(`/knowledge?graph=${encodeURIComponent(g.id)}`)}
-                              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-left transition-colors"
+                              onClick={() => {
+                                setPeekId(null);
+                                navigate(`/knowledge?graph=${encodeURIComponent(g.id)}`);
+                              }}
+                              className="w-full flex items-center gap-2 px-3 py-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] text-left transition-colors"
                             >
                               <GitBranch className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                               <span className="text-xs text-[var(--ink-primary)] truncate">
@@ -1308,7 +1668,32 @@ export default function LibraryPage() {
                     </div>
                   ) : null}
 
-                  <dl className="pt-3 border-t border-[var(--border-default)] space-y-1.5 text-xs text-[var(--ink-muted)] tabular-nums">
+                  {peekCollections.length > 0 ? (
+                    <div className="space-y-2">
+                      <p className="text-xs font-medium text-[var(--ink-secondary)]">所属专题</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {peekCollections.map((col) => (
+                          <button
+                            key={col.id}
+                            type="button"
+                            onClick={() => {
+                              setPeekId(null);
+                              openCollectionInLibrary(col.id);
+                            }}
+                            className="inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+                          >
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: col.color }}
+                            />
+                            {col.name}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <dl className="pt-3 border-t border-[var(--border-default)] space-y-2 text-xs text-[var(--ink-muted)] tabular-nums">
                     <div className="flex items-center justify-between gap-2">
                       <dt>索引状态</dt>
                       <dd>
@@ -1323,13 +1708,25 @@ export default function LibraryPage() {
                         第 {peekSource.version || 1} 版 · {pChunks} 片段
                       </dd>
                     </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <dt>划线摘录</dt>
+                      <dd className="text-[var(--ink-secondary)]">{pAnnotations} 条</dd>
+                    </div>
+                    {peekSource.captured_at ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <dt>收入时间</dt>
+                        <dd className="text-[var(--ink-secondary)]">
+                          {formatShortDate(peekSource.captured_at)}
+                        </dd>
+                      </div>
+                    ) : null}
                   </dl>
-                </aside>
-              );
-            })() : null}
-          </div>
-        </>
-      )}
-    </div>
+                </div>
+              </SheetContent>
+            );
+          })() : null}
+        </Sheet>
+      </div>
+    </TooltipProvider>
   );
 }

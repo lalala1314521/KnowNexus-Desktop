@@ -129,6 +129,89 @@ class TestSourceAnnotationsPersistenceAndRetrieval(unittest.TestCase):
         self.assertEqual(diag3["candidate_counts"]["annotations"], 1)
         self.assertIn("脑裂防护依赖多数派交集", ctx3)
 
+    def test_pdf_page_and_rects_anchor_validation_and_persistence(self) -> None:
+        from pydantic import ValidationError
+        from app.web.schemas import SourceAnnotationCreate
+
+        # 1. Valid PDF text-layer annotation (quote + page + normalized rects)
+        created = repository.create_source_annotation(
+            self.src1["id"],
+            self.ver1["id"],
+            "Spaced repetition strengthens long-term stability.",
+            note="Figure 2 caption",
+            color="sky",
+            page=3,
+            rects=[{"x": 0.12, "y": 0.25, "w": 0.65, "h": 0.04}],
+        )
+        self.assertEqual(created["page"], 3)
+        self.assertEqual(len(created["rects"]), 1)
+        self.assertAlmostEqual(created["rects"][0]["x"], 0.12, places=4)
+
+        fetched = repository.get_source_annotation(created["id"])
+        self.assertIsNotNone(fetched)
+        self.assertEqual(fetched["page"], 3)
+        self.assertEqual(fetched["rects"][0]["w"], 0.65)
+
+        # 2. Scanned-PDF marquee box annotation (empty quote allowed when page+rects given)
+        boxed = repository.create_source_annotation(
+            self.src1["id"],
+            self.ver1["id"],
+            "",
+            note="扫描件图表区域",
+            color="amber",
+            page=5,
+            rects=[{"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.3}],
+        )
+        self.assertEqual(boxed["page"], 5)
+        self.assertIn("第 5 页", boxed["quote"])
+
+        # 3. Repository & Schema validation errors (page < 1, empty rects, out-of-bounds, missing page)
+        with self.assertRaises(ValueError):
+            repository.create_source_annotation(
+                self.src1["id"], self.ver1["id"], "q", page=0, rects=[{"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}]
+            )
+        with self.assertRaises(ValueError):
+            repository.create_source_annotation(
+                self.src1["id"], self.ver1["id"], "q", page=1, rects=[]
+            )
+        with self.assertRaises(ValueError):
+            repository.create_source_annotation(
+                self.src1["id"], self.ver1["id"], "q", page=None, rects=[{"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}]
+            )
+        with self.assertRaises(ValueError):
+            repository.create_source_annotation(
+                self.src1["id"], self.ver1["id"], "q", page=1, rects=[{"x": 0.8, "y": 0.1, "w": 0.5, "h": 0.1}]
+            )
+        with self.assertRaises(ValueError):
+            repository.create_source_annotation(
+                self.src1["id"], self.ver1["id"], "q", page=1, rects=[{"x": -0.1, "y": 0.1, "w": 0.2, "h": 0.1}]
+            )
+        with self.assertRaises(ValidationError):
+            SourceAnnotationCreate(
+                source_version_id=self.ver1["id"],
+                quote="q",
+                page=1,
+                rects=[],
+            )
+        with self.assertRaises(ValidationError):
+            SourceAnnotationCreate(
+                source_version_id=self.ver1["id"],
+                quote="q",
+                page=1,
+                rects=[{"x": 0.7, "y": 0.2, "w": 0.4, "h": 0.1}],
+            )
+
+        # 4. Backward compatibility: text-only annotation has page=None, rects=None
+        legacy = repository.create_source_annotation(
+            self.src1["id"],
+            self.ver1["id"],
+            "传统字符偏移标注",
+            char_start=0,
+            char_end=8,
+        )
+        self.assertIsNone(legacy["page"])
+        self.assertIsNone(legacy["rects"])
+
 
 if __name__ == "__main__":
     unittest.main()

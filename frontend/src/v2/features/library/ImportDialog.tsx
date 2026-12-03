@@ -1,17 +1,20 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
-import { CheckCircle2, FileUp, FolderOpen, Globe, Loader2, Sparkles, Type } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
+import { CheckCircle2, FileUp, FolderOpen, Globe, Loader2, Sparkles, Type, Video } from "lucide-react";
 import { api } from "../../../api";
 import { useInvalidateWorkspace } from "../../api/queries";
 import { Button } from "../../components/ui/Button";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
 import { FieldLabel, Input, Textarea } from "../../components/ui/Input";
+import { CompactSelect, type SelectOption } from "../../components/ui/Select";
 import { Switch } from "../../components/ui/Switch";
+import { AnimatedTabs, type AnimatedTabItem } from "../../components/ui/Tabs";
 import { cn } from "../../lib/cn";
+import { desktopBridge, isTauriDesktop } from "../../lib/desktopBridge";
 import { errorMessage, formatBytes } from "../../lib/format";
 import { useTaskStore } from "../../stores/taskStore";
 import { useUiStore } from "../../stores/uiStore";
 
-type ImportTab = "file" | "paste" | "url" | "vault";
+type ImportTab = "file" | "paste" | "url" | "video" | "vault";
 type GenDepth = "overview" | "standard" | "deep";
 
 type VaultReport = {
@@ -20,6 +23,56 @@ type VaultReport = {
   files_found: number;
   errors: string[];
 };
+
+type VideoPreview = {
+  title: string;
+  content: string;
+  charCount: number;
+  excerpt: string;
+};
+
+type RecentImportItem = {
+  title: string;
+  kind: ImportTab;
+  time: string;
+  ok: boolean;
+  error?: string;
+};
+
+const RECENT_IMPORTS_KEY = "nexus-v2:recent-imports";
+
+const DEPTH_OPTIONS: ReadonlyArray<SelectOption<GenDepth>> = [
+  { value: "overview", label: "精简（快且省 Token）" },
+  { value: "standard", label: "标准（均衡）" },
+  { value: "deep", label: "深入（深度推理）" },
+];
+
+function readRecentImports(): RecentImportItem[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_IMPORTS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as RecentImportItem[]).slice(0, 10) : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentImport(entry: Omit<RecentImportItem, "time">): RecentImportItem[] {
+  const next: RecentImportItem[] = [
+    {
+      ...entry,
+      time: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }),
+    },
+    ...readRecentImports(),
+  ].slice(0, 10);
+  try {
+    window.localStorage.setItem(RECENT_IMPORTS_KEY, JSON.stringify(next));
+  } catch {
+    // Restricted storage is non-fatal.
+  }
+  return next;
+}
 
 function isHttpUrl(value: string): boolean {
   try {
@@ -45,10 +98,14 @@ export function ImportDialog() {
   const [file, setFile] = useState<File | null>(null);
   const [pasteText, setPasteText] = useState("");
   const [urlText, setUrlText] = useState("");
+  const [videoUrl, setVideoUrl] = useState("");
+  const [videoPreview, setVideoPreview] = useState<VideoPreview | null>(null);
+  const [fetchingVideo, setFetchingVideo] = useState(false);
   const [vaultPath, setVaultPath] = useState("");
   const [vaultLimit, setVaultLimit] = useState("50");
   const [vaultResult, setVaultResult] = useState<VaultReport | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [recentImports, setRecentImports] = useState<RecentImportItem[]>(() => readRecentImports());
 
   const [autoGenerate, setAutoGenerate] = useState(true);
   const [learningGoal, setLearningGoal] = useState("理解核心主线与关键概念");
@@ -68,6 +125,8 @@ export function ImportDialog() {
     setFile(null);
     setPasteText("");
     setUrlText("");
+    setVideoUrl("");
+    setVideoPreview(null);
     setVaultResult(null);
     setError("");
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -75,9 +134,11 @@ export function ImportDialog() {
 
   const canSubmit =
     !submitting &&
+    !fetchingVideo &&
     ((tab === "file" && Boolean(file)) ||
       (tab === "paste" && pasteText.trim().length > 0) ||
       (tab === "url" && isHttpUrl(urlText)) ||
+      (tab === "video" && Boolean(videoPreview?.content.trim())) ||
       (tab === "vault" && vaultPath.trim().length > 0));
 
   const onFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -103,6 +164,48 @@ export function ImportDialog() {
     }
   };
 
+  const handlePickDirectory = async () => {
+    try {
+      const picked = await desktopBridge.fs.pickDirectory();
+      if (picked) {
+        setVaultPath(picked);
+        setError("");
+      }
+    } catch (err) {
+      setError(errorMessage(err, "无法打开系统目录选择器，请手动粘贴路径。"));
+    }
+  };
+
+  const handleFetchVideoSubtitle = async () => {
+    if (!isHttpUrl(videoUrl) || fetchingVideo) return;
+    setFetchingVideo(true);
+    setError("");
+    setVideoPreview(null);
+    try {
+      const res = await api.videoSubtitle(videoUrl.trim());
+      const content = (res.content || "").trim();
+      if (!content) {
+        throw new Error("未提取到可用字幕文本，请确认该视频包含公开字幕。");
+      }
+      const previewTitle =
+        (typeof res.preview?.title === "string" && res.preview.title.trim()) ||
+        (res.source_name || "").trim() ||
+        videoUrl.trim().replace(/^https?:\/\//, "").slice(0, 48);
+      setVideoPreview({
+        title: previewTitle,
+        content,
+        charCount: content.length,
+        excerpt: content.slice(0, 200),
+      });
+    } catch (err) {
+      const msg = errorMessage(err, "获取视频字幕失败，请检查链接或网络环境。");
+      setError(msg);
+      setRecentImports(recordRecentImport({ title: videoUrl.trim().slice(0, 40), kind: "video", ok: false, error: msg }));
+    } finally {
+      setFetchingVideo(false);
+    }
+  };
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
@@ -110,7 +213,6 @@ export function ImportDialog() {
     setError("");
     setSubmitting(true);
 
-    // Local Obsidian Vault / Markdown Folder batch import
     if (tab === "vault") {
       setVaultResult(null);
       try {
@@ -118,6 +220,13 @@ export function ImportDialog() {
         const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(500, parsedLimit) : undefined;
         const result = await api.importVault(vaultPath.trim(), limit);
         setVaultResult(result);
+        setRecentImports(
+          recordRecentImport({
+            title: `${vaultPath.trim()} (+${result.imported})`,
+            kind: "vault",
+            ok: true,
+          }),
+        );
         invalidateWorkspace();
         pushToast({
           kind: "success",
@@ -125,7 +234,9 @@ export function ImportDialog() {
           description: result.duplicate_skipped > 0 ? `已跳过 ${result.duplicate_skipped} 份重复文档` : undefined,
         });
       } catch (err) {
-        setError(errorMessage(err, "本地目录导入失败，请核对路径是否存在且可读"));
+        const msg = errorMessage(err, "本地目录导入失败，请核对路径是否存在且可读");
+        setError(msg);
+        setRecentImports(recordRecentImport({ title: vaultPath.trim(), kind: "vault", ok: false, error: msg }));
       } finally {
         setSubmitting(false);
       }
@@ -137,21 +248,27 @@ export function ImportDialog() {
         ? { file }
         : tab === "paste"
           ? { text: pasteText.trim() }
-          : { url: urlText.trim() };
+          : tab === "video" && videoPreview
+            ? { text: `# ${videoPreview.title}\n\n来源：${videoUrl.trim()}\n\n${videoPreview.content}` }
+            : { url: urlText.trim() };
 
     const draftTitle =
       tab === "file" && file
         ? file.name
         : tab === "url"
           ? urlText.trim().replace(/^https?:\/\//, "").slice(0, 48)
-          : pasteText.trim().split(/\r?\n/)[0].slice(0, 42) || "粘贴文本";
+          : tab === "video" && videoPreview
+            ? videoPreview.title
+            : pasteText.trim().split(/\r?\n/)[0].slice(0, 42) || "粘贴文本";
 
     const taskId = `import-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     try {
       const parsed = await api.parseSource(payload);
       if (parsed.parse_status === "failed" || parsed.parse_error) {
-        setError(parsed.parse_error || "资料解析失败，请检查文件或链接内容。");
+        const msg = parsed.parse_error || "资料解析失败，请检查文件或链接内容。";
+        setError(msg);
+        setRecentImports(recordRecentImport({ title: draftTitle, kind: tab, ok: false, error: msg }));
         setSubmitting(false);
         return;
       }
@@ -159,6 +276,7 @@ export function ImportDialog() {
       const title = parsed.source_name || draftTitle;
       const sourceId = parsed.source_id;
       const versionId = parsed.version_id;
+      setRecentImports(recordRecentImport({ title, kind: tab, ok: true }));
       invalidateWorkspace();
 
       if (autoGenerate && parsed.content?.trim()) {
@@ -211,23 +329,29 @@ export function ImportDialog() {
         setSubmitting(false);
       }
     } catch (err) {
-      setError(errorMessage(err, "导入失败，请稍后重试"));
+      const msg = errorMessage(err, "导入失败，请稍后重试");
+      setError(msg);
+      setRecentImports(recordRecentImport({ title: draftTitle, kind: tab, ok: false, error: msg }));
       setSubmitting(false);
     }
   };
 
-  const tabs: Array<{ id: ImportTab; label: string; icon: typeof FileUp }> = [
-    { id: "file", label: "上传文件", icon: FileUp },
-    { id: "paste", label: "粘贴正文", icon: Type },
-    { id: "url", label: "网页链接", icon: Globe },
-    { id: "vault", label: "本地目录", icon: FolderOpen },
-  ];
+  const tabItems = useMemo<ReadonlyArray<AnimatedTabItem<ImportTab>>>(
+    () => [
+      { value: "file", label: "上传文件", icon: <FileUp className="h-3.5 w-3.5" /> },
+      { value: "paste", label: "粘贴正文", icon: <Type className="h-3.5 w-3.5" /> },
+      { value: "url", label: "网页链接", icon: <Globe className="h-3.5 w-3.5" /> },
+      { value: "video", label: "视频字幕", icon: <Video className="h-3.5 w-3.5" /> },
+      { value: "vault", label: "本地目录", icon: <FolderOpen className="h-3.5 w-3.5" /> },
+    ],
+    [],
+  );
 
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!submitting) {
+        if (!submitting && !fetchingVideo) {
           setOpen(next);
           if (!next) {
             setError("");
@@ -238,44 +362,23 @@ export function ImportDialog() {
     >
       <DialogContent
         title="放入新资料"
-        description="支持单份文件、正文粘贴、网页抓取，或批量导入本地 Obsidian / Markdown 笔记目录。"
+        description="支持单份文件、正文粘贴、网页抓取、视频字幕提取，或批量导入本地 Markdown 文件夹。"
       >
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-          {/* Mode Tabs */}
-          <div
-            role="tablist"
-            aria-label="导入方式"
-            className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)]"
-          >
-            {tabs.map((item) => {
-              const Icon = item.icon;
-              const active = tab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => {
-                    setTab(item.id);
-                    setError("");
-                    setVaultResult(null);
-                  }}
-                  className={cn(
-                    "flex items-center justify-center gap-1.5 h-8 rounded-md text-xs font-medium transition-colors",
-                    active
-                      ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {item.label}
-                </button>
-              );
-            })}
+          <div className="overflow-x-auto">
+            <AnimatedTabs<ImportTab>
+              value={tab}
+              onValueChange={(nextTab) => {
+                setTab(nextTab);
+                setError("");
+                setVaultResult(null);
+              }}
+              items={tabItems}
+              ariaLabel="导入方式"
+              className="max-w-full"
+            />
           </div>
 
-          {/* Tab Panel */}
           {tab === "file" ? (
             <label
               onDragOver={onDragOver}
@@ -301,7 +404,7 @@ export function ImportDialog() {
               {file ? (
                 <div>
                   <p className="text-sm font-medium text-[var(--ink-primary)]">{file.name}</p>
-                  <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                  <p className="text-xs text-[var(--ink-muted)] mt-0.5 tabular-nums">
                     {formatBytes(file.size)} · 点击可重新选择
                   </p>
                 </div>
@@ -311,7 +414,7 @@ export function ImportDialog() {
                     点击选择文件，或拖拽到此处
                   </p>
                   <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-                    支持 PDF（智能排版 + 原件双模）、DOCX（保留粗斜体/链接/表格）、Markdown（含本地 LaTeX 公式）、HTML、Notebook、代码与字幕（最大 50 MB）
+                    支持 PDF（智能排版 + 原件双模）、DOCX、Markdown（含本地 LaTeX 公式）、HTML、Notebook、代码与字幕（最大 50 MB）
                   </p>
                 </div>
               )}
@@ -353,22 +456,76 @@ export function ImportDialog() {
                 <p className="mt-1.5 text-xs text-[var(--warn)]">请输入以 http:// 或 https:// 开头的有效地址。</p>
               ) : null}
             </div>
+          ) : tab === "video" ? (
+            <div className="space-y-3">
+              <div>
+                <FieldLabel htmlFor="import-video-url" hint="先预览字幕再入库">
+                  视频链接（YouTube / B 站 / 字幕直链）
+                </FieldLabel>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="import-video-url"
+                    type="url"
+                    placeholder="https://www.bilibili.com/video/BV..."
+                    value={videoUrl}
+                    onChange={(e) => {
+                      setVideoUrl(e.target.value);
+                      setVideoPreview(null);
+                      setError("");
+                    }}
+                    autoFocus
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!isHttpUrl(videoUrl) || fetchingVideo}
+                    onClick={() => void handleFetchVideoSubtitle()}
+                  >
+                    {fetchingVideo ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Video className="h-3.5 w-3.5" />}
+                    {fetchingVideo ? "提取中…" : "预览字幕"}
+                  </Button>
+                </div>
+              </div>
+              {videoPreview ? (
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-medium text-[var(--ink-primary)] truncate">{videoPreview.title}</p>
+                    <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
+                      共 {videoPreview.charCount} 字
+                    </span>
+                  </div>
+                  <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
+                    {videoPreview.excerpt}
+                    {videoPreview.charCount > 200 ? "…" : ""}
+                  </p>
+                </div>
+              ) : null}
+            </div>
           ) : (
             <div className="space-y-3">
               <div>
                 <FieldLabel htmlFor="import-vault-path" hint="由本机服务端扫描并去重导入">
                   Obsidian Vault 或 Markdown 文件夹路径
                 </FieldLabel>
-                <Input
-                  id="import-vault-path"
-                  placeholder="例如：D:\Notes\MyVault"
-                  value={vaultPath}
-                  onChange={(e) => {
-                    setVaultPath(e.target.value);
-                    setError("");
-                  }}
-                  autoFocus
-                />
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="import-vault-path"
+                    placeholder="例如：D:\Notes\MyVault"
+                    value={vaultPath}
+                    onChange={(e) => {
+                      setVaultPath(e.target.value);
+                      setError("");
+                    }}
+                    autoFocus
+                  />
+                  {isTauriDesktop() ? (
+                    <Button type="button" size="sm" variant="outline" onClick={() => void handlePickDirectory()}>
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      选择文件夹…
+                    </Button>
+                  ) : null}
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-3 items-end">
                 <div>
@@ -413,7 +570,7 @@ export function ImportDialog() {
                   </div>
                   {vaultResult.errors.length > 0 ? (
                     <details className="text-xs text-[var(--danger)]">
-                      <summary className="cursor-pointer">
+                      <summary className="cursor-pointer tabular-nums">
                         {vaultResult.errors.length} 个文件未能导入（点击查看）
                       </summary>
                       <ul className="mt-1 list-disc pl-4 space-y-0.5 max-h-24 overflow-y-auto">
@@ -428,9 +585,8 @@ export function ImportDialog() {
             </div>
           )}
 
-          {/* Generation Options (Single-document modes only) */}
           {tab !== "vault" ? (
-            <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 space-y-3">
+            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <Sparkles className="h-4 w-4 text-[var(--accent)]" />
@@ -461,23 +617,37 @@ export function ImportDialog() {
                     />
                   </div>
                   <div>
-                    <FieldLabel htmlFor="import-depth" className="mb-1">
-                      提取深度
-                    </FieldLabel>
-                    <select
-                      id="import-depth"
+                    <FieldLabel className="mb-1">提取深度</FieldLabel>
+                    <CompactSelect<GenDepth>
                       value={depth}
-                      onChange={(e) => setDepth(e.target.value as GenDepth)}
-                      className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-surface)] text-[var(--ink-primary)] border border-[var(--border-strong)] text-xs focus:border-[var(--accent)] focus:outline-none"
-                    >
-                      <option value="overview">精简（快且省 Token）</option>
-                      <option value="standard">标准（均衡）</option>
-                      <option value="deep">深入（深度推理）</option>
-                    </select>
+                      onValueChange={setDepth}
+                      options={DEPTH_OPTIONS}
+                      ariaLabel="提取深度"
+                      className="h-8 text-xs"
+                    />
                   </div>
                 </div>
               ) : null}
             </div>
+          ) : null}
+
+          {recentImports.length > 0 ? (
+            <details className="text-xs text-[var(--ink-muted)]">
+              <summary className="cursor-pointer select-none hover:text-[var(--ink-primary)] tabular-nums">
+                最近导入记录 ({recentImports.length})
+              </summary>
+              <ul className="mt-1.5 space-y-1 max-h-24 overflow-y-auto">
+                {recentImports.map((rec, idx) => (
+                  <li key={`${rec.time}-${idx}`} className="flex items-center justify-between gap-2">
+                    <span className={cn("truncate", rec.ok ? "text-[var(--ink-secondary)]" : "text-[var(--danger)]")}>
+                      {rec.ok ? "✓" : "✕"} {rec.title}
+                      {rec.error ? `（${rec.error}）` : ""}
+                    </span>
+                    <span className="shrink-0 tabular-nums">{rec.time}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
           ) : null}
 
           {error ? (
@@ -498,9 +668,11 @@ export function ImportDialog() {
                   : "正在解析入库…"
                 : tab === "vault"
                   ? "开始批量导入"
-                  : autoGenerate
-                    ? "导入并生成脉络"
-                    : "立即导入"}
+                  : tab === "video"
+                    ? "导入字幕为资料"
+                    : autoGenerate
+                      ? "导入并生成脉络"
+                      : "立即导入"}
             </Button>
           </div>
         </form>

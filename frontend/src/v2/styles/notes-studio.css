@@ -1,13 +1,8 @@
-/* Bear x Capacities Three-Pane Notes Studio Styles (lazy chunk, 0 entry CSS bytes) */
+/* Two-Pane Notes Studio Styles (lazy chunk, 0 entry CSS bytes) */
 
 .ns-pane-scroll {
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
-}
-
-.ns-bear-rail {
-  background-color: var(--bear-rail);
-  color: var(--bear-rail-ink);
 }
 
 .ns-list-pane {
@@ -15,33 +10,20 @@
 }
 @media (min-width: 768px) {
   .ns-list-pane {
-    width: 274px;
+    width: 280px;
   }
 }
 
-.ns-bear-rail-item {
-  color: var(--bear-rail-muted);
-  transition: background-color 140ms ease, color 140ms ease;
-}
-.ns-bear-rail-item:hover {
-  background-color: rgba(255, 255, 255, 0.06);
-  color: var(--bear-rail-ink);
-}
-.ns-bear-rail-item[data-active="true"] {
-  background-color: var(--bear-rail-active);
-  color: var(--bear-rail-ink);
-  font-weight: 600;
-}
-.ns-bear-tag-active {
-  background-color: rgba(168, 85, 247, 0.28);
-  color: #e9d5ff;
+.ns-tag-active {
+  background-color: var(--accent-soft);
+  color: var(--accent);
   font-weight: 500;
 }
 
 .ns-note-card {
   position: relative;
   border-radius: 12px;
-  transition: background-color 140ms ease;
+  transition: background-color var(--motion-fast, 140ms) var(--ease-out-crisp, ease);
 }
 .ns-note-card:hover {
   background-color: var(--bg-hover);
@@ -64,17 +46,21 @@
 }
 
 .ns-floating-pill {
+  right: max(1.25rem, var(--win-controls-inset-right, 0px));
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-default);
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
 }
 
 .ns-info-popover {
-  background-color: var(--glass-island-bg);
-  -webkit-backdrop-filter: blur(22px) saturate(170%);
-  backdrop-filter: blur(22px) saturate(170%);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--glass-island-shadow);
+  width: 284px;
+  max-height: min(72dvh, 520px);
+}
+
+.ns-info-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
 }
 
 .ns-quote-highlight {

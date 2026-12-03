@@ -3,7 +3,35 @@ import { createRoot } from "react-dom/client";
 import { HashRouter } from "react-router-dom";
 import { configureApiConnection } from "./api";
 import App from "./v2/entry";
-import { desktopBridge, isTauriDesktop } from "./v2/lib/desktopBridge";
+import { desktopBridge, isDetachedWindow, isTauriDesktop } from "./v2/lib/desktopBridge";
+import { LAST_ROUTE_KEY, resolveInitialRoute } from "./v2/lib/lastRoute";
+
+declare global {
+  interface Window {
+    __KN_DETACHED_ROUTE__?: unknown;
+  }
+}
+
+// Detached windows pass their target route through an initialization script
+// instead of embedding a fragment in WebviewUrl::App (which resolves to
+// about:blank). Apply it before HashRouter mounts, and never read LAST_ROUTE_KEY
+// when opening a detached window.
+const rawDetachedRoute = window.__KN_DETACHED_ROUTE__;
+const detachedRoute = typeof rawDetachedRoute === "string" ? rawDetachedRoute.trim() : "";
+if (detachedRoute.length > 0) {
+  const normalizedDetached = detachedRoute.startsWith("/") ? detachedRoute : `/${detachedRoute}`;
+  window.location.hash = `#${normalizedDetached}`;
+} else if (!isDetachedWindow()) {
+  try {
+    const restored = resolveInitialRoute(
+      window.localStorage.getItem(LAST_ROUTE_KEY),
+      window.location.hash,
+    );
+    if (restored) window.location.hash = `#${restored}`;
+  } catch {
+    // Restricted storage: start from the default route.
+  }
+}
 
 async function bootstrap() {
   const connection = await desktopBridge.init();

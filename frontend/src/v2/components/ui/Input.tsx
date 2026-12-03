@@ -1,4 +1,4 @@
-import { forwardRef, type InputHTMLAttributes, type TextareaHTMLAttributes } from "react";
+import { forwardRef, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from "react";
 import { cn } from "../../lib/cn";
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input(
@@ -9,7 +9,7 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
     <input
       ref={ref}
       className={cn(
-        "w-full h-9 px-3.5 rounded-xl bg-[var(--bg-subtle)] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] border border-transparent text-sm transition-colors focus:bg-[var(--bg-surface)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50",
+        "w-full h-9 px-3 rounded-lg bg-[var(--bg-surface)] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] border border-[var(--border-default)] text-sm shadow-xs transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)] disabled:opacity-50 disabled:pointer-events-none",
         className,
       )}
       {...props}
@@ -23,7 +23,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<H
       <textarea
         ref={ref}
         className={cn(
-          "w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-subtle)] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] border border-transparent text-sm leading-relaxed transition-colors focus:bg-[var(--bg-surface)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50 resize-y",
+          "w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] border border-[var(--border-default)] text-sm leading-relaxed shadow-xs transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)] disabled:opacity-50 disabled:pointer-events-none resize-y",
           className,
         )}
         {...props}
@@ -38,7 +38,7 @@ export function FieldLabel({
   hint,
   className,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   htmlFor?: string;
   hint?: string;
   className?: string;

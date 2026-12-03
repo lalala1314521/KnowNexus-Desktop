@@ -19,9 +19,14 @@ import {
   Type,
 } from "lucide-react";
 import { useSourcesQuery } from "../../api/queries";
+import { AnimatedTabs } from "../../components/ui/Tabs";
+import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { desktopBridge, isMacPlatform, isTauriDesktop, openExternalUrl } from "../../lib/desktopBridge";
+import { desktopBridge, openExternalUrl } from "../../lib/desktopBridge";
 import { cleanDisplayTitle } from "../../lib/format";
+import { buildKnowledgeHref } from "../../lib/navigation";
+import { deleteAnnotationWithUndo } from "../../lib/trashActions";
+import { sourceLocatorHref } from "../search/searchUtils";
 import {
   formatAnnotationsMarkdown,
   registerAnnotationIdReconciler,
@@ -84,7 +89,6 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
   const updateNote = useAnnotationStore((s) => s.updateNote);
   const updateColor = useAnnotationStore((s) => s.updateColor);
-  const removeAnnotation = useAnnotationStore((s) => s.removeAnnotation);
   const setAnnotationStyle = useNotesExtensionStore((s) => s.setAnnotationStyle);
 
   const threadParam = params.get("thread");
@@ -143,6 +147,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   }, [routeSourceId, sources, readerMeta?.title]);
 
   useEffect(() => {
+    if (!currentSourceTitle) return;
+    void desktopBridge.window.setTitle(`${currentSourceTitle} · 脉络 KnowNexus`);
+  }, [currentSourceTitle]);
+
+  useEffect(() => {
     return registerAnnotationIdReconciler((tempId, serverId) => {
       setActiveNoteId((cur) => (cur === tempId ? serverId : cur));
       setJumpHlSignal((cur) => (cur && cur.id === tempId ? { ...cur, id: serverId } : cur));
@@ -161,6 +170,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 start: startParam != null ? Number(startParam) : undefined,
                 end: endParam != null ? Number(endParam) : undefined,
                 snippet: snippetParam,
+                nonce: ++citeNonceRef.current,
               }
             : null,
       });
@@ -284,6 +294,36 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       return;
     }
     if (citation.sourceId) {
+      if (mode === "source") {
+        const href = sourceLocatorHref(citation.sourceId, {
+          text: citation.snippet ?? "",
+          ranges: [],
+          version_id: citation.versionId,
+          chunk_id: citation.chunkId,
+          start: citation.start,
+          end: citation.end,
+        });
+        const sameSource = citation.sourceId === routeSourceId;
+        const currentHref = `${location.pathname}${location.search}`;
+        if (href === currentHref) {
+          setDocTarget({
+            sourceId: citation.sourceId,
+            versionId: citation.versionId,
+            locator: {
+              chunkId: citation.chunkId,
+              start: citation.start,
+              end: citation.end,
+              snippet: citation.snippet || undefined,
+              nonce: ++citeNonceRef.current,
+            },
+          });
+        } else {
+          navigate(href, { replace: sameSource });
+        }
+        setShowDocPane(true);
+        setMobileTab("doc");
+        return;
+      }
       setDocTarget({
         sourceId: citation.sourceId,
         versionId: citation.versionId,
@@ -300,9 +340,12 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       return;
     }
     if (citation.graphId) {
-      const q = new URLSearchParams({ graph: citation.graphId });
-      if (citation.nodeId) q.set("node", citation.nodeId);
-      navigate(`/knowledge?${q.toString()}`);
+      navigate(
+        buildKnowledgeHref({
+          graph: citation.graphId,
+          focus: citation.nodeId || undefined,
+        }),
+      );
     }
   };
 
@@ -450,7 +493,12 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             if (readerMeta) updateColor(readerMeta.sourceId, readerMeta.versionId, hlId, color);
           }}
           onRemove={(hlId) => {
-            if (readerMeta) removeAnnotation(readerMeta.sourceId, readerMeta.versionId, hlId);
+            if (!readerMeta) return;
+            void deleteAnnotationWithUndo({
+              id: hlId,
+              sourceId: readerMeta.sourceId,
+              versionId: readerMeta.versionId,
+            });
           }}
           onAskSelection={handleAskSelection}
           onExportMarkdown={handleExportNotes}
@@ -488,62 +536,143 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   if (mode === "ask") {
     const splitActive = hasDoc && showDocPane;
     return (
-      <div className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden">
-        {hasDoc && !zenActive ? (
-          <div
-            data-tauri-drag-region=""
-            className="lg:hidden flex items-center justify-between gap-2 px-3 h-10 border-b border-[var(--border-default)] bg-[var(--bg-app)] shrink-0"
-            style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 132 : undefined }}
-          >
-            <button
-              type="button"
-              onClick={() => navigate("/sources")}
-              className="inline-flex items-center gap-1 text-xs text-[var(--ink-secondary)]"
+      <TooltipProvider>
+        <div className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden">
+          {hasDoc && !zenActive ? (
+            <div
+              data-tauri-drag-region=""
+              className="lg:hidden flex items-center justify-between gap-2 h-10 border-b border-[var(--border-default)] bg-[var(--bg-app)] shrink-0"
+              style={{
+                paddingLeft: "max(0.75rem, var(--win-controls-inset-left, 0px))",
+                paddingRight: "max(0.75rem, var(--win-controls-inset-right, 0px))",
+              }}
             >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              资料库
-            </button>
-            <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)]">
               <button
                 type="button"
-                onClick={() => setMobileTab("doc")}
+                onClick={() => navigate("/sources")}
+                className="v2-pressable inline-flex items-center gap-1 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                资料库
+              </button>
+              <AnimatedTabs<"doc" | "ask">
+                value={mobileTab}
+                onValueChange={setMobileTab}
+                ariaLabel="切换原文或伴读"
+                items={[
+                  { value: "doc", label: "原文", icon: <BookOpen className="h-3 w-3" /> },
+                  { value: "ask", label: "伴读", icon: <MessageSquare className="h-3 w-3" /> },
+                ]}
+              />
+            </div>
+          ) : null}
+
+          <div
+            ref={stageRef}
+            className={cn("flex-1 min-h-0 flex overflow-hidden", draggingSplit && "select-none cursor-col-resize")}
+          >
+            {splitActive && docTarget ? (
+              <div
+                style={{ "--split-w": `${splitRatio}%` } as React.CSSProperties}
                 className={cn(
-                  "inline-flex items-center gap-1 px-2.5 h-7 rounded-full text-xs font-medium",
-                  mobileTab === "doc"
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                    : "text-[var(--ink-muted)]",
+                  "h-full min-h-0 overflow-hidden v2-split-left lg:shrink-0 lg:flex lg:flex-col",
+                  mobileTab === "doc" ? "w-full flex flex-col" : "hidden",
                 )}
               >
-                <BookOpen className="h-3 w-3" />
-                原文
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileTab("ask")}
-                className={cn(
-                  "inline-flex items-center gap-1 px-2.5 h-7 rounded-full text-xs font-medium",
-                  mobileTab === "ask"
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                    : "text-[var(--ink-muted)]",
-                )}
-              >
-                <MessageSquare className="h-3 w-3" />
-                伴读
-              </button>
+                <DocumentPane
+                  sourceId={docTarget.sourceId}
+                  versionId={docTarget.versionId}
+                  locator={docTarget.locator}
+                  zenMode={zenActive}
+                  showPageHeader={false}
+                  onToggleZen={toggleZenMode}
+                  onVersionChange={(nextVer) =>
+                    setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur))
+                  }
+                  onClearLocator={() => setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur))}
+                  onAskSelection={handleAskSelection}
+                  onClose={() => setShowDocPane(false)}
+                />
+              </div>
+            ) : null}
+
+            {splitActive ? (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                title="拖动调整宽度，双击均分"
+                data-dragging={draggingSplit ? "true" : "false"}
+                onPointerDown={handleSplitPointerDown}
+                onDoubleClick={resetSplitRatio}
+                className="hidden lg:block v2-split-handle"
+              />
+            ) : null}
+
+            <div
+              className={cn(
+                "h-full min-h-0 flex-1 min-w-0",
+                splitActive ? (mobileTab === "ask" ? "block lg:block" : "hidden lg:block") : "block",
+              )}
+            >
+              {activeSession ? (
+                <AskPane
+                  session={activeSession}
+                  sources={sources}
+                  onSelectSession={handleSelectSession}
+                  onNewSession={handleNewSession}
+                  onOpenCitation={handleOpenCitation}
+                  incomingPrompt={selectionAsk}
+                  onConsumeIncomingPrompt={() => setSelectionAsk(null)}
+                  showSourceToggle={hasDoc}
+                  sourcePaneOpen={showDocPane}
+                  onToggleSourcePane={() => setShowDocPane((v) => !v)}
+                  activeDoc={
+                    splitActive && docTarget
+                      ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
+                      : null
+                  }
+                />
+              ) : null}
             </div>
           </div>
+        </div>
+      </TooltipProvider>
+    );
+  }
+
+  // Borderless Document Reader + Frosted-Glass Floating Plugin Islands (`/sources/:sourceId`)
+  return (
+    <TooltipProvider>
+      <div className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-[var(--bg-surface)]">
+        {zenActive ? (
+          <button
+            type="button"
+            onClick={() => setZenMode(false)}
+            className="v2-glass-surface v2-pressable v2-pop-in fixed bottom-5 right-5 z-40 inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+          >
+            <Minimize2 className="h-3.5 w-3.5" />
+            退出沉浸阅读 (Esc)
+          </button>
         ) : null}
 
         <div
           ref={stageRef}
-          className={cn("flex-1 min-h-0 flex overflow-hidden", draggingSplit && "select-none cursor-col-resize")}
+          className={cn(
+            "flex-1 min-h-0 flex overflow-hidden",
+            draggingSplit && "select-none cursor-col-resize",
+          )}
         >
-          {splitActive && docTarget ? (
+          {/* Main Borderless Reading Canvas */}
+          {docTarget ? (
             <div
-              style={{ "--split-w": `${splitRatio}%` } as React.CSSProperties}
+              style={
+                dockedPluginId
+                  ? ({ "--split-w": `${splitRatio}%` } as React.CSSProperties)
+                  : { width: "100%" }
+              }
               className={cn(
-                "h-full min-h-0 overflow-hidden v2-split-left lg:shrink-0 lg:flex lg:flex-col",
-                mobileTab === "doc" ? "w-full flex flex-col" : "hidden",
+                "h-full min-h-0 overflow-hidden flex flex-col",
+                dockedPluginId ? "v2-split-left lg:shrink-0 w-full" : "w-full",
               )}
             >
               <DocumentPane
@@ -551,22 +680,46 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 versionId={docTarget.versionId}
                 locator={docTarget.locator}
                 zenMode={zenActive}
+                showPageHeader
+                jumpToHighlightSignal={jumpHlSignal}
+                jumpToSectionSignal={jumpSecSignal}
+                squeezeTriggerNonce={squeezeNonce}
                 onToggleZen={toggleZenMode}
-                onVersionChange={(nextVer) =>
-                  setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur))
-                }
-                onClearLocator={() => setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur))}
+                onReaderMetaChange={setReaderMeta}
+                onVersionChange={(nextVer) => {
+                  setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur));
+                  const next = new URLSearchParams(params);
+                  next.set("version_id", nextVer);
+                  next.delete("chunk");
+                  next.delete("start");
+                  next.delete("end");
+                  next.delete("snippet");
+                  setParams(next, { replace: true });
+                }}
+                onClearLocator={() => {
+                  setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur));
+                  const next = new URLSearchParams(params);
+                  next.delete("chunk");
+                  next.delete("start");
+                  next.delete("end");
+                  next.delete("snippet");
+                  setParams(next, { replace: true });
+                }}
                 onAskSelection={handleAskSelection}
-                onClose={() => setShowDocPane(false)}
+                onOpenNotesIsland={(createdId) => {
+                  if (createdId) setActiveNoteId(createdId);
+                  openIsland("notes");
+                }}
               />
             </div>
           ) : null}
 
-          {splitActive ? (
+          {/* Optional Split Handle when a Plugin Island is Docked Right */}
+          {dockedPluginId ? (
             <div
               role="separator"
               aria-orientation="vertical"
-              title="拖动调整宽度，双击均分"
+              title="拖动调整比例，双击均分"
               data-dragging={draggingSplit ? "true" : "false"}
               onPointerDown={handleSplitPointerDown}
               onDoubleClick={resetSplitRatio}
@@ -574,198 +727,96 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             />
           ) : null}
 
-          <div
-            className={cn(
-              "h-full min-h-0 flex-1 min-w-0",
-              splitActive ? (mobileTab === "ask" ? "block lg:block" : "hidden lg:block") : "block",
-            )}
-          >
-            {activeSession ? (
-              <AskPane
-                session={activeSession}
-                sources={sources}
-                onSelectSession={handleSelectSession}
-                onNewSession={handleNewSession}
-                onOpenCitation={handleOpenCitation}
-                incomingPrompt={selectionAsk}
-                onConsumeIncomingPrompt={() => setSelectionAsk(null)}
-                showSourceToggle={hasDoc}
-                sourcePaneOpen={showDocPane}
-                onToggleSourcePane={() => setShowDocPane((v) => !v)}
-                activeDoc={
-                  splitActive && docTarget
-                    ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
-                    : null
-                }
-              />
-            ) : null}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // Borderless Document Reader + Frosted-Glass Floating Plugin Islands (`/sources/:sourceId`)
-  return (
-    <div className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-[var(--bg-surface)]">
-      {zenActive ? (
-        <button
-          type="button"
-          onClick={() => setZenMode(false)}
-          className="v2-glass-island v2-pop-in fixed bottom-5 right-5 z-40 inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
-        >
-          <Minimize2 className="h-3.5 w-3.5" />
-          退出沉浸阅读 (Esc)
-        </button>
-      ) : null}
-
-      <div
-        ref={stageRef}
-        className={cn(
-          "flex-1 min-h-0 flex overflow-hidden",
-          draggingSplit && "select-none cursor-col-resize",
-        )}
-      >
-        {/* Main Borderless Reading Canvas */}
-        {docTarget ? (
-          <div
-            style={
-              dockedPluginId
-                ? ({ "--split-w": `${splitRatio}%` } as React.CSSProperties)
-                : { width: "100%" }
-            }
-            className={cn(
-              "h-full min-h-0 overflow-hidden flex flex-col",
-              dockedPluginId ? "v2-split-left lg:shrink-0 w-full" : "w-full",
-            )}
-          >
-            <DocumentPane
-              sourceId={docTarget.sourceId}
-              versionId={docTarget.versionId}
-              locator={docTarget.locator}
-              zenMode={zenActive}
-              jumpToHighlightSignal={jumpHlSignal}
-              jumpToSectionSignal={jumpSecSignal}
-              squeezeTriggerNonce={squeezeNonce}
-              onToggleZen={toggleZenMode}
-              onReaderMetaChange={setReaderMeta}
-              onVersionChange={(nextVer) => {
-                setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur));
-                const next = new URLSearchParams(params);
-                next.set("version_id", nextVer);
-                next.delete("chunk");
-                next.delete("start");
-                next.delete("end");
-                next.delete("snippet");
-                setParams(next, { replace: true });
-              }}
-              onClearLocator={() => setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur))}
-              onAskSelection={handleAskSelection}
-              onOpenNotesIsland={(createdId) => {
-                if (createdId) setActiveNoteId(createdId);
-                openIsland("notes");
-              }}
-            />
-          </div>
-        ) : null}
-
-        {/* Optional Split Handle when a Plugin Island is Docked Right */}
-        {dockedPluginId ? (
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            title="拖动调整比例，双击均分"
-            data-dragging={draggingSplit ? "true" : "false"}
-            onPointerDown={handleSplitPointerDown}
-            onDoubleClick={resetSplitRatio}
-            className="hidden lg:block v2-split-handle"
-          />
-        ) : null}
-
-        {/* Docked Right Plugin Slot */}
-        {dockedPluginId ? (() => {
-          const cfg = ISLAND_CONFIG[dockedPluginId];
-          const Icon = cfg.icon;
-          return (
-            <FloatingIslandContainer
-              id={dockedPluginId}
-              title={cfg.title}
-              icon={<Icon className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />}
-            >
-              {renderIslandBody(dockedPluginId)}
-            </FloatingIslandContainer>
-          );
-        })() : null}
-      </div>
-
-      {/* Floating Frosted-Glass Plugin Islands (Overlaying Borderless Canvas) */}
-      {!zenActive
-        ? (["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
-            if (islands[id].mode !== "floating") return null;
-            const cfg = ISLAND_CONFIG[id];
+          {/* Docked Right Plugin Slot */}
+          {dockedPluginId ? (() => {
+            const cfg = ISLAND_CONFIG[dockedPluginId];
             const Icon = cfg.icon;
             return (
               <FloatingIslandContainer
-                key={id}
-                id={id}
+                id={dockedPluginId}
                 title={cfg.title}
                 icon={<Icon className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />}
               >
-                {renderIslandBody(id)}
+                {renderIslandBody(dockedPluginId)}
               </FloatingIslandContainer>
             );
-          })
-        : null}
+          })() : null}
+        </div>
 
-      {/* Minimal Right-Edge Frosted-Glass Plugin Dock */}
-      {!zenActive ? (
-        <aside aria-label="阅读插件浮空岛坞" className="v2-glass-island v2-plugin-dock">
-          {(["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
-            const cfg = ISLAND_CONFIG[id];
-            const Icon = cfg.icon;
-            const active = islands[id].mode !== "closed";
-            return (
+        {/* Floating Frosted-Glass Plugin Islands (Overlaying Borderless Canvas) */}
+        {!zenActive
+          ? (["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
+              if (islands[id].mode !== "floating") return null;
+              const cfg = ISLAND_CONFIG[id];
+              const Icon = cfg.icon;
+              return (
+                <FloatingIslandContainer
+                  key={id}
+                  id={id}
+                  title={cfg.title}
+                  icon={<Icon className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />}
+                >
+                  {renderIslandBody(id)}
+                </FloatingIslandContainer>
+              );
+            })
+          : null}
+
+        {/* Minimal Right-Edge Frosted-Glass Plugin Dock */}
+        {!zenActive ? (
+          <aside aria-label="阅读插件浮空岛坞" className="v2-glass-surface v2-plugin-dock">
+            {(["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
+              const cfg = ISLAND_CONFIG[id];
+              const Icon = cfg.icon;
+              const active = islands[id].mode !== "closed";
+              return (
+                <SimpleTooltip
+                  key={id}
+                  side="left"
+                  label={`${cfg.title}${active ? "（点击收起）" : "（点击展开浮空岛）"}`}
+                >
+                  <button
+                    type="button"
+                    data-active={active ? "true" : "false"}
+                    aria-label={cfg.title}
+                    onClick={() => toggleIsland(id, "floating")}
+                    className="v2-plugin-dock-btn v2-pressable"
+                  >
+                    <Icon className="h-4 w-4" />
+                    {cfg.badge && cfg.badge > 0 ? (
+                      <span className="absolute -top-0.5 -right-0.5 h-4 min-w-4 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-semibold tabular-nums inline-flex items-center justify-center">
+                        {cfg.badge > 99 ? "99+" : cfg.badge}
+                      </span>
+                    ) : null}
+                  </button>
+                </SimpleTooltip>
+              );
+            })}
+            <span aria-hidden="true" className="h-px w-5 bg-[var(--border-default)] my-0.5" />
+            <SimpleTooltip side="left" label="拆出为独立阅读窗口">
               <button
-                key={id}
                 type="button"
-                data-active={active ? "true" : "false"}
-                title={`${cfg.title}${active ? "（点击收起）" : "（点击展开浮空岛）"}`}
-                aria-label={cfg.title}
-                onClick={() => toggleIsland(id, "floating")}
-                className="v2-plugin-dock-btn"
+                aria-label="拆出独立阅读窗口"
+                onClick={() => {
+                  const title = currentSourceTitle || "文档研读";
+                  void desktopBridge.window
+                    .openDetached(`${location.pathname}${location.search}`, title)
+                    .then((ok) => {
+                      pushToast(
+                        ok
+                          ? { kind: "info", title: `已在独立窗口打开「${title}」` }
+                          : { kind: "error", title: `无法拆出独立窗口「${title}」` },
+                      );
+                    });
+                }}
+                className="v2-plugin-dock-btn v2-pressable"
               >
-                <Icon className="h-4 w-4" />
-                {cfg.badge && cfg.badge > 0 ? (
-                  <span className="absolute -top-0.5 -right-0.5 h-4 min-w-4 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-semibold tabular-nums inline-flex items-center justify-center">
-                    {cfg.badge > 99 ? "99+" : cfg.badge}
-                  </span>
-                ) : null}
+                <ExternalLink className="h-4 w-4" />
               </button>
-            );
-          })}
-          <span aria-hidden="true" className="h-px w-5 bg-[var(--border-default)] my-0.5" />
-          <button
-            type="button"
-            title="拆出为独立阅读窗口"
-            aria-label="拆出独立阅读窗口"
-            onClick={() => {
-              const title = currentSourceTitle || "文档研读";
-              void desktopBridge.window
-                .openDetached(`${location.pathname}${location.search}`, title)
-                .then((ok) => {
-                  pushToast(
-                    ok
-                      ? { kind: "info", title: `已在独立窗口打开「${title}」` }
-                      : { kind: "error", title: `无法拆出独立窗口「${title}」` },
-                  );
-                });
-            }}
-            className="v2-plugin-dock-btn"
-          >
-            <ExternalLink className="h-4 w-4" />
-          </button>
-        </aside>
-      ) : null}
-    </div>
+            </SimpleTooltip>
+          </aside>
+        ) : null}
+      </div>
+    </TooltipProvider>
   );
 }

@@ -23,7 +23,7 @@ if _identity_fixture.ISOLATION_READY is not True:
     raise RuntimeError("consumer contracts require the shared isolated concept fixture first")
 
 from app.memory import database, repository
-from app.services import anki_export, domain_refresh, domains, review
+from app.services import domain_refresh, domains
 
 ISOLATION_READY = True
 config = _identity_fixture.config
@@ -39,15 +39,6 @@ class ConceptConsumerIdentityTests(unittest.TestCase):
         self.addCleanup(setattr, config, "DATABASE_PATH", self._previous_database_path)
         config.DATABASE_PATH = str(self.database_path)
         database.init_db()
-
-        previous_sessions = dict(review._sessions)
-        review._sessions.clear()
-        self.addCleanup(self._restore_sessions, previous_sessions)
-
-    @staticmethod
-    def _restore_sessions(previous: dict) -> None:
-        review._sessions.clear()
-        review._sessions.update(previous)
 
     @staticmethod
     def _create_concept(
@@ -176,189 +167,6 @@ class ConceptConsumerIdentityTests(unittest.TestCase):
             state_after_input_change["database"],
         )
         self.assertFalse(alternate_path.exists())
-
-    def test_socratic_session_roundtrip_keeps_homonym_neighbors_by_id(self):
-        target_id = self._create_concept("target", "目标概念", "目标定义")
-        neighbor_a = self._create_concept("neighbor-a", "同名邻居", "含义甲")
-        neighbor_b = self._create_concept("neighbor-b", "同名邻居", "含义乙")
-        neighbor_c = self._create_concept("neighbor-c", "第三邻居", "含义丙")
-        neighbor_d = self._create_concept("neighbor-d", "第四邻居", "超出三项")
-        rejected_id = self._create_concept("neighbor-rejected", "拒绝邻居", "不应入题")
-
-        link = repository.create_concept_link
-        link(target_id, rejected_id, "related", 1.0, status="rejected")
-        link(target_id, neighbor_a, "related", 0.99, status="confirmed")
-        link(target_id, neighbor_a, "contrast", 0.98, status="confirmed")
-        link(target_id, neighbor_b, "related", 0.97, status="pending")
-        link(target_id, neighbor_c, "related", 0.96, status="confirmed")
-        link(target_id, neighbor_d, "related", 0.95, status="confirmed")
-
-        due = [{
-            "id": "synthetic-review-id",
-            "concept_id": target_id,
-            "graph_title": "合成复习图",
-            "cycle_id": "synthetic-cycle",
-        }]
-        with patch.object(repository, "get_due_review", return_value=due):
-            session = review.create_review_session(mode="socratic", count=1)
-
-        review._sessions.pop(session["id"], None)
-        persisted = review.get_session(session["id"])
-        self.assertEqual(persisted, session)
-        item = persisted["items"][0]
-        self.assertEqual(item["concept_id"], target_id)
-        self.assertEqual(
-            item["meta"]["neighbor_concept_ids"],
-            [neighbor_a, neighbor_b, neighbor_c],
-        )
-        self.assertEqual(
-            [neighbor["concept_id"] for neighbor in item["neighbor_concepts"]],
-            [neighbor_a, neighbor_b, neighbor_c],
-        )
-        self.assertEqual(sum(
-            neighbor["concept_id"] == neighbor_a
-            for neighbor in item["neighbor_concepts"]
-        ), 1)
-        self.assertIn("待核对关联", item["prompt"])
-        self.assertNotIn(rejected_id, item["prompt"])
-        self.assertNotIn("拒绝邻居", item["prompt"])
-        self.assertNotIn(neighbor_d, item["prompt"])
-        self.assertNotIn("第四邻居", item["prompt"])
-        self.assertIn(neighbor_a, item["prompt"])
-        self.assertIn(neighbor_b, item["prompt"])
-
-    @staticmethod
-    def _fake_genanki() -> types.ModuleType:
-        module = types.ModuleType("genanki")
-
-        class FakeModel:
-            def __init__(self, model_id, name, fields, templates):
-                self.model_id = model_id
-                self.name = name
-                self.fields = fields
-                self.templates = templates
-
-        class FakeNote:
-            def __init__(self, *, model, fields, guid):
-                self.model = model
-                self.fields = list(fields)
-                self.guid = guid
-
-        class FakeDeck:
-            def __init__(self, deck_id, name):
-                self.deck_id = deck_id
-                self.name = name
-                self.notes = []
-
-            def add_note(self, note):
-                self.notes.append(note)
-
-        class FakePackage:
-            write_calls = 0
-
-            def __init__(self, deck):
-                self.deck = deck
-
-            def write_to_file(self, stream):
-                type(self).write_calls += 1
-                payload = {
-                    "field_names": [field["name"] for field in self.deck.notes[0].model.fields],
-                    "notes": [
-                        {"guid": note.guid, "fields": note.fields}
-                        for note in self.deck.notes
-                    ],
-                }
-                stream.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-
-        def guid_for(*parts):
-            payload = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
-            return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-        module.Model = FakeModel
-        module.Note = FakeNote
-        module.Deck = FakeDeck
-        module.Package = FakePackage
-        module.guid_for = guid_for
-        return module
-
-    def test_anki_export_uses_stable_id_guids_and_escaped_two_field_content(self):
-        concepts = [
-            {
-                "id": " concept<a>& ",
-                "canonical_label": "Same <label>&\nSecond line",
-                "summary": "<script>alert('x')</script>\nsecond & value",
-            },
-            {
-                "id": "concept-b",
-                "canonical_label": "Same <label>&\nSecond line",
-                "summary": "<script>alert('x')</script>\nsecond & value",
-            },
-        ]
-        reordered_and_edited = [
-            {"id": "concept-b", "canonical_label": "Renamed B", "summary": "Edited B"},
-            {"id": " concept<a>& ", "canonical_label": "Renamed A", "summary": "Edited A"},
-        ]
-        fake_genanki = self._fake_genanki()
-        with patch.dict(sys.modules, {"genanki": fake_genanki}):
-            with patch.object(
-                repository, "list_concepts", side_effect=[concepts, reordered_and_edited]
-            ) as list_concepts:
-                first = json.loads(anki_export.build_apkg_bytes().decode("utf-8"))
-                second = json.loads(anki_export.build_apkg_bytes().decode("utf-8"))
-
-        self.assertEqual(list_concepts.call_args_list[0].kwargs, {"limit": 500})
-        self.assertEqual(list_concepts.call_args_list[1].kwargs, {"limit": 500})
-        self.assertEqual(fake_genanki.Package.write_calls, 2)
-        self.assertEqual(first["field_names"], ["Front", "Back"])
-        self.assertTrue(all(len(note["fields"]) == 2 for note in first["notes"]))
-        self.assertEqual(len({note["guid"] for note in first["notes"]}), 2)
-        self.assertEqual(first["notes"][0]["fields"][1], first["notes"][1]["fields"][1])
-        self.assertNotEqual(first["notes"][0]["fields"][0], first["notes"][1]["fields"][0])
-        front_a = first["notes"][0]["fields"][0]
-        front_b = first["notes"][1]["fields"][0]
-        back_a = first["notes"][0]["fields"][1]
-        self.assertIn("Same &lt;label&gt;&amp;<br>Second line", front_a)
-        self.assertIn("概念 ID： concept&lt;a&gt;&amp; ", front_a)
-        self.assertIn("概念 ID：concept-b", front_b)
-        self.assertNotIn("script", front_a)
-        self.assertNotIn("alert", front_a)
-        self.assertNotIn("second &amp; value", front_a)
-        self.assertEqual(
-            back_a,
-            "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;<br>second &amp; value",
-        )
-
-        first_guids = {
-            concept["id"]: note["guid"]
-            for concept, note in zip(concepts, first["notes"])
-        }
-        second_guids = {
-            concept["id"]: note["guid"]
-            for concept, note in zip(reordered_and_edited, second["notes"])
-        }
-        self.assertEqual(first_guids, second_guids)
-        self.assertEqual(
-            first_guids[" concept<a>& "],
-            fake_genanki.guid_for("knownexus-concept/v1", " concept<a>& "),
-        )
-
-    def test_anki_export_rejects_missing_blank_or_non_string_ids_before_package_write(self):
-        invalid_concepts = (
-            {},
-            {"id": None},
-            {"id": ""},
-            {"id": " \t\n"},
-            {"id": 123},
-            {"id": object()},
-        )
-        for concept in invalid_concepts:
-            with self.subTest(concept=repr(concept)):
-                fake_genanki = self._fake_genanki()
-                with patch.dict(sys.modules, {"genanki": fake_genanki}):
-                    with patch.object(repository, "list_concepts", return_value=[concept]):
-                        with self.assertRaises(ValueError):
-                            anki_export.build_apkg_bytes()
-                self.assertEqual(fake_genanki.Package.write_calls, 0)
 
 
 if not ISOLATION_READY:

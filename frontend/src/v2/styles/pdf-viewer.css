@@ -1,0 +1,123 @@
+/* Lazy-loaded PDF.js viewer styles (only bundled in PdfOriginalViewer chunk, never in entry CSS) */
+
+.v2-pdf-stage {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: auto;
+  padding: 20px 16px 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  background-color: var(--bg-app);
+}
+
+.v2-pdf-page-shell {
+  position: relative;
+  background-color: #ffffff;
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(15, 23, 42, 0.12);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.v2-pdf-canvas {
+  display: block;
+}
+
+.v2-pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+}
+
+.v2-pdf-text-layer span,
+.v2-pdf-text-layer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.v2-pdf-text-layer ::selection {
+  background: rgba(30, 86, 160, 0.28);
+}
+
+.v2-pdf-highlights-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.v2-pdf-hl-rect {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: opacity 150ms ease, box-shadow 150ms ease;
+}
+
+.v2-pdf-hl-rect[data-active="true"] {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.v2-pdf-box-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  cursor: crosshair;
+  user-select: none;
+}
+
+.v2-pdf-marquee {
+  position: absolute;
+  border: 1.5px dashed var(--accent);
+  background-color: var(--accent-soft);
+  border-radius: 3px;
+  pointer-events: none;
+}
+
+.v2-pdf-page-badge {
+  position: absolute;
+  bottom: 6px;
+  right: 8px;
+  z-index: 5;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background-color: rgba(15, 23, 42, 0.58);
+  color: #ffffff;
+  pointer-events: none;
+}
+
+/* In-page right-edge slide drawer (GPU transform + opacity only, reduced-motion safe) */
+.v2-pdf-ann-drawer {
+  --rm-t: 100ms;
+  transition:
+    transform var(--motion-slow, 240ms) var(--ease-out-crisp, cubic-bezier(0.16, 1, 0.3, 1)),
+    opacity var(--motion-normal, 200ms) var(--ease-out-crisp, cubic-bezier(0.16, 1, 0.3, 1)),
+    visibility 0ms linear var(--motion-slow, 240ms);
+  transform: translate3d(calc((100% + 16px) * var(--m-on, 1)), 0, 0);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.v2-pdf-ann-drawer[data-open="true"] {
+  transition:
+    transform var(--motion-slow, 240ms) var(--ease-out-crisp, cubic-bezier(0.16, 1, 0.3, 1)),
+    opacity var(--motion-normal, 200ms) var(--ease-out-crisp, cubic-bezier(0.16, 1, 0.3, 1)),
+    visibility 0ms linear 0ms;
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}

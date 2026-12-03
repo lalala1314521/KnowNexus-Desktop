@@ -24,13 +24,18 @@ import {
 import { api } from "../../../api";
 import type { Concept } from "../../../types";
 import { useConceptDetailQuery, useGalaxyQuery } from "../../api/queries";
+import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { Badge, type BadgeVariant } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { GalaxyEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
+import { CompactSelect } from "../../components/ui/Select";
+import { AnimatedTabs } from "../../components/ui/Tabs";
+import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
 import { errorMessage, masteryLabel, relationTypeLabel } from "../../lib/format";
+import { buildKnowledgeHref } from "../../lib/navigation";
 import { useUiStore } from "../../stores/uiStore";
 import {
   EDGE_PALETTE,
@@ -127,7 +132,7 @@ function describeMastery(mastery?: Concept["mastery"]): MasteryPresentation {
 
   return {
     reviewed: true,
-    badgeLabel: raw ? masteryLabel(raw) : retPct != null && retPct < 50 ? "待巩固" : "学习中",
+    badgeLabel: raw ? masteryLabel(raw) : retPct != null && retPct < 50 ? "待深挖" : "已联结",
     badgeVariant: inferredVariant,
     retrievabilityPct: retPct,
     stageSteps: inferredStage,
@@ -135,8 +140,8 @@ function describeMastery(mastery?: Concept["mastery"]): MasteryPresentation {
     toneColor: inferredTone,
     hintText:
       retPct != null && retPct < 50
-        ? "记忆留存偏低，适合现在巩固"
-        : "已有复习轨迹，可继续深化理解",
+        ? "可结合原文证据继续深化理解"
+        : "已与资料库建立联结，可持续深挖",
   };
 }
 
@@ -181,6 +186,11 @@ export default function GalaxyPage() {
   const concepts = data?.concepts ?? [];
   const links = data?.links ?? [];
   const domains = data?.domains ?? [];
+
+  const conceptSelectOptions = useMemo(
+    () => concepts.map((c) => ({ value: c.id, label: c.canonical_label })),
+    [concepts],
+  );
 
   const domainNameById = useMemo(() => {
     const m = new Map<string, string>();
@@ -303,6 +313,24 @@ export default function GalaxyPage() {
     [params, setParams],
   );
 
+  // Dismiss right concept detail drawer with Escape when no input or path popover is active.
+  useEffect(() => {
+    if (!selectedConcept || pathOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || ev.defaultPrevented) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      ) {
+        return;
+      }
+      selectConcept(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedConcept, pathOpen, selectConcept]);
+
   const handleFindPath = async () => {
     if (!pathStart || !pathEnd || pathStart === pathEnd) {
       setPathError("请选择两个不同的起点和终点概念。");
@@ -340,39 +368,191 @@ export default function GalaxyPage() {
   };
 
   return (
-    <div className="flex h-full min-h-0 overflow-hidden bg-[var(--bg-app)]">
-      {/* Full-bleed Stage */}
-      <div className="flex-1 min-w-0 h-full relative overflow-hidden">
-        {isLoading ? (
-          <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            正在构建 WebGL 概念星图…
-          </div>
-        ) : isError ? (
-          <EmptyState
-            icon={<AlertCircle className="h-5 w-5 text-[var(--danger)]" />}
-            title="星图读取失败"
-            description={errorMessage(error)}
-            action={
-              <Button size="sm" onClick={() => void refetch()}>
-                重试
-              </Button>
-            }
-          />
-        ) : concepts.length === 0 ? (
-          <EmptyState
-            illustration={<GalaxyEmptyArt />}
-            title="还没有全局概念"
-            description="导入资料并生成知识脉络后，跨文档的概念网络会自动在这里汇聚成矿物星图。"
-            action={
-              <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                导入资料
-              </Button>
-            }
-          />
-        ) : viewMode === "list" ? (
-          <div className="h-full overflow-y-auto pt-16 pb-8 px-4 sm:px-8 max-w-4xl mx-auto space-y-3">
+    <TooltipProvider>
+      <div className="flex flex-col h-full min-h-0 overflow-hidden bg-[var(--bg-app)]">
+        <DesktopPageHeader
+          title="概念星图"
+          subtitle={
+            concepts.length > 0 ? `${concepts.length} 概念 · ${links.length} 连线` : undefined
+          }
+          center={
+            concepts.length > 0 ? (
+              <AnimatedTabs
+                value={viewMode}
+                onValueChange={setViewMode}
+                ariaLabel="切换星图画布或列表视图"
+                items={[
+                  { value: "canvas", label: "星图", icon: <Network className="h-3.5 w-3.5" /> },
+                  { value: "list", label: "列表", icon: <List className="h-3.5 w-3.5" /> },
+                ]}
+              />
+            ) : undefined
+          }
+          actions={
+            concepts.length > 0 ? (
+              <>
+                <Popover open={pathOpen} onOpenChange={setPathOpen}>
+                  <PopoverTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant={pathOpen || pathResult ? "secondary" : "ghost"}
+                      disabled={concepts.length < 2}
+                    >
+                      <RouteIcon className="h-3.5 w-3.5" />
+                      路径探索
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    align="end"
+                    side="bottom"
+                    sideOffset={8}
+                    className="w-80 space-y-2.5"
+                    style={{ maxWidth: "calc(100vw - 2rem)" }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
+                        概念最短路径探索
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="关闭路径探索"
+                        onClick={() => setPathOpen(false)}
+                        className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2">
+                      <CompactSelect
+                        ariaLabel="起点概念"
+                        value={concepts.some((c) => c.id === pathStart) ? pathStart : ""}
+                        onValueChange={setPathStart}
+                        options={conceptSelectOptions}
+                        placeholder="选择起点概念…"
+                      />
+                      <CompactSelect
+                        ariaLabel="终点概念"
+                        value={concepts.some((c) => c.id === pathEnd) ? pathEnd : ""}
+                        onValueChange={setPathEnd}
+                        options={conceptSelectOptions}
+                        placeholder="选择终点概念…"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={pathLoading}
+                        onClick={() => void handleFindPath()}
+                      >
+                        {pathLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                        查找路径
+                      </Button>
+                      {pathResult ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setPathResult(null);
+                            setPathError("");
+                          }}
+                        >
+                          清除高亮
+                        </Button>
+                      ) : null}
+                    </div>
+                    {pathError ? <p className="text-xs text-[var(--danger)]">{pathError}</p> : null}
+                    {pathResult ? (
+                      <div className="rounded-xl bg-[var(--accent-soft)] p-2.5 text-xs text-[var(--ink-secondary)]">
+                        <p className="font-medium text-[var(--accent)]">
+                          {pathResult.labels.join(" → ")}
+                        </p>
+                        {pathResult.explanation ? (
+                          <p className="mt-1 text-xs leading-relaxed">{pathResult.explanation}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </PopoverContent>
+                </Popover>
+
+                {viewMode === "canvas" ? (
+                  <Button
+                    size="sm"
+                    variant={timelapseActive ? "secondary" : "ghost"}
+                    disabled={concepts.length < 2}
+                    onClick={() => {
+                      if (timelapseActive) {
+                        setTimelapseActive(false);
+                        setTimelapsePlaying(false);
+                      } else {
+                        selectConcept(null);
+                        setPathResult(null);
+                        setTimelapseStep(1);
+                        setTimelapseActive(true);
+                        setTimelapsePlaying(true);
+                      }
+                    }}
+                  >
+                    {timelapsePlaying ? (
+                      <Pause className="h-3.5 w-3.5" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
+                    生长回放
+                  </Button>
+                ) : null}
+              </>
+            ) : undefined
+          }
+        />
+
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          {/* Full-bleed Stage */}
+          <div className="flex-1 min-w-0 h-full relative overflow-hidden">
+            {isLoading ? (
+              <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                正在构建 WebGL 概念星图…
+              </div>
+            ) : isError ? (
+              <EmptyState
+                icon={<AlertCircle className="h-5 w-5 text-[var(--danger)]" />}
+                title="星图读取失败"
+                description={errorMessage(error)}
+                action={
+                  <Button size="sm" onClick={() => void refetch()}>
+                    重试
+                  </Button>
+                }
+              />
+            ) : concepts.length === 0 ? (
+              <EmptyState
+                illustration={<GalaxyEmptyArt />}
+                title="还没有全局概念"
+                description="导入资料并生成知识脉络后，跨文档的概念网络会自动在这里汇聚成矿物星图。"
+                action={
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
+                      <Plus className="h-3.5 w-3.5" />
+                      导入资料
+                    </Button>
+                    <Link
+                      to="/sources"
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                    >
+                      前往书架与资料
+                    </Link>
+                    <Link
+                      to="/knowledge"
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                    >
+                      前往线索白板
+                    </Link>
+                  </div>
+                }
+              />
+            ) : viewMode === "list" ? (
+              <div className="h-full overflow-y-auto py-6 px-4 sm:px-8 max-w-4xl mx-auto space-y-3">
             <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
               <label className="relative flex-1 min-w-48">
                 <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -506,163 +686,6 @@ export default function GalaxyPage() {
           />
         )}
 
-        {/* Top-Left Minimal Floating Mode & Path Pill */}
-        {concepts.length > 0 ? (
-          <div className="absolute top-3.5 left-3.5 z-10 flex flex-col items-start gap-2 pointer-events-none">
-            <div className="pointer-events-auto v2-glass-bar flex items-center gap-1.5 p-1 rounded-full">
-              <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)]">
-                <button
-                  type="button"
-                  onClick={() => setViewMode("canvas")}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full text-xs font-medium transition-colors",
-                    viewMode === "canvas"
-                      ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  <Network className="h-3.5 w-3.5" />
-                  星图
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode("list")}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full text-xs font-medium transition-colors",
-                    viewMode === "list"
-                      ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  <List className="h-3.5 w-3.5" />
-                  列表
-                </button>
-              </div>
-
-              <Button
-                size="sm"
-                variant={pathOpen || pathResult ? "secondary" : "ghost"}
-                onClick={() => setPathOpen((v) => !v)}
-                disabled={concepts.length < 2}
-                className="h-7 px-2.5 text-xs"
-              >
-                <RouteIcon className="h-3.5 w-3.5" />
-                路径探索
-              </Button>
-
-              {viewMode === "canvas" ? (
-                <Button
-                  size="sm"
-                  variant={timelapseActive ? "secondary" : "ghost"}
-                  disabled={concepts.length < 2}
-                  onClick={() => {
-                    if (timelapseActive) {
-                      setTimelapseActive(false);
-                      setTimelapsePlaying(false);
-                    } else {
-                      selectConcept(null);
-                      setPathResult(null);
-                      setTimelapseStep(1);
-                      setTimelapseActive(true);
-                      setTimelapsePlaying(true);
-                    }
-                  }}
-                  className="h-7 px-2.5 text-xs"
-                >
-                  {timelapsePlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                  生长回放
-                </Button>
-              ) : null}
-            </div>
-
-            {/* Floating Path Explorer Popover */}
-            {pathOpen ? (
-              <div
-                className="pointer-events-auto v2-glass-bar w-80 rounded-2xl p-3.5 space-y-2.5 v2-spotlight-enter"
-                style={{ maxWidth: "calc(100vw - 2rem)" }}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
-                    概念最短路径探索
-                  </span>
-                  <button
-                    type="button"
-                    aria-label="关闭路径探索"
-                    onClick={() => setPathOpen(false)}
-                    className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <div className="grid grid-cols-1 gap-2">
-                  <select
-                    aria-label="起点概念"
-                    value={pathStart}
-                    onChange={(e) => setPathStart(e.target.value)}
-                    className="h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)]"
-                  >
-                    <option value="">选择起点概念…</option>
-                    {concepts.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.canonical_label}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label="终点概念"
-                    value={pathEnd}
-                    onChange={(e) => setPathEnd(e.target.value)}
-                    className="h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)]"
-                  >
-                    <option value="">选择终点概念…</option>
-                    {concepts.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.canonical_label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    disabled={pathLoading}
-                    onClick={() => void handleFindPath()}
-                    className="h-7 text-xs"
-                  >
-                    {pathLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-                    查找路径
-                  </Button>
-                  {pathResult ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs"
-                      onClick={() => {
-                        setPathResult(null);
-                        setPathError("");
-                      }}
-                    >
-                      清除高亮
-                    </Button>
-                  ) : null}
-                </div>
-                {pathError ? <p className="text-xs text-[var(--danger)]">{pathError}</p> : null}
-                {pathResult ? (
-                  <div className="rounded-xl bg-[var(--accent-soft)] p-2.5 text-xs text-[var(--ink-secondary)]">
-                    <p className="font-medium text-[var(--accent)]">
-                      {pathResult.labels.join(" → ")}
-                    </p>
-                    {pathResult.explanation ? (
-                      <p className="mt-1 text-xs leading-relaxed">{pathResult.explanation}</p>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-
         {/* Top-Right Floating Editorial Observatory Legend & Search Card (Canvas Mode Only) */}
         {concepts.length > 0 && viewMode === "canvas" ? (
           <aside
@@ -670,7 +693,6 @@ export default function GalaxyPage() {
             className="absolute top-3.5 right-3.5 z-10 w-64 sm:w-72 v2-glass-bar rounded-2xl text-[var(--ink-primary)] overflow-hidden"
             style={{
               maxWidth: "calc(100vw - 1.75rem)",
-              top: isTauriDesktop() && !isMacPlatform() ? 48 : undefined,
             }}
           >
             {/* Editorial Legend Header */}
@@ -679,38 +701,42 @@ export default function GalaxyPage() {
                 星图概览
               </span>
               <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  title="刷新领域聚类"
-                  aria-label="刷新领域聚类"
-                  disabled={refreshingDomains}
-                  onClick={() => void handleRefreshDomains()}
-                  className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <Sparkles className={cn("h-3.5 w-3.5", refreshingDomains && "animate-spin")} />
-                </button>
-                <button
-                  type="button"
-                  title="重新加载"
-                  aria-label="重新加载星图"
-                  disabled={isFetching}
-                  onClick={() => void refetch()}
-                  className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
-                </button>
-                <button
-                  type="button"
-                  aria-label={legendExpanded ? "折叠图例" : "展开图例"}
-                  onClick={() => setLegendExpanded((v) => !v)}
-                  className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  {legendExpanded ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  )}
-                </button>
+                <SimpleTooltip label="刷新领域聚类" side="bottom">
+                  <button
+                    type="button"
+                    aria-label="刷新领域聚类"
+                    disabled={refreshingDomains}
+                    onClick={() => void handleRefreshDomains()}
+                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <Sparkles className={cn("h-3.5 w-3.5", refreshingDomains && "animate-spin")} />
+                  </button>
+                </SimpleTooltip>
+                <SimpleTooltip label="重新加载" side="bottom">
+                  <button
+                    type="button"
+                    aria-label="重新加载星图"
+                    disabled={isFetching}
+                    onClick={() => void refetch()}
+                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
+                  </button>
+                </SimpleTooltip>
+                <SimpleTooltip label={legendExpanded ? "折叠图例" : "展开图例"} side="bottom">
+                  <button
+                    type="button"
+                    aria-label={legendExpanded ? "折叠图例" : "展开图例"}
+                    onClick={() => setLegendExpanded((v) => !v)}
+                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    {legendExpanded ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </SimpleTooltip>
               </div>
             </div>
 
@@ -726,7 +752,7 @@ export default function GalaxyPage() {
                 {/* Cluster Filter Pills */}
                 <div className="pt-2.5 border-t border-[var(--border-default)] space-y-2">
                   <p className="text-xs font-medium text-[var(--ink-muted)]">
-                    星域与掌握度图例
+                    星域与状态图例
                   </p>
                   <div className="flex items-start gap-2">
                     <span
@@ -741,7 +767,7 @@ export default function GalaxyPage() {
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-xs text-[var(--ink-secondary)]">
                         <span className="inline-flex items-center gap-1">
                           <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--warn)] inline-block" />
-                          待巩固
+                          待深挖
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--ok)] inline-block" />
@@ -749,7 +775,7 @@ export default function GalaxyPage() {
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <i className="h-2.5 w-2.5 rotate-45 border border-[var(--border-strong)] inline-block" />
-                          尚未复习
+                          仅收录
                         </span>
                       </div>
                     </div>
@@ -926,18 +952,22 @@ export default function GalaxyPage() {
                       <span className="text-xs text-[var(--ink-muted)] shrink-0" aria-hidden="true">
                         ·
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTimelapseActive(false);
-                          setTimelapsePlaying(false);
-                          selectConcept(latestLitConcept);
-                        }}
-                        title={`定位并查看「${latestLitConcept.canonical_label}」`}
-                        className="reader-serif text-sm font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)] truncate transition-colors"
+                      <SimpleTooltip
+                        label={`定位并查看「${latestLitConcept.canonical_label}」`}
+                        side="top"
                       >
-                        「{latestLitConcept.canonical_label}」
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTimelapseActive(false);
+                            setTimelapsePlaying(false);
+                            selectConcept(latestLitConcept);
+                          }}
+                          className="reader-serif text-sm font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)] truncate transition-colors"
+                        >
+                          「{latestLitConcept.canonical_label}」
+                        </button>
+                      </SimpleTooltip>
                       {latestLitCommunity ? (
                         <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] shrink-0 max-w-32">
                           <i
@@ -982,30 +1012,32 @@ export default function GalaxyPage() {
                   }}
                   className="flex-1 accent-[var(--accent)] cursor-pointer"
                 />
-                <button
-                  type="button"
-                  title="重新播放"
-                  aria-label="重新播放"
-                  onClick={() => {
-                    setTimelapseStep(1);
-                    setTimelapsePlaying(true);
-                  }}
-                  className="p-1.5 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title="退出回放"
-                  aria-label="退出回放"
-                  onClick={() => {
-                    setTimelapseActive(false);
-                    setTimelapsePlaying(false);
-                  }}
-                  className="p-1.5 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                <SimpleTooltip label="重新播放" side="top">
+                  <button
+                    type="button"
+                    aria-label="重新播放"
+                    onClick={() => {
+                      setTimelapseStep(1);
+                      setTimelapsePlaying(true);
+                    }}
+                    className="v2-pressable p-1.5 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  </button>
+                </SimpleTooltip>
+                <SimpleTooltip label="退出回放" side="top">
+                  <button
+                    type="button"
+                    aria-label="退出回放"
+                    onClick={() => {
+                      setTimelapseActive(false);
+                      setTimelapsePlaying(false);
+                    }}
+                    className="v2-pressable p-1.5 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </SimpleTooltip>
               </div>
             </div>
           </div>
@@ -1014,210 +1046,225 @@ export default function GalaxyPage() {
         {/* Bottom-Right Floating Camera Controls */}
         {concepts.length > 0 && viewMode === "canvas" ? (
           <div className="absolute bottom-4 right-4 z-10 v2-glass-bar flex items-center gap-0.5 p-1 rounded-full">
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label="缩小星图"
-              onClick={() => canvasRef.current?.zoomOut()}
-              className="h-7 w-7"
-            >
-              <Minus className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label="放大星图"
-              onClick={() => canvasRef.current?.zoomIn()}
-              className="h-7 w-7"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label="适配视野"
-              title="适配视野"
-              onClick={() => canvasRef.current?.fit()}
-              className="h-7 w-7"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </Button>
+            <SimpleTooltip label="缩小星图" side="top">
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="缩小星图"
+                onClick={() => canvasRef.current?.zoomOut()}
+                className="h-7 w-7"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </Button>
+            </SimpleTooltip>
+            <SimpleTooltip label="放大星图" side="top">
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="放大星图"
+                onClick={() => canvasRef.current?.zoomIn()}
+                className="h-7 w-7"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </Button>
+            </SimpleTooltip>
+            <SimpleTooltip label="适配视野" side="top">
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="适配视野"
+                onClick={() => canvasRef.current?.fit()}
+                className="h-7 w-7"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </Button>
+            </SimpleTooltip>
           </div>
         ) : null}
-      </div>
-
-      {/* Right Concept Inspector Drawer */}
-      {selectedConcept && selectedMasteryInfo ? (
-        <aside
-          aria-label="概念详情"
-          className="w-80 shrink-0 border-l border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-col overflow-hidden"
-        >
-          <div
-            data-tauri-drag-region=""
-            className="h-11 px-4 flex items-center justify-between border-b border-[var(--border-default)] shrink-0"
-            style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 124 : undefined }}
-          >
-            <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
-              概念详情
-            </span>
-            <button
-              type="button"
-              aria-label="关闭概念详情"
-              onClick={() => selectConcept(null)}
-              className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-            >
-              <X className="h-4 w-4" />
-            </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            <div className="space-y-2">
-              <h3 className="reader-serif text-lg font-semibold text-[var(--ink-primary)] leading-snug">
-                {selectedConcept.canonical_label}
-              </h3>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {selectedCommunity ? (
-                  <Badge variant="neutral">
-                    <i
-                      className="h-1.5 w-1.5 rotate-45 inline-block shrink-0"
-                      style={{ backgroundColor: selectedCommunity.color }}
-                    />
-                    <span className="truncate max-w-36">{selectedCommunity.label}</span>
-                  </Badge>
-                ) : null}
-                <Badge variant={selectedMasteryInfo.badgeVariant}>
-                  {selectedMasteryInfo.badgeLabel}
-                </Badge>
-                <Badge variant="neutral">提及 {selectedConcept.mention_count ?? 0} 次</Badge>
-              </div>
-            </div>
-
-            {/* Deep Inquiry & Source Traceability Card (Replaces Legacy Review Redirect) */}
-            <section
-              aria-label="概念深挖与伴读入口"
-              className="rounded-xl bg-[var(--bg-app)] p-3.5 space-y-3"
+          {/* Right Concept Inspector Drawer (Smooth Right-Edge Slide-In) */}
+          {selectedConcept && selectedMasteryInfo ? (
+            <aside
+              aria-label="概念详情"
+              data-side="right"
+              data-state="open"
+              className="v2-sheet-content w-80 shrink-0 border-l border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-col overflow-hidden"
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-[var(--ink-secondary)]">
-                  关联度与研读入口
+              <div className="h-11 px-4 flex items-center justify-between border-b border-[var(--border-default)] shrink-0">
+                <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
+                  概念详情
                 </span>
-                <span className="text-xs font-semibold tabular-nums text-[var(--ink-primary)]">
-                  出现 {selectedConcept.mention_count ?? 0} 次
-                </span>
+                <SimpleTooltip label="关闭概念详情" side="left">
+                  <button
+                    type="button"
+                    aria-label="关闭概念详情"
+                    onClick={() => selectConcept(null)}
+                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </SimpleTooltip>
               </div>
 
-              <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                在个人资料库中追问该概念的来龙去脉，或直接跳转下方来源白板核对原文证据。
-              </p>
-
-              <Link
-                to={`/ask?question=${encodeURIComponent(`请结合我的全部资料，系统梳理「${selectedConcept.canonical_label}」的定义、核心机制、关联概念与原文依据。`)}`}
-                className="w-full h-9 px-3.5 rounded-full inline-flex items-center justify-center gap-2 text-xs font-semibold bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] transition-colors"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>AI 伴读深挖此概念</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Link>
-            </section>
-
-            {/* 1-Hop / 2-Hop Ego-Cluster Focus Toggle */}
-            {viewMode === "canvas" ? (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-1.5">
-                <span className="pl-1.5 text-xs text-[var(--ink-secondary)]">星团聚焦范围</span>
-                <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)]">
-                  {([1, 2] as const).map((depth) => (
-                    <button
-                      key={depth}
-                      type="button"
-                      onClick={() => setEgoDepth(depth)}
-                      className={cn(
-                        "px-2.5 h-6 rounded-md text-xs font-medium transition-colors tabular-nums",
-                        egoDepth === depth
-                          ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                          : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                      )}
-                    >
-                      {depth} 跳邻域
-                    </button>
-                  ))}
+              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                <div className="space-y-2">
+                  <h3 className="reader-serif text-lg font-semibold text-[var(--ink-primary)] leading-snug">
+                    {selectedConcept.canonical_label}
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selectedCommunity ? (
+                      <Badge variant="neutral">
+                        <i
+                          className="h-1.5 w-1.5 rotate-45 inline-block shrink-0"
+                          style={{ backgroundColor: selectedCommunity.color }}
+                        />
+                        <span className="truncate max-w-36">{selectedCommunity.label}</span>
+                      </Badge>
+                    ) : null}
+                    <Badge variant={selectedMasteryInfo.badgeVariant}>
+                      {selectedMasteryInfo.badgeLabel}
+                    </Badge>
+                    <Badge variant="neutral" className="tabular-nums">
+                      提及 {selectedConcept.mention_count ?? 0} 次
+                    </Badge>
+                  </div>
                 </div>
-              </div>
-            ) : null}
 
-            {selectedConcept.summary || selectedConcept.description ? (
-              <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-                {selectedConcept.summary || selectedConcept.description}
-              </p>
-            ) : null}
+                {/* Deep Inquiry & Source Traceability Card (Replaces Legacy Review Redirect) */}
+                <section
+                  aria-label="概念深挖与伴读入口"
+                  className="v2-section-group p-3.5 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[var(--ink-secondary)]">
+                      关联度与研读入口
+                    </span>
+                    <span className="text-xs font-semibold tabular-nums text-[var(--ink-primary)]">
+                      出现 {selectedConcept.mention_count ?? 0} 次
+                    </span>
+                  </div>
 
-            {detailLoading ? (
-              <div className="py-4 flex items-center gap-2 text-xs text-[var(--ink-muted)]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                加载出处与关联…
-              </div>
-            ) : conceptDetail ? (
-              <>
-                {conceptDetail.mentions.length > 0 ? (
+                  <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
+                    在个人资料库中追问该概念的来龙去脉，或直接跳转下方来源白板核对原文证据。
+                  </p>
+
                   <div className="space-y-2">
-                    <p className="text-xs font-medium text-[var(--ink-muted)]">
-                      来源出处（{conceptDetail.mentions.length}）
-                    </p>
-                    <ul className="space-y-1.5">
-                      {conceptDetail.mentions.map((m) => (
-                        <li key={`${m.graph_id}-${m.node_id}`}>
-                          <Link
-                            to={`/knowledge?graph=${encodeURIComponent(m.graph_id)}&node=${encodeURIComponent(m.node_id)}`}
-                            className="v2-paper-card block p-2.5 rounded-xl hover:bg-[var(--bg-subtle)] transition-colors"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--ink-primary)]">
-                              <span className="truncate">{m.graph_title}</span>
-                              <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
-                            </div>
-                            {m.note ? (
-                              <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2">
-                                {m.note}
-                              </p>
-                            ) : null}
-                          </Link>
-                        </li>
-                      ))}
-                    </ul>
+                    <Link
+                      to={`/ask?question=${encodeURIComponent(`请结合我的全部资料，系统梳理「${selectedConcept.canonical_label}」的定义、核心机制、关联概念与原文依据。`)}`}
+                      className="v2-pressable w-full h-9 px-3.5 rounded-full inline-flex items-center justify-center gap-2 text-xs font-semibold bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] transition-colors"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>AI 伴读深挖此概念</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                    {conceptDetail && conceptDetail.mentions.length > 0 ? (
+                      <Link
+                        to={buildKnowledgeHref({
+                          graph: conceptDetail.mentions[0].graph_id,
+                          focus: conceptDetail.mentions[0].node_id,
+                        })}
+                        className="v2-pressable w-full h-8 px-3 rounded-full inline-flex items-center justify-center gap-1.5 text-xs font-medium border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                      >
+                        <Network className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>在白板中定位此概念</span>
+                      </Link>
+                    ) : null}
+                  </div>
+                </section>
+
+                {/* 1-Hop / 2-Hop Ego-Cluster Focus Toggle */}
+                {viewMode === "canvas" ? (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-1.5">
+                    <span className="pl-1.5 text-xs text-[var(--ink-secondary)]">星团聚焦范围</span>
+                    <AnimatedTabs
+                      value={String(egoDepth)}
+                      onValueChange={(next) => setEgoDepth(Number(next) as 1 | 2)}
+                      ariaLabel="星团聚焦范围"
+                      items={[
+                        { value: "1", label: "1 跳邻域" },
+                        { value: "2", label: "2 跳邻域" },
+                      ]}
+                    />
                   </div>
                 ) : null}
 
-                {conceptDetail.links.length > 0 ? (
-                  <div className="space-y-2">
-                    <p className="text-xs font-medium text-[var(--ink-muted)]">
-                      相连概念（{conceptDetail.links.length}）
-                    </p>
-                    <div className="space-y-1.5">
-                      {conceptDetail.links.slice(0, 12).map((l) => {
-                        const otherId =
-                          l.from_concept === selectedConcept.id ? l.to_concept : l.from_concept;
-                        const other = concepts.find((c) => c.id === otherId);
-                        if (!other) return null;
-                        return (
-                          <button
-                            key={l.id}
-                            type="button"
-                            onClick={() => selectConcept(other)}
-                            className="v2-paper-card w-full text-left px-3 py-2 rounded-xl hover:bg-[var(--bg-subtle)] text-xs flex items-center justify-between gap-2"
-                          >
-                            <span className="truncate font-medium text-[var(--ink-primary)]">
-                              {other.canonical_label}
-                            </span>
-                            <Badge variant="brand">{relationTypeLabel(l.relation_type)}</Badge>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                {selectedConcept.summary || selectedConcept.description ? (
+                  <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
+                    {selectedConcept.summary || selectedConcept.description}
+                  </p>
                 ) : null}
-              </>
-            ) : null}
-          </div>
-        </aside>
-      ) : null}
-    </div>
+
+                {detailLoading ? (
+                  <div className="py-4 flex items-center gap-2 text-xs text-[var(--ink-muted)]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    加载出处与关联…
+                  </div>
+                ) : conceptDetail ? (
+                  <>
+                    {conceptDetail.mentions.length > 0 ? (
+                      <div className="space-y-2">
+                        <p className="text-xs font-medium text-[var(--ink-muted)] tabular-nums">
+                          来源出处（{conceptDetail.mentions.length}）
+                        </p>
+                        <ul className="space-y-1.5">
+                          {conceptDetail.mentions.map((m) => (
+                            <li key={`${m.graph_id}-${m.node_id}`}>
+                              <Link
+                                to={buildKnowledgeHref({ graph: m.graph_id, focus: m.node_id })}
+                                className="v2-paper-card block p-2.5 rounded-xl hover:bg-[var(--bg-subtle)] transition-colors"
+                              >
+                                <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--ink-primary)]">
+                                  <span className="truncate">{m.graph_title}</span>
+                                  <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
+                                </div>
+                                {m.note ? (
+                                  <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2">
+                                    {m.note}
+                                  </p>
+                                ) : null}
+                              </Link>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : null}
+
+                    {conceptDetail.links.length > 0 ? (
+                      <div className="space-y-2">
+                        <p className="text-xs font-medium text-[var(--ink-muted)] tabular-nums">
+                          相连概念（{conceptDetail.links.length}）
+                        </p>
+                        <div className="space-y-1.5">
+                          {conceptDetail.links.slice(0, 12).map((l) => {
+                            const otherId =
+                              l.from_concept === selectedConcept.id ? l.to_concept : l.from_concept;
+                            const other = concepts.find((c) => c.id === otherId);
+                            if (!other) return null;
+                            return (
+                              <button
+                                key={l.id}
+                                type="button"
+                                onClick={() => selectConcept(other)}
+                                className="v2-paper-card v2-pressable w-full text-left px-3 py-2 rounded-xl hover:bg-[var(--bg-subtle)] text-xs flex items-center justify-between gap-2"
+                              >
+                                <span className="truncate font-medium text-[var(--ink-primary)]">
+                                  {other.canonical_label}
+                                </span>
+                                <Badge variant="brand">{relationTypeLabel(l.relation_type)}</Badge>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+            </aside>
+          ) : null}
+        </div>
+      </div>
+    </TooltipProvider>
   );
 }

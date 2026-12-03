@@ -1,0 +1,121 @@
+/* KnowNexus Desktop — Pure-CSS GPU-Composited Motion Foundation (transform + opacity only) */
+
+@property --rm-a { syntax: "<time>"; inherits: false; initial-value: 0.01ms; }
+@property --rm-t { syntax: "<time>"; inherits: false; initial-value: 0.01ms; }
+
+:root {
+  --motion-exit: 100ms;
+  --motion-fast: 140ms;
+  --motion-normal: 200ms;
+  --motion-slow: 240ms;
+  --ease-out-crisp: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring-gentle: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --ease-spring: var(--ease-spring-gentle);
+  --ease-out-expo: var(--ease-out-crisp);
+  --ease-silk: cubic-bezier(0.22, 1, 0.36, 1);
+  --m-on: 1;
+  --sheet-o: 1;
+}
+
+/* Unified GPU-composited enter/exit keyframes driven by --mx/--my/--ms/--mo */
+@keyframes v2-in {
+  from {
+    opacity: var(--mo, 0);
+    transform: scale(calc(1 - var(--ms, 0) * var(--m-on)))
+      translate(calc(var(--mx, 0px) * var(--m-on)), calc(var(--my, 0px) * var(--m-on)));
+  }
+  to { opacity: 1; transform: none; }
+}
+@keyframes v2-out {
+  from { opacity: 1; transform: none; }
+  to {
+    opacity: var(--mo, 0);
+    transform: scale(calc(1 - var(--ms, 0) * var(--m-on)))
+      translate(calc(var(--mx, 0px) * var(--m-on)), calc(var(--my, 0px) * var(--m-on)));
+  }
+}
+@keyframes v2-toast-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@keyframes v2-shimmer { 0% { transform: translateX(-100%); } 100% { transform: translateX(220%); } }
+@keyframes v2-pulse-ring { 0% { transform: scale(0.95); opacity: 0.65; } 70%, 100% { transform: scale(1.6); opacity: 0; } }
+@keyframes v2-contrail-flow { from { background-position: 0 0; } to { background-position: -24px 0; } }
+@keyframes v2-check-draw { 0% { stroke-dasharray: 24; stroke-dashoffset: 24; opacity: 0.4; } 100% { stroke-dasharray: 24; stroke-dashoffset: 0; opacity: 1; } }
+@keyframes v2-star-twinkle { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.76); } }
+
+/* Tactile press feedback */
+.v2-pressable {
+  --rm-t: 100ms;
+  transition-property: transform, opacity, background-color, border-color, color;
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--ease-out-crisp);
+}
+.v2-pressable:active:not(:disabled):not([aria-disabled="true"]) {
+  transform: scale(calc(1 - 0.025 * var(--m-on)));
+}
+
+/* Isolate motion variables per primitive so nested tabs/menus never inherit ancestor offsets */
+:is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content, .v2-tab-panel, .v2-context-menu, .v2-toast-enter, .v2-spotlight-enter, .v2-pop-in) {
+  --mx: 0px;
+  --my: 0px;
+  --md: 0px;
+  --ms: 0;
+  --mo: 0;
+  --mi: var(--motion-normal);
+  --me: var(--motion-exit);
+  --mi-e: var(--ease-out-crisp);
+  --me-e: ease-in;
+}
+
+/* Shared enter / exit animation bindings for overlays, popovers, tooltips, sheets, tabs & menus */
+:is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content)[data-state*="open"],
+.v2-tab-panel:is([data-state="active"], :not([data-state])),
+.v2-context-menu,
+.v2-toast-enter,
+.v2-spotlight-enter,
+.v2-pop-in {
+  --rm-a: 100ms;
+  animation: v2-in var(--mi) var(--mi-e) both;
+}
+:is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content)[data-state="closed"] {
+  --rm-a: 100ms;
+  animation: v2-out var(--me) var(--me-e) both;
+}
+
+/* Per-primitive motion parameters */
+.v2-dialog-overlay { --mi: 180ms; --me: 120ms; }
+.v2-dialog-content { --mi: 210ms; --me: 110ms; --my: 6px; --ms: 0.03; }
+.v2-popover-content { --mi: 180ms; --md: 5px; --my: -5px; --ms: 0.04; }
+.v2-tooltip-content { --mi: 130ms; --me: 80ms; --md: 3px; --my: -3px; }
+.v2-popover-content,
+.v2-tooltip-content { transform-origin: var(--radix-popper-transform-origin, center); }
+.v2-sheet-overlay { --me: var(--motion-fast); }
+.v2-sheet-content { --mi: var(--motion-slow); --me: 160ms; --me-e: var(--ease-snappy); --md: -100%; --mo: var(--sheet-o); --mx: 100%; }
+.v2-tab-panel { --mi: 120ms; }
+.v2-context-menu { --mi: 160ms; --ms: 0.04; transform-origin: var(--menu-origin, top left); }
+.v2-toast-enter { --my: 10px; --ms: 0.03; }
+.v2-spotlight-enter { --mi: 180ms; --my: -6px; --ms: 0.015; }
+.v2-pop-in { --ms: 0.12; --mi-e: var(--ease-spring-gentle); }
+
+/* Directional offsets for Popover / Tooltip / Sheet (placed after defaults so [data-side] wins) */
+[data-side="top"] { --mx: 0px; --my: var(--md, 0px); }
+[data-side="bottom"] { --mx: 0px; --my: calc(var(--md, 0px) * -1); }
+[data-side="left"] { --mx: var(--md, 0px); --my: 0px; }
+[data-side="right"] { --mx: calc(var(--md, 0px) * -1); --my: 0px; }
+
+/* Countdown & preserved micro-interaction utilities */
+.v2-toast-countdown { transform-origin: left; animation: v2-toast-countdown var(--toast-duration, 4200ms) linear forwards; }
+.v2-ease-spring { transition-timing-function: var(--ease-spring); }
+.v2-ease-silk { transition-timing-function: var(--ease-silk); }
+.v2-contrail-track { background-image: repeating-linear-gradient(90deg, var(--accent) 0 5px, transparent 5px 12px); background-size: 24px 100%; animation: v2-contrail-flow 0.9s linear infinite; }
+.v2-check-draw { stroke-dasharray: 24; stroke-dashoffset: 0; animation: v2-check-draw 380ms var(--ease-silk) both; }
+.v2-star-twinkle { transform-origin: center; animation: v2-star-twinkle 2.6s ease-in-out infinite; }
+.v2-star-twinkle-delay { transform-origin: center; animation: v2-star-twinkle 3.2s ease-in-out 0.9s infinite; }
+
+/* Reduced motion: remove translate/scale/spring, retain 100ms opacity transition */
+[data-reduced-motion="true"] { --m-on: 0; --sheet-o: 0; --ease-out-crisp: linear; --ease-snappy: linear; --ease-spring-gentle: linear; }
+[data-reduced-motion="true"] .v2-pressable { transition-property: opacity; }
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --m-on: 0; --sheet-o: 0; --ease-out-crisp: linear; --ease-snappy: linear; --ease-spring-gentle: linear; }
+  .v2-pressable { transition-property: opacity; }
+}

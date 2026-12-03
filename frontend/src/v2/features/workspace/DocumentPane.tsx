@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -32,15 +34,21 @@ import {
   useSourceDetailQuery,
   useSourceIndexQuery,
 } from "../../api/queries";
+import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { CompactSelect } from "../../components/ui/Select";
 import { DocumentSkeleton } from "../../components/ui/Skeleton";
+import { AnimatedTabs } from "../../components/ui/Tabs";
+import { SimpleTooltip } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { copyPlainText, isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
-import { errorMessage, formatDate, indexStatusLabel } from "../../lib/format";
+import { copyPlainText } from "../../lib/desktopBridge";
+import { cleanDisplayTitle, errorMessage, formatDate, indexStatusLabel } from "../../lib/format";
+import { prefersReducedMotion, scrollIntoViewSafe } from "../../lib/motion";
 import { hasMathSyntax, type NoteObjectEmbed } from "../../lib/noteSyntax";
+import { deleteAnnotationWithUndo } from "../../lib/trashActions";
 import {
   formatAnnotationsMarkdown,
   getAnnotationsForDoc,
@@ -67,7 +75,10 @@ import {
 } from "../../stores/uiStore";
 import { HighlightSqueezeView } from "./MarginNotesRail";
 import { NEXUS_SELECTION_MIME } from "./NotesConnectIsland";
-import { PdfOriginalViewer } from "./PdfOriginalViewer";
+
+const LazyPdfOriginalViewer = lazy(() =>
+  import("./PdfOriginalViewer").then((mod) => ({ default: mod.PdfOriginalViewer })),
+);
 
 export type DocumentLocator = {
   chunkId?: string;
@@ -830,6 +841,7 @@ export function DocumentPane({
   versionId: requestedVersionId,
   locator,
   zenMode = false,
+  showPageHeader = false,
   jumpToHighlightSignal,
   jumpToSectionSignal,
   squeezeTriggerNonce,
@@ -845,6 +857,7 @@ export function DocumentPane({
   versionId?: string;
   locator?: DocumentLocator | null;
   zenMode?: boolean;
+  showPageHeader?: boolean;
   jumpToHighlightSignal?: { id: string; nonce: number } | null;
   jumpToSectionSignal?: { section: DocumentSection; nonce: number } | null;
   squeezeTriggerNonce?: number;
@@ -928,11 +941,9 @@ export function DocumentPane({
   const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
   const updateNote = useAnnotationStore((s) => s.updateNote);
   const updateColor = useAnnotationStore((s) => s.updateColor);
-  const removeAnnotation = useAnnotationStore((s) => s.removeAnnotation);
 
   const extensionsById = useNotesExtensionStore((s) => s.extensionsById);
   const setAnnotationStyle = useNotesExtensionStore((s) => s.setAnnotationStyle);
-  const removeAnnotationMetadata = useNotesExtensionStore((s) => s.removeAnnotationMetadata);
 
   const annotations = useMemo(
     () => getAnnotationsForDoc(byDoc, sourceId, activeVersionId),
@@ -1042,9 +1053,9 @@ export function DocumentPane({
   useEffect(() => {
     if (!activeRange || renderMode !== "raw" || squeezeMode || pdfMode) return;
     const frame = window.requestAnimationFrame(() => {
-      bodyRef.current
-        ?.querySelector<HTMLElement>("mark.doc-cite-mark")
-        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+      scrollIntoViewSafe(bodyRef.current?.querySelector<HTMLElement>("mark.doc-cite-mark"), {
+        block: "center",
+      });
     });
     return () => window.cancelAnimationFrame(frame);
   }, [activeRange, renderMode, squeezeMode, pdfMode, locatorKey]);
@@ -1112,9 +1123,9 @@ export function DocumentPane({
         if (lastScrolledLocatorKeyRef.current !== locatorKey) {
           lastScrolledLocatorKeyRef.current = locatorKey;
           scrollFrame = window.requestAnimationFrame(() => {
-            root
-              .querySelector<HTMLElement>('mark[data-v2-cite="true"]')
-              ?.scrollIntoView({ block: "center", behavior: "smooth" });
+            scrollIntoViewSafe(root.querySelector<HTMLElement>('mark[data-v2-cite="true"]'), {
+              block: "center",
+            });
           });
         }
       } else if (activeRange && manualViewMode !== "markdown") {
@@ -1218,7 +1229,7 @@ export function DocumentPane({
       setActiveOffset(sec.offset);
       if (renderMode === "raw") {
         const el = bodyRef.current?.querySelector<HTMLElement>(`[data-text-offset="${sec.offset}"]`);
-        el?.scrollIntoView({ block: "start", behavior: "smooth" });
+        scrollIntoViewSafe(el, { block: "start" });
         return;
       }
       const headings = bodyRef.current?.querySelectorAll<HTMLElement>("[data-heading-label]");
@@ -1227,12 +1238,15 @@ export function DocumentPane({
           (h) => h.dataset.headingLabel?.trim() === sec.label.trim(),
         );
         if (matched) {
-          matched.scrollIntoView({ block: "start", behavior: "smooth" });
+          scrollIntoViewSafe(matched, { block: "start" });
           return;
         }
       }
       if (sec.offset === 0) {
-        scrollWrapRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+        scrollWrapRef.current?.scrollTo({
+          top: 0,
+          behavior: prefersReducedMotion() ? "auto" : "smooth",
+        });
       }
     },
     [renderMode],
@@ -1242,7 +1256,7 @@ export function DocumentPane({
     setPdfMode(false);
     const mark = bodyRef.current?.querySelector<HTMLElement>(`mark[data-v2-hl="${id}"]`);
     if (!mark) return;
-    mark.scrollIntoView({ block: "center", behavior: "smooth" });
+    scrollIntoViewSafe(mark, { block: "center" });
     mark.classList.add("v2-hl-flash");
     window.setTimeout(() => mark.classList.remove("v2-hl-flash"), 950);
   }, []);
@@ -1405,6 +1419,159 @@ export function DocumentPane({
   };
 
   const offsets = useMemo(() => [...new Set([0, ...sections.map((s) => s.offset)])], [sections]);
+  const displayTitle = cleanDisplayTitle(title, "原文阅读");
+  const versionOptions = useMemo(
+    () =>
+      (detail?.versions ?? []).map((v) => ({
+        value: v.id,
+        label: `v${v.version_number} (${formatDate(v.captured_at)})`,
+      })),
+    [detail?.versions],
+  );
+
+  const headerActions = (
+    <>
+      {versionOptions.length > 1 ? (
+        <CompactSelect
+          value={activeVersionId}
+          onValueChange={(nextVer) => onVersionChange?.(nextVer)}
+          options={versionOptions}
+          ariaLabel="选择版本"
+          className="h-7 w-auto max-w-40 px-2.5 text-xs bg-[var(--bg-subtle)] border-transparent shadow-none"
+        />
+      ) : selectedVersion ? (
+        <Badge variant="neutral">v{selectedVersion.version_number}</Badge>
+      ) : null}
+
+      {/* PDF Dual-Mode Toggle (Smart Typeset vs Original PDF) */}
+      {isPdfSource && canDownload ? (
+        <AnimatedTabs<"markdown" | "pdf">
+          value={pdfMode ? "pdf" : "markdown"}
+          onValueChange={(next) => {
+            if (next === "pdf") {
+              setSqueezeMode(false);
+              setPdfMode(true);
+            } else {
+              setPdfMode(false);
+            }
+          }}
+          ariaLabel="阅读模式切换"
+          className="mr-0.5"
+          items={[
+            { value: "markdown", label: "智能排版" },
+            { value: "pdf", label: "原件 PDF" },
+          ]}
+        />
+      ) : null}
+
+      {!pdfMode && annotations.length > 0 ? (
+        <Button
+          size="sm"
+          variant={squeezeMode ? "primary" : "ghost"}
+          onClick={() => {
+            setSqueezeMode((v) => !v);
+            setMarkPopover(null);
+            setSelectionPopup(null);
+          }}
+          className="h-7 px-2.5 text-xs"
+        >
+          <Quote className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">{squeezeMode ? "返回全文" : "只看摘录"}</span>
+        </Button>
+      ) : null}
+
+      {!pdfMode ? (
+        <SimpleTooltip label={renderMode === "markdown" ? "查看原文偏移视图" : "切回排版视图"}>
+          <Button
+            size="icon"
+            variant={renderMode === "raw" && !squeezeMode ? "secondary" : "ghost"}
+            aria-label="切换原文偏移视图"
+            onClick={() => {
+              setSqueezeMode(false);
+              setManualViewMode(renderMode === "markdown" ? "raw" : "markdown");
+            }}
+            className="h-7 w-7"
+          >
+            {renderMode === "markdown" ? (
+              <FileCode2 className="h-3.5 w-3.5" />
+            ) : (
+              <BookOpenText className="h-3.5 w-3.5" />
+            )}
+          </Button>
+        </SimpleTooltip>
+      ) : null}
+
+      {indexStatus ? (
+        <SimpleTooltip label="点击重建全文索引">
+          <button
+            type="button"
+            onClick={() => void handleRebuildIndex()}
+            disabled={busyAction}
+            className="v2-pressable hidden md:inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+          >
+            <RefreshCw className={cn("h-3 w-3", busyAction && "animate-spin")} />
+            {indexStatusLabel(indexStatus.status)}
+          </button>
+        </SimpleTooltip>
+      ) : null}
+
+      <SimpleTooltip label="从当前文档提取线索白板">
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => void handleGenerateGraph()}
+          disabled={!text.trim()}
+          className="h-7 px-2.5 text-xs"
+        >
+          <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+          <span className="hidden lg:inline">提取线索</span>
+        </Button>
+      </SimpleTooltip>
+
+      {onToggleZen ? (
+        <SimpleTooltip label={zenMode ? "退出沉浸无框阅读 (Esc)" : "沉浸无框阅读"}>
+          <Button
+            size="icon"
+            variant={zenMode ? "secondary" : "ghost"}
+            aria-label={zenMode ? "退出沉浸无框阅读" : "沉浸无框阅读"}
+            onClick={onToggleZen}
+            className="h-7 w-7"
+          >
+            {zenMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </Button>
+        </SimpleTooltip>
+      ) : null}
+
+      {canDownload ? (
+        <SimpleTooltip label="下载原始文件">
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label="下载原始文件"
+            disabled={busyAction}
+            onClick={() => void handleDownload()}
+            className="h-7 w-7"
+          >
+            <Download className="h-3.5 w-3.5" />
+          </Button>
+        </SimpleTooltip>
+      ) : null}
+
+      {onClose ? (
+        <SimpleTooltip label="收起原文栏">
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label="收起原文栏"
+            onClick={onClose}
+            className="h-7 w-7"
+          >
+            <X className="h-4 w-4" />
+          </Button>
+        </SimpleTooltip>
+      ) : null}
+    </>
+  );
 
   return (
     <section
@@ -1415,166 +1582,38 @@ export function DocumentPane({
         readerPaper === "bamboo" && "v2-paper-bamboo",
       )}
     >
-      {/* Airy Border-Reduced Top Document Bar */}
-      <div
-        data-tauri-drag-region=""
-        className="h-11 px-4 sm:px-6 flex items-center justify-between gap-2 shrink-0"
-        style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 132 : undefined }}
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <h2 className="text-sm font-semibold text-[var(--ink-primary)] truncate" title={title}>
-            {title}
-          </h2>
-          {detail?.versions && detail.versions.length > 1 ? (
-            <select
-              aria-label="选择版本"
-              value={activeVersionId}
-              onChange={(e) => onVersionChange?.(e.target.value)}
-              className="h-7 px-2 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] focus:outline-none"
+      {/* Unified Frameless Desktop Page Header (primary reader) OR Compact Safe-Area Bar (embedded split) */}
+      {showPageHeader ? (
+        <DesktopPageHeader
+          title={displayTitle}
+          backTo="/sources"
+          breadcrumbs={[
+            { label: "资料库", to: "/sources" },
+            { label: displayTitle },
+          ]}
+          borderless
+          actions={headerActions}
+        />
+      ) : (
+        <div
+          data-tauri-drag-region=""
+          className="h-11 flex items-center justify-between gap-2 shrink-0"
+          style={{
+            paddingLeft: "max(1rem, var(--win-controls-inset-left, 0px))",
+            paddingRight: "max(1rem, var(--win-controls-inset-right, 0px))",
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <h2
+              className="text-sm font-semibold text-[var(--ink-primary)] truncate"
+              title={displayTitle}
             >
-              {detail.versions.map((v) => (
-                <option key={v.id} value={v.id}>
-                  v{v.version_number} ({formatDate(v.captured_at)})
-                </option>
-              ))}
-            </select>
-          ) : selectedVersion ? (
-            <Badge variant="neutral">v{selectedVersion.version_number}</Badge>
-          ) : null}
+              {displayTitle}
+            </h2>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">{headerActions}</div>
         </div>
-
-        <div className="flex items-center gap-1 shrink-0">
-          {/* PDF Dual-Mode Toggle (Smart Typeset vs Original PDF) */}
-          {isPdfSource && canDownload ? (
-            <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)] mr-1">
-              <button
-                type="button"
-                onClick={() => setPdfMode(false)}
-                className={cn(
-                  "h-6 px-2.5 rounded-full text-xs transition-colors",
-                  !pdfMode
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
-                    : "text-[var(--ink-secondary)]",
-                )}
-              >
-                智能排版
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSqueezeMode(false);
-                  setPdfMode(true);
-                }}
-                className={cn(
-                  "h-6 px-2.5 rounded-full text-xs transition-colors",
-                  pdfMode
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
-                    : "text-[var(--ink-secondary)]",
-                )}
-              >
-                原件 PDF
-              </button>
-            </div>
-          ) : null}
-
-          {!pdfMode && annotations.length > 0 ? (
-            <Button
-              size="sm"
-              variant={squeezeMode ? "primary" : "ghost"}
-              onClick={() => {
-                setSqueezeMode((v) => !v);
-                setMarkPopover(null);
-                setSelectionPopup(null);
-              }}
-              className="h-7 px-2.5 text-xs"
-            >
-              <Quote className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{squeezeMode ? "返回全文" : "只看摘录"}</span>
-            </Button>
-          ) : null}
-
-          {!pdfMode ? (
-            <Button
-              size="icon"
-              variant={renderMode === "raw" && !squeezeMode ? "secondary" : "ghost"}
-              title={renderMode === "markdown" ? "查看原文偏移视图" : "切回排版视图"}
-              aria-label="切换原文偏移视图"
-              onClick={() => {
-                setSqueezeMode(false);
-                setManualViewMode(renderMode === "markdown" ? "raw" : "markdown");
-              }}
-            >
-              {renderMode === "markdown" ? (
-                <FileCode2 className="h-3.5 w-3.5" />
-              ) : (
-                <BookOpenText className="h-3.5 w-3.5" />
-              )}
-            </Button>
-          ) : null}
-
-          {indexStatus ? (
-            <button
-              type="button"
-              onClick={() => void handleRebuildIndex()}
-              disabled={busyAction}
-              title="点击重建全文索引"
-              className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-            >
-              <RefreshCw className={cn("h-3 w-3", busyAction && "animate-spin")} />
-              {indexStatusLabel(indexStatus.status)}
-            </button>
-          ) : null}
-
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => void handleGenerateGraph()}
-            disabled={!text.trim()}
-            title="从当前文档提取线索白板"
-            className="h-7 px-2.5 text-xs"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span className="hidden lg:inline">提取线索</span>
-          </Button>
-
-          {onToggleZen ? (
-            <Button
-              size="icon"
-              variant={zenMode ? "secondary" : "ghost"}
-              title={zenMode ? "退出沉浸无框阅读 (Esc)" : "沉浸无框阅读"}
-              aria-label={zenMode ? "退出沉浸无框阅读" : "沉浸无框阅读"}
-              onClick={onToggleZen}
-            >
-              {zenMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            </Button>
-          ) : null}
-
-          {canDownload ? (
-            <Button
-              size="icon"
-              variant="ghost"
-              title="下载原始文件"
-              aria-label="下载原始文件"
-              disabled={busyAction}
-              onClick={() => void handleDownload()}
-            >
-              <Download className="h-3.5 w-3.5" />
-            </Button>
-          ) : null}
-
-          {onClose ? (
-            <Button
-              size="icon"
-              variant="ghost"
-              title="收起原文栏"
-              aria-label="收起原文栏"
-              onClick={onClose}
-            >
-              <X className="h-4 w-4" />
-            </Button>
-          ) : null}
-        </div>
-      </div>
+      )}
 
       {/* Ultra-fine Reading Progress Hairline */}
       <div
@@ -1639,12 +1678,20 @@ export function DocumentPane({
 
       {/* Main Content Stage: Native PDF Original OR Borderless Smart Typeset Canvas */}
       {pdfMode && activeVersionId ? (
-        <PdfOriginalViewer
-          sourceId={sourceId}
-          versionId={activeVersionId}
-          filename={version?.original_filename}
-          onSwitchToMarkdown={() => setPdfMode(false)}
-        />
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center text-xs text-[var(--ink-muted)] p-8">
+              正在加载 PDF 原件阅读器…
+            </div>
+          }
+        >
+          <LazyPdfOriginalViewer
+            sourceId={sourceId}
+            versionId={activeVersionId}
+            filename={version?.original_filename}
+            onSwitchToMarkdown={() => setPdfMode(false)}
+          />
+        </Suspense>
       ) : (
         <div
           ref={scrollWrapRef}
@@ -1681,7 +1728,7 @@ export function DocumentPane({
               <div
                 data-mark-popover="true"
                 style={{ top: `${markPopover.top}px`, left: `${markPopover.left}px` }}
-                className="v2-glass-island absolute z-30 -translate-x-1/2 w-72 rounded-2xl p-3 space-y-2.5 v2-spotlight-enter"
+                className="v2-glass-surface absolute z-30 -translate-x-1/2 w-72 rounded-2xl p-3 space-y-2.5 v2-spotlight-enter"
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
@@ -1721,9 +1768,13 @@ export function DocumentPane({
                       type="button"
                       aria-label="删除标注"
                       onClick={() => {
-                        removeAnnotation(sourceId, activeVersionId, activeItem.id);
-                        removeAnnotationMetadata(activeItem.id);
-                        setMarkPopover(null);
+                        void deleteAnnotationWithUndo({
+                          id: activeItem.id,
+                          sourceId,
+                          versionId: activeVersionId,
+                        }).then((removed) => {
+                          if (removed) setMarkPopover(null);
+                        });
                       }}
                       className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)]"
                     >
@@ -1782,7 +1833,7 @@ export function DocumentPane({
                 }
               }}
               style={{ top: `${selectionPopup.top}px`, left: `${selectionPopup.left}px` }}
-              className="v2-glass-island absolute z-30 -translate-x-1/2 flex items-center gap-1 px-2 py-1.5 rounded-full v2-spotlight-enter"
+              className="v2-glass-surface absolute z-30 -translate-x-1/2 flex items-center gap-1 px-2 py-1.5 rounded-full v2-spotlight-enter"
             >
               {/* 4 Colors */}
               <div className="flex items-center gap-1 pr-1.5 border-r border-[var(--border-default)]">
@@ -1924,8 +1975,11 @@ export function DocumentPane({
                 onUpdateNote={(id, note) => updateNote(sourceId, activeVersionId, id, note)}
                 onUpdateColor={(id, color) => updateColor(sourceId, activeVersionId, id, color)}
                 onRemove={(id) => {
-                  removeAnnotation(sourceId, activeVersionId, id);
-                  removeAnnotationMetadata(id);
+                  void deleteAnnotationWithUndo({
+                    id,
+                    sourceId,
+                    versionId: activeVersionId,
+                  });
                 }}
                 onAskSelection={onAskSelection}
               />

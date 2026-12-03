@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { api } from "../../api";
-import { desktopBridge } from "../lib/desktopBridge";
+import { desktopBridge, type CloseAction } from "../lib/desktopBridge";
 
 export type ThemePreference = "light" | "dark" | "system";
 export type ReaderFont = "sans" | "serif";
@@ -22,6 +22,8 @@ export type ToastItem = {
   kind: "info" | "success" | "error";
   title: string;
   description?: string;
+  action?: { label: string; onClick: () => void | Promise<void> };
+  timeoutMs?: number;
 };
 
 export const DESKTOP_PREFS_LAYOUT_KEY = "desktop-prefs";
@@ -71,7 +73,7 @@ export function applyThemeToDom(pref: ThemePreference): "light" | "dark" {
   if (typeof document !== "undefined") {
     document.documentElement.setAttribute("data-theme", resolved);
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (meta) meta.content = resolved === "dark" ? "#121316" : "#f7f8fa";
+    if (meta) meta.content = resolved === "dark" ? "#15171c" : "#f5f4f0";
   }
   return resolved;
 }
@@ -181,6 +183,7 @@ type UiState = {
   resolvedTheme: "light" | "dark";
   reducedMotion: boolean;
   sidebarCollapsed: boolean;
+  closeAction: CloseAction;
   readerFont: ReaderFont;
   readerPaper: ReaderPaper;
   readerHeadingStyle: ReaderHeadingStyle;
@@ -196,6 +199,7 @@ type UiState = {
   commandOpen: boolean;
   shortcutSheetOpen: boolean;
   importOpen: boolean;
+  onboardingOpen: boolean;
   droppedFile: File | null;
   toasts: ToastItem[];
   setTheme: (theme: ThemePreference) => void;
@@ -204,6 +208,8 @@ type UiState = {
   setReducedMotion: (reduced: boolean) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebar: () => void;
+  setCloseAction: (action: CloseAction) => Promise<void>;
+  hydrateCloseAction: (action: CloseAction) => void;
   setReaderFont: (font: ReaderFont) => void;
   setReaderPaper: (paper: ReaderPaper) => void;
   setReaderHeadingStyle: (style: ReaderHeadingStyle) => void;
@@ -223,12 +229,15 @@ type UiState = {
   toggleZenMode: () => void;
   setLibraryView: (view: LibraryViewMode) => void;
   setSourceReadingProgress: (sourceId: string, pct: number) => void;
-  createCollection: (name: string, color?: string, initialSourceIds?: string[]) => SourceCollection;
-  deleteCollection: (id: string) => void;
-  toggleSourceInCollection: (collectionId: string, sourceId: string) => void;
+  createCollection: (name: string, color?: string, initialSourceIds?: string[]) => Promise<SourceCollection | null>;
+  updateCollection: (id: string, patch: { name?: string; color?: string }) => Promise<boolean>;
+  reorderCollections: (orderedIds: string[]) => Promise<boolean>;
+  deleteCollection: (id: string) => Promise<boolean>;
+  toggleSourceInCollection: (collectionId: string, sourceId: string) => Promise<boolean>;
   setCommandOpen: (open: boolean) => void;
   setShortcutSheetOpen: (open: boolean) => void;
   setImportOpen: (open: boolean) => void;
+  setOnboardingOpen: (open: boolean) => void;
   setDroppedFile: (file: File | null) => void;
   pushToast: (toast: Omit<ToastItem, "id">) => void;
   dismissToast: (id: string) => void;
@@ -278,6 +287,7 @@ export const useUiStore = create<UiState>((set, get) => {
     resolvedTheme: startResolved,
     reducedMotion: startReduced,
     sidebarCollapsed: initialSidebarCollapsed(),
+    closeAction: "quit",
     readerFont: initialReaderFont(),
     readerPaper: initialReaderPaper(),
     readerHeadingStyle: initialReaderHeadingStyle(),
@@ -293,6 +303,7 @@ export const useUiStore = create<UiState>((set, get) => {
     commandOpen: false,
     shortcutSheetOpen: false,
     importOpen: false,
+    onboardingOpen: false,
     droppedFile: null,
     toasts: [],
 
@@ -331,6 +342,22 @@ export const useUiStore = create<UiState>((set, get) => {
     toggleSidebar: () => {
       get().setSidebarCollapsed(!get().sidebarCollapsed);
     },
+
+    setCloseAction: async (action) => {
+      if (get().closeAction === action) return;
+      const ok = await desktopBridge.app.setCloseAction(action);
+      if (!ok) {
+        get().pushToast({
+          kind: "error",
+          title: "无法保存关闭行为",
+          description: "桌面服务未连接，请稍后重试。",
+        });
+        return;
+      }
+      set({ closeAction: action });
+    },
+
+    hydrateCloseAction: (action) => set({ closeAction: action }),
 
     setReaderFont: (font) => {
       writeStorage(READER_FONT_KEY, font);
@@ -427,7 +454,7 @@ export const useUiStore = create<UiState>((set, get) => {
       schedulePrefsSync();
     },
 
-    createCollection: (name, color, initialSourceIds = []) => {
+    createCollection: async (name, color, initialSourceIds = []) => {
       const trimmed = name.trim();
       const list = get().collections;
       const chosenColor = color || COLLECTION_COLORS[list.length % COLLECTION_COLORS.length];
@@ -437,65 +464,141 @@ export const useUiStore = create<UiState>((set, get) => {
         color: chosenColor,
         sourceIds: Array.from(new Set(initialSourceIds)),
       };
-      const next = [...list, item];
-      writeStorage(COLLECTIONS_KEY, JSON.stringify(next));
-      set({ collections: next });
-      void api
-        .workspaceCreateSpace({
+      try {
+        await api.workspaceCreateSpace({
           id: item.id,
           name: item.name,
           color: item.color,
-          sort_order: next.length - 1,
-        })
-        .then(() =>
-          item.sourceIds.length > 0
-            ? api.workspaceReplaceSpaceItems(
-                item.id,
-                item.sourceIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
-              )
-            : undefined,
-        )
-        .then(() => desktopBridge.window.emitStateSync("spaces", item.id))
-        .catch(() => {});
+          sort_order: list.length,
+        });
+        if (item.sourceIds.length > 0) {
+          await api.workspaceReplaceSpaceItems(
+            item.id,
+            item.sourceIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+          );
+        }
+      } catch (err) {
+        get().pushToast({
+          kind: "error",
+          title: "创建专题空间失败",
+          description: err instanceof Error ? err.message : "请检查本地服务连接。",
+        });
+        return null;
+      }
+      const next = [...get().collections, item];
+      writeStorage(COLLECTIONS_KEY, JSON.stringify(next));
+      set({ collections: next });
+      desktopBridge.window.emitStateSync("spaces", item.id);
       return item;
     },
 
-    deleteCollection: (id) => {
+    updateCollection: async (id, patch) => {
+      const current = get().collections.find((c) => c.id === id);
+      if (!current) return false;
+      const nextName = patch.name !== undefined ? patch.name.trim() : current.name;
+      if (!nextName) return false;
+      const nextColor = patch.color ?? current.color;
+      try {
+        await api.workspaceUpdateSpace(id, {
+          ...(patch.name !== undefined ? { name: nextName } : {}),
+          ...(patch.color !== undefined ? { color: nextColor } : {}),
+        });
+      } catch (err) {
+        get().pushToast({
+          kind: "error",
+          title: "更新专题空间失败",
+          description: err instanceof Error ? err.message : "名称或颜色未保存，请重试。",
+        });
+        return false;
+      }
+      const next = get().collections.map((c) =>
+        c.id === id ? { ...c, name: nextName, color: nextColor } : c,
+      );
+      writeStorage(COLLECTIONS_KEY, JSON.stringify(next));
+      set({ collections: next });
+      desktopBridge.window.emitStateSync("spaces", id);
+      return true;
+    },
+
+    reorderCollections: async (orderedIds) => {
+      const current = get().collections;
+      const byId = new Map(current.map((c) => [c.id, c]));
+      const reordered: SourceCollection[] = [];
+      for (const id of orderedIds) {
+        const hit = byId.get(id);
+        if (hit) {
+          reordered.push(hit);
+          byId.delete(id);
+        }
+      }
+      for (const rest of byId.values()) reordered.push(rest);
+      try {
+        await api.workspaceReorderSpaces(reordered.map((c) => c.id));
+      } catch (err) {
+        get().pushToast({
+          kind: "error",
+          title: "保存空间排序失败",
+          description: err instanceof Error ? err.message : "已恢复原顺序。",
+        });
+        return false;
+      }
+      writeStorage(COLLECTIONS_KEY, JSON.stringify(reordered));
+      set({ collections: reordered });
+      desktopBridge.window.emitStateSync("spaces");
+      return true;
+    },
+
+    deleteCollection: async (id) => {
+      try {
+        await api.workspaceDeleteSpace(id);
+      } catch (err) {
+        get().pushToast({
+          kind: "error",
+          title: "删除专题空间失败",
+          description: err instanceof Error ? err.message : "请稍后重试。",
+        });
+        return false;
+      }
       const next = get().collections.filter((c) => c.id !== id);
       writeStorage(COLLECTIONS_KEY, JSON.stringify(next));
       set({ collections: next });
-      void api
-        .workspaceDeleteSpace(id)
-        .then(() => desktopBridge.window.emitStateSync("spaces", id))
-        .catch(() => {});
+      desktopBridge.window.emitStateSync("spaces", id);
+      return true;
     },
 
-    toggleSourceInCollection: (collectionId, sourceId) => {
-      let updatedSourceIds: string[] | null = null;
-      const next = get().collections.map((c) => {
-        if (c.id !== collectionId) return c;
-        const exists = c.sourceIds.includes(sourceId);
-        const ids = exists ? c.sourceIds.filter((id) => id !== sourceId) : [...c.sourceIds, sourceId];
-        updatedSourceIds = ids;
-        return { ...c, sourceIds: ids };
-      });
+    toggleSourceInCollection: async (collectionId, sourceId) => {
+      const target = get().collections.find((c) => c.id === collectionId);
+      if (!target) return false;
+      const exists = target.sourceIds.includes(sourceId);
+      const updatedIds = exists
+        ? target.sourceIds.filter((id) => id !== sourceId)
+        : [...target.sourceIds, sourceId];
+      try {
+        await api.workspaceReplaceSpaceItems(
+          collectionId,
+          updatedIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+        );
+      } catch (err) {
+        get().pushToast({
+          kind: "error",
+          title: "更新空间资料归属失败",
+          description: err instanceof Error ? err.message : "已保持原状态。",
+        });
+        return false;
+      }
+      const next = get().collections.map((c) =>
+        c.id === collectionId ? { ...c, sourceIds: updatedIds } : c,
+      );
       writeStorage(COLLECTIONS_KEY, JSON.stringify(next));
       set({ collections: next });
-      if (updatedSourceIds) {
-        const items = (updatedSourceIds as string[]).map((sid) => ({
-          item_type: "source" as const,
-          item_id: sid,
-        }));
-        void api
-          .workspaceReplaceSpaceItems(collectionId, items)
-          .then(() => desktopBridge.window.emitStateSync("spaces", collectionId))
-          .catch(() => {});
-      }
+      desktopBridge.window.emitStateSync("spaces", collectionId);
+      return true;
     },
 
     setCommandOpen: (open) => set({ commandOpen: open }),
     setShortcutSheetOpen: (open) => set({ shortcutSheetOpen: open }),
     setImportOpen: (open) => set({ importOpen: open }),
+    setOnboardingOpen: (open) => set({ onboardingOpen: open }),
     setDroppedFile: (file) => set({ droppedFile: file }),
 
     pushToast: (toast) => {
@@ -503,7 +606,7 @@ export const useUiStore = create<UiState>((set, get) => {
       set((s) => ({ toasts: [...s.toasts.slice(-3), { ...toast, id }] }));
       window.setTimeout(() => {
         set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-      }, 4200);
+      }, toast.timeoutMs ?? 4200);
     },
 
     dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),

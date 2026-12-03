@@ -175,7 +175,7 @@ type NotesExtensionState = PersistedExtensions & {
   setAnnotationTags: (id: string, tags: string[]) => void;
   toggleAnnotationPinned: (id: string) => void;
   setAnnotationPinned: (id: string, pinned: boolean) => void;
-  removeAnnotationMetadata: (id: string) => void;
+  removeAnnotationMetadata: (id: string, options?: { persist?: boolean }) => void;
   addStandaloneNote: (input: {
     title?: string;
     body: string;
@@ -191,13 +191,14 @@ type NotesExtensionState = PersistedExtensions & {
     tags?: string[];
     pinned?: boolean;
     sourceId?: string;
+    spaceId?: string | null;
   }) => Promise<StandaloneNote>;
   updateStandaloneNote: (
     id: string,
     patch: Partial<Pick<StandaloneNote, "title" | "body" | "color" | "tags" | "pinned">>,
   ) => void;
   toggleStandalonePinned: (id: string) => void;
-  removeStandaloneNote: (id: string) => void;
+  removeStandaloneNote: (id: string) => Promise<boolean>;
   addNoteLink: (input: {
     fromId: string;
     toId: string;
@@ -293,7 +294,8 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       syncAnnotationExtension(id, nextItem);
     },
 
-    removeAnnotationMetadata: (id) => {
+    removeAnnotationMetadata: (id, options) => {
+      const persist = options?.persist !== false;
       const { extensionsById, standaloneNotes, links } = get();
       const nextExt = { ...extensionsById };
       delete nextExt[id];
@@ -301,15 +303,17 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       const nextLinks = links.filter((l) => l.fromId !== id && l.toId !== id);
       savePersisted({ extensionsById: nextExt, standaloneNotes, links: nextLinks });
       set({ extensionsById: nextExt, links: nextLinks });
-      if (!isTemporaryAnnotationId(id)) {
+      if (persist && !isTemporaryAnnotationId(id)) {
         void api
           .workspaceDeleteAnnotationExtension(id)
           .then(() => desktopBridge.window.emitStateSync("notes", id))
           .catch(() => {});
       }
-      for (const link of removedLinks) {
-        if (!link.id.startsWith("nlink-")) {
-          void api.workspaceDeleteNoteLink(link.id).catch(() => {});
+      if (persist) {
+        for (const link of removedLinks) {
+          if (!link.id.startsWith("nlink-")) {
+            void api.workspaceDeleteNoteLink(link.id).catch(() => {});
+          }
         }
       }
     },
@@ -342,8 +346,9 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
           tags: note.tags,
           pinned: Boolean(note.pinned),
           source_id: note.sourceId ?? null,
+          ...(input.spaceId ? { space_id: input.spaceId } : {}),
         });
-        desktopBridge.window.emitStateSync("notes", note.id);
+        desktopBridge.window.emitStateSync(input.spaceId ? "all" : "notes", note.id);
       } catch {
         // Local cache still holds the note if backend is temporarily offline.
       }
@@ -401,22 +406,22 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       get().updateStandaloneNote(id, { pinned: !target.pinned });
     },
 
-    removeStandaloneNote: (id) => {
+    removeStandaloneNote: async (id) => {
+      // Persist first: a failed request must not make the note vanish locally.
+      try {
+        await api.workspaceDeleteNote(id);
+      } catch {
+        return false;
+      }
       const { extensionsById, standaloneNotes, links } = get();
       const nextNotes = standaloneNotes.filter((n) => n.id !== id);
-      const removedLinks = links.filter((l) => l.fromId === id || l.toId === id);
       const nextLinks = links.filter((l) => l.fromId !== id && l.toId !== id);
       savePersisted({ extensionsById, standaloneNotes: nextNotes, links: nextLinks });
       set({ standaloneNotes: nextNotes, links: nextLinks });
-      void api
-        .workspaceDeleteNote(id)
-        .then(() => desktopBridge.window.emitStateSync("notes", id))
-        .catch(() => {});
-      for (const link of removedLinks) {
-        if (!link.id.startsWith("nlink-")) {
-          void api.workspaceDeleteNoteLink(link.id).catch(() => {});
-        }
-      }
+      desktopBridge.window.emitStateSync("notes", id);
+      // Note links are kept server-side so a restore brings them back; active
+      // link reads already filter links whose endpoint is soft-deleted.
+      return true;
     },
 
     addNoteLink: ({ fromId, toId, kind, label }) => {

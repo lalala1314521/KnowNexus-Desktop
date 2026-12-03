@@ -207,18 +207,72 @@ def source_object_is_referenced(object_key: str) -> bool:
         conn.close()
 
 
-def list_sources(query: str = "", limit: int = 100, include_archived: bool = False) -> list[dict]:
+def list_sources(
+    query: str = "",
+    limit: int = 100,
+    include_archived: bool = False,
+    *,
+    offset: int = 0,
+    source_type: str = "",
+    space_id: str = "",
+    tag: str = "",
+) -> list[dict]:
     conn = get_connection()
     try:
         clauses = []
-        params = []
+        params: list = []
         if not include_archived:
             clauses.append("d.archived_at IS NULL")
         if query:
             clauses.append("(d.title LIKE ? OR d.source_name LIKE ?)")
             params.extend((f"%{query}%", f"%{query}%"))
+        clean_type = (source_type or "").strip().upper()
+        if clean_type and clean_type not in {"ALL", "全部"}:
+            if clean_type == "TXT":
+                clauses.append("UPPER(COALESCE(d.source_type, '')) IN ('TXT', 'TEXT')")
+            elif clean_type == "正文":
+                clauses.append("UPPER(COALESCE(d.source_type, '')) = 'EXTRACTED_TEXT'")
+            else:
+                clauses.append("UPPER(COALESCE(d.source_type, '')) = ?")
+                params.append(clean_type)
+        clean_space = (space_id or "").strip()
+        if clean_space:
+            clauses.append(
+                """EXISTS (
+                    SELECT 1 FROM space_items si
+                    JOIN spaces sp ON sp.id = si.space_id
+                    WHERE si.space_id = ?
+                      AND sp.deleted_at IS NULL
+                      AND si.item_type = 'source'
+                      AND si.item_id = d.id
+                )"""
+            )
+            params.append(clean_space)
+        clean_tag = (tag or "").strip().strip("#")
+        if clean_tag:
+            like_tag = f'%"{clean_tag}"%'
+            clauses.append(
+                """(
+                    EXISTS (
+                        SELECT 1 FROM knowledge_graphs kg
+                        WHERE kg.source_id = d.id AND kg.archived_at IS NULL AND kg.tags LIKE ?
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM standalone_notes sn
+                        WHERE sn.source_id = d.id AND sn.deleted_at IS NULL AND sn.tags_json LIKE ?
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM source_annotations sa
+                        JOIN annotation_extensions ae ON ae.annotation_id = sa.id
+                        WHERE sa.source_id = d.id AND sa.deleted_at IS NULL AND ae.tags_json LIKE ?
+                    )
+                )"""
+            )
+            params.extend((like_tag, like_tag, like_tag))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
+        safe_limit = max(1, min(int(limit), 1000))
+        safe_offset = max(0, int(offset))
+        params.extend((safe_limit, safe_offset))
         rows = conn.execute(
             f"""SELECT d.*, v.id AS latest_version_id, v.version_number AS latest_version,
                        v.content_hash AS latest_hash, v.parse_status AS latest_parse_status,
@@ -250,7 +304,7 @@ def list_sources(query: str = "", limit: int = 100, include_archived: bool = Fal
                   ON active_gen.id = ist.active_generation_id
                  AND active_gen.source_version_id = v.id
                 {where}
-                ORDER BY d.updated_at DESC LIMIT ?""",
+                ORDER BY d.updated_at DESC, d.id DESC LIMIT ? OFFSET ?""",
             params,
         ).fetchall()
         sources = []
@@ -283,6 +337,36 @@ def list_sources(query: str = "", limit: int = 100, include_archived: bool = Fal
         conn.close()
 
 
+def get_library_overview() -> dict:
+    """Return authoritative workspace entity counts without loading full rows."""
+    conn = get_connection()
+    try:
+        sources = int(
+            conn.execute("SELECT COUNT(*) FROM source_documents WHERE archived_at IS NULL").fetchone()[0]
+        )
+        archived_sources = int(
+            conn.execute("SELECT COUNT(*) FROM source_documents WHERE archived_at IS NOT NULL").fetchone()[0]
+        )
+        notes = int(
+            conn.execute("SELECT COUNT(*) FROM standalone_notes WHERE deleted_at IS NULL").fetchone()[0]
+        )
+        annotations = int(
+            conn.execute("SELECT COUNT(*) FROM source_annotations WHERE deleted_at IS NULL").fetchone()[0]
+        )
+        graphs = int(
+            conn.execute("SELECT COUNT(*) FROM knowledge_graphs WHERE archived_at IS NULL").fetchone()[0]
+        )
+        return {
+            "sources": sources,
+            "archived_sources": archived_sources,
+            "notes": notes,
+            "annotations": annotations,
+            "graphs": graphs,
+        }
+    finally:
+        conn.close()
+
+
 def archive_source(source_id: str) -> bool:
     """Hide a source from ordinary lists without changing its versions or graphs."""
     from datetime import datetime
@@ -309,6 +393,93 @@ def restore_source(source_id: str) -> bool:
         )
         conn.commit()
         return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_archived_sources(*, limit: int = 200) -> list[dict]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, title, source_type, source_name, archived_at, updated_at
+               FROM source_documents
+               WHERE archived_at IS NOT NULL
+               ORDER BY archived_at DESC, id DESC
+               LIMIT ?""",
+            (int(limit),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def restore_archived_source(source_id: str) -> bool:
+    """Restore only if currently archived (used by /trash restore)."""
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE source_documents SET archived_at = NULL WHERE id = ? AND archived_at IS NOT NULL",
+            (source_id,),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def purge_archived_source(source_id: str) -> bool:
+    """Permanently delete an archived source and its workspace references."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
+            (source_id,),
+        ).fetchone()
+        if not row:
+            return False
+        conn.execute(
+            "DELETE FROM space_items WHERE item_type = 'source' AND item_id = ?",
+            (source_id,),
+        )
+        conn.execute(
+            "DELETE FROM note_links WHERE (from_type = 'source' AND from_id = ?) OR (to_type = 'source' AND to_id = ?)",
+            (source_id, source_id),
+        )
+        cursor = conn.execute(
+            "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
+            (source_id,),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def purge_expired_archived_sources(cutoff_iso: str) -> int:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id FROM source_documents
+               WHERE archived_at IS NOT NULL
+                 AND REPLACE(SUBSTR(archived_at, 1, 19), 'T', ' ') < ?""",
+            (cutoff_iso,),
+        ).fetchall()
+        ids = [str(row["id"]) for row in rows]
+        for sid in ids:
+            conn.execute(
+                "DELETE FROM space_items WHERE item_type = 'source' AND item_id = ?",
+                (sid,),
+            )
+            conn.execute(
+                "DELETE FROM note_links WHERE (from_type = 'source' AND from_id = ?) OR (to_type = 'source' AND to_id = ?)",
+                (sid, sid),
+            )
+            conn.execute(
+                "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
+                (sid,),
+            )
+        conn.commit()
+        return len(ids)
     finally:
         conn.close()
 

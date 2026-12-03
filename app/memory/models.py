@@ -644,8 +644,11 @@ DDL_STATEMENTS = [
             CHECK(color IN ('amber', 'emerald', 'sky', 'rose')),
         char_start        INTEGER,
         char_end          INTEGER,
+        page              INTEGER,
+        rects_json        TEXT,
         created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        deleted_at        TIMESTAMP,
         CHECK (
             (char_start IS NULL AND char_end IS NULL)
             OR (char_start >= 0 AND char_end > char_start)
@@ -663,7 +666,8 @@ DDL_STATEMENTS = [
         description TEXT NOT NULL DEFAULT '',
         sort_order  INTEGER NOT NULL DEFAULT 0,
         created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        deleted_at  TIMESTAMP
     )
     """,
     """
@@ -687,7 +691,8 @@ DDL_STATEMENTS = [
         pinned      INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
         source_id   TEXT REFERENCES source_documents(id) ON DELETE SET NULL,
         created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        deleted_at  TIMESTAMP
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_standalone_notes_updated ON standalone_notes(pinned DESC, updated_at DESC)",

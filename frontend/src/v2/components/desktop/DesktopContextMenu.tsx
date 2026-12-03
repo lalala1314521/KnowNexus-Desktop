@@ -1,6 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { cn } from "../../lib/cn";
 import { useContextMenuStore } from "../../stores/contextMenuStore";
+
+type MenuTransformOrigin = "top left" | "top right" | "bottom left" | "bottom right";
+
+type ContextMenuStyle = CSSProperties & {
+  "--menu-origin"?: MenuTransformOrigin;
+};
 
 export function DesktopContextMenu() {
   const open = useContextMenuStore((s) => s.open);
@@ -12,9 +18,13 @@ export function DesktopContextMenu() {
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
+  const [pos, setPos] = useState<{
+    left: number;
+    top: number;
+    origin: MenuTransformOrigin;
+  }>({ left: x, top: y, origin: "top left" });
 
-  // Measure actual rendered dimensions and clamp inside viewport bounds.
+  // Measure actual rendered dimensions, flip cleanly inside viewport bounds, and align transformOrigin.
   useLayoutEffect(() => {
     if (!open) return;
     const vw = window.innerWidth;
@@ -22,10 +32,16 @@ export function DesktopContextMenu() {
     const rect = menuRef.current?.getBoundingClientRect();
     const width = rect?.width && rect.width > 0 ? rect.width : 260;
     const height = rect?.height && rect.height > 0 ? rect.height : items.length * 32 + 32;
-    setPos({
-      left: Math.max(8, Math.min(x, vw - width - 8)),
-      top: Math.max(8, Math.min(y, vh - height - 8)),
-    });
+    const flipX = x + width + 8 > vw;
+    const flipY = y + height + 8 > vh;
+    const left = flipX
+      ? Math.max(8, Math.min(x - width, vw - width - 8))
+      : Math.max(8, x);
+    const top = flipY
+      ? Math.max(8, Math.min(y - height, vh - height - 8))
+      : Math.max(8, y);
+    const origin: MenuTransformOrigin = `${flipY ? "bottom" : "top"} ${flipX ? "right" : "left"}`;
+    setPos({ left, top, origin });
   }, [open, x, y, items.length, header]);
 
   // Manage WAI-ARIA focus entry, keyboard navigation, and focus restoration.
@@ -99,13 +115,23 @@ export function DesktopContextMenu() {
 
   if (!open || items.length === 0) return null;
 
+  const menuStyle: ContextMenuStyle = {
+    left: pos.left,
+    top: pos.top,
+    minWidth: 204,
+    maxWidth: 260,
+    transformOrigin: pos.origin,
+    "--menu-origin": pos.origin,
+  };
+
   return (
     <div
+      key={`${x}:${y}`}
       ref={menuRef}
       role="menu"
       aria-label={header || "上下文菜单"}
-      className="fixed z-50 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-xl p-1 select-none"
-      style={{ left: pos.left, top: pos.top, minWidth: 204, maxWidth: 260 }}
+      className="v2-glass-surface v2-context-menu fixed z-50 rounded-xl p-1 select-none"
+      style={menuStyle}
     >
       {header ? (
         <div className="px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)] truncate border-b border-[var(--border-default)] mb-1">

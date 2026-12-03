@@ -1,9 +1,21 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api";
 import type { ConceptAlignmentReviewState } from "../../types";
 
+export const LIBRARY_PAGE_SIZE = 100;
+
+export type LibraryFilterParams = {
+  q?: string;
+  type?: string;
+  spaceId?: string;
+  tag?: string;
+  includeArchived?: boolean;
+};
+
 export const queryKeys = {
-  sources: (includeArchived = false) => ["sources", { includeArchived }] as const,
+  sources: (includeArchived = false, limit = 100) => ["sources", { includeArchived, limit }] as const,
+  libraryPage: (filters: LibraryFilterParams) => ["sources", "page", filters] as const,
+  libraryOverview: () => ["libraryOverview"] as const,
   source: (id: string) => ["source", id] as const,
   sourceContent: (sourceId: string, versionId: string) => ["sourceContent", sourceId, versionId] as const,
   sourceIndex: (sourceId: string, versionId: string) => ["sourceIndex", sourceId, versionId] as const,
@@ -17,15 +29,48 @@ export const queryKeys = {
   models: () => ["models"] as const,
   weeklyReport: () => ["weeklyReport"] as const,
   achievements: () => ["achievements"] as const,
-  reviewBrief: () => ["reviewBrief"] as const,
   askScopePreview: () => ["askScopePreview"] as const,
+  trash: () => ["trash"] as const,
 };
 
-export function useSourcesQuery(includeArchived = false) {
+export function useSourcesQuery(includeArchived = false, limit = 100) {
   return useQuery({
-    queryKey: queryKeys.sources(includeArchived),
-    queryFn: ({ signal }) => api.sources("", 1000, includeArchived, signal),
+    queryKey: queryKeys.sources(includeArchived, limit),
+    queryFn: ({ signal }) => api.sources("", limit, includeArchived, signal),
     staleTime: 30_000,
+  });
+}
+
+export function useLibraryPageQuery(filters: LibraryFilterParams) {
+  return useInfiniteQuery({
+    queryKey: queryKeys.libraryPage(filters),
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) =>
+      api.sourcesPage(
+        {
+          q: filters.q,
+          type: filters.type,
+          spaceId: filters.spaceId,
+          tag: filters.tag,
+          includeArchived: filters.includeArchived,
+          limit: LIBRARY_PAGE_SIZE,
+          offset: pageParam,
+        },
+        signal,
+      ),
+    getNextPageParam: (lastPage, allPages) => {
+      if (lastPage.length < LIBRARY_PAGE_SIZE) return undefined;
+      return allPages.reduce((sum, page) => sum + page.length, 0);
+    },
+    staleTime: 30_000,
+  });
+}
+
+export function useLibraryOverviewQuery() {
+  return useQuery({
+    queryKey: queryKeys.libraryOverview(),
+    queryFn: ({ signal }) => api.libraryOverview(signal),
+    staleTime: 20_000,
   });
 }
 
@@ -134,14 +179,6 @@ export function useConceptAlignmentReviewDetailQuery(reviewId: string | null) {
   });
 }
 
-export function useReviewBriefQuery() {
-  return useQuery({
-    queryKey: queryKeys.reviewBrief(),
-    queryFn: () => api.reviewBrief(),
-    staleTime: 30_000,
-  });
-}
-
 export function useAskScopePreviewQuery() {
   return useQuery({
     queryKey: queryKeys.askScopePreview(),
@@ -151,16 +188,26 @@ export function useAskScopePreviewQuery() {
   });
 }
 
+export function useTrashQuery() {
+  return useQuery({
+    queryKey: queryKeys.trash(),
+    queryFn: () => api.trash(200),
+    staleTime: 10_000,
+    retry: 1,
+  });
+}
+
 export function useInvalidateWorkspace() {
   const qc = useQueryClient();
   return () => {
     void qc.invalidateQueries({ queryKey: ["sources"] });
+    void qc.invalidateQueries({ queryKey: ["libraryOverview"] });
     void qc.invalidateQueries({ queryKey: ["graphs"] });
     void qc.invalidateQueries({ queryKey: ["galaxy"] });
     void qc.invalidateQueries({ queryKey: ["conceptReviews"] });
     void qc.invalidateQueries({ queryKey: ["weeklyReport"] });
     void qc.invalidateQueries({ queryKey: ["achievements"] });
     void qc.invalidateQueries({ queryKey: ["askScopePreview"] });
-    void qc.invalidateQueries({ queryKey: ["reviewBrief"] });
+    void qc.invalidateQueries({ queryKey: ["trash"] });
   };
 }

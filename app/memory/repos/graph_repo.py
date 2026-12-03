@@ -355,6 +355,95 @@ def restore_graph(graph_id: str) -> bool:
         conn.close()
 
 
+def list_archived_graphs(*, limit: int = 200) -> list[dict]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, title, description, source_name, archived_at, updated_at
+               FROM knowledge_graphs
+               WHERE archived_at IS NOT NULL
+               ORDER BY archived_at DESC, id DESC
+               LIMIT ?""",
+            (int(limit),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def restore_archived_graph(graph_id: str) -> bool:
+    """Restore only if currently archived (used by /trash restore)."""
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE knowledge_graphs SET archived_at = NULL WHERE id = ? AND archived_at IS NOT NULL",
+            (graph_id,),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def purge_archived_graph(graph_id: str) -> bool:
+    """Permanently delete an archived knowledge graph and its board overlay."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
+            (graph_id,),
+        ).fetchone()
+        if not row:
+            return False
+        conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (graph_id,))
+        conn.execute(
+            "DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?",
+            (graph_id,),
+        )
+        conn.execute(
+            "DELETE FROM note_links WHERE (from_type = 'graph' AND from_id = ?) OR (to_type = 'graph' AND to_id = ?)",
+            (graph_id, graph_id),
+        )
+        cursor = conn.execute(
+            "DELETE FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
+            (graph_id,),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def purge_expired_archived_graphs(cutoff_iso: str) -> int:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id FROM knowledge_graphs
+               WHERE archived_at IS NOT NULL
+                 AND REPLACE(SUBSTR(archived_at, 1, 19), 'T', ' ') < ?""",
+            (cutoff_iso,),
+        ).fetchall()
+        ids = [str(row["id"]) for row in rows]
+        for gid in ids:
+            conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (gid,))
+            conn.execute(
+                "DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?",
+                (gid,),
+            )
+            conn.execute(
+                "DELETE FROM note_links WHERE (from_type = 'graph' AND from_id = ?) OR (to_type = 'graph' AND to_id = ?)",
+                (gid, gid),
+            )
+            conn.execute(
+                "DELETE FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
+                (gid,),
+            )
+        conn.commit()
+        return len(ids)
+    finally:
+        conn.close()
+
+
 def delete_graph(graph_id: str) -> bool:
     conn = get_connection()
     try:

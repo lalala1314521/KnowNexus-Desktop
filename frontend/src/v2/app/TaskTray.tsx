@@ -19,7 +19,6 @@ import { useInvalidateWorkspace } from "../api/queries";
 import { Button } from "../components/ui/Button";
 import { AnimatedCheck, OrigamiPlane, SparkleBurst } from "../components/ui/MicroMotion";
 import { cn } from "../lib/cn";
-import { isMacPlatform, isTauriDesktop } from "../lib/desktopBridge";
 import { errorMessage } from "../lib/format";
 import { useTaskStore, type BackgroundTask } from "../stores/taskStore";
 import { useUiStore } from "../stores/uiStore";
@@ -244,7 +243,10 @@ export function TaskTray() {
       {/* Compact Non-Occluding Top Flight Runway Strip */}
       <div
         className="px-4 sm:px-5 min-h-11 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-3"
-        style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 132 : undefined }}
+        style={{
+          paddingLeft: "max(1.25rem, var(--win-controls-inset-left, 0px))",
+          paddingRight: "max(1.25rem, var(--win-controls-inset-right, 0px))",
+        }}
       >
         <button
           type="button"

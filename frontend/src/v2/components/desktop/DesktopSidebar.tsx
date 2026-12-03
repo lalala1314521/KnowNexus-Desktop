@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
+  Archive,
   BarChart3,
   BookOpen,
   ChevronDown,
@@ -18,18 +19,18 @@ import {
   Search,
   Settings,
   Sparkles,
-  Sun,
+  Trash2,
 } from "lucide-react";
+import { api } from "../../../api";
 import { BrandMark } from "../ui/BrandMark";
 import { ThemeSwitch, ThemeToggleIcon } from "../ui/ThemeToggleIcon";
-import { useSourcesQuery } from "../../api/queries";
+import { useLibraryOverviewQuery } from "../../api/queries";
 import { cn } from "../../lib/cn";
-import { isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
+import { desktopBridge, isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
 import { extractNoteTags } from "../../lib/noteSyntax";
 import { buildNestedTagTree, type TagTreeNode } from "../../lib/tagTree";
 import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationStore";
 import { useContextMenuStore } from "../../stores/contextMenuStore";
-import { useDesktopTabStore } from "../../stores/desktopTabStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useTaskStore } from "../../stores/taskStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -37,19 +38,26 @@ import { useUiStore } from "../../stores/uiStore";
 type NavEntry = {
   to: string;
   label: string;
-  color: string;
   icon: typeof Sparkles;
   countKey?: "sources" | "notes";
 };
 
-const THINGS_NAV: NavEntry[] = [
-  { to: "/", label: "探索首页", color: "#3b82f6", icon: Sparkles },
-  { to: "/sources", label: "书架与资料", color: "#e04f5f", icon: BookOpen, countKey: "sources" },
-  { to: "/notes", label: "笔记工作室", color: "#8b5cf6", icon: PenLine, countKey: "notes" },
-  { to: "/knowledge", label: "侦探线索网", color: "#10b981", icon: Network },
-  { to: "/ask", label: "AI 伴读", color: "#0ea5e9", icon: MessageSquare },
-  { to: "/galaxy", label: "概念星图", color: "#6366f1", icon: Compass },
-  { to: "/sources?tab=serendipity", label: "重逢漫游", color: "#f59e0b", icon: Sun },
+const SPACE_COLOR_PALETTE = [
+  "#225952",
+  "#b96028",
+  "#3a5ba0",
+  "#8e4351",
+  "#6b4c9a",
+  "#0f766e",
+];
+
+const NAV_ITEMS: readonly NavEntry[] = [
+  { to: "/", label: "探索首页", icon: Sparkles },
+  { to: "/sources", label: "资料库", icon: BookOpen, countKey: "sources" },
+  { to: "/notes", label: "笔记库", icon: PenLine, countKey: "notes" },
+  { to: "/ask", label: "AI 伴读", icon: MessageSquare },
+  { to: "/knowledge", label: "线索白板", icon: Network },
+  { to: "/galaxy", label: "概念星图", icon: Compass },
 ];
 
 function SidebarTagRow({
@@ -120,10 +128,6 @@ function SidebarTagRow({
   );
 }
 
-/**
- * Full-height Things 3 x Craft translucent desktop sidebar.
- * Automatically yields on `/notes` where Bear's iconic dark graphite rail takes over.
- */
 export function DesktopSidebar() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -136,15 +140,25 @@ export function DesktopSidebar() {
   const setCommandOpen = useUiStore((s) => s.setCommandOpen);
   const collections = useUiStore((s) => s.collections);
   const createCollection = useUiStore((s) => s.createCollection);
+  const updateCollection = useUiStore((s) => s.updateCollection);
+  const reorderCollections = useUiStore((s) => s.reorderCollections);
   const deleteCollection = useUiStore((s) => s.deleteCollection);
   const pushToast = useUiStore((s) => s.pushToast);
 
-  const activeSpaceId = useDesktopTabStore((s) => s.activeSpaceId);
-  const setActiveSpaceId = useDesktopTabStore((s) => s.setActiveSpaceId);
-  const activeTagFilter = useDesktopTabStore((s) => s.activeTagFilter);
-  const setActiveTagFilter = useDesktopTabStore((s) => s.setActiveTagFilter);
+  const urlSearchParams = useMemo(
+    () => new URLSearchParams(location.search),
+    [location.search],
+  );
+  const activeSpaceId =
+    location.pathname === "/sources"
+      ? urlSearchParams.get("space")?.trim() || "all"
+      : "all";
+  const activeTagFilter =
+    location.pathname === "/notes"
+      ? urlSearchParams.get("tag")?.trim() || null
+      : null;
 
-  const { data: sources = [] } = useSourcesQuery(false);
+  const { data: overview } = useLibraryOverviewQuery();
   const byDoc = useAnnotationStore((s) => s.byDoc);
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const extensionsById = useNotesExtensionStore((s) => s.extensionsById);
@@ -159,7 +173,12 @@ export function DesktopSidebar() {
   const [spaceMenuOpen, setSpaceMenuOpen] = useState(false);
   const [creatingSpace, setCreatingSpace] = useState(false);
   const [spaceName, setSpaceName] = useState("");
+  const [renamingSpaceId, setRenamingSpaceId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [dragSpaceId, setDragSpaceId] = useState<string | null>(null);
   const [expandedTags, setExpandedTags] = useState<Record<string, boolean>>({});
+  const [showAllTags, setShowAllTags] = useState(false);
+  const [tagFilterInput, setTagFilterInput] = useState("");
   const spaceMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -185,7 +204,11 @@ export function DesktopSidebar() {
   }, [spaceMenuOpen]);
 
   const allAnnotations = useMemo(() => getAllAnnotations(byDoc), [byDoc]);
-  const notesCount = standaloneNotes.length + allAnnotations.length;
+  const totalSourcesCount = overview?.sources ?? 0;
+  const archivedSourcesCount = overview?.archived_sources ?? 0;
+  const notesCount = overview
+    ? overview.notes + overview.annotations
+    : standaloneNotes.length + allAnnotations.length;
 
   const tagTree = useMemo(() => {
     const lists: string[][] = [];
@@ -208,64 +231,155 @@ export function DesktopSidebar() {
     return buildNestedTagTree(lists);
   }, [standaloneNotes, allAnnotations, extensionsById]);
 
-  // Bear Notes Studio uses its own signature contrast dark graphite left rail (zero double sidebars).
-  if (location.pathname === "/notes") {
-    return null;
-  }
+  const visibleTags = useMemo(() => {
+    if (!showAllTags) return tagTree.slice(0, 10);
+    const needle = tagFilterInput.trim().toLowerCase();
+    if (!needle) return tagTree;
+    return tagTree.filter((node) => node.fullPath.toLowerCase().includes(needle));
+  }, [tagTree, showAllTags, tagFilterInput]);
 
   const activeSpace = collections.find((c) => c.id === activeSpaceId) ?? null;
 
   const isNavActive = (to: string) => {
-    if (to === "/sources?tab=serendipity") {
-      return location.pathname === "/sources" && location.search.includes("tab=serendipity");
-    }
     if (to === "/") return location.pathname === "/";
     if (to === "/sources") {
-      return location.pathname === "/sources" && !location.search.includes("tab=serendipity");
+      if (location.pathname.startsWith("/sources/")) return true;
+      return (
+        location.pathname === "/sources" &&
+        !location.search.includes("include_archived=true")
+      );
     }
-    if (to === "/ask") {
-      return location.pathname === "/ask" || location.pathname.startsWith("/sources/");
-    }
+    if (to === "/ask") return location.pathname === "/ask";
     return location.pathname === to || location.pathname.startsWith(`${to}/`);
   };
 
-  const handleCreateSpace = (event: FormEvent) => {
+  const handleCreateSpace = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = spaceName.trim();
     if (!trimmed) return;
-    const created = createCollection(trimmed);
+    const created = await createCollection(trimmed);
+    if (!created) return;
     setSpaceName("");
     setCreatingSpace(false);
     setSpaceMenuOpen(false);
-    setActiveSpaceId(created.id);
-    navigate("/sources");
+    navigate(`/sources?space=${encodeURIComponent(created.id)}`);
     pushToast({ kind: "success", title: `已创建空间「${created.name}」` });
   };
 
   const handleSelectSpace = (spaceId: string) => {
-    setActiveSpaceId(spaceId);
     setSpaceMenuOpen(false);
-    if (location.pathname !== "/sources") {
+    if (spaceId === "all") {
       navigate("/sources");
+    } else {
+      navigate(`/sources?space=${encodeURIComponent(spaceId)}`);
     }
   };
 
-  const handleSelectTag = (tagPath: string) => {
-    setActiveTagFilter(activeTagFilter === tagPath ? null : tagPath);
-    navigate(`/notes?tag=${encodeURIComponent(tagPath)}`);
+  const handleCommitRename = async (spaceId: string) => {
+    const clean = renameValue.trim();
+    setRenamingSpaceId(null);
+    if (!clean) return;
+    const ok = await updateCollection(spaceId, { name: clean });
+    if (ok) pushToast({ kind: "success", title: `已重命名为「${clean}」` });
   };
+
+  const handleMoveSpace = async (spaceId: string, direction: "top" | "up" | "down") => {
+    const ids = collections.map((c) => c.id);
+    const idx = ids.indexOf(spaceId);
+    if (idx < 0) return;
+    const next = [...ids];
+    if (direction === "top") {
+      if (idx === 0) return;
+      next.splice(idx, 1);
+      next.unshift(spaceId);
+    } else if (direction === "up") {
+      if (idx === 0) return;
+      [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+    } else {
+      if (idx >= next.length - 1) return;
+      [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+    }
+    await reorderCollections(next);
+  };
+
+  const handleDropSpace = async (targetSpaceId: string) => {
+    if (!dragSpaceId || dragSpaceId === targetSpaceId) {
+      setDragSpaceId(null);
+      return;
+    }
+    const ids = collections.map((c) => c.id);
+    const fromIdx = ids.indexOf(dragSpaceId);
+    const toIdx = ids.indexOf(targetSpaceId);
+    setDragSpaceId(null);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const next = [...ids];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    await reorderCollections(next);
+  };
+
+  const handleDeleteSpaceWithUndo = async (spaceId: string, name: string) => {
+    const ok = await deleteCollection(spaceId);
+    if (!ok) return;
+    if (activeSpaceId === spaceId) {
+      navigate("/sources", { replace: true });
+    }
+    pushToast({
+      kind: "info",
+      title: `已删除空间「${name}」`,
+      description: "空间内资料不会被删除，30 天内可在回收站恢复。",
+      timeoutMs: 8000,
+      action: {
+        label: "撤销",
+        onClick: async () => {
+          try {
+            await api.restoreTrashItem("space", spaceId);
+            const { refreshWorkspaceFromBackend } = await import("../../lib/workspaceHydrator");
+            await refreshWorkspaceFromBackend("spaces");
+            pushToast({ kind: "success", title: `已恢复空间「${name}」` });
+          } catch (err) {
+            pushToast({
+              kind: "error",
+              title: "撤销失败",
+              description: err instanceof Error ? err.message : "请前往回收站恢复。",
+            });
+          }
+        },
+      },
+    });
+  };
+
+  const handleSelectTag = (tagPath: string) => {
+    const baseParams =
+      location.pathname === "/notes" ? new URLSearchParams(urlSearchParams) : new URLSearchParams();
+    if (location.pathname === "/notes" && activeTagFilter === tagPath) {
+      baseParams.delete("tag");
+      const qs = baseParams.toString();
+      navigate(qs ? `/notes?${qs}` : "/notes");
+      return;
+    }
+    baseParams.set("tag", tagPath);
+    navigate(`/notes?${baseParams.toString()}`);
+  };
+
+  const isMac = isMacPlatform();
 
   return (
     <aside
       aria-label="桌面工作区边栏"
-      className="hidden md:flex flex-col h-full shrink-0 border-r border-[var(--border-default)] bg-[var(--bg-app)] select-none transition-all"
-      style={{ width: collapsed ? 58 : 224 }}
+      className={cn(
+        "hidden md:flex flex-col h-full shrink-0 border-r border-[var(--border-default)] bg-[var(--bg-app)] select-none transition-[width] duration-200 ease-out",
+        collapsed ? (isMac ? "w-[74px]" : "w-[58px]") : "w-[224px]",
+      )}
     >
-      {/* Seamless Full-Height Top Window Drag Area (No ugly heavy titlebar border!) */}
+      {/* Seamless Full-Height Top Window Drag Area */}
       <div
         data-tauri-drag-region=""
-        className="flex items-center justify-between px-3.5 pt-3.5 pb-2 shrink-0"
-        style={{ paddingTop: isTauriDesktop() && isMacPlatform() ? 34 : undefined }}
+        className={cn(
+          "flex items-center pt-3.5 pb-2 shrink-0",
+          collapsed ? "justify-center px-2" : "justify-between px-3.5",
+        )}
+        style={{ paddingTop: isTauriDesktop() && isMac ? 34 : undefined }}
       >
         {!collapsed ? (
           <button
@@ -294,7 +408,7 @@ export function DesktopSidebar() {
         </button>
       </div>
 
-      {/* Craft Multi-Space Floating Switcher Card */}
+      {/* Multi-Space Switcher Card */}
       {!collapsed ? (
         <div ref={spaceMenuRef} className="px-3 pb-3 relative shrink-0">
           <button
@@ -316,10 +430,10 @@ export function DesktopSidebar() {
                 <p className="text-xs font-semibold text-[var(--ink-primary)] truncate leading-tight">
                   {activeSpace ? activeSpace.name : "全部知识空间"}
                 </p>
-                <p className="text-[11px] text-[var(--ink-muted)] tabular-nums truncate leading-tight mt-0.5">
+                <p className="text-xs text-[var(--ink-muted)] tabular-nums truncate leading-tight mt-0.5">
                   {activeSpace
                     ? `${activeSpace.sourceIds.length} 份资料`
-                    : `${sources.length} 份资料 · ${notesCount} 篇笔记`}
+                    : `${totalSourcesCount} 份资料 · ${notesCount} 篇笔记`}
                 </p>
               </div>
             </div>
@@ -332,7 +446,12 @@ export function DesktopSidebar() {
           </button>
 
           {spaceMenuOpen ? (
-            <div className="v2-glass-island absolute left-3 right-3 top-full mt-1 z-30 rounded-xl p-1.5 space-y-0.5 v2-spotlight-enter">
+            <div
+              data-state="open"
+              data-side="bottom"
+              style={{ transformOrigin: "top left" }}
+              className="v2-glass-surface v2-popover-content absolute left-3 right-3 top-full mt-1 z-30 rounded-xl p-1.5 space-y-0.5"
+            >
               <button
                 type="button"
                 onClick={() => handleSelectSpace("all")}
@@ -344,7 +463,7 @@ export function DesktopSidebar() {
                 )}
               >
                 <span>全部知识空间</span>
-                <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">{sources.length}</span>
+                <span className="tabular-nums text-xs text-[var(--ink-muted)]">{totalSourcesCount}</span>
               </button>
               {collections.map((col) => (
                 <button
@@ -358,43 +477,39 @@ export function DesktopSidebar() {
                       : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
                   )}
                 >
-                  <span
-                    className="h-2 w-2 rounded-full shrink-0"
-                    style={{ backgroundColor: col.color }}
-                  />
+                  <span className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: col.color }} />
                   <span className="flex-1 truncate text-left">{col.name}</span>
-                  <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">
+                  <span className="tabular-nums text-xs text-[var(--ink-muted)]">
                     {col.sourceIds.length}
                   </span>
                 </button>
               ))}
-              <div className="pt-1 mt-1 border-t border-[var(--border-default)]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSpaceMenuOpen(false);
-                    setCreatingSpace(true);
-                  }}
-                  className="w-full h-7 px-2 rounded-lg flex items-center gap-1.5 text-xs text-[var(--accent)] hover:bg-[var(--bg-hover)]"
-                >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  <span>新建专题空间…</span>
-                </button>
-              </div>
+              <div className="my-1 border-t border-[var(--border-default)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  setSpaceMenuOpen(false);
+                  setCreatingSpace(true);
+                }}
+                className="w-full h-7 px-2 rounded-lg flex items-center gap-1.5 text-xs text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                <span>新建专题空间…</span>
+              </button>
             </div>
           ) : null}
         </div>
       ) : null}
 
-      {/* Scrollable Things 3 Colorful Navigation + Craft Spaces + Bear Tags */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-3 space-y-5">
-        <nav aria-label="核心工作区" className="space-y-0.5">
-          {THINGS_NAV.map((item) => {
+      {/* Scrollable Navigation + Thematic Spaces + Tag Tree */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-2.5 space-y-4 pb-3">
+        <nav aria-label="主功能导航" className="space-y-0.5">
+          {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = isNavActive(item.to);
             const badge =
               item.countKey === "sources"
-                ? sources.length
+                ? totalSourcesCount
                 : item.countKey === "notes"
                   ? notesCount
                   : null;
@@ -404,17 +519,30 @@ export function DesktopSidebar() {
                 to={item.to}
                 title={collapsed ? item.label : undefined}
                 className={cn(
-                  "flex items-center gap-2.5 h-8 rounded-lg text-[13px] transition-colors",
-                  collapsed ? "justify-center px-0" : "px-2.5",
+                  "group flex items-center gap-2.5 h-8 rounded-lg px-2.5 text-xs transition-colors",
+                  collapsed && "justify-center px-0",
                   active
-                    ? "bg-[var(--bg-active)] text-[var(--ink-primary)] font-semibold"
-                    : "text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)] font-semibold"
+                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                 )}
               >
-                <Icon className="h-4 w-4 shrink-0" style={{ color: item.color }} />
+                <Icon
+                  className={cn(
+                    "h-4 w-4 shrink-0 transition-colors",
+                    active
+                      ? "text-[var(--accent)]"
+                      : "text-[var(--ink-secondary)] group-hover:text-[var(--ink-primary)]",
+                  )}
+                  aria-hidden="true"
+                />
                 {!collapsed ? <span className="flex-1 truncate">{item.label}</span> : null}
                 {!collapsed && badge !== null && badge > 0 ? (
-                  <span className="text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
+                  <span
+                    className={cn(
+                      "text-xs tabular-nums shrink-0",
+                      active ? "text-[var(--accent)]/80" : "text-[var(--ink-muted)]",
+                    )}
+                  >
                     {badge}
                   </span>
                 ) : null}
@@ -423,11 +551,11 @@ export function DesktopSidebar() {
           })}
         </nav>
 
-        {/* Craft Thematic Spaces */}
+        {/* Thematic Spaces (Rename / Color / Reorder / Pin / Open in Window / Delete with Undo) */}
         {!collapsed ? (
           <section aria-label="专题空间" className="space-y-1">
             <div className="px-2.5 flex items-center justify-between">
-              <span className="text-[11px] font-semibold tracking-wider uppercase text-[var(--ink-muted)]">
+              <span className="text-xs font-semibold tracking-wider uppercase text-[var(--ink-muted)]">
                 专题空间
               </span>
               <button
@@ -442,7 +570,7 @@ export function DesktopSidebar() {
             </div>
 
             {creatingSpace ? (
-              <form onSubmit={handleCreateSpace} className="px-1.5 py-1">
+              <form onSubmit={(e) => void handleCreateSpace(e)} className="px-1.5 py-1">
                 <input
                   autoFocus
                   value={spaceName}
@@ -469,15 +597,82 @@ export function DesktopSidebar() {
                   + 创建第一个专题空间
                 </button>
               ) : (
-                collections.map((col) => {
+                collections.map((col, idx) => {
                   const active = activeSpaceId === col.id && location.pathname === "/sources";
+                  const isRenaming = renamingSpaceId === col.id;
+                  if (isRenaming) {
+                    return (
+                      <form
+                        key={col.id}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleCommitRename(col.id);
+                        }}
+                        className="px-1.5 py-1 space-y-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--accent)]"
+                      >
+                        <input
+                          autoFocus
+                          value={renameValue}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setRenamingSpaceId(null);
+                          }}
+                          aria-label="重命名专题空间"
+                          className="w-full h-6 px-1.5 bg-transparent text-xs text-[var(--ink-primary)] focus:outline-none"
+                        />
+                        <div className="flex items-center justify-between gap-1 px-1">
+                          <div className="flex items-center gap-1">
+                            {SPACE_COLOR_PALETTE.map((hex) => (
+                              <button
+                                key={hex}
+                                type="button"
+                                aria-label={`设为颜色 ${hex}`}
+                                onClick={() => void updateCollection(col.id, { color: hex })}
+                                className={cn(
+                                  "h-3.5 w-3.5 rounded-full border",
+                                  col.color === hex ? "border-[var(--ink-primary)] scale-110" : "border-transparent",
+                                )}
+                                style={{ backgroundColor: hex }}
+                              />
+                            ))}
+                          </div>
+                          <button
+                            type="submit"
+                            className="text-xs font-medium text-[var(--accent)] hover:underline"
+                          >
+                            保存
+                          </button>
+                        </div>
+                      </form>
+                    );
+                  }
                   return (
                     <button
                       key={col.id}
                       type="button"
+                      draggable
+                      onDragStart={() => setDragSpaceId(col.id)}
+                      onDragOver={(e) => {
+                        if (dragSpaceId && dragSpaceId !== col.id) e.preventDefault();
+                      }}
+                      onDrop={() => void handleDropSpace(col.id)}
+                      onDragEnd={() => setDragSpaceId(null)}
                       onClick={() => handleSelectSpace(col.id)}
+                      onKeyDown={(e) => {
+                        if (e.altKey && e.key === "ArrowUp") {
+                          e.preventDefault();
+                          void handleMoveSpace(col.id, "up");
+                        } else if (e.altKey && e.key === "ArrowDown") {
+                          e.preventDefault();
+                          void handleMoveSpace(col.id, "down");
+                        }
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
+                        const nextColor =
+                          SPACE_COLOR_PALETTE[
+                            (SPACE_COLOR_PALETTE.indexOf(col.color) + 1) % SPACE_COLOR_PALETTE.length
+                          ];
                         openContextMenu(
                           e.clientX,
                           e.clientY,
@@ -487,21 +682,65 @@ export function DesktopSidebar() {
                               label: `进入空间「${col.name}」`,
                               onSelect: () => handleSelectSpace(col.id),
                             },
+                            {
+                              id: "open-space-window",
+                              label: "在新窗口打开",
+                              onSelect: () => {
+                                void desktopBridge.window.openDetached(
+                                  `/sources?space=${encodeURIComponent(col.id)}`,
+                                  `专题空间 · ${col.name}`,
+                                );
+                              },
+                            },
+                            { id: "sep-edit", separator: true },
+                            {
+                              id: "rename-space",
+                              label: "重命名与配色…",
+                              onSelect: () => {
+                                setRenamingSpaceId(col.id);
+                                setRenameValue(col.name);
+                              },
+                            },
+                            {
+                              id: "cycle-color",
+                              label: "切换标记颜色",
+                              onSelect: () => void updateCollection(col.id, { color: nextColor }),
+                            },
+                            ...(idx > 0
+                              ? [
+                                  {
+                                    id: "pin-top",
+                                    label: "置顶到首位",
+                                    onSelect: () => void handleMoveSpace(col.id, "top"),
+                                  },
+                                  {
+                                    id: "move-up",
+                                    label: "上移 (Alt+↑)",
+                                    onSelect: () => void handleMoveSpace(col.id, "up"),
+                                  },
+                                ]
+                              : []),
+                            ...(idx < collections.length - 1
+                              ? [
+                                  {
+                                    id: "move-down",
+                                    label: "下移 (Alt+↓)",
+                                    onSelect: () => void handleMoveSpace(col.id, "down"),
+                                  },
+                                ]
+                              : []),
                             { id: "sep-del", separator: true },
                             {
                               id: "delete-space",
                               label: "删除此空间",
                               danger: true,
-                              onSelect: () => {
-                                deleteCollection(col.id);
-                                if (activeSpaceId === col.id) setActiveSpaceId("all");
-                                pushToast({ kind: "info", title: `已删除空间「${col.name}」` });
-                              },
+                              onSelect: () => void handleDeleteSpaceWithUndo(col.id, col.name),
                             },
                           ],
                           col.name,
                         );
                       }}
+                      title="拖拽排序或按 Alt+↑/↓ 调整顺序；右键可重命名与配色"
                       className={cn(
                         "w-full h-7 px-2.5 rounded-lg flex items-center gap-2 text-xs transition-colors",
                         active
@@ -514,7 +753,7 @@ export function DesktopSidebar() {
                         style={{ backgroundColor: col.color }}
                       />
                       <span className="flex-1 truncate text-left">{col.name}</span>
-                      <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                      <span className="text-xs text-[var(--ink-muted)] tabular-nums">
                         {col.sourceIds.length}
                       </span>
                     </button>
@@ -525,25 +764,57 @@ export function DesktopSidebar() {
           </section>
         ) : null}
 
-        {/* Bear Nested #Tag# Quick Tree */}
+        {/* Nested #Tag# Quick Tree with "View All" search */}
         {!collapsed && tagTree.length > 0 ? (
           <section aria-label="标签" className="space-y-1">
-            <div className="px-2.5 flex items-center justify-between">
-              <span className="text-[11px] font-semibold tracking-wider uppercase text-[var(--ink-muted)]">
+            <div className="px-2.5 flex items-center justify-between gap-1">
+              <span className="text-xs font-semibold tracking-wider uppercase text-[var(--ink-muted)]">
                 标签
               </span>
-              {activeTagFilter ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveTagFilter(null)}
-                  className="text-[11px] text-[var(--accent)] hover:underline"
-                >
-                  清除
-                </button>
-              ) : null}
+              <div className="flex items-center gap-1.5">
+                {activeTagFilter ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = new URLSearchParams(urlSearchParams);
+                      next.delete("tag");
+                      const qs = next.toString();
+                      navigate(qs ? `/notes?${qs}` : "/notes");
+                    }}
+                    className="text-xs text-[var(--accent)] hover:underline"
+                  >
+                    清除
+                  </button>
+                ) : null}
+                {tagTree.length > 10 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAllTags((v) => !v);
+                      setTagFilterInput("");
+                    }}
+                    className="text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  >
+                    {showAllTags ? "收起" : `全部 (${tagTree.length})`}
+                  </button>
+                ) : null}
+              </div>
             </div>
+
+            {showAllTags ? (
+              <div className="px-1.5">
+                <input
+                  value={tagFilterInput}
+                  onChange={(e) => setTagFilterInput(e.target.value)}
+                  placeholder="筛选标签…"
+                  aria-label="筛选全部标签"
+                  className="w-full h-7 px-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+            ) : null}
+
             <div className="space-y-0.5">
-              {tagTree.slice(0, 10).map((node) => (
+              {visibleTags.map((node) => (
                 <SidebarTagRow
                   key={node.fullPath}
                   node={node}
@@ -561,7 +832,7 @@ export function DesktopSidebar() {
         ) : null}
       </div>
 
-      {/* Things 3 Quiet Bottom Action Strip (ZERO IDE Status Bar!) */}
+      {/* Bottom Action & More Strip */}
       <div className="px-2.5 py-2.5 border-t border-[var(--border-default)] space-y-1.5 shrink-0">
         {runningTasksCount > 0 && !collapsed ? (
           <button
@@ -635,6 +906,34 @@ export function DesktopSidebar() {
         >
           <div className={cn("flex items-center gap-0.5", collapsed && "flex-col")}>
             <NavLink
+              to="/sources?include_archived=true"
+              title={`归档资料${archivedSourcesCount > 0 ? ` (${archivedSourcesCount})` : ""}`}
+              aria-label="归档资料"
+              className={cn(
+                "h-7 w-7 inline-flex items-center justify-center rounded-lg transition-colors",
+                location.pathname === "/sources" && location.search.includes("include_archived=true")
+                  ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                  : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+              )}
+            >
+              <Archive className="h-3.5 w-3.5" />
+            </NavLink>
+            <NavLink
+              to="/trash"
+              title="回收站"
+              aria-label="回收站"
+              className={({ isActive }) =>
+                cn(
+                  "h-7 w-7 inline-flex items-center justify-center rounded-lg transition-colors",
+                  isActive
+                    ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                    : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                )
+              }
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </NavLink>
+            <NavLink
               to="/report"
               title="学习统计"
               aria-label="学习统计"
@@ -672,8 +971,8 @@ export function DesktopSidebar() {
             <button
               type="button"
               onClick={toggleTheme}
-              title={resolvedTheme === "dark" ? "切换到暖白日间" : "切换到深炭黑夜"}
-              aria-label="切换主题"
+              title={resolvedTheme === "dark" ? "切换浅色主题" : "切换深色主题"}
+              aria-label={resolvedTheme === "dark" ? "切换浅色主题" : "切换深色主题"}
               className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
             >
               <ThemeToggleIcon dark={resolvedTheme === "dark"} />

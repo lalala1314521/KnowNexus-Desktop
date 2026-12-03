@@ -604,9 +604,10 @@ class GenerationStage4AcceptanceTests(TestCase):
         ), [])
 
     def test_same_owner_dispatcher_replay_preserves_quiz_review_history_and_done_resume_is_rejected(self):
+        from datetime import datetime, timedelta
+        from app.memory import repository
         from app.services import generation_postprocess
         from app.services.jobs import job_context
-        from app.services.review import _submit_review_result
         from app.web.routers.common import ApiError
         from app.web.schemas import ResumeRequest
 
@@ -631,8 +632,24 @@ class GenerationStage4AcceptanceTests(TestCase):
             self.assertEqual(len(reviews), 1)
 
             review_before = reviews[0]
-            persisted, recorded = _submit_review_result(
-                review_before["id"], rating=2, cycle_id=review_before["cycle_id"],
+            now = datetime.now()
+            persisted, recorded = repository.apply_review_once(
+                review_id=review_before["id"],
+                cycle_id=review_before["cycle_id"],
+                next_cycle_id="stage4-replay-next-cycle",
+                concept_id=None,
+                rating=2,
+                scheduled={
+                    "status": "review",
+                    "repetitions": int(review_before["repetitions"] or 0) + 1,
+                    "interval_days": 3.0,
+                    "ease_factor": 2.5,
+                    "difficulty": 5.0,
+                    "stability": 3.0,
+                    "retrievability": 0.9,
+                    "due_at": now + timedelta(days=3),
+                    "last_reviewed_at": now,
+                },
             )
             self.assertTrue(persisted)
             self.assertTrue(recorded)

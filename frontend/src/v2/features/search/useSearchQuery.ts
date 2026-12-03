@@ -1,0 +1,122 @@
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { api } from "../../../api";
+import { normalizeSearchTypes, type SearchType } from "./searchUtils";
+
+export {
+  SEARCH_TYPE_LABELS,
+  SEARCH_TYPE_ORDER,
+  flattenSearchGroups,
+  isSearchType,
+  normalizeSearchTypes,
+  parseSearchTypeParam,
+  searchEntryKey,
+  searchItemHref,
+  serializeSearchTypes,
+  sliceSnippetRanges,
+  sourceLocatorHref,
+  type SearchResultEntry,
+  type SearchType,
+  type SnippetSegment,
+} from "./searchUtils";
+
+export type UseSearchQueryOptions = {
+  limit?: number;
+  enabled?: boolean;
+};
+
+export const SEARCH_DEBOUNCE_MS = 200;
+export const RECENT_SEARCHES_KEY = "nexus-v2:recent-searches";
+export const RECENT_SEARCHES_LIMIT = 10;
+
+export function useDebouncedValue<T>(value: T, delayMs = SEARCH_DEBOUNCE_MS): T {
+  const [debounced, setDebounced] = useState(value);
+
+  useEffect(() => {
+    if (value === debounced) return;
+    if (typeof value === "string" && value.trim() === "") {
+      setDebounced(value);
+      return;
+    }
+    const timer = window.setTimeout(() => setDebounced(value), Math.max(0, delayMs));
+    return () => window.clearTimeout(timer);
+  }, [value, delayMs, debounced]);
+
+  return debounced;
+}
+
+export function useSearchQuery(
+  query: string,
+  types: readonly SearchType[] = [],
+  options: UseSearchQueryOptions = {},
+) {
+  const { limit = 20, enabled = true } = options;
+  const trimmedQuery = query.trim();
+  const debouncedQuery = useDebouncedValue(trimmedQuery, SEARCH_DEBOUNCE_MS).trim();
+  const orderedTypes = normalizeSearchTypes(types);
+  const typesKey = orderedTypes.join(",");
+
+  const result = useQuery({
+    queryKey: ["search", { q: debouncedQuery, types: typesKey, limit }] as const,
+    queryFn: ({ signal }) => api.search(debouncedQuery, { types: orderedTypes, limit }, signal),
+    enabled: enabled && debouncedQuery.length > 0,
+    staleTime: 30_000,
+    retry: 1,
+    placeholderData: keepPreviousData,
+  });
+
+  return { ...result, debouncedQuery };
+}
+
+function storageOrNull(): Storage | null {
+  try {
+    if (typeof window === "undefined") return null;
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function readRecentSearches(): string[] {
+  const storage = storageOrNull();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const value of parsed) {
+      if (typeof value !== "string") continue;
+      const trimmed = value.trim();
+      const key = trimmed.toLowerCase();
+      if (!trimmed || seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+      if (out.length >= RECENT_SEARCHES_LIMIT) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentSearch(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return readRecentSearches();
+  const key = trimmed.toLowerCase();
+  const next = [
+    trimmed,
+    ...readRecentSearches().filter((entry) => entry.toLowerCase() !== key),
+  ].slice(0, RECENT_SEARCHES_LIMIT);
+  const storage = storageOrNull();
+  if (storage) {
+    try {
+      storage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+    } catch {
+      // Storage quota/private mode: recent searches become best effort.
+    }
+  }
+  return next;
+}

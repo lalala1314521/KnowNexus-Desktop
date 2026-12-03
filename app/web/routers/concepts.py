@@ -235,17 +235,6 @@ def concept_path(start_id: str, end_id: str):
     })
 
 
-@router.get("/concepts/{concept_id}/curve")
-def concept_curve(concept_id: str):
-    concept = repository.get_concept(concept_id)
-    if not concept:
-        raise ApiError("概念不存在", status=404)
-    return ok({
-        "concept": concept,
-        "history": repository.list_review_history(concept_id),
-    })
-
-
 @router.post("/graphs/{graph_id}/concepts/align")
 def align_graph(graph_id: str):
     if not repository.get_graph(graph_id):

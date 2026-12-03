@@ -1,4 +1,4 @@
-﻿"""SQLite 数据库连接管理与初始化。"""
+"""SQLite 数据库连接管理与初始化。"""
 
 import sqlite3
 import logging
@@ -63,6 +63,26 @@ def init_db() -> None:
         _ensure_column(conn, "knowledge_graphs", "archived_at", "TIMESTAMP")
         _ensure_column(conn, "generation_jobs", "metrics_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "source_documents", "archived_at", "TIMESTAMP")
+        _ensure_column(conn, "standalone_notes", "deleted_at", "TIMESTAMP")
+        _ensure_column(conn, "source_annotations", "deleted_at", "TIMESTAMP")
+        _ensure_column(conn, "source_annotations", "page", "INTEGER")
+        _ensure_column(conn, "source_annotations", "rects_json", "TEXT")
+        _ensure_column(conn, "spaces", "deleted_at", "TIMESTAMP")
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_standalone_notes_active
+               ON standalone_notes(pinned DESC, updated_at DESC)
+               WHERE deleted_at IS NULL"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_source_annotations_active
+               ON source_annotations(source_id, source_version_id, created_at DESC)
+               WHERE deleted_at IS NULL"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_spaces_active
+               ON spaces(sort_order, created_at)
+               WHERE deleted_at IS NULL"""
+        )
         _ensure_column(conn, "quiz_questions", "concept_id", "TEXT")
         _ensure_column(conn, "review_progress", "cycle_id", "TEXT")
         _ensure_column(conn, "review_history", "cycle_id", "TEXT")

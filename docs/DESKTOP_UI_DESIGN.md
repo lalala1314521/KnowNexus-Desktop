@@ -1,21 +1,19 @@
 # 脉络（KnowNexus）桌面端 UI 重构概念方案 · 从零重塑
 
 > [!IMPORTANT]
-> 本方案**完全抛弃现有网页/后台感界面**，以 **Windows 11（Fluent / Mica）与 macOS（Apple Design Award）原生桌面软件** 为唯一标准重新定义交互、材质、留白、字排与窗口形态。待你审阅概念图与可交互原型确认方向后，再动代码落地。
+> **文档性质：概念稿，非验收基线。** 本文记录 UI 重构前的视觉方向与场景设想，其中的图稿、原型、色号、尺寸和场景名称都是方向性描述，不代表当前实现或验收结论。当前前端视觉/交互基线以[温暖私人书房 UI 重构方案](STUDIO_UI_REFACTOR_PLAN.md)中已落地的部分为准；实施计划与当前进度见[桌面端对标改进方案](DESKTOP_PARITY_PLAN.md)。
+
+> 本文是重构前的概念方案：以 Windows 11 / macOS 原生桌面质感为方向，描述当时的视觉与交互设想。概念阶段的方向性结论已被后续实际实现取代，本文仅作历史参考。
 
 ---
 
-## 1. 概念视觉预览（视觉概念图 + 可点击 5 屏原型）
+## 1. 概念视觉预览（原概念图与 5 屏原型）
 
-````carousel
-![概念图 A · 暖白日间探索首页（Cosmos × Things 3 × Craft 空间侧栏，零浏览器标签、零状态栏）](C:/Users/LOVE1/.gemini/antigravity/brain/9cf8c62e-8d86-4206-a49c-7cb47e879943/concept_01_home_spaces_1795916464298.jpg)
-<!-- slide -->
-![概念图 B · Windows 11 原生深炭黑夜主题（Bear 紫灰标签 × Craft 空间切换 × 无框沉浸标题区 × 悬浮 ⌘K）](C:/Users/LOVE1/.gemini/antigravity/brain/9cf8c62e-8d86-4206-a49c-7cb47e879943/concept_05_dark_mode_native_1795916451603.jpg)
-````
+> 原概念图与可交互原型是设计者本机的 Antigravity 外部产物，未随仓库分发，原链接已失效；以下仅保留文字说明，不作为截图证据或验收材料。
 
-> [!TIP]
-> **5 屏完整高保真交互概念原型（推荐点开全屏体验）**：[desktop_ui_concept_prototype.html](file:///C:/Users/LOVE1/.gemini/antigravity/brain/9cf8c62e-8d86-4206-a49c-7cb47e879943/desktop_ui_concept_prototype.html)
-> 可直接点击切换 **1. 探索首页 / 2. Bear 三栏笔记（含浮层大纲与反链弹窗）/ 3. Heptabase×LiquidText 研读与白板 / 4. Literal 书籍画廊 / 5. mymind 重逢漫游**，并支持实时切换 **Win 11 / macOS 窗口形态** 与 **暖白日间 / 深炭黑夜**。
+- 概念图 A：暖白日间探索首页（空间侧栏、零浏览器标签、零状态栏）。
+- 概念图 B：Windows 11 原生深炭黑夜主题（无框沉浸标题区、悬浮搜索）。
+- 5 屏交互原型：探索首页 / 三栏笔记（含浮层大纲与反链）/ 研读与白板 / 书籍画廊 / 记忆重逢漫游，可切换 Win 11 与 macOS 窗口形态及明暗主题。
 
 ---
 
@@ -65,7 +63,9 @@
 
 ---
 
-## 4. 视觉设计系统参数（Design Tokens）
+## 4. 视觉设计系统参数（Design Tokens，概念稿记录）
+
+> 以下参数为概念稿记录，未与现行 `globals.css` 对齐，不得作为实现或验收依据。当前实际令牌以[温暖私人书房 UI 重构方案](STUDIO_UI_REFACTOR_PLAN.md)第 2.1 节和 `frontend/src/v2/styles/globals.css` 为准。
 
 | 维度 | 暖白日间（Light · 纸墨画廊） | 深炭黑夜（Dark · 黑曜石 Mica） |
 | :--- | :--- | :--- |
@@ -80,9 +80,9 @@
 
 ---
 
-## 5. 确认后落地改造路线（零包袱分阶段替换）
+## 5. 概念阶段设想的落地路线（历史记录）
 
-一旦你确认这份视觉方向（或提出具体调整），我们将按以下顺序彻底替换项目 UI：
+> 以下步骤是概念稿阶段的设想，不是当前施工计划；当前实施计划与工作包见[桌面端对标改进方案](DESKTOP_PARITY_PLAN.md)。
 1. **重塑全局设计系统与无框桌面壳**：重写 `globals.css` 材质 Token；删除 `DesktopTopBar` 多标签栏与 `DesktopStatusBar` 底部状态栏；重建 Things 3 × Craft 通顶无缝侧栏 + 无框悬浮窗口控制 + 极简面包屑头。
 2. **重做探索首页 & Literal 书架 & mymind 重逢漫游**：重写 `HomePage`（Cosmos 悬浮星环）、`LibraryPage`（Literal 出版级封面画廊）与沉浸式 Serendipity 漫游视图。
 3. **重做 Bear × Capacities 笔记工作室**：重写 `NotesStudioPage` 为真正的 Bear 高对比三栏 + 零固定顶栏编辑画布 + 右上角悬浮胶囊与圆角目录/反链 Popover。
@@ -91,7 +91,6 @@
 
 ---
 
-> 请查看上面的**视觉概念图**并点击打开 **[5 屏可交互概念原型](file:///C:/Users/LOVE1/.gemini/antigravity/brain/9cf8c62e-8d86-4206-a49c-7cb47e879943/desktop_ui_concept_prototype.html)**：
-> 1. 这套极简留白 + Things 3 / Bear / Craft / Heptabase / Literal / mymind 的方向是否贴合你心里想要的桌面端？
-> 2. 在笔记页左侧，你更偏好 **Bear 标志性的深石墨高对比边栏**（即使日间模式也保持左深右白），还是希望与其它页面统一为 **Things 3 浅暖灰侧栏**？
-> 3. 确认或告诉我需要微调的细节后，我立刻推倒重做项目界面！
+> **附：概念阶段的确认问题（已归档，不再作为当前决策记录）**
+>
+> 概念稿当时向用户确认过方向偏好（整体视觉方向、笔记页侧栏明暗对比、继续微调的细节）。这些问题已由后续「温暖私人书房」实现与当前实施计划取代，不再保留外部原型链接；如需追溯设计取舍，以[温暖私人书房 UI 重构方案](STUDIO_UI_REFACTOR_PLAN.md)的实施与实测记录为准。

@@ -1,5 +1,6 @@
 """资料 SQLite + 原件目录联合备份和隔离恢复。"""
 
+from datetime import datetime, timedelta
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,6 @@ from app.config import config
 from app.memory import repository
 from app.memory.database import init_db
 from app.memory.repos.chunk_repo import get_version_chunk, list_version_chunks
-from app.services import review as review_service
 from app.services.concept_alignment import align_graph_nodes
 from app.services.source_backup import BackupError, create_backup, restore_backup
 from app.services.source_storage import object_path, persist_source
@@ -96,57 +96,54 @@ class SourceBackupTestCase(unittest.TestCase):
             restore_backup(backup, destination)
         self.assertFalse(destination.exists())
 
-    def test_joint_backup_restores_review_session_and_fsrs_history(self):
+    def test_joint_backup_preserves_legacy_history_tables(self):
         _, _, graph_id, node_id, *_ = self._create_source_graph()
         with patch("app.services.concept_alignment._disambiguate_with_llm", return_value=None):
             align_graph_nodes(graph_id)
         quiz_id = repository.add_quiz_question(
-            graph_id, node_id, "解释这条知识", "答案和自评应随备份恢复。"
+            graph_id, node_id, "解释这条知识", "历史表数据应随联合备份完整恢复。"
         )
         review_id = repository.ensure_review(graph_id, node_id, quiz_id)
-        previous_sessions = dict(review_service._sessions)
-
-        def restore_session_cache():
-            review_service._sessions.clear()
-            review_service._sessions.update(previous_sessions)
-
-        self.addCleanup(restore_session_cache)
-        review_service._sessions.clear()
-
-        session = review_service.create_review_session(mode="feynman", count=1, graph_id=graph_id)
-        self.assertEqual(len(session["items"]), 1)
-        item_id = session["items"][0]["id"]
-        with patch("app.services.review.invoke_structured", return_value=None):
-            answer = review_service.submit_session_item(
-                session["id"], item_id, {"text": "先保存答案，再独立保存复习自评。"}
-            )
-            self.assertFalse(answer["persisted"])
-            rated = review_service.submit_session_item(
-                session["id"], item_id, {"text": "先保存答案，再独立保存复习自评。", "rating": 2}
-            )
-        self.assertTrue(rated["persisted"])
+        before = repository.get_review(review_id)
+        now = datetime.now()
+        persisted, recorded = repository.apply_review_once(
+            review_id=review_id,
+            cycle_id=before["cycle_id"],
+            next_cycle_id="cycle-next-backup-test",
+            concept_id=None,
+            rating=2,
+            scheduled={
+                "status": "review",
+                "repetitions": 1,
+                "interval_days": 3.0,
+                "ease_factor": 2.5,
+                "difficulty": 5.0,
+                "stability": 3.0,
+                "retrievability": 0.9,
+                "due_at": now + timedelta(days=3),
+                "last_reviewed_at": now,
+            },
+        )
+        self.assertTrue(persisted)
+        self.assertTrue(recorded)
+        session_payload = {
+            "id": "legacy-session-backup-1",
+            "mode": "feynman",
+            "items": [{"id": "item-1", "response": {"text": "历史记录应随备份无损恢复。"}}],
+        }
+        repository.save_review_session(session_payload)
         self.assertTrue(repository.has_review_history(review_id))
         self.assertEqual(repository.count_review_history(), 1)
-        expected_session = repository.get_review_session(session["id"])
+        expected_session = repository.get_review_session(session_payload["id"])
 
-        backup = self.root / "review-backup"
+        backup = self.root / "legacy-tables-backup"
         create_backup(backup, database_path=config.DATABASE_PATH)
-        restored = restore_backup(backup, self.root / "review-restored")
+        restored = restore_backup(backup, self.root / "legacy-tables-restored")
         config.DATABASE_PATH = restored["database_path"]
         init_db()
-        review_service._sessions.clear()
 
-        resumed = review_service.get_session(session["id"])
-        self.assertEqual(resumed, expected_session)
-        self.assertEqual(resumed["items"][0]["response"]["text"], "先保存答案，再独立保存复习自评。")
-        self.assertEqual(resumed["items"][0]["response"]["rating"], 2)
+        self.assertEqual(repository.get_review_session(session_payload["id"]), expected_session)
         self.assertTrue(repository.has_review_history(review_id))
-        self.assertEqual(repository.count_review_history(), 1)
-        self.assertEqual(repository.get_review(review_id)["repetitions"], 1)
-        repeated = review_service.submit_session_item(
-            session["id"], item_id, {"text": "重复请求不应推进调度。", "rating": 3}
-        )
-        self.assertTrue(repeated["persisted"])
         self.assertEqual(repository.count_review_history(), 1)
         self.assertEqual(repository.get_review(review_id)["repetitions"], 1)
 

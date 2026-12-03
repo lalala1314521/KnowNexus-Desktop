@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import * as Popover from "@radix-ui/react-popover";
 import {
   AlertCircle,
   BookOpen,
@@ -27,13 +26,16 @@ import { Link, useNavigate } from "react-router-dom";
 import { api, createAskRequestId } from "../../../api";
 import type { AskResult, JobSnapshot, SourceSummary } from "../../../types";
 import { useGraphDetailQuery, useGraphsQuery } from "../../api/queries";
+import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { cn } from "../../lib/cn";
-import { isMacPlatform, isTauriDesktop } from "../../lib/desktopBridge";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanDisplayTitle, errorMessage, sourceTypeTint } from "../../lib/format";
+import { scrollIntoViewSafe } from "../../lib/motion";
+import { buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
 import { useAnnotationStore } from "../../stores/annotationStore";
 import {
@@ -243,7 +245,7 @@ export function AskPane({
   }, []);
 
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    scrollIntoViewSafe(scrollEndRef.current, { block: "end" });
   }, [session.turns.length, runStatus, liveTrace.length]);
 
   useEffect(() => {
@@ -543,142 +545,35 @@ export function AskPane({
     <section
       aria-label="AI 伴读问答"
       className={cn(
-        "flex h-full min-h-0 overflow-hidden",
+        "flex flex-col h-full min-h-0 overflow-hidden",
         compactIsland ? "bg-transparent" : "bg-[var(--bg-surface)]",
       )}
     >
-      {/* Collapsible Left History Sidebar (Desktop Agent Workbench) */}
-      {historyOpen && !compactIsland ? (
-        <aside
-          aria-label="历史对话"
-          className="hidden sm:flex flex-col w-56 shrink-0 h-full border-r border-[var(--border-default)] bg-[var(--bg-app)]"
-        >
-          <div className="h-11 px-3 flex items-center justify-between gap-2 shrink-0">
-            <span className="text-xs font-semibold text-[var(--ink-primary)]">
-              对话记录
-              <span className="ml-1.5 text-[11px] font-normal text-[var(--ink-muted)] tabular-nums">
-                {sessionList.length}
-              </span>
-            </span>
-            <button
-              type="button"
-              onClick={() => onNewSession(session.scope)}
-              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--bg-surface)] text-xs font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+      {!compactIsland ? (
+        <DesktopPageHeader
+          title={session.turns.length > 0 ? sessionDisplayTitle(session) : "AI 伴读工作台"}
+          leading={
+            <Button
+              size="sm"
+              variant={historyOpen ? "secondary" : "ghost"}
+              onClick={() => setHistoryOpen((v) => !v)}
+              className="hidden sm:inline-flex h-7 px-2.5 text-xs"
             >
-              <MessageSquarePlus className="h-3 w-3 text-[var(--accent)]" />
-              新对话
-            </button>
-          </div>
-
-          {sessionList.length > 4 ? (
-            <div className="px-2 pb-2">
-              <label className="relative block">
-                <Search className="h-3 w-3 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  value={historyQuery}
-                  onChange={(e) => setHistoryQuery(e.target.value)}
-                  placeholder="搜索历史对话…"
-                  aria-label="搜索历史对话"
-                  className="w-full h-7 pl-7 pr-6 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-                />
-                {historyQuery ? (
-                  <button
-                    type="button"
-                    aria-label="清空搜索"
-                    onClick={() => setHistoryQuery("")}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)]"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                ) : null}
-              </label>
-            </div>
-          ) : null}
-
-          <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
-            {filteredSessions.map((item) => {
-              const active = item.threadId === session.threadId;
-              const itemScope =
-                item.scope.kind === "all"
-                  ? "全部资料"
-                  : cleanDisplayTitle(item.scope.label, item.scope.label);
-              return (
-                <div
-                  key={item.threadId}
-                  className={cn(
-                    "group flex items-center gap-1 px-2.5 py-2 rounded-xl transition-colors",
-                    active ? "v2-nav-active" : "hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectSession(item.threadId)}
-                    className="flex-1 min-w-0 text-left"
-                  >
-                    <p className="truncate text-xs font-medium text-[var(--ink-primary)]">
-                      {sessionDisplayTitle(item)}
-                    </p>
-                    <p className="truncate text-[11px] text-[var(--ink-muted)] mt-0.5 tabular-nums">
-                      {itemScope} · {item.turns.length} 条
-                    </p>
-                  </button>
-                  {sessionList.length > 1 ? (
-                    <button
-                      type="button"
-                      aria-label="删除会话"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteSession(item.threadId);
-                        if (active) {
-                          const fallback = sessionList.find((x) => x.threadId !== item.threadId);
-                          if (fallback) onSelectSession(fallback.threadId);
-                        }
-                      }}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        </aside>
-      ) : null}
-
-      {/* Main Agent Conversation Column */}
-      <div className="flex-1 min-w-0 flex flex-col h-full min-h-0">
-        {!compactIsland ? (
-          <header
-            data-tauri-drag-region=""
-            className="h-11 px-4 flex items-center justify-between gap-2 shrink-0"
-            style={{ paddingRight: isTauriDesktop() && !isMacPlatform() ? 132 : undefined }}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <Button
-                size="sm"
-                variant={historyOpen ? "secondary" : "ghost"}
-                onClick={() => setHistoryOpen((v) => !v)}
-                className="hidden sm:inline-flex h-7 px-2.5 text-xs"
-              >
-                <PanelLeft className="h-3.5 w-3.5" />
-                <span>对话</span>
-                {sessionList.length > 1 ? (
-                  <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">
-                    {sessionList.length}
-                  </span>
-                ) : null}
-              </Button>
-              <span className="text-sm font-semibold text-[var(--ink-primary)] truncate">
-                {session.turns.length > 0 ? sessionDisplayTitle(session) : "AI 伴读工作台"}
-              </span>
-              <span className="hidden md:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] max-w-44 truncate">
+              <PanelLeft className="h-3.5 w-3.5" />
+              <span>对话</span>
+              {sessionList.length > 1 ? (
+                <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">
+                  {sessionList.length}
+                </span>
+              ) : null}
+            </Button>
+          }
+          actions={
+            <>
+              <span className="hidden lg:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] max-w-44 truncate">
                 <Layers className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
                 <span className="truncate">{cleanScopeLabel}</span>
               </span>
-            </div>
-
-            <div className="flex items-center gap-1 shrink-0">
               {showSourceToggle ? (
                 <Button
                   size="sm"
@@ -699,23 +594,128 @@ export function AskPane({
                 <MessageSquarePlus className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">新对话</span>
               </Button>
+            </>
+          }
+        />
+      ) : null}
+
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* Collapsible Left History Sidebar (Desktop Agent Workbench) */}
+        {historyOpen && !compactIsland ? (
+          <aside
+            aria-label="历史对话"
+            className="hidden sm:flex flex-col w-56 shrink-0 h-full border-r border-[var(--border-default)] bg-[var(--bg-app)]"
+          >
+            <div className="h-11 px-3 flex items-center justify-between gap-2 shrink-0">
+              <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                对话记录
+                <span className="ml-1.5 text-[11px] font-normal text-[var(--ink-muted)] tabular-nums">
+                  {sessionList.length}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => onNewSession(session.scope)}
+                className="v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--bg-surface)] text-xs font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                <MessageSquarePlus className="h-3 w-3 text-[var(--accent)]" />
+                新对话
+              </button>
             </div>
-          </header>
-        ) : (
-          <div className="px-3 py-1.5 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
-            <span className="text-xs text-[var(--ink-secondary)] truncate">
-              范围：{cleanScopeLabel}
-            </span>
-            <button
-              type="button"
-              onClick={() => onNewSession(session.scope)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-            >
-              <MessageSquarePlus className="h-3 w-3" />
-              新对话
-            </button>
-          </div>
-        )}
+
+            {sessionList.length > 4 ? (
+              <div className="px-2 pb-2">
+                <label className="relative block">
+                  <Search className="h-3 w-3 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={historyQuery}
+                    onChange={(e) => setHistoryQuery(e.target.value)}
+                    placeholder="搜索历史对话…"
+                    aria-label="搜索历史对话"
+                    className="w-full h-7 pl-7 pr-6 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                  />
+                  {historyQuery ? (
+                    <button
+                      type="button"
+                      aria-label="清空搜索"
+                      onClick={() => setHistoryQuery("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  ) : null}
+                </label>
+              </div>
+            ) : null}
+
+            <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
+              {filteredSessions.map((item) => {
+                const active = item.threadId === session.threadId;
+                const itemScope =
+                  item.scope.kind === "all"
+                    ? "全部资料"
+                    : cleanDisplayTitle(item.scope.label, item.scope.label);
+                return (
+                  <div
+                    key={item.threadId}
+                    className={cn(
+                      "group flex items-center gap-1 px-2.5 py-2 rounded-xl transition-colors",
+                      active ? "v2-nav-active" : "hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectSession(item.threadId)}
+                      className="flex-1 min-w-0 text-left"
+                    >
+                      <p className="truncate text-xs font-medium text-[var(--ink-primary)]">
+                        {sessionDisplayTitle(item)}
+                      </p>
+                      <p className="truncate text-[11px] text-[var(--ink-muted)] mt-0.5 tabular-nums">
+                        {itemScope} · {item.turns.length} 条
+                      </p>
+                    </button>
+                    {sessionList.length > 1 ? (
+                      <button
+                        type="button"
+                        aria-label="删除会话"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteSession(item.threadId);
+                          if (active) {
+                            const fallback = sessionList.find((x) => x.threadId !== item.threadId);
+                            if (fallback) onSelectSession(fallback.threadId);
+                          }
+                        }}
+                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </aside>
+        ) : null}
+
+        {/* Main Agent Conversation Column */}
+        <div className="flex-1 min-w-0 flex flex-col h-full min-h-0">
+          {compactIsland ? (
+            <div className="px-3 py-1.5 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
+              <span className="text-xs text-[var(--ink-secondary)] truncate">
+                范围：{cleanScopeLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => onNewSession(session.scope)}
+                className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+              >
+                <MessageSquarePlus className="h-3 w-3" />
+                新对话
+              </button>
+            </div>
+          ) : null}
 
         {/* Thread Stream */}
         <div className={cn("flex-1 overflow-y-auto py-4", compactIsland ? "px-3.5" : "px-4 sm:px-6")}>
@@ -730,7 +730,7 @@ export function AskPane({
                         文献速览 · 核心主线
                       </Badge>
                       <Link
-                        to={`/knowledge?graph=${encodeURIComponent(briefing.graphId)}`}
+                        to={buildKnowledgeHref({ graph: briefing.graphId })}
                         className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline"
                       >
                         <GitBranch className="h-3.5 w-3.5" />
@@ -970,102 +970,100 @@ export function AskPane({
             />
             <div className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
-                <Popover.Root open={scopeOpen} onOpenChange={handleOpenScopePopover}>
-                  <Popover.Trigger asChild>
+                <Popover open={scopeOpen} onOpenChange={handleOpenScopePopover}>
+                  <PopoverTrigger asChild>
                     <button
                       type="button"
                       title="切换问答资料范围"
-                      className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-surface)] text-xs font-medium text-[var(--ink-primary)] max-w-44 transition-colors"
+                      className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-surface)] text-xs font-medium text-[var(--ink-primary)] max-w-44 transition-colors"
                     >
                       <Layers className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                       <span className="truncate">{cleanScopeLabel}</span>
                       <ChevronDown className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
                     </button>
-                  </Popover.Trigger>
-                  <Popover.Portal>
-                    <Popover.Content
-                      align="start"
-                      side="top"
-                      sideOffset={8}
-                      className="z-50 w-72 v2-glass-island rounded-2xl p-2.5 space-y-2 v2-spotlight-enter"
-                    >
-                      <div className="flex items-center justify-between px-1">
-                        <span className="text-xs font-semibold text-[var(--ink-primary)]">
-                          选择问答范围
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => applyScopeChoice(buildAllScope())}
-                          className="text-[11px] font-medium text-[var(--accent)] hover:underline"
-                        >
-                          全部资料
-                        </button>
-                      </div>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    align="start"
+                    side="top"
+                    sideOffset={8}
+                    className="w-72 rounded-2xl p-2.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                        选择问答范围
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => applyScopeChoice(buildAllScope())}
+                        className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                      >
+                        全部资料
+                      </button>
+                    </div>
 
-                      {sources.length > 5 ? (
-                        <label className="relative block">
-                          <Search className="h-3 w-3 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                          <input
-                            value={scopeSearch}
-                            onChange={(e) => setScopeSearch(e.target.value)}
-                            placeholder="筛选资料…"
-                            className="w-full h-7 pl-7 pr-2 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] focus:outline-none"
-                          />
-                        </label>
-                      ) : null}
+                    {sources.length > 5 ? (
+                      <label className="relative block">
+                        <Search className="h-3 w-3 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          value={scopeSearch}
+                          onChange={(e) => setScopeSearch(e.target.value)}
+                          placeholder="筛选资料…"
+                          className="w-full h-7 pl-7 pr-2 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] focus:outline-none"
+                        />
+                      </label>
+                    ) : null}
 
-                      <div className="max-h-52 overflow-y-auto space-y-0.5 pr-0.5">
-                        {filteredScopeSources.length === 0 ? (
-                          <p className="py-4 text-center text-xs text-[var(--ink-muted)]">暂无可选资料</p>
-                        ) : (
-                          filteredScopeSources.map((src) => {
-                            const checked = draftScopeIds.includes(src.id);
-                            const label = cleanDisplayTitle(src.title || src.source_name);
-                            const tint = sourceTypeTint(src.type);
-                            return (
-                              <label
-                                key={src.id}
-                                className={cn(
-                                  "flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors",
-                                  checked
-                                    ? "bg-[var(--accent-soft)] text-[var(--ink-primary)]"
-                                    : "hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)]",
-                                )}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() =>
-                                    setDraftScopeIds((prev) =>
-                                      prev.includes(src.id)
-                                        ? prev.filter((id) => id !== src.id)
-                                        : [...prev, src.id],
-                                    )
-                                  }
-                                  className="h-3.5 w-3.5 rounded accent-[var(--accent)] shrink-0"
-                                />
-                                <span
-                                  className="h-1.5 w-1.5 rounded-full shrink-0"
-                                  style={{ backgroundColor: tint }}
-                                />
-                                <span className="truncate flex-1">{label}</span>
-                              </label>
-                            );
-                          })
-                        )}
-                      </div>
+                    <div className="max-h-52 overflow-y-auto space-y-0.5 pr-0.5">
+                      {filteredScopeSources.length === 0 ? (
+                        <p className="py-4 text-center text-xs text-[var(--ink-muted)]">暂无可选资料</p>
+                      ) : (
+                        filteredScopeSources.map((src) => {
+                          const checked = draftScopeIds.includes(src.id);
+                          const label = cleanDisplayTitle(src.title || src.source_name);
+                          const tint = sourceTypeTint(src.type);
+                          return (
+                            <label
+                              key={src.id}
+                              className={cn(
+                                "flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors",
+                                checked
+                                  ? "bg-[var(--accent-soft)] text-[var(--ink-primary)]"
+                                  : "hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)]",
+                              )}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setDraftScopeIds((prev) =>
+                                    prev.includes(src.id)
+                                      ? prev.filter((id) => id !== src.id)
+                                      : [...prev, src.id],
+                                  )
+                                }
+                                className="h-3.5 w-3.5 rounded accent-[var(--accent)] shrink-0"
+                              />
+                              <span
+                                className="h-1.5 w-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: tint }}
+                              />
+                              <span className="truncate flex-1">{label}</span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
 
-                      <div className="flex items-center justify-between pt-2 border-t border-[var(--border-default)]">
-                        <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
-                          {draftScopeIds.length === 0 ? "默认全部资料" : `已选 ${draftScopeIds.length} 份`}
-                        </span>
-                        <Button size="sm" variant="primary" className="h-7 px-3 text-xs" onClick={handleApplyMultiScope}>
-                          应用
-                        </Button>
-                      </div>
-                    </Popover.Content>
-                  </Popover.Portal>
-                </Popover.Root>
+                    <div className="flex items-center justify-between pt-2 border-t border-[var(--border-default)]">
+                      <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                        {draftScopeIds.length === 0 ? "默认全部资料" : `已选 ${draftScopeIds.length} 份`}
+                      </span>
+                      <Button size="sm" variant="primary" className="h-7 px-3 text-xs" onClick={handleApplyMultiScope}>
+                        应用
+                      </Button>
+                    </div>
+                  </PopoverContent>
+                </Popover>
 
                 <button
                   type="button"
@@ -1109,6 +1107,7 @@ export function AskPane({
               </div>
             </div>
           </div>
+        </div>
         </div>
       </div>
     </section>

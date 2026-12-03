@@ -12,13 +12,19 @@ export type OrbitCardItem = {
 
 type BookTone = { bg: string; fg: string; muted: string };
 
+type OrbitStyle = CSSProperties & {
+  "--rot": string;
+  "--dur": string;
+  "--delay": string;
+};
+
 const EDITORIAL_COVERS: readonly BookTone[] = [
-  { bg: "#14243e", fg: "#f8fafc", muted: "rgba(248, 250, 252, 0.65)" },
-  { bg: "#f5f0e1", fg: "#1c1917", muted: "rgba(28, 25, 23, 0.58)" },
-  { bg: "#c25934", fg: "#ffffff", muted: "rgba(255, 255, 255, 0.76)" },
-  { bg: "#1e463a", fg: "#f0fdf4", muted: "rgba(240, 253, 244, 0.7)" },
-  { bg: "#8fa28d", fg: "#142217", muted: "rgba(20, 34, 23, 0.65)" },
-  { bg: "#3a2d4c", fg: "#f5f3ff", muted: "rgba(245, 243, 255, 0.68)" },
+  { bg: "#1b283c", fg: "#f3f5f8", muted: "rgba(243, 245, 248, 0.64)" },
+  { bg: "#f2efe8", fg: "#1f2023", muted: "rgba(31, 32, 35, 0.58)" },
+  { bg: "#263631", fg: "#eef3f0", muted: "rgba(238, 243, 240, 0.64)" },
+  { bg: "#e6e9ee", fg: "#1d232c", muted: "rgba(29, 35, 44, 0.58)" },
+  { bg: "#dfe5df", fg: "#1c2620", muted: "rgba(28, 38, 32, 0.58)" },
+  { bg: "#26282e", fg: "#f0efe9", muted: "rgba(240, 239, 233, 0.62)" },
 ];
 
 type OrbitSlot = {
@@ -33,14 +39,14 @@ type OrbitSlot = {
 };
 
 const ORBIT_SLOTS: readonly OrbitSlot[] = [
-  { top: "7%", left: "4%", rot: "-5deg", dur: "10s", delay: "0s" },
-  { top: "12%", right: "5%", rot: "5deg", dur: "11s", delay: "-2.4s", alt: true },
-  { top: "42%", left: "2.5%", rot: "-2.5deg", dur: "11.5s", delay: "-4.1s", alt: true },
-  { top: "40%", right: "2.5%", rot: "3deg", dur: "10.4s", delay: "-1.8s" },
-  { bottom: "6%", left: "7%", rot: "-4deg", dur: "10.8s", delay: "-3.6s" },
-  { bottom: "5%", right: "7%", rot: "6deg", dur: "9.8s", delay: "-5.2s", alt: true },
-  { top: "8%", left: "22%", rot: "3deg", dur: "12s", delay: "-6.4s", alt: true },
-  { bottom: "6%", right: "24%", rot: "-2.5deg", dur: "10.6s", delay: "-2.9s" },
+  { top: "7%", left: "4%", rot: "-4deg", dur: "11s", delay: "0s" },
+  { top: "12%", right: "5%", rot: "4deg", dur: "12s", delay: "-2.4s", alt: true },
+  { top: "42%", left: "2.5%", rot: "-2deg", dur: "12.5s", delay: "-4.1s", alt: true },
+  { top: "40%", right: "2.5%", rot: "2.5deg", dur: "11.4s", delay: "-1.8s" },
+  { bottom: "6%", left: "7%", rot: "-3.5deg", dur: "11.8s", delay: "-3.6s" },
+  { bottom: "5%", right: "7%", rot: "4.5deg", dur: "10.8s", delay: "-5.2s", alt: true },
+  { top: "8%", left: "22%", rot: "2.5deg", dur: "13s", delay: "-6.4s", alt: true },
+  { bottom: "6%", right: "24%", rot: "-2deg", dur: "11.6s", delay: "-2.9s" },
 ];
 
 function coverForSeed(seed: string): BookTone {
@@ -53,8 +59,8 @@ function coverForSeed(seed: string): BookTone {
 }
 
 /**
- * Cosmos x Literal peripheral drifting memory ring populated exclusively with authentic
- * user books/sources and quote/note snippets.
+ * Peripheral drifting memory ring populated exclusively with authentic
+ * user books/sources and quote/note snippets in restrained editorial tones.
  */
 export function OrbitCardsRing({ items }: { items: OrbitCardItem[] }) {
   if (items.length === 0) {
@@ -76,14 +82,14 @@ export function OrbitCardsRing({ items }: { items: OrbitCardItem[] }) {
     <div aria-label="探索星环卡片" className="v2-orbit-layer hidden xl:block">
       {items.slice(0, ORBIT_SLOTS.length).map((item, idx) => {
         const slot = ORBIT_SLOTS[idx];
-        const baseStyle: CSSProperties = {
+        const baseStyle: OrbitStyle = {
           top: slot.top,
           bottom: slot.bottom,
           left: slot.left,
           right: slot.right,
-          ["--rot" as string]: slot.rot,
-          ["--dur" as string]: slot.dur,
-          ["--delay" as string]: slot.delay,
+          "--rot": slot.rot,
+          "--dur": slot.dur,
+          "--delay": slot.delay,
         };
 
         if (item.kind === "source") {
@@ -97,14 +103,11 @@ export function OrbitCardsRing({ items }: { items: OrbitCardItem[] }) {
               onClick={item.onClick}
               className="v2-orbit-book"
             >
-              <span
-                className="text-[10px] font-semibold uppercase tracking-wider"
-                style={{ color: cover.muted }}
-              >
+              <span className="v2-orbit-kicker" style={{ color: cover.muted }}>
                 {item.badge}
               </span>
-              <span className="text-sm font-bold leading-snug line-clamp-4">{item.title}</span>
-              <span className="text-[10px] truncate" style={{ color: cover.muted }}>
+              <span className="text-sm font-semibold leading-snug line-clamp-4">{item.title}</span>
+              <span className="v2-orbit-meta truncate" style={{ color: cover.muted }}>
                 {item.excerpt || "点击展开研读"}
               </span>
             </button>
@@ -123,7 +126,7 @@ export function OrbitCardsRing({ items }: { items: OrbitCardItem[] }) {
             <p className="reader-serif text-xs leading-relaxed line-clamp-4">
               “{item.title}”
             </p>
-            <div className="mt-2.5 flex items-center gap-1.5 text-[10px] opacity-60 truncate">
+            <div className="v2-orbit-meta mt-2.5 flex items-center gap-1.5 text-[var(--ink-muted)] truncate">
               <span
                 className="h-1.5 w-1.5 rounded-full shrink-0"
                 style={{ backgroundColor: item.accent }}

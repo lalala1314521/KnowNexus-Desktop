@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "build:desktop": "tsc -b && vite build --base ./ --outDir ../src-tauri/dist",
     "preview": "vite preview",
-    "test:v2": "node --test scripts/v2-build-contract.test.mjs scripts/v2-studio-logic.test.mjs scripts/desktop-bridge.test.mjs"
+    "test:v2": "node --test scripts/v2-build-contract.test.mjs scripts/perf-budget.test.mjs scripts/v2-studio-logic.test.mjs scripts/desktop-bridge.test.mjs scripts/commands.test.mjs scripts/navigation-contract.test.mjs scripts/ui-motion-contract.test.mjs scripts/trash.test.mjs scripts/search.test.mjs scripts/markdown-edit.test.mjs scripts/board-overlay.test.mjs scripts/pdf-annotation.test.mjs"
   },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.4.1",
@@ -31,6 +31,7 @@
     "graphology-layout-forceatlas2": "^0.10.1",
     "katex": "^0.19.1",
     "lucide-react": "^1.79.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
     "react-markdown": "^10.1.0",

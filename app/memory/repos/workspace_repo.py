@@ -145,11 +145,18 @@ def list_spaces() -> list[dict[str, Any]]:
         rows = conn.execute(
             """SELECT id, name, icon, color, description, sort_order, created_at, updated_at
                FROM spaces
+               WHERE deleted_at IS NULL
                ORDER BY sort_order ASC, created_at ASC, id ASC"""
         ).fetchall()
         item_rows = conn.execute(
             """SELECT space_id, item_type, item_id, added_at
                FROM space_items
+               WHERE NOT (item_type = 'note' AND item_id IN (
+                         SELECT id FROM standalone_notes WHERE deleted_at IS NOT NULL
+                     ))
+                 AND NOT (item_type = 'annotation' AND item_id IN (
+                         SELECT id FROM source_annotations WHERE deleted_at IS NOT NULL
+                     ))
                ORDER BY added_at ASC"""
         ).fetchall()
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -207,7 +214,7 @@ def update_space(
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
+            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ? AND deleted_at IS NULL",
             (space_id,),
         ).fetchone()
         if not row:
@@ -223,7 +230,7 @@ def update_space(
         conn.execute(
             """UPDATE spaces
                SET name = ?, icon = ?, color = ?, description = ?, sort_order = ?, updated_at = ?
-               WHERE id = ?""",
+               WHERE id = ? AND deleted_at IS NULL""",
             (next_name, next_icon, next_color, next_desc, next_order, now, space_id),
         )
         conn.commit()
@@ -247,12 +254,137 @@ def update_space(
         conn.close()
 
 
+def reorder_spaces(space_ids: list[str]) -> list[dict[str, Any]]:
+    """Atomically update sort_order for active spaces in a single SQLite transaction."""
+    clean_ids = []
+    seen: set[str] = set()
+    for raw in space_ids:
+        sid = str(raw or "").strip()
+        if sid and sid not in seen:
+            seen.add(sid)
+            clean_ids.append(sid)
+    now = _now()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for idx, sid in enumerate(clean_ids):
+            conn.execute(
+                "UPDATE spaces SET sort_order = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+                (idx, now, sid),
+            )
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return list_spaces()
+
+
 def delete_space(space_id: str) -> bool:
     conn = get_connection()
     try:
-        cursor = conn.execute("DELETE FROM spaces WHERE id = ?", (space_id,))
+        cursor = conn.execute(
+            "UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+            (_now(), _now(), space_id),
+        )
         conn.commit()
         return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+class SpaceNameConflictError(ValueError):
+    """Raised when restoring a soft-deleted space collides with an active space name."""
+
+
+def restore_space(space_id: str) -> bool:
+    conn = get_connection()
+    try:
+        target = conn.execute(
+            "SELECT id, name FROM spaces WHERE id = ? AND deleted_at IS NOT NULL",
+            (space_id,),
+        ).fetchone()
+        if not target:
+            return False
+        name = str(target["name"] or "").strip()
+        if name:
+            conflict = conn.execute(
+                "SELECT id FROM spaces WHERE deleted_at IS NULL AND id != ? AND LOWER(TRIM(name)) = LOWER(?)",
+                (space_id, name),
+            ).fetchone()
+            if conflict:
+                raise SpaceNameConflictError(f"已存在同名专题空间「{name}」，请先重命名现有空间后再恢复。")
+        cursor = conn.execute(
+            "UPDATE spaces SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL",
+            (_now(), space_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+ALLOWED_TRASH_RETENTION_DAYS = (0, 7, 30, 90)
+TRASH_SETTINGS_LAYOUT_KEY = "trash_settings"
+
+
+def get_trash_retention_days() -> int:
+    record = get_window_layout(TRASH_SETTINGS_LAYOUT_KEY)
+    if not record:
+        return 30
+    payload = record.get("payload") or {}
+    raw = payload.get("retention_days")
+    if isinstance(raw, int) and raw in ALLOWED_TRASH_RETENTION_DAYS:
+        return raw
+    return 30
+
+
+def set_trash_retention_days(days: int) -> int:
+    if days not in ALLOWED_TRASH_RETENTION_DAYS:
+        raise ValueError("保留天数仅支持 7、30、90 天或 0（永不自动清理）")
+    upsert_window_layout(TRASH_SETTINGS_LAYOUT_KEY, {"retention_days": int(days)})
+    return int(days)
+
+
+def list_deleted_spaces(*, limit: int = 200) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, name, icon, color, description, sort_order, created_at, updated_at, deleted_at
+               FROM spaces
+               WHERE deleted_at IS NOT NULL
+               ORDER BY deleted_at DESC, id DESC
+               LIMIT ?""",
+            (int(limit),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def purge_space(space_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM spaces WHERE id = ? AND deleted_at IS NOT NULL", (space_id,)
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def purge_expired_spaces(cutoff_iso: str) -> int:
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM spaces WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+            (cutoff_iso,),
+        )
+        conn.commit()
+        return int(cursor.rowcount)
     finally:
         conn.close()
 
@@ -261,7 +393,7 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
+            "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ? AND deleted_at IS NULL",
             (space_id,),
         ).fetchone()
         if not row:
@@ -314,6 +446,7 @@ def list_standalone_notes(*, limit: int = 500) -> list[dict[str, Any]]:
         rows = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes
+               WHERE deleted_at IS NULL
                ORDER BY pinned DESC, updated_at DESC, id DESC
                LIMIT ?""",
             (int(limit),),
@@ -331,6 +464,7 @@ def create_standalone_note(
     tags: list[str] | None = None,
     pinned: bool = False,
     source_id: str | None = None,
+    space_id: str | None = None,
     note_id: str | None = None,
 ) -> dict[str, Any]:
     clean_content = (content or "").strip()
@@ -339,10 +473,20 @@ def create_standalone_note(
         raise ValueError("笔记标题与内容不能同时为空")
     clean_color = color if color in _VALID_NOTE_COLORS else "amber"
     clean_tags = _clean_tags(tags)
+    clean_space = (space_id or "").strip() or None
     nid = (note_id or "").strip() or f"note_{uuid.uuid4().hex[:12]}"
     now = _now()
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        if clean_space:
+            space_row = conn.execute(
+                "SELECT id FROM spaces WHERE id = ? AND deleted_at IS NULL",
+                (clean_space,),
+            ).fetchone()
+            if not space_row:
+                conn.rollback()
+                raise ValueError("指定的专题空间不存在或已被删除")
         resolved_source = None
         if source_id:
             found = conn.execute(
@@ -366,13 +510,26 @@ def create_standalone_note(
                 now,
             ),
         )
+        if clean_space:
+            conn.execute(
+                """INSERT OR IGNORE INTO space_items (space_id, item_type, item_id, added_at)
+                   VALUES (?, 'note', ?, ?)""",
+                (clean_space, nid, now),
+            )
         conn.commit()
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ?""",
             (nid,),
         ).fetchone()
-        return _note_row_to_dict(row)
+        result = _note_row_to_dict(row)
+        if clean_space:
+            result["space_id"] = clean_space
+        return result
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -390,7 +547,7 @@ def update_standalone_note(
     try:
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
-               FROM standalone_notes WHERE id = ?""",
+               FROM standalone_notes WHERE id = ? AND deleted_at IS NULL""",
             (note_id,),
         ).fetchone()
         if not row:
@@ -412,7 +569,7 @@ def update_standalone_note(
         conn.execute(
             """UPDATE standalone_notes
                SET title = ?, content = ?, color = ?, tags_json = ?, pinned = ?, updated_at = ?
-               WHERE id = ?""",
+               WHERE id = ? AND deleted_at IS NULL""",
             (next_title, next_content, next_color, next_tags_json, next_pinned, now, note_id),
         )
         conn.commit()
@@ -429,7 +586,57 @@ def update_standalone_note(
 def delete_standalone_note(note_id: str) -> bool:
     conn = get_connection()
     try:
-        cursor = conn.execute("DELETE FROM standalone_notes WHERE id = ?", (note_id,))
+        cursor = conn.execute(
+            """UPDATE standalone_notes
+               SET deleted_at = ?, updated_at = ?
+               WHERE id = ? AND deleted_at IS NULL""",
+            (_now(), _now(), note_id),
+        )
+        # Links and space membership are kept so a restore brings the note back
+        # with its context; active readers filter links whose endpoint is deleted.
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def restore_standalone_note(note_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            """UPDATE standalone_notes
+               SET deleted_at = NULL, updated_at = ?
+               WHERE id = ? AND deleted_at IS NOT NULL""",
+            (_now(), note_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_deleted_standalone_notes(*, limit: int = 200) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at, deleted_at
+               FROM standalone_notes
+               WHERE deleted_at IS NOT NULL
+               ORDER BY deleted_at DESC, id DESC
+               LIMIT ?""",
+            (int(limit),),
+        ).fetchall()
+        return [{**_note_row_to_dict(row), "deleted_at": row["deleted_at"]} for row in rows]
+    finally:
+        conn.close()
+
+
+def purge_standalone_note(note_id: str) -> bool:
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM standalone_notes WHERE id = ? AND deleted_at IS NOT NULL", (note_id,)
+        )
         if cursor.rowcount > 0:
             conn.execute(
                 """DELETE FROM note_links
@@ -447,6 +654,34 @@ def delete_standalone_note(note_id: str) -> bool:
         conn.close()
 
 
+def purge_expired_standalone_notes(cutoff_iso: str) -> int:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id FROM standalone_notes WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+            (cutoff_iso,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """DELETE FROM note_links
+                   WHERE (from_type = 'note' AND from_id = ?)
+                      OR (to_type = 'note' AND to_id = ?)""",
+                (row["id"], row["id"]),
+            )
+            conn.execute(
+                "DELETE FROM space_items WHERE item_type = 'note' AND item_id = ?",
+                (row["id"],),
+            )
+        cursor = conn.execute(
+            "DELETE FROM standalone_notes WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+            (cutoff_iso,),
+        )
+        conn.commit()
+        return int(cursor.rowcount)
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Annotation Extensions (tags & pin state)
 # ---------------------------------------------------------------------------
@@ -456,7 +691,10 @@ def list_annotation_extensions() -> dict[str, dict[str, Any]]:
     conn = get_connection()
     try:
         rows = conn.execute(
-            "SELECT annotation_id, style, tags_json, pinned, updated_at FROM annotation_extensions"
+            """SELECT ae.annotation_id, ae.style, ae.tags_json, ae.pinned, ae.updated_at
+               FROM annotation_extensions ae
+               JOIN source_annotations a ON a.id = ae.annotation_id
+               WHERE a.deleted_at IS NULL"""
         ).fetchall()
         return {
             row["annotation_id"]: {
@@ -482,7 +720,8 @@ def upsert_annotation_extension(
     conn = get_connection()
     try:
         ann = conn.execute(
-            "SELECT id FROM source_annotations WHERE id = ?", (annotation_id,)
+            "SELECT id FROM source_annotations WHERE id = ? AND deleted_at IS NULL",
+            (annotation_id,),
         ).fetchone()
         if not ann:
             return None
@@ -556,18 +795,34 @@ def list_note_links(
 ) -> list[dict[str, Any]]:
     conn = get_connection()
     try:
+        active_filter = """
+            NOT (from_type = 'note' AND from_id IN (
+                SELECT id FROM standalone_notes WHERE deleted_at IS NOT NULL
+            ))
+            AND NOT (to_type = 'note' AND to_id IN (
+                SELECT id FROM standalone_notes WHERE deleted_at IS NOT NULL
+            ))
+            AND NOT (from_type = 'annotation' AND from_id IN (
+                SELECT id FROM source_annotations WHERE deleted_at IS NOT NULL
+            ))
+            AND NOT (to_type = 'annotation' AND to_id IN (
+                SELECT id FROM source_annotations WHERE deleted_at IS NOT NULL
+            ))
+        """
         if entity_type and entity_id:
             rows = conn.execute(
-                """SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
+                f"""SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
                    FROM note_links
-                   WHERE (from_type = ? AND from_id = ?) OR (to_type = ? AND to_id = ?)
+                   WHERE ((from_type = ? AND from_id = ?) OR (to_type = ? AND to_id = ?))
+                     AND {active_filter}
                    ORDER BY created_at DESC""",
                 (entity_type, entity_id, entity_type, entity_id),
             ).fetchall()
         else:
             rows = conn.execute(
-                """SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
+                f"""SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
                    FROM note_links
+                   WHERE {active_filter}
                    ORDER BY created_at DESC"""
             ).fetchall()
         return [_link_row_to_dict(row) for row in rows]
@@ -1030,7 +1285,8 @@ def migrate_local_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(ext, dict):
                     continue
                 exists = conn.execute(
-                    "SELECT id FROM source_annotations WHERE id = ?", (str(ann_id),)
+                    "SELECT id FROM source_annotations WHERE id = ? AND deleted_at IS NULL",
+                    (str(ann_id),),
                 ).fetchone()
                 if not exists:
                     stats["extensions_skipped_orphan"] += 1

@@ -182,9 +182,19 @@ def emit_ready_handshake(port: int) -> None:
 
 def main() -> None:
     import uvicorn
+    from app.memory.database import init_db
     from app.web.server import create_app
 
     setup_logging(force_reconfigure=True)
+    # Initialize schema before the event loop starts so a slow optional
+    # extension import cannot delay the readiness handshake past the host
+    # timeout; failures surface immediately with a traceback instead.
+    init_db()
+    try:
+        from app.web.routers.trash import run_startup_trash_purge
+        run_startup_trash_purge()
+    except Exception:
+        logger.exception("Sidecar startup trash retention purge skipped")
     requested_port = int(os.getenv("KNOWNEXUS_SIDECAR_PORT", "0") or "0")
     parent_pid_raw = os.getenv("KNOWNEXUS_PARENT_PID", "").strip()
     parent_pid = int(parent_pid_raw) if parent_pid_raw.isdigit() else None

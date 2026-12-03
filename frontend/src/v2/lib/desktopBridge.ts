@@ -6,6 +6,92 @@
 
 export type DesktopRuntime = "web" | "pwa" | "pywebview" | "tauri";
 
+export type WindowRole = "main" | "detached" | "quick-capture";
+
+export type CloseAction = "quit" | "tray";
+
+export type AppPreferences = {
+  closeAction: CloseAction;
+};
+
+export type SidecarState =
+  | "disconnected"
+  | "starting"
+  | "ready"
+  | "restarting"
+  | "restoring"
+  | "failed"
+  | "stopped";
+
+export type GlobalShortcutStatus = {
+  id: string;
+  label: string;
+  accelerator: string;
+  registered: boolean;
+  error: string | null;
+};
+
+export type AppRuntimeInfo = {
+  appVersion: string;
+  tauriVersion: string;
+  os: string;
+  arch: string;
+  dataDir: string | null;
+  backupDir: string | null;
+};
+
+export type BackupProgressEvent = {
+  phase: string;
+  bytesDone: number;
+  bytesTotal: number;
+  message: string;
+};
+
+export type RestoreFinishedEvent = {
+  ok: boolean;
+  preRestorePath: string | null;
+  error: string | null;
+};
+
+export type StagedFileEvent = {
+  stagedId: string;
+  name: string;
+  ext: string;
+  size: number;
+};
+
+export type StagedFileErrorEvent = {
+  name: string;
+  error: string;
+};
+
+export type DeepLinkEvent = {
+  rawUrl: string;
+  route: string;
+};
+
+export type PendingOpenEvents = {
+  staged: StagedFileEvent[];
+  deepLinks: DeepLinkEvent[];
+  errors: StagedFileErrorEvent[];
+};
+
+export type RecentFileEntry = {
+  path: string;
+  title: string;
+  openedAtMs: number;
+  exists: boolean;
+};
+
+export type SidecarStatus = {
+  state: SidecarState;
+  pid: number | null;
+  port: number | null;
+  attempt: number;
+  message: string | null;
+  updatedAt: number;
+};
+
 export type SyncDomain = "notes" | "boards" | "spaces" | "layouts" | "ask" | "sources" | "all";
 
 export type SidecarConnectionInfo = {
@@ -29,6 +115,7 @@ interface TauriCurrentWindowApi {
   hide?: () => Promise<void>;
   startDragging?: () => Promise<void>;
   setFocus?: () => Promise<void>;
+  setTitle?: (title: string) => Promise<void>;
 }
 
 interface TauriGlobalApi {
@@ -64,6 +151,7 @@ interface DesktopWindowGlobals {
   __TAURI_INTERNALS__?: {
     invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   };
+  __KN_DETACHED_ROUTE__?: unknown;
 }
 
 const SYNC_CHANNEL_NAME = "knownexus-workspace-sync";
@@ -106,6 +194,40 @@ export function isStandaloneDesktop(): boolean {
 
 export function isTauriDesktop(): boolean {
   return detectDesktopRuntime() === "tauri";
+}
+
+function isQuickCaptureRoute(route: string): boolean {
+  const trimmed = route.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+  return (
+    normalized === "/quick-capture" ||
+    normalized.startsWith("/quick-capture?") ||
+    normalized.startsWith("/quick-capture/")
+  );
+}
+
+export function getWindowRole(): WindowRole {
+  if (typeof window === "undefined") return "main";
+  const rawDetached = globals().__KN_DETACHED_ROUTE__;
+  const detachedRoute = typeof rawDetached === "string" ? rawDetached.trim() : "";
+  const hashRoute = window.location?.hash ?? "";
+  const pathname = window.location?.pathname ?? "";
+  if (
+    isQuickCaptureRoute(hashRoute) ||
+    isQuickCaptureRoute(pathname) ||
+    isQuickCaptureRoute(detachedRoute)
+  ) {
+    return "quick-capture";
+  }
+  if (detachedRoute.length > 0) {
+    return "detached";
+  }
+  return "main";
+}
+
+export function isDetachedWindow(): boolean {
+  return getWindowRole() === "detached";
 }
 
 export function isMacPlatform(): boolean {
@@ -172,6 +294,14 @@ const syncListeners = new Set<SyncListener>();
 let broadcastChannel: BroadcastChannel | null = null;
 let tauriUnlisten: (() => void) | null = null;
 let syncInitialized = false;
+const pendingFsListenerPromises = new Set<Promise<void>>();
+
+function trackFsListenerRegistration(reg: Promise<void>): void {
+  const tracked = reg.finally(() => {
+    pendingFsListenerPromises.delete(tracked);
+  });
+  pendingFsListenerPromises.add(tracked);
+}
 
 function dispatchSyncEvent(payload: unknown): void {
   if (!payload || typeof payload !== "object") return;
@@ -251,6 +381,156 @@ export const desktopBridge = {
 
   windowId: CURRENT_WINDOW_ID,
 
+  app: {
+    async getPreferences(): Promise<AppPreferences> {
+      if (!isTauriDesktop()) return { closeAction: "quit" };
+      try {
+        const prefs = await tauriInvoke<{ closeAction?: unknown }>("get_app_preferences");
+        return { closeAction: prefs?.closeAction === "tray" ? "tray" : "quit" };
+      } catch {
+        return { closeAction: "quit" };
+      }
+    },
+
+    async setCloseAction(action: CloseAction): Promise<boolean> {
+      if (!isTauriDesktop()) return false;
+      try {
+        await tauriInvoke("set_close_action", { action });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    async quit(): Promise<void> {
+      if (!isTauriDesktop()) return;
+      try {
+        await tauriInvoke("quit_app");
+      } catch {
+        // Exit failures are surfaced by the caller where a visible action exists.
+      }
+    },
+
+    async getAppInfo(): Promise<AppRuntimeInfo | null> {
+      if (!isTauriDesktop()) return null;
+      try {
+        return await tauriInvoke<AppRuntimeInfo>("get_app_info");
+      } catch {
+        return null;
+      }
+    },
+
+    async getShortcutStatuses(): Promise<GlobalShortcutStatus[]> {
+      if (!isTauriDesktop()) return [];
+      try {
+        const res = await tauriInvoke<GlobalShortcutStatus[]>("get_shortcut_statuses");
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    },
+
+    async restoreBackup(backupId: string): Promise<void> {
+      if (!isTauriDesktop()) {
+        throw new Error("仅桌面原生端支持在线编排离线恢复，Web 模式请使用命令行恢复工具。");
+      }
+      await tauriInvoke("restore_backup", { backupId });
+    },
+
+    onBackupProgress(cb: (event: BackupProgressEvent) => void): () => void {
+      const win = globals();
+      if (!isTauriDesktop() || !win.__TAURI__?.event?.listen) return () => {};
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      void win.__TAURI__.event
+        .listen<BackupProgressEvent>("knownexus://backup-progress", (ev) => {
+          if (ev.payload && typeof ev.payload.phase === "string") cb(ev.payload);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+      return () => {
+        disposed = true;
+        if (unlisten) {
+          unlisten();
+          unlisten = null;
+        }
+      };
+    },
+
+    onRestoreFinished(cb: (event: RestoreFinishedEvent) => void): () => void {
+      const win = globals();
+      if (!isTauriDesktop() || !win.__TAURI__?.event?.listen) return () => {};
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      void win.__TAURI__.event
+        .listen<RestoreFinishedEvent>("knownexus://restore-finished", (ev) => {
+          if (ev.payload && typeof ev.payload.ok === "boolean") cb(ev.payload);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+      return () => {
+        disposed = true;
+        if (unlisten) {
+          unlisten();
+          unlisten = null;
+        }
+      };
+    },
+  },
+
+  sidecar: {
+    async getStatus(): Promise<SidecarStatus | null> {
+      if (!isTauriDesktop()) return null;
+      try {
+        return await tauriInvoke<SidecarStatus>("get_sidecar_status");
+      } catch {
+        return null;
+      }
+    },
+
+    async restart(): Promise<boolean> {
+      if (!isTauriDesktop()) return false;
+      try {
+        await tauriInvoke("restart_sidecar");
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    onStatus(cb: (status: SidecarStatus) => void): () => void {
+      const win = globals();
+      if (!isTauriDesktop() || !win.__TAURI__?.event?.listen) return () => {};
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      void win.__TAURI__.event
+        .listen<SidecarStatus>("knownexus://sidecar-status", (ev) => {
+          const payload = ev.payload;
+          if (payload && typeof payload.state === "string") cb(payload);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {
+          // Non-fatal when the event plugin is unavailable in test contexts.
+        });
+      return () => {
+        disposed = true;
+        if (unlisten) {
+          unlisten();
+          unlisten = null;
+        }
+      };
+    },
+  },
+
   async init(): Promise<SidecarConnectionInfo> {
     if (isTauriDesktop()) {
       try {
@@ -323,6 +603,16 @@ export const desktopBridge = {
       }
     },
 
+    async setTitle(title: string): Promise<void> {
+      if (!title || !isTauriDesktop()) return;
+      try {
+        const current = globals().__TAURI__?.window?.getCurrentWindow?.();
+        if (current?.setTitle) await current.setTitle(title);
+      } catch {
+        // Window title is cosmetic; failures must not affect document loading.
+      }
+    },
+
     async openDetached(
       route: string,
       title: string,
@@ -331,13 +621,22 @@ export const desktopBridge = {
       const cleanRoute = sanitizeDetachedRoute(route);
       if (isTauriDesktop()) {
         try {
-          await tauriInvoke("open_workspace_window", {
+          const creation = tauriInvoke("open_workspace_window", {
             route: cleanRoute,
             title,
             width: opts?.width ?? 1120,
             height: opts?.height ?? 760,
             label: opts?.label ?? null,
           });
+          await Promise.race([
+            creation,
+            new Promise((_, reject) =>
+              window.setTimeout(
+                () => reject(new Error("独立窗口创建超时")),
+                15_000,
+              ),
+            ),
+          ]);
           return true;
         } catch {
           return false;
@@ -348,6 +647,44 @@ export const desktopBridge = {
         return Boolean(popup);
       }
       return false;
+    },
+
+    async focusMainWindow(route?: string): Promise<boolean> {
+      if (!isTauriDesktop()) return false;
+      try {
+        const trimmed = route?.trim();
+        const cleanRoute = trimmed ? sanitizeDetachedRoute(trimmed) : null;
+        await tauriInvoke("focus_main_window", { route: cleanRoute });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    /** Listen for tray/menu navigation requests (e.g. open settings). */
+    onNavigate(cb: (path: string) => void): () => void {
+      const win = globals();
+      if (!isTauriDesktop() || !win.__TAURI__?.event?.listen) return () => {};
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      void win.__TAURI__.event
+        .listen<string>("knownexus://navigate", (ev) => {
+          if (typeof ev.payload === "string" && ev.payload.startsWith("/")) cb(ev.payload);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {
+          // Non-fatal when the event plugin is unavailable in test contexts.
+        });
+      return () => {
+        disposed = true;
+        if (unlisten) {
+          unlisten();
+          unlisten = null;
+        }
+      };
     },
 
     async hideQuickCapture(): Promise<void> {
@@ -442,6 +779,117 @@ export const desktopBridge = {
       } catch {
         return false;
       }
+    },
+
+    async getRecentFiles(): Promise<RecentFileEntry[]> {
+      if (!isTauriDesktop()) return [];
+      try {
+        const res = await tauriInvoke<RecentFileEntry[]>("get_recent_files");
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    },
+
+    async openRecentFile(path: string): Promise<boolean> {
+      if (!isTauriDesktop() || !path) return false;
+      try {
+        await tauriInvoke("open_recent_file", { path });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    async drainPendingOpenEvents(): Promise<PendingOpenEvents> {
+      if (!isTauriDesktop()) return { staged: [], deepLinks: [], errors: [] };
+      try {
+        if (pendingFsListenerPromises.size > 0) {
+          await Promise.allSettled([...pendingFsListenerPromises]);
+        }
+        const res = await tauriInvoke<PendingOpenEvents>("drain_pending_open_events");
+        return {
+          staged: Array.isArray(res?.staged) ? res.staged : [],
+          deepLinks: Array.isArray(res?.deepLinks) ? res.deepLinks : [],
+          errors: Array.isArray(res?.errors) ? res.errors : [],
+        };
+      } catch {
+        return { staged: [], deepLinks: [], errors: [] };
+      }
+    },
+
+    onOpenStaged(cb: (ev: StagedFileEvent) => void): () => void {
+      const win = globals();
+      if (!isTauriDesktop() || !win.__TAURI__?.event?.listen) return () => {};
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      const registration = win.__TAURI__.event
+        .listen<StagedFileEvent>("knownexus://open-staged", (ev) => {
+          if (ev.payload && typeof ev.payload.stagedId === "string") cb(ev.payload);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+      trackFsListenerRegistration(registration);
+      return () => {
+        disposed = true;
+        if (unlisten) {
+          unlisten();
+          unlisten = null;
+        }
+      };
+    },
+
+    onOpenStagedError(cb: (ev: StagedFileErrorEvent) => void): () => void {
+      const win = globals();
+      if (!isTauriDesktop() || !win.__TAURI__?.event?.listen) return () => {};
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      const registration = win.__TAURI__.event
+        .listen<StagedFileErrorEvent>("knownexus://open-staged-error", (ev) => {
+          if (ev.payload && typeof ev.payload.error === "string") cb(ev.payload);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+      trackFsListenerRegistration(registration);
+      return () => {
+        disposed = true;
+        if (unlisten) {
+          unlisten();
+          unlisten = null;
+        }
+      };
+    },
+
+    onDeepLink(cb: (ev: DeepLinkEvent) => void): () => void {
+      const win = globals();
+      if (!isTauriDesktop() || !win.__TAURI__?.event?.listen) return () => {};
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      const registration = win.__TAURI__.event
+        .listen<DeepLinkEvent>("knownexus://deep-link", (ev) => {
+          if (ev.payload && typeof ev.payload.route === "string" && ev.payload.route.startsWith("/")) {
+            cb(ev.payload);
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+      trackFsListenerRegistration(registration);
+      return () => {
+        disposed = true;
+        if (unlisten) {
+          unlisten();
+          unlisten = null;
+        }
+      };
     },
   },
 };

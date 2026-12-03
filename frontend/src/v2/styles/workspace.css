@@ -172,12 +172,13 @@
   align-items: center;
   justify-content: center;
   color: var(--ink-secondary);
-  transition: background-color 150ms ease, color 150ms ease, transform 180ms var(--ease-spring);
+  transition:
+    background-color var(--motion-fast, 140ms) var(--ease-out-crisp, ease),
+    color var(--motion-fast, 140ms) var(--ease-out-crisp, ease);
 }
 .v2-plugin-dock-btn:hover {
   background-color: var(--bg-hover);
   color: var(--ink-primary);
-  transform: scale(1.06);
 }
 .v2-plugin-dock-btn[data-active="true"] {
   background-color: var(--accent-soft);

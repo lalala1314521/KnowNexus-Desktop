@@ -331,7 +331,7 @@ def experience_overview(
             },
             "capabilities": {
                 "motion_modes": ["full", "light", "static"],
-                "scenes": ["workspace", "materials", "knowledge", "galaxy", "ask", "review"],
+                "scenes": ["workspace", "materials", "knowledge", "galaxy", "ask"],
             },
             "snapshot": snapshot,
             "totals": {

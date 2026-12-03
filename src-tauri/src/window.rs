@@ -1,38 +1,12 @@
+use crate::window_state::WindowStateStore;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const QUICK_CAPTURE_LABEL: &str = "quick-capture";
 
 static ACTIVE_WEBVIEW_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-fn is_dir_writable(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let probe = dir.join(format!(".kn-probe-{}", std::process::id()));
-    match std::fs::write(&probe, b"ok") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-fn resolve_repo_root() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    if cwd.join("app").join("web").join("sidecar.py").is_file() {
-        return Some(cwd);
-    }
-    if let Some(parent) = cwd.parent() {
-        if parent.join("app").join("web").join("sidecar.py").is_file() {
-            return Some(parent.to_path_buf());
-        }
-    }
-    None
-}
 
 fn resolve_webview_candidates(app: &AppHandle) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -46,7 +20,7 @@ fn resolve_webview_candidates(app: &AppHandle) -> Vec<PathBuf> {
         out.push(local_dir.join("webview2"));
         out.push(local_dir.join(format!("webview2-session-{}", std::process::id())));
     }
-    if let Some(root) = resolve_repo_root() {
+    if let Some(root) = crate::resolve_repo_root() {
         let data_root = root.join("data");
         out.push(data_root.join("desktop-webview2"));
         out.push(data_root.join(format!("desktop-webview2-session-{}", std::process::id())));
@@ -92,26 +66,41 @@ fn current_webview_data_dir(app: &AppHandle) -> PathBuf {
     }
     resolve_webview_candidates(app)
         .into_iter()
-        .find(|cand| is_dir_writable(cand))
+        .find(|cand| crate::is_dir_writable(cand))
         .unwrap_or_else(|| std::env::temp_dir().join("com.knownexus.desktop-webview2"))
 }
 
 fn build_main_window_with_dir(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
-    let win = WebviewWindowBuilder::new(
+    let restored = app
+        .try_state::<Arc<WindowStateStore>>()
+        .map(|store| store.restore_for(app, MAIN_WINDOW_LABEL, 1360.0, 860.0, 960.0, 640.0));
+
+    let mut builder = WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
         WebviewUrl::App("index.html".into()),
     )
     .title("脉络 KnowNexus")
-    .inner_size(1360.0, 860.0)
+    .inner_size(
+        restored.map(|g| g.width).unwrap_or(1360.0),
+        restored.map(|g| g.height).unwrap_or(860.0),
+    )
     .min_inner_size(960.0, 640.0)
-    .center()
     .decorations(false)
     .visible(true)
     .disable_drag_drop_handler()
-    .data_directory(data_dir.clone())
-    .build()?;
+    .data_directory(data_dir.clone());
 
+    if let Some((x, y)) = restored.and_then(|g| g.position) {
+        builder = builder.position(f64::from(x), f64::from(y));
+    } else {
+        builder = builder.center();
+    }
+
+    let win = builder.build()?;
+    if restored.map(|g| g.maximized).unwrap_or(false) {
+        let _ = win.maximize();
+    }
     let _ = win.set_focus();
     set_active_webview_data_dir(data_dir);
     Ok(())
@@ -129,7 +118,7 @@ pub fn create_main_window(app: &AppHandle) -> Result<(), String> {
     let mut last_err = String::from("未找到可写的 WebView2 数据目录");
 
     for cand in candidates {
-        if !is_dir_writable(&cand) {
+        if !crate::is_dir_writable(&cand) {
             eprintln!(
                 "[KnowNexus] 跳过不可写 WebView2 目录: {}",
                 cand.display()
@@ -188,7 +177,7 @@ pub fn toggle_quick_capture(app: &AppHandle) {
     let builder = WebviewWindowBuilder::new(
         app,
         QUICK_CAPTURE_LABEL,
-        WebviewUrl::App("index.html#/quick-capture".into()),
+        WebviewUrl::App("index.html".into()),
     )
     .title("快速捕笔记 · KnowNexus")
     .inner_size(560.0, 340.0)
@@ -198,6 +187,7 @@ pub fn toggle_quick_capture(app: &AppHandle) {
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(true)
+    .initialization_script("window.__KN_DETACHED_ROUTE__ = \"/quick-capture\";")
     .disable_drag_drop_handler()
     .data_directory(data_dir);
 
@@ -207,7 +197,7 @@ pub fn toggle_quick_capture(app: &AppHandle) {
     }
 }
 
-pub(crate) fn validate_workspace_route(route: &str) -> Result<String, String> {
+pub(crate) fn validate_safe_route(route: &str) -> Result<String, String> {
     let clean = route.trim();
     if !clean.starts_with('/')
         || clean.starts_with("//")
@@ -234,8 +224,8 @@ pub fn open_detached_window(
     width: f64,
     height: f64,
     label: Option<String>,
-) -> Result<(), String> {
-    let clean_route = validate_workspace_route(&route)?;
+) -> Result<String, String> {
+    let clean_route = validate_safe_route(&route)?;
     let safe_w = if width.is_finite() {
         width.clamp(480.0, 2000.0)
     } else {
@@ -252,26 +242,63 @@ pub fn open_detached_window(
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
-        return Ok(());
+        return Ok(resolved_label);
     }
 
+    let restored = app
+        .try_state::<Arc<WindowStateStore>>()
+        .map(|store| store.restore_for(app, &resolved_label, safe_w, safe_h, 480.0, 360.0));
+
     let data_dir = current_webview_data_dir(app);
-    let url = format!("index.html#{clean_route}");
-    WebviewWindowBuilder::new(app, &resolved_label, WebviewUrl::App(url.into()))
-        .title(if title.trim().is_empty() {
-            "脉络 KnowNexus"
-        } else {
-            title.trim()
-        })
-        .inner_size(safe_w, safe_h)
-        .center()
-        .decorations(false)
-        .disable_drag_drop_handler()
-        .data_directory(data_dir)
+    // A hash fragment inside `WebviewUrl::App` is treated as part of the path by
+    // the custom protocol resolver (the window ends up on about:blank). Pass the
+    // route through an initialization script instead and let the frontend apply
+    // it to the hash router before rendering.
+    let route_script = format!(
+        "window.__KN_DETACHED_ROUTE__ = {};",
+        serde_json::to_string(&clean_route)
+            .map_err(|err| format!("无法编码独立窗口路由: {err}"))?
+    );
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        &resolved_label,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title(if title.trim().is_empty() {
+        "脉络 KnowNexus"
+    } else {
+        title.trim()
+    })
+    .inner_size(
+        restored.map(|g| g.width).unwrap_or(safe_w),
+        restored.map(|g| g.height).unwrap_or(safe_h),
+    )
+    .min_inner_size(480.0, 360.0)
+    .decorations(false)
+    .initialization_script(route_script)
+    .disable_drag_drop_handler()
+    .data_directory(data_dir);
+
+    if let Some((x, y)) = restored.and_then(|g| g.position) {
+        builder = builder.position(f64::from(x), f64::from(y));
+    } else {
+        builder = builder.center();
+    }
+
+    let built = builder
         .build()
         .map_err(|e| format!("创建独立工作区窗口失败: {e}"))?;
+    if restored.map(|g| g.maximized).unwrap_or(false) {
+        let _ = built.maximize();
+    }
+    eprintln!(
+        "[KnowNexus] 独立窗口已创建 label={} route={} url={:?}",
+        resolved_label,
+        clean_route,
+        built.url().map(|url| url.to_string())
+    );
 
-    Ok(())
+    Ok(resolved_label)
 }
 
 fn fnv1a_32_hex(input: &str) -> String {
@@ -318,16 +345,16 @@ fn sanitize_window_label(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_window_label, validate_workspace_route};
+    use super::{sanitize_window_label, validate_safe_route};
 
     #[test]
     fn validates_safe_routes_and_blocks_injection() {
-        assert_eq!(validate_workspace_route("/sources/src_1?v=2").unwrap(), "/sources/src_1?v=2");
-        assert!(validate_workspace_route("https://evil.example").is_err());
-        assert!(validate_workspace_route("//evil.example/path").is_err());
-        assert!(validate_workspace_route("/sources/../etc").is_err());
-        assert!(validate_workspace_route("/sources/a\nb").is_err());
-        assert!(validate_workspace_route("/sources/<script>").is_err());
+        assert_eq!(validate_safe_route("/sources/src_1?v=2").unwrap(), "/sources/src_1?v=2");
+        assert!(validate_safe_route("https://evil.example").is_err());
+        assert!(validate_safe_route("//evil.example/path").is_err());
+        assert!(validate_safe_route("/sources/../etc").is_err());
+        assert!(validate_safe_route("/sources/a\nb").is_err());
+        assert!(validate_safe_route("/sources/<script>").is_err());
     }
 
     #[test]

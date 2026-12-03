@@ -1,12 +1,367 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, Download, FileText, Loader2 } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import {
+  AlertCircle,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  FileText,
+  Highlighter,
+  Loader2,
+  Minus,
+  Plus,
+  RotateCw,
+  SquareDashedMousePointer,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  GlobalWorkerOptions,
+  TextLayer,
+  getDocument,
+  type PDFDocumentLoadingTask,
+  type PDFDocumentProxy,
+  type RenderTask,
+} from "pdfjs-dist";
 import { api } from "../../../api";
 import { Button } from "../../components/ui/Button";
+import { AnimatedTabs } from "../../components/ui/Tabs";
+import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
+import { cn } from "../../lib/cn";
 import { errorMessage } from "../../lib/format";
+import { scrollIntoViewSafe } from "../../lib/motion";
+import {
+  clientRectsToCanonicalNormRects,
+  normalizeRotation,
+  rotateNormRectForDisplay,
+  unrotateNormRectFromDisplay,
+  type PdfNormRect,
+  type PdfRotation,
+} from "../../lib/pdfAnnotationUtils";
+import { deleteAnnotationWithUndo } from "../../lib/trashActions";
+import {
+  HIGHLIGHT_COLORS,
+  getAnnotationsForDoc,
+  useAnnotationStore,
+  type DocumentAnnotation,
+  type HighlightColor,
+} from "../../stores/annotationStore";
+import { useUiStore } from "../../stores/uiStore";
+import "../../styles/pdf-viewer.css";
+
+let workerInitialized = false;
+
+function ensurePdfWorker(): void {
+  if (workerInitialized) return;
+  workerInitialized = true;
+  try {
+    GlobalWorkerOptions.workerPort = new Worker(
+      new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url),
+      { type: "module" },
+    );
+  } catch {
+    // Fallback gracefully if worker creation fails in restricted environments.
+  }
+}
+
+const HIGHLIGHT_FILL: Record<HighlightColor, string> = {
+  amber: "rgba(245, 158, 11, 0.34)",
+  emerald: "rgba(16, 185, 129, 0.32)",
+  sky: "rgba(59, 130, 246, 0.30)",
+  rose: "rgba(244, 63, 94, 0.30)",
+};
+
+const HIGHLIGHT_STROKE: Record<HighlightColor, string> = {
+  amber: "#d97706",
+  emerald: "#059669",
+  sky: "#2563eb",
+  rose: "#e11d48",
+};
+
+type PendingDraftAnnotation = {
+  page: number;
+  quote: string;
+  rects: PdfNormRect[];
+  note: string;
+  color: HighlightColor;
+};
+
+type PdfPageCardProps = {
+  pdfDoc: PDFDocumentProxy;
+  pageNumber: number;
+  scale: number;
+  rotation: PdfRotation;
+  shouldRender: boolean;
+  toolMode: "text" | "box";
+  annotations: DocumentAnnotation[];
+  activeAnnotationId: string | null;
+  onTextLayerStats: (pageNumber: number, hasText: boolean) => void;
+  onCreateDraft: (draft: { page: number; quote: string; rects: PdfNormRect[] }) => void;
+  onSelectAnnotation: (ann: DocumentAnnotation) => void;
+  registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
+};
+
+function PdfPageCard({
+  pdfDoc,
+  pageNumber,
+  scale,
+  rotation,
+  shouldRender,
+  toolMode,
+  annotations,
+  activeAnnotationId,
+  onTextLayerStats,
+  onCreateDraft,
+  onSelectAnnotation,
+  registerPageEl,
+}: PdfPageCardProps) {
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState<{ width: number; height: number }>({
+    width: Math.round(595 * scale),
+    height: Math.round(842 * scale),
+  });
+  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
+
+  const setRefs = useCallback(
+    (el: HTMLDivElement | null) => {
+      shellRef.current = el;
+      registerPageEl(pageNumber, el);
+    },
+    [pageNumber, registerPageEl],
+  );
+
+  useEffect(() => {
+    if (!shouldRender) return;
+    let cancelled = false;
+    let renderTask: RenderTask | null = null;
+    let textLayerInstance: TextLayer | null = null;
+
+    void pdfDoc
+      .getPage(pageNumber)
+      .then(async (page) => {
+        if (cancelled) return;
+        const viewport = page.getViewport({ scale, rotation });
+        const cssWidth = Math.max(1, Math.round(viewport.width));
+        const cssHeight = Math.max(1, Math.round(viewport.height));
+        setSize({ width: cssWidth, height: cssHeight });
+
+        const canvas = canvasRef.current;
+        if (canvas && !cancelled) {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          canvas.width = Math.max(1, Math.round(viewport.width * dpr));
+          canvas.height = Math.max(1, Math.round(viewport.height * dpr));
+          canvas.style.width = `${cssWidth}px`;
+          canvas.style.height = `${cssHeight}px`;
+
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            renderTask = page.render({
+              canvas,
+              canvasContext: ctx,
+              viewport,
+            });
+            try {
+              await renderTask.promise;
+            } catch (err) {
+              if ((err as { name?: string })?.name === "RenderingCancelledException") return;
+              throw err;
+            }
+          }
+        }
+
+        if (cancelled) return;
+        const textContainer = textLayerRef.current;
+        if (textContainer) {
+          textContainer.replaceChildren();
+          textContainer.style.setProperty("--scale-factor", String(scale));
+          const textContent = await page.getTextContent();
+          if (cancelled) return;
+          const totalChars = textContent.items.reduce((acc, item) => {
+            const str = "str" in item && typeof item.str === "string" ? item.str.trim() : "";
+            return acc + str.length;
+          }, 0);
+          onTextLayerStats(pageNumber, totalChars > 0);
+          if (totalChars > 0) {
+            textLayerInstance = new TextLayer({
+              textContentSource: textContent,
+              container: textContainer,
+              viewport,
+            });
+            await textLayerInstance.render();
+          }
+        }
+      })
+      .catch(() => {
+        // Individual page render failure is non-fatal.
+      });
+
+    return () => {
+      cancelled = true;
+      renderTask?.cancel();
+      textLayerInstance?.cancel();
+    };
+  }, [pdfDoc, pageNumber, scale, rotation, shouldRender, onTextLayerStats]);
+
+  const handleTextMouseUp = () => {
+    if (toolMode !== "text") return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+    const text = sel.toString().trim();
+    if (!text) return;
+    const container = textLayerRef.current;
+    const shell = shellRef.current;
+    if (!container || !shell) return;
+    const range = sel.getRangeAt(0);
+    if (!container.contains(range.commonAncestorContainer)) return;
+
+    const pageBox = shell.getBoundingClientRect();
+    const rawRects = Array.from(range.getClientRects()).map((r) => ({
+      left: r.left,
+      top: r.top,
+      width: r.width,
+      height: r.height,
+    }));
+    const normRects = clientRectsToCanonicalNormRects(rawRects, pageBox, rotation);
+    if (normRects.length === 0) return;
+    onCreateDraft({ page: pageNumber, quote: text, rects: normRects });
+  };
+
+  const handleBoxPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (toolMode !== "box" || e.button !== 0) return;
+    const shell = shellRef.current;
+    if (!shell) return;
+    const rect = shell.getBoundingClientRect();
+    const x = Math.min(rect.width, Math.max(0, e.clientX - rect.left));
+    const y = Math.min(rect.height, Math.max(0, e.clientY - rect.top));
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragStart({ x, y });
+    setDragCurrent({ x, y });
+  };
+
+  const handleBoxPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragStart) return;
+    const shell = shellRef.current;
+    if (!shell) return;
+    const rect = shell.getBoundingClientRect();
+    const x = Math.min(rect.width, Math.max(0, e.clientX - rect.left));
+    const y = Math.min(rect.height, Math.max(0, e.clientY - rect.top));
+    setDragCurrent({ x, y });
+  };
+
+  const handleBoxPointerUp = () => {
+    if (!dragStart || !dragCurrent) {
+      setDragStart(null);
+      setDragCurrent(null);
+      return;
+    }
+    const left = Math.min(dragStart.x, dragCurrent.x);
+    const top = Math.min(dragStart.y, dragCurrent.y);
+    const w = Math.abs(dragCurrent.x - dragStart.x);
+    const h = Math.abs(dragCurrent.y - dragStart.y);
+    setDragStart(null);
+    setDragCurrent(null);
+
+    if (w < 8 || h < 8 || size.width <= 0 || size.height <= 0) return;
+    const displayNorm: PdfNormRect = {
+      x: left / size.width,
+      y: top / size.height,
+      w: w / size.width,
+      h: h / size.height,
+    };
+    const canonical = unrotateNormRectFromDisplay(displayNorm, rotation);
+    onCreateDraft({
+      page: pageNumber,
+      quote: "",
+      rects: [canonical],
+    });
+  };
+
+  const marqueeStyle = useMemo(() => {
+    if (!dragStart || !dragCurrent) return null;
+    return {
+      left: Math.min(dragStart.x, dragCurrent.x),
+      top: Math.min(dragStart.y, dragCurrent.y),
+      width: Math.abs(dragCurrent.x - dragStart.x),
+      height: Math.abs(dragCurrent.y - dragStart.y),
+    };
+  }, [dragStart, dragCurrent]);
+
+  return (
+    <div
+      ref={setRefs}
+      data-pdf-page={pageNumber}
+      className="v2-pdf-page-shell"
+      style={{ width: size.width, height: size.height }}
+      onMouseUp={handleTextMouseUp}
+    >
+      {shouldRender ? (
+        <>
+          <canvas ref={canvasRef} className="v2-pdf-canvas" />
+          <div ref={textLayerRef} className="v2-pdf-text-layer" />
+          <div className="v2-pdf-highlights-layer">
+            {annotations.map((ann) =>
+              (ann.rects ?? []).map((rect, idx) => {
+                const display = rotateNormRectForDisplay(rect, rotation);
+                return (
+                  <button
+                    key={`${ann.id}-${idx}`}
+                    type="button"
+                    data-active={activeAnnotationId === ann.id ? "true" : undefined}
+                    aria-label={`第 ${pageNumber} 页标注：${ann.quote.slice(0, 30)}`}
+                    title={ann.note ? `${ann.quote}\n批注：${ann.note}` : ann.quote}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectAnnotation(ann);
+                    }}
+                    className="v2-pdf-hl-rect"
+                    style={{
+                      left: `${display.x * 100}%`,
+                      top: `${display.y * 100}%`,
+                      width: `${display.w * 100}%`,
+                      height: `${display.h * 100}%`,
+                      backgroundColor: HIGHLIGHT_FILL[ann.color] ?? HIGHLIGHT_FILL.amber,
+                      borderBottom: `1.5px solid ${HIGHLIGHT_STROKE[ann.color] ?? HIGHLIGHT_STROKE.amber}`,
+                    }}
+                  />
+                );
+              }),
+            )}
+          </div>
+          {toolMode === "box" ? (
+            <div
+              className="v2-pdf-box-layer"
+              onPointerDown={handleBoxPointerDown}
+              onPointerMove={handleBoxPointerMove}
+              onPointerUp={handleBoxPointerUp}
+            >
+              {marqueeStyle ? <div className="v2-pdf-marquee" style={marqueeStyle} /> : null}
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className="h-full w-full flex items-center justify-center text-xs text-[var(--ink-muted)]">
+          第 {pageNumber} 页
+        </div>
+      )}
+      <span className="v2-pdf-page-badge tabular-nums">{pageNumber}</span>
+    </div>
+  );
+}
 
 /**
- * Zero-dependency native PDF original preview powered by existing `api.downloadSource()`
- * converted to an ephemeral `application/pdf` Blob URL (revoked cleanly on unmount).
+ * Lazy-loaded PDF.js original viewer with virtualized pagination, TextLayer selection,
+ * scanned-PDF marquee box annotations, normalized highlight overlays, and automatic
+ * iframe fallback for encrypted or unsupported PDFs.
  */
 export function PdfOriginalViewer({
   sourceId,
@@ -19,20 +374,109 @@ export function PdfOriginalViewer({
   filename?: string;
   onSwitchToMarkdown: () => void;
 }) {
+  const pushToast = useUiStore((s) => s.pushToast);
+  const byDoc = useAnnotationStore((s) => s.byDoc);
+  const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
+  const updateNote = useAnnotationStore((s) => s.updateNote);
+  const updateColor = useAnnotationStore((s) => s.updateColor);
+
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [numPages, setNumPages] = useState(0);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [visibleRange, setVisibleRange] = useState<{ min: number; max: number }>({ min: 1, max: 3 });
+  const [scale, setScale] = useState(1.25);
+  const [rotation, setRotation] = useState<PdfRotation>(0);
+  const [toolMode, setToolMode] = useState<"text" | "box">("text");
+  const [activeColor, setActiveColor] = useState<HighlightColor>("amber");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [fallbackReason, setFallbackReason] = useState("");
+  const [forceIframe, setForceIframe] = useState(false);
+
+  const [textLayerStats, setTextLayerStats] = useState<Record<number, boolean>>({});
+  const [draft, setDraft] = useState<PendingDraftAnnotation | null>(null);
+  const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null);
+  const [showAnnDrawer, setShowAnnDrawer] = useState(false);
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const visiblePagesRef = useRef<Set<number>>(new Set([1]));
+
+  // Dismiss PDF draft editor, selected highlight, or annotations drawer cleanly with Escape.
+  useEffect(() => {
+    if (!draft && !selectedAnnId && !showAnnDrawer) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || ev.defaultPrevented) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (draft) {
+        setDraft(null);
+      } else if (selectedAnnId) {
+        setSelectedAnnId(null);
+      } else if (showAnnDrawer) {
+        setShowAnnDrawer(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [draft, selectedAnnId, showAnnDrawer]);
+
+  const docAnnotations = useMemo(
+    () => getAnnotationsForDoc(byDoc, sourceId, versionId),
+    [byDoc, sourceId, versionId],
+  );
+  const pdfAnnotations = useMemo(
+    () => docAnnotations.filter((a) => typeof a.page === "number" && a.page >= 1 && (a.rects?.length ?? 0) > 0),
+    [docAnnotations],
+  );
+  const annotationsByPage = useMemo(() => {
+    const map = new Map<number, DocumentAnnotation[]>();
+    for (const ann of pdfAnnotations) {
+      if (!ann.page) continue;
+      const list = map.get(ann.page) ?? [];
+      list.push(ann);
+      map.set(ann.page, list);
+    }
+    return map;
+  }, [pdfAnnotations]);
+
+  const selectedAnn = useMemo(
+    () => (selectedAnnId ? docAnnotations.find((a) => a.id === selectedAnnId) ?? null : null),
+    [docAnnotations, selectedAnnId],
+  );
+
+  const isLikelyScanned = useMemo(() => {
+    const entries = Object.values(textLayerStats);
+    return entries.length > 0 && entries.every((hasText) => !hasText);
+  }, [textLayerStats]);
 
   useEffect(() => {
     let alive = true;
     let objectUrl: string | null = null;
+    let loadingTask: PDFDocumentLoadingTask | null = null;
+
     setLoading(true);
     setError("");
+    setFallbackReason("");
+    setForceIframe(false);
     setBlobUrl(null);
+    setPdfDoc(null);
+    setNumPages(0);
+    setCurrentPage(1);
+    setVisibleRange({ min: 1, max: 3 });
+    setTextLayerStats({});
+    setDraft(null);
+    setSelectedAnnId(null);
 
     void api
       .downloadSource(sourceId, versionId)
-      .then((raw) => {
+      .then(async (raw) => {
         if (!alive) return;
         const pdfBlob =
           raw.type === "application/pdf"
@@ -40,6 +484,32 @@ export function PdfOriginalViewer({
             : new Blob([raw], { type: "application/pdf" });
         objectUrl = URL.createObjectURL(pdfBlob);
         setBlobUrl(objectUrl);
+
+        try {
+          ensurePdfWorker();
+          const buf = await pdfBlob.arrayBuffer();
+          if (!alive) return;
+          loadingTask = getDocument({
+            data: new Uint8Array(buf),
+            useSystemFonts: true,
+          });
+          const loadedDoc = await loadingTask.promise;
+          if (!alive) {
+            await loadingTask.destroy();
+            return;
+          }
+          setPdfDoc(loadedDoc);
+          setNumPages(loadedDoc.numPages);
+          setVisibleRange({ min: 1, max: Math.min(loadedDoc.numPages, 3) });
+        } catch (pdfErr) {
+          if (!alive) return;
+          const name = (pdfErr as { name?: string })?.name || "";
+          setFallbackReason(
+            name === "PasswordException"
+              ? "当前 PDF 已加密，当前文件仅支持原样查看。"
+              : "当前文件暂不支持文本层解析，已切换为原样查看。",
+          );
+        }
       })
       .catch((err) => {
         if (!alive) return;
@@ -51,9 +521,96 @@ export function PdfOriginalViewer({
 
     return () => {
       alive = false;
+      if (loadingTask) void loadingTask.destroy();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [sourceId, versionId]);
+
+  // IntersectionObserver to virtualize pages: render visible pages ±1
+  useEffect(() => {
+    const root = stageRef.current;
+    if (!root || numPages === 0 || forceIframe || fallbackReason) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const p = Number((entry.target as HTMLElement).dataset.pdfPage);
+          if (!Number.isFinite(p)) continue;
+          if (entry.isIntersecting) visiblePagesRef.current.add(p);
+          else visiblePagesRef.current.delete(p);
+        }
+        if (visiblePagesRef.current.size > 0) {
+          const pages = Array.from(visiblePagesRef.current).sort((a, b) => a - b);
+          const minVis = pages[0];
+          const maxVis = pages[pages.length - 1];
+          setCurrentPage(minVis);
+          setVisibleRange({
+            min: Math.max(1, minVis - 1),
+            max: Math.min(numPages, maxVis + 1),
+          });
+        }
+      },
+      { root, rootMargin: "200px 0px", threshold: 0.05 },
+    );
+
+    for (const el of pageElsRef.current.values()) {
+      observer.observe(el);
+    }
+    return () => observer.disconnect();
+  }, [numPages, forceIframe, fallbackReason]);
+
+  const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
+    if (el) pageElsRef.current.set(pageNumber, el);
+    else pageElsRef.current.delete(pageNumber);
+  }, []);
+
+  const handleTextLayerStats = useCallback((pageNumber: number, hasText: boolean) => {
+    setTextLayerStats((prev) => (prev[pageNumber] === hasText ? prev : { ...prev, [pageNumber]: hasText }));
+  }, []);
+
+  const scrollToPage = useCallback(
+    (pageNumber: number) => {
+      const clamped = Math.min(Math.max(1, pageNumber), Math.max(1, numPages));
+      setCurrentPage(clamped);
+      setVisibleRange({
+        min: Math.max(1, clamped - 1),
+        max: Math.min(Math.max(1, numPages), clamped + 1),
+      });
+      const target = pageElsRef.current.get(clamped);
+      scrollIntoViewSafe(target, { block: "start" });
+    },
+    [numPages],
+  );
+
+  const handleCreateDraft = useCallback(
+    (payload: { page: number; quote: string; rects: PdfNormRect[] }) => {
+      setSelectedAnnId(null);
+      setDraft({
+        page: payload.page,
+        quote: payload.quote,
+        rects: payload.rects,
+        note: "",
+        color: activeColor,
+      });
+    },
+    [activeColor],
+  );
+
+  const handleConfirmDraft = () => {
+    if (!draft) return;
+    addAnnotation({
+      sourceId,
+      versionId,
+      quote: draft.quote,
+      note: draft.note,
+      color: draft.color,
+      page: draft.page,
+      rects: draft.rects,
+    });
+    window.getSelection()?.removeAllRanges();
+    setDraft(null);
+    pushToast({ kind: "success", title: `已在第 ${draft.page} 页保存标注` });
+  };
 
   if (loading) {
     return (
@@ -80,24 +637,417 @@ export function PdfOriginalViewer({
     );
   }
 
-  return (
-    <div className="flex-1 min-h-0 flex flex-col">
-      <div className="px-4 py-1.5 flex items-center justify-between gap-2 bg-[var(--bg-app)] text-xs text-[var(--ink-muted)] shrink-0">
-        <span>原件 PDF 保真视图（需要划词标注或拖入随记连线时，可切回「智能排版」）</span>
-        <a
-          href={blobUrl}
-          download={filename || `${sourceId}.pdf`}
-          className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline shrink-0"
-        >
-          <Download className="h-3 w-3" />
-          保存原件
-        </a>
+  // Graceful iframe fallback when PDF.js cannot render or user toggles native frame
+  if (!pdfDoc || fallbackReason || forceIframe) {
+    return (
+      <div className="flex-1 min-h-0 flex flex-col">
+        <div className="px-4 py-1.5 flex items-center justify-between gap-2 bg-[var(--bg-app)] border-b border-[var(--border-default)] text-xs text-[var(--ink-muted)] shrink-0">
+          <span>{fallbackReason || "当前文件仅支持原样查看（可切回智能排版或 PDF 标注模式）"}</span>
+          <div className="flex items-center gap-3 shrink-0">
+            {pdfDoc && forceIframe ? (
+              <button
+                type="button"
+                onClick={() => setForceIframe(false)}
+                className="text-[var(--accent)] hover:underline"
+              >
+                返回 PDF 标注视图
+              </button>
+            ) : null}
+            <a
+              href={blobUrl}
+              download={filename || `${sourceId}.pdf`}
+              className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"
+            >
+              <Download className="h-3 w-3" />
+              保存原件
+            </a>
+          </div>
+        </div>
+        <iframe
+          src={`${blobUrl}#view=FitH`}
+          title={filename || "PDF 原件预览"}
+          className="v2-pdf-frame flex-1"
+        />
       </div>
-      <iframe
-        src={`${blobUrl}#view=FitH`}
-        title={filename || "PDF 原件预览"}
-        className="v2-pdf-frame flex-1"
-      />
-    </div>
+    );
+  }
+
+  return (
+    <TooltipProvider>
+      <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
+        {/* Compact PDF Toolbar */}
+        <div className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-surface)] border-b border-[var(--border-default)] text-xs shrink-0">
+          {/* Pagination & Zoom & Rotation */}
+          <div className="flex items-center gap-1.5">
+            <SimpleTooltip label="上一页" disabled={currentPage <= 1}>
+              <button
+                type="button"
+                aria-label="上一页"
+                disabled={currentPage <= 1}
+                onClick={() => scrollToPage(currentPage - 1)}
+                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+            </SimpleTooltip>
+            <span className="tabular-nums text-[var(--ink-primary)] font-medium px-1">
+              {currentPage} / {numPages}
+            </span>
+            <SimpleTooltip label="下一页" disabled={currentPage >= numPages}>
+              <button
+                type="button"
+                aria-label="下一页"
+                disabled={currentPage >= numPages}
+                onClick={() => scrollToPage(currentPage + 1)}
+                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </SimpleTooltip>
+
+            <span className="mx-1 h-4 w-px bg-[var(--border-default)]" aria-hidden="true" />
+
+            <SimpleTooltip label="缩小页面" disabled={scale <= 0.75}>
+              <button
+                type="button"
+                aria-label="缩小"
+                disabled={scale <= 0.75}
+                onClick={() => setScale((s) => Math.max(0.75, Math.round((s - 0.25) * 100) / 100))}
+                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+            </SimpleTooltip>
+            <span className="tabular-nums w-11 text-center text-[var(--ink-secondary)]">
+              {Math.round(scale * 100)}%
+            </span>
+            <SimpleTooltip label="放大页面" disabled={scale >= 2}>
+              <button
+                type="button"
+                aria-label="放大"
+                disabled={scale >= 2}
+                onClick={() => setScale((s) => Math.min(2, Math.round((s + 0.25) * 100) / 100))}
+                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </SimpleTooltip>
+            <SimpleTooltip label="顺时针旋转 90°">
+              <button
+                type="button"
+                aria-label="旋转页面"
+                onClick={() => setRotation((r) => normalizeRotation(r + 90))}
+                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+              </button>
+            </SimpleTooltip>
+          </div>
+
+          {/* Annotation Mode & Color Swatches */}
+          <div className="flex items-center gap-2">
+            <AnimatedTabs<"text" | "box">
+              value={toolMode}
+              onValueChange={setToolMode}
+              ariaLabel="PDF 标注工具模式"
+              items={[
+                { value: "text", label: "划词", icon: <Highlighter className="h-3 w-3" /> },
+                {
+                  value: "box",
+                  label: "框选",
+                  icon: <SquareDashedMousePointer className="h-3 w-3" />,
+                },
+              ]}
+            />
+
+            <div className="inline-flex items-center gap-1">
+              {HIGHLIGHT_COLORS.map((c) => (
+                <SimpleTooltip key={c.id} label={`默认标注颜色：${c.label}`}>
+                  <button
+                    type="button"
+                    aria-label={`默认标注颜色：${c.label}`}
+                    onClick={() => setActiveColor(c.id)}
+                    className={cn(
+                      "h-4 w-4 rounded-full transition-transform",
+                      activeColor === c.id
+                        ? "ring-2 ring-[var(--ink-primary)] scale-110"
+                        : "opacity-75 hover:opacity-100",
+                    )}
+                    style={{ backgroundColor: c.swatch }}
+                  />
+                </SimpleTooltip>
+              ))}
+            </div>
+
+            <SimpleTooltip label={showAnnDrawer ? "收起页内标注列表" : "展开页内标注列表"}>
+              <button
+                type="button"
+                aria-expanded={showAnnDrawer}
+                onClick={() => setShowAnnDrawer((v) => !v)}
+                className={cn(
+                  "v2-pressable px-2.5 h-7 rounded-full border text-xs transition-colors tabular-nums",
+                  showAnnDrawer
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                    : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                )}
+              >
+                原件标注 ({pdfAnnotations.length})
+              </button>
+            </SimpleTooltip>
+
+            <SimpleTooltip label="切换至浏览器原生 iframe 原样查看">
+              <button
+                type="button"
+                onClick={() => setForceIframe(true)}
+                className="v2-pressable text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              >
+                原样预览
+              </button>
+            </SimpleTooltip>
+
+            <SimpleTooltip label="下载原始 PDF 文件">
+              <a
+                href={blobUrl}
+                download={filename || `${sourceId}.pdf`}
+                className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline shrink-0"
+              >
+                <Download className="h-3 w-3" />
+                保存
+              </a>
+            </SimpleTooltip>
+          </div>
+        </div>
+
+      {/* Scanned PDF Notice */}
+      {isLikelyScanned ? (
+        <div className="px-4 py-2 bg-[var(--warn-soft)] border-b border-[var(--border-default)] flex items-center justify-between gap-3 text-xs text-[var(--ink-primary)] shrink-0">
+          <span>此文件没有文本层，仅支持框选标注（无法直接划词复制）。</span>
+          {toolMode !== "box" ? (
+            <Button size="sm" variant="secondary" onClick={() => setToolMode("box")}>
+              切换到框选标注
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Main Scrollable Virtualized Pages Stage */}
+      <div ref={stageRef} className="v2-pdf-stage">
+        {Array.from({ length: numPages }, (_, idx) => {
+          const pageNumber = idx + 1;
+          const shouldRender = pageNumber >= visibleRange.min && pageNumber <= visibleRange.max;
+          return (
+            <PdfPageCard
+              key={pageNumber}
+              pdfDoc={pdfDoc}
+              pageNumber={pageNumber}
+              scale={scale}
+              rotation={rotation}
+              shouldRender={shouldRender}
+              toolMode={toolMode}
+              annotations={annotationsByPage.get(pageNumber) ?? []}
+              activeAnnotationId={selectedAnnId}
+              onTextLayerStats={handleTextLayerStats}
+              onCreateDraft={handleCreateDraft}
+              onSelectAnnotation={(ann) => {
+                setDraft(null);
+                setSelectedAnnId(ann.id);
+              }}
+              registerPageEl={registerPageEl}
+            />
+          );
+        })}
+      </div>
+
+      {/* New Draft Annotation Floating Composer */}
+      {draft ? (
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 w-full max-w-md px-3">
+          <div className="v2-glass-surface v2-spotlight-enter rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                第 {draft.page} 页 · {draft.quote ? "文本标注" : "区域框选标注"}
+              </span>
+              <button
+                type="button"
+                aria-label="取消标注"
+                onClick={() => setDraft(null)}
+                className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {draft.quote ? (
+              <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 pl-2.5 border-l-2 border-[var(--accent)]">
+                {draft.quote}
+              </p>
+            ) : null}
+            <input
+              autoFocus
+              value={draft.note}
+              onChange={(e) => setDraft({ ...draft, note: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  handleConfirmDraft();
+                }
+              }}
+              placeholder="补充一条批注（可选，回车直接保存）…"
+              className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {HIGHLIGHT_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    aria-label={c.label}
+                    onClick={() => setDraft({ ...draft, color: c.id })}
+                    className={cn(
+                      "h-5 w-5 rounded-full transition-transform",
+                      draft.color === c.id ? "ring-2 ring-[var(--ink-primary)] scale-110" : "opacity-75",
+                    )}
+                    style={{ backgroundColor: c.swatch }}
+                  />
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button size="sm" variant="ghost" onClick={() => setDraft(null)}>
+                  取消
+                </Button>
+                <Button size="sm" variant="primary" onClick={handleConfirmDraft}>
+                  保存标注
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Selected Existing Highlight Quick Inspector */}
+      {selectedAnn ? (
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 w-full max-w-md px-3">
+          <div className="v2-glass-surface v2-spotlight-enter rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                第 {selectedAnn.page ?? "?"} 页标注详情
+              </span>
+              <div className="flex items-center gap-1">
+                <SimpleTooltip label="删除此标注">
+                  <button
+                    type="button"
+                    aria-label="删除此标注"
+                    onClick={() => {
+                      void deleteAnnotationWithUndo({
+                        id: selectedAnn.id,
+                        sourceId,
+                        versionId,
+                      });
+                      setSelectedAnnId(null);
+                    }}
+                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </SimpleTooltip>
+                <SimpleTooltip label="关闭详情">
+                  <button
+                    type="button"
+                    aria-label="关闭详情"
+                    onClick={() => setSelectedAnnId(null)}
+                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </SimpleTooltip>
+              </div>
+            </div>
+            <p className="text-xs text-[var(--ink-secondary)] line-clamp-3 pl-2.5 border-l-2 border-[var(--accent)]">
+              {selectedAnn.quote}
+            </p>
+            <input
+              value={selectedAnn.note}
+              onChange={(e) => updateNote(sourceId, versionId, selectedAnn.id, e.target.value)}
+              placeholder="编辑批注内容…"
+              className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <div className="flex items-center gap-1.5">
+              {HIGHLIGHT_COLORS.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  aria-label={c.label}
+                  onClick={() => updateColor(sourceId, versionId, selectedAnn.id, c.id)}
+                  className={cn(
+                    "h-5 w-5 rounded-full transition-transform",
+                    selectedAnn.color === c.id ? "ring-2 ring-[var(--ink-primary)] scale-110" : "opacity-75",
+                  )}
+                  style={{ backgroundColor: c.swatch }}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Slide-over PDF Annotations List Drawer (GPU transform + opacity only) */}
+      <aside
+        aria-label="PDF 原件标注列表"
+        aria-hidden={!showAnnDrawer}
+        data-open={showAnnDrawer ? "true" : "false"}
+        className="v2-pdf-ann-drawer v2-glass-surface absolute top-12 right-3 bottom-3 w-72 z-20 rounded-2xl flex flex-col overflow-hidden"
+      >
+        <div className="px-3.5 py-2.5 border-b border-[var(--border-default)] flex items-center justify-between">
+          <span className="text-xs font-semibold text-[var(--ink-primary)]">
+            原件页内标注（{pdfAnnotations.length}）
+          </span>
+          <button
+            type="button"
+            aria-label="关闭标注列表"
+            onClick={() => setShowAnnDrawer(false)}
+            className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+          {pdfAnnotations.length === 0 ? (
+            <p className="py-8 px-3 text-center text-xs text-[var(--ink-muted)] leading-relaxed">
+              在页面上划选文字，或切到「框选」拖拽矩形即可添加原件标注。
+            </p>
+          ) : (
+            pdfAnnotations.map((ann) => (
+              <button
+                key={ann.id}
+                type="button"
+                onClick={() => {
+                  if (ann.page) scrollToPage(ann.page);
+                  setSelectedAnnId(ann.id);
+                }}
+                className={cn(
+                  "w-full text-left p-2.5 rounded-xl border transition-colors space-y-1",
+                  selectedAnnId === ann.id
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                    : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)]",
+                )}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: HIGHLIGHT_STROKE[ann.color] ?? HIGHLIGHT_STROKE.amber }}
+                    />
+                    第 {ann.page} 页
+                  </span>
+                </div>
+                <p className="text-xs text-[var(--ink-primary)] line-clamp-2">{ann.quote}</p>
+                {ann.note ? (
+                  <p className="text-xs text-[var(--ink-secondary)] line-clamp-2">{ann.note}</p>
+                ) : null}
+              </button>
+            ))
+          )}
+        </div>
+      </aside>
+      </div>
+    </TooltipProvider>
   );
 }

@@ -380,6 +380,13 @@ export type ConceptLinkSourceEvidenceResult = {
 
 export type SourceAnnotationColor = "amber" | "emerald" | "sky" | "rose";
 
+export type PdfAnnotationRect = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
 export type SourceAnnotation = {
   id: string;
   source_id: string;
@@ -389,6 +396,8 @@ export type SourceAnnotation = {
   color: SourceAnnotationColor;
   char_start?: number | null;
   char_end?: number | null;
+  page?: number | null;
+  rects?: PdfAnnotationRect[] | null;
   created_at: string;
   updated_at: string;
 };
@@ -608,54 +617,6 @@ export type GalaxyDomainRefreshRun = {
   result: Record<string, unknown> | null;
 };
 
-export type ReviewSessionItem = {
-  id: string;
-  type: string;
-  prompt?: string;
-  question?: string;
-  answer?: unknown;
-  concept?: string;
-  concept_id?: string;
-  concept_label?: string;
-  graph_id?: string;
-  graph_title?: string;
-  node_id?: string;
-  review_id?: string;
-  meta?: Record<string, unknown>;
-  [key: string]: unknown;
-};
-
-export type ReviewSession = {
-  id: string;
-  mode: string;
-  created_at?: string;
-  items: ReviewSessionItem[];
-};
-
-export type ReviewEvaluation = {
-  method: string;
-  status: string;
-  summary?: string;
-  feedback?: string;
-  strengths?: string[];
-  gaps?: string[];
-  next_step?: string;
-  confidence?: string;
-};
-
-export type ReviewAnswerResult = {
-  item_id?: string;
-  feedback: string;
-  answer?: unknown;
-  next?: string;
-  persisted?: boolean;
-  review_target_count?: number;
-  review_persisted_count?: number;
-  review_pending_count?: number;
-  newly_persisted_count?: number;
-  evaluation?: ReviewEvaluation;
-};
-
 export type JobPhaseSnapshot = {
   graph_id?: string | null;
   phase_key: string;
@@ -842,11 +803,104 @@ export type ModelProfile = {
 
 export type ModelProfileState = { profiles: ModelProfile[]; active_id: string };
 
+export type SearchSnippet = {
+  text: string;
+  ranges: Array<[number, number]>;
+  source_id?: string;
+  version_id?: string;
+  chunk_id?: string;
+  start?: number;
+  end?: number;
+  page?: number;
+};
+
+export type SearchItem = {
+  id: string;
+  title: string;
+  subtitle?: string;
+  score: number;
+  updated_at?: string | null;
+  snippets: SearchSnippet[];
+};
+
+export type SearchGroup = {
+  type: "source" | "note" | "annotation" | "graph" | "space";
+  items: SearchItem[];
+};
+
+export type SearchResponse = {
+  query: string;
+  took_ms: number;
+  total: number;
+  counts: Record<string, number>;
+  degraded: boolean;
+  indexing_count: number;
+  groups: SearchGroup[];
+};
+
+export type BackupRecord = {
+  id: string;
+  path: string;
+  created_at: string;
+  size_bytes: number;
+  verified_at: string | null;
+  label?: string | null;
+  object_count?: number;
+};
+
+export type BackupCreateResult = {
+  id: string;
+  path: string;
+  created_at: string;
+  database_bytes: number;
+  object_count: number;
+  manifest_sha256: string;
+  label?: string | null;
+};
+
+export type BackupVerifyResult = {
+  id: string;
+  path: string;
+  ok: boolean;
+  errors: string[];
+  checked_files: number;
+  object_count: number;
+  database_bytes: number;
+  created_at: string;
+  manifest_sha256: string;
+  verified_at?: string | null;
+};
+
 export type SystemRuntimeInfo = {
   runtime: "sidecar" | "web";
   protocol: string;
   data_dir: string | null;
   database_path: string;
+  app_version?: string;
+  python_version?: string;
+  platform?: string;
+  sidecar_pid?: number;
+  started_at?: number;
+  database_bytes?: number;
+  object_count?: number;
+  log_dir?: string | null;
+  backup_dir?: string | null;
+};
+
+export type SystemDiagnostics = {
+  app_version: string;
+  runtime: "sidecar" | "web";
+  python_version: string;
+  python_executable: string;
+  platform: string;
+  sidecar_pid: number;
+  started_at: number;
+  data_dir: string | null;
+  backup_dir: string;
+  log_dir: string | null;
+  database_bytes: number;
+  object_count: number;
+  recent_logs: string[];
 };
 
 export type WorkspaceSpaceItem = {
@@ -924,6 +978,38 @@ export type WorkspaceWatchedVaultRecord = {
   enabled: boolean;
   last_scanned_at: string | null;
   created_at: string;
+};
+
+export type TrashItemType = "note" | "annotation" | "space" | "source" | "graph";
+
+export type TrashItem = {
+  type: TrashItemType;
+  id: string;
+  title: string;
+  preview: string;
+  subtitle: string;
+  deleted_at: string | null;
+  source_id?: string;
+  source_version_id?: string;
+};
+
+export type TrashList = {
+  items: TrashItem[];
+  total: number;
+  retention_days?: number;
+};
+
+export type LibraryOverview = {
+  sources: number;
+  archived_sources: number;
+  notes: number;
+  annotations: number;
+  graphs: number;
+};
+
+export type TrashSettings = {
+  retention_days: number;
+  allowed_days: number[];
 };
 
 export type WorkspaceSnapshot = {

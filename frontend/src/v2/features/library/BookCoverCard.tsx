@@ -15,54 +15,55 @@ export type BookCoverPalette = {
   motif: string;
 };
 
+/* Publishing-grade low-saturation paper-ink / linen / deep-navy / sage-grey covers */
 const BOOK_COVER_PALETTES: readonly BookCoverPalette[] = [
   {
-    spine: "#1d4ed8",
-    bg: "#14243e",
-    fg: "#f8fafc",
-    muted: "rgba(248, 250, 252, 0.65)",
-    wash: "rgba(29, 78, 216, 0.08)",
-    motif: "#1d4ed8",
+    spine: "#2b4570",
+    bg: "#1b283c",
+    fg: "#f3f5f8",
+    muted: "rgba(243, 245, 248, 0.64)",
+    wash: "rgba(43, 69, 112, 0.08)",
+    motif: "#2b4570",
   },
   {
-    spine: "#c25934",
-    bg: "#f5f0e2",
-    fg: "#1c1917",
-    muted: "rgba(28, 25, 23, 0.56)",
-    wash: "rgba(194, 89, 52, 0.08)",
-    motif: "#c25934",
+    spine: "#6b665c",
+    bg: "#f2efe8",
+    fg: "#1f2023",
+    muted: "rgba(31, 32, 35, 0.58)",
+    wash: "rgba(107, 102, 92, 0.08)",
+    motif: "#6b665c",
   },
   {
-    spine: "#10b981",
-    bg: "#1e463a",
-    fg: "#f0fdf4",
-    muted: "rgba(240, 253, 244, 0.68)",
-    wash: "rgba(16, 185, 129, 0.08)",
-    motif: "#10b981",
+    spine: "#3b594e",
+    bg: "#263631",
+    fg: "#eef3f0",
+    muted: "rgba(238, 243, 240, 0.64)",
+    wash: "rgba(59, 89, 78, 0.08)",
+    motif: "#3b594e",
   },
   {
-    spine: "#b85234",
-    bg: "#b85234",
-    fg: "#ffffff",
-    muted: "rgba(255, 255, 255, 0.76)",
-    wash: "rgba(184, 82, 52, 0.08)",
-    motif: "#b85234",
+    spine: "#475569",
+    bg: "#e6e9ee",
+    fg: "#1d232c",
+    muted: "rgba(29, 35, 44, 0.58)",
+    wash: "rgba(71, 85, 105, 0.08)",
+    motif: "#475569",
   },
   {
-    spine: "#7c3aed",
-    bg: "#342847",
-    fg: "#f5f3ff",
-    muted: "rgba(245, 243, 255, 0.66)",
-    wash: "rgba(124, 58, 237, 0.08)",
-    motif: "#7c3aed",
+    spine: "#52695b",
+    bg: "#dfe5df",
+    fg: "#1c2620",
+    muted: "rgba(28, 38, 32, 0.58)",
+    wash: "rgba(82, 105, 91, 0.08)",
+    motif: "#52695b",
   },
   {
-    spine: "#0f766e",
-    bg: "#8fa28d",
-    fg: "#142217",
-    muted: "rgba(20, 34, 23, 0.62)",
-    wash: "rgba(15, 118, 110, 0.08)",
-    motif: "#0f766e",
+    spine: "#525866",
+    bg: "#26282e",
+    fg: "#f0efe9",
+    muted: "rgba(240, 239, 233, 0.62)",
+    wash: "rgba(82, 88, 102, 0.08)",
+    motif: "#525866",
   },
 ];
 
@@ -103,9 +104,9 @@ export type BookCoverCardProps = {
 };
 
 /**
- * Literal-inspired Swiss editorial book cover object:
- * - Cover takes center stage with tactile spine sheen and crisp typography.
- * - Zero cluttered status badges or admin metadata noise; thin reading hairline beneath.
+ * Restrained editorial book cover object:
+ * - Low-saturation paper/ink/linen cover with crisp border & subtle shadow transition.
+ * - Zero hover bounce; clean reading hairline and tabular metadata beneath.
  */
 export function BookCoverCard({
   source,
@@ -150,16 +151,13 @@ export function BookCoverCard({
           style={{ backgroundColor: palette.bg, color: palette.fg }}
         >
           <div className="flex items-center justify-between gap-2 w-full">
-            <span
-              className="text-[11px] font-semibold uppercase tracking-wider"
-              style={{ color: palette.muted }}
-            >
+            <span className="v2-cover-kicker" style={{ color: palette.muted }}>
               {type}
               {isArchived ? " · 已归档" : ""}
             </span>
           </div>
 
-          <h2 className="text-base font-bold leading-snug line-clamp-4 tracking-tight pr-2">
+          <h2 className="text-base font-semibold leading-snug line-clamp-4 tracking-tight pr-2">
             {title}
           </h2>
 
@@ -191,10 +189,10 @@ export function BookCoverCard({
               onToggleSelect();
             }}
             className={cn(
-              "absolute top-2.5 left-2.5 h-5 w-5 rounded-full border inline-flex items-center justify-center transition-colors shadow-sm",
+              "absolute top-2.5 left-2.5 h-5 w-5 rounded-full border inline-flex items-center justify-center transition-colors shadow-xs",
               selected
-                ? "bg-[var(--accent)] border-[var(--accent)] text-white"
-                : "bg-white/90 border-black/20 text-transparent",
+                ? "bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-ink)]"
+                : "bg-[var(--bg-surface)] border-[var(--border-strong)] text-transparent",
             )}
           >
             <Check className="h-3 w-3" strokeWidth={2.5} />
@@ -209,13 +207,13 @@ export function BookCoverCard({
                 e.stopPropagation();
                 onFocusTask(runningTask.id);
               }}
-              className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-black/55 text-white text-[11px] font-medium v2-backdrop-blur"
+              className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-black/55 text-white text-xs font-medium v2-backdrop-blur tabular-nums"
             >
               <Loader2 className="h-3 w-3 animate-spin" />
-              <span className="tabular-nums">{Math.round(runningTask.progress ?? 0)}%</span>
+              <span>{Math.round(runningTask.progress ?? 0)}%</span>
             </button>
           ) : null}
-          <div className="v2-book-actions opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity rounded-full bg-[var(--bg-elevated)]/90 shadow-sm">
+          <div className="v2-book-actions v2-cover-actions-pill opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity rounded-full shadow-xs">
             {actionsSlot}
           </div>
         </div>
@@ -228,12 +226,12 @@ export function BookCoverCard({
             className="h-full rounded-full transition-all duration-300"
             style={{
               width: readPct > 0 ? `${Math.min(100, Math.max(8, readPct))}%` : "0%",
-              backgroundColor: isCompleted ? "var(--ok)" : palette.spine,
+              backgroundColor: isCompleted ? "var(--ok)" : "var(--accent)",
             }}
           />
         </div>
         <p className="text-xs font-medium text-[var(--ink-primary)] truncate">{title}</p>
-        <p className="text-[11px] text-[var(--ink-muted)] truncate tabular-nums">
+        <p className="text-xs text-[var(--ink-muted)] truncate tabular-nums">
           {subtitleParts.join(" · ") || "未读"}
         </p>
       </div>

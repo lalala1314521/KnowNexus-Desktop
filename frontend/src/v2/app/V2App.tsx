@@ -1,23 +1,27 @@
 import { lazy, Suspense, useEffect } from "react";
-import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { AppShell } from "./AppShell";
-import { ImportDialog } from "../features/library/ImportDialog";
+import { normalizeLegacyLocation } from "../lib/navigation";
 import { useUiStore } from "../stores/uiStore";
 import { EmptyState } from "../components/ui/EmptyState";
 import { Button } from "../components/ui/Button";
 
+const ImportDialog = lazy(() =>
+  import("../features/library/ImportDialog").then((mod) => ({ default: mod.ImportDialog })),
+);
+
 const HomePage = lazy(() => import("../features/home/HomePage"));
+const SearchPage = lazy(() => import("../features/search/SearchPage"));
 const LibraryPage = lazy(() => import("../features/library/LibraryPage"));
 const NotesStudioPage = lazy(() => import("../features/notes/NotesStudioPage"));
 const WorkspacePage = lazy(() => import("../features/workspace/WorkspacePage"));
 const KnowledgePage = lazy(() => import("../features/knowledge/KnowledgePage"));
 const GalaxyPage = lazy(() => import("../features/galaxy/GalaxyPage"));
-// Kept as an unadvertised lazy fallback route for legacy bookmarks (0 first-load KB).
-const ReviewPage = lazy(() => import("../features/review/ReviewPage"));
 const ReportPage = lazy(() => import("../features/report/ReportPage"));
 const SettingsPage = lazy(() => import("../features/settings/SettingsPage"));
+const TrashPage = lazy(() => import("../features/trash/TrashPage"));
 const QuickCapturePage = lazy(() => import("../features/capture/QuickCapturePage"));
 
 const queryClient = new QueryClient({
@@ -69,6 +73,21 @@ function NotFoundView() {
   );
 }
 
+/** Normalizes legacy deep-link routes (e.g. `/sources?space=notes`, `?node=`) into canonical paths. */
+function LegacyRouteNormalizer() {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const normalized = normalizeLegacyLocation(location.pathname, location.search);
+    if (normalized && normalized !== `${location.pathname}${location.search}`) {
+      navigate(normalized, { replace: true });
+    }
+  }, [location.pathname, location.search, navigate]);
+
+  return null;
+}
+
 export function V2App() {
   return (
     <QueryClientProvider client={queryClient}>
@@ -85,18 +104,20 @@ export function V2App() {
           path="/*"
           element={
             <AppShell importModal={<ImportDialog />}>
+              <LegacyRouteNormalizer />
               <Suspense fallback={<RouteFallback />}>
                 <Routes>
                   <Route path="/" element={<HomePage />} />
+                  <Route path="/search" element={<SearchPage />} />
                   <Route path="/sources" element={<LibraryPage />} />
                   <Route path="/notes" element={<NotesStudioPage />} />
                   <Route path="/sources/:sourceId" element={<WorkspacePage mode="source" />} />
                   <Route path="/ask" element={<WorkspacePage mode="ask" />} />
                   <Route path="/knowledge" element={<KnowledgePage />} />
                   <Route path="/galaxy" element={<GalaxyPage />} />
-                  <Route path="/review" element={<ReviewPage />} />
                   <Route path="/report" element={<ReportPage />} />
                   <Route path="/settings" element={<SettingsPage />} />
+                  <Route path="/trash" element={<TrashPage />} />
                   <Route path="/materials" element={<MaterialsRedirect />} />
                   <Route path="*" element={<NotFoundView />} />
                 </Routes>

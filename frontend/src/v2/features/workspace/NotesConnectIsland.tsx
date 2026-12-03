@@ -10,6 +10,7 @@ import {
   Unlink,
 } from "lucide-react";
 import { Button } from "../../components/ui/Button";
+import { SimpleTooltip } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
 import {
   HIGHLIGHT_COLORS,
@@ -73,7 +74,6 @@ export function NotesConnectIsland({
   const setAnnotationStyle = useNotesExtensionStore((s) => s.setAnnotationStyle);
   const addNoteLink = useNotesExtensionStore((s) => s.addNoteLink);
   const removeNoteLink = useNotesExtensionStore((s) => s.removeNoteLink);
-  const removeAnnotationMetadata = useNotesExtensionStore((s) => s.removeAnnotationMetadata);
 
   const [dragOver, setDragOver] = useState(false);
   const [linkingFromId, setLinkingFromId] = useState<string | null>(null);
@@ -267,14 +267,16 @@ export function NotesConnectIsland({
                   >
                     {toItem ? toItem.quote.slice(0, 18) : "跨文档摘录"}
                   </button>
-                  <button
-                    type="button"
-                    aria-label="断开连线"
-                    onClick={() => removeNoteLink(link.id)}
-                    className="p-0.5 text-[var(--ink-muted)] hover:text-[var(--danger)] shrink-0"
-                  >
-                    <Unlink className="h-3 w-3" />
-                  </button>
+                  <SimpleTooltip label="断开连线">
+                    <button
+                      type="button"
+                      aria-label="断开连线"
+                      onClick={() => removeNoteLink(link.id)}
+                      className="v2-pressable p-0.5 text-[var(--ink-muted)] hover:text-[var(--danger)] shrink-0"
+                    >
+                      <Unlink className="h-3 w-3" />
+                    </button>
+                  </SimpleTooltip>
                 </div>
               );
             })}
@@ -336,17 +338,19 @@ export function NotesConnectIsland({
                   >
                     {item.quote}
                   </button>
-                  <button
-                    type="button"
-                    aria-label="跳回原文"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onJumpToHighlight(item.id);
-                    }}
-                    className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--accent)] shrink-0"
-                  >
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </button>
+                  <SimpleTooltip label="跳回原文">
+                    <button
+                      type="button"
+                      aria-label="跳回原文"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onJumpToHighlight(item.id);
+                      }}
+                      className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--accent)] shrink-0"
+                    >
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </button>
+                  </SimpleTooltip>
                 </div>
 
                 <textarea
@@ -412,27 +416,29 @@ export function NotesConnectIsland({
                       </Button>
                     ) : null}
                     {onAskSelection ? (
+                      <SimpleTooltip label="基于这条摘录问 AI">
+                        <button
+                          type="button"
+                          aria-label="基于这条摘录问 AI"
+                          onClick={() => onAskSelection(item.quote)}
+                          className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                        </button>
+                      </SimpleTooltip>
+                    ) : null}
+                    <SimpleTooltip label="删除摘录">
                       <button
                         type="button"
-                        title="问 AI"
-                        onClick={() => onAskSelection(item.quote)}
-                        className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+                        aria-label="删除摘录"
+                        onClick={() => {
+                          onRemove(item.id);
+                        }}
+                        className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--bg-hover)]"
                       >
-                        <Sparkles className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      title="删除摘录"
-                      aria-label="删除摘录"
-                      onClick={() => {
-                        onRemove(item.id);
-                        removeAnnotationMetadata(item.id);
-                      }}
-                      className="p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--bg-hover)]"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    </SimpleTooltip>
                   </div>
                 </div>
               </article>

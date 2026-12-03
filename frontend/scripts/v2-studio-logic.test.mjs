@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
   buildStudyHeatmap,
   classifyReadingFlow,
-  composeMixedReviewQueue,
   matchesReadingFlow,
   splitCitationTokens,
   toLocalDateKey,
@@ -76,52 +75,6 @@ test("splitCitationTokens handles single, grouped, and out-of-bounds citation ma
   ]);
 
   assert.deepEqual(splitCitationTokens("正文 [1]", 0), [{ kind: "text", value: "正文 [1]" }]);
-});
-
-test("composeMixedReviewQueue preserves authentic sessionIds and avoids review/concept collisions", () => {
-  const fcSession = {
-    id: "sess-fc",
-    items: [
-      { id: "fc-1", type: "flashcard", review_id: "r1", concept_id: "c1" },
-      { id: "fc-2", type: "flashcard", review_id: "r2", concept_id: "c2" },
-      { id: "fc-3", type: "flashcard", review_id: "r3", concept_id: "c3" },
-      { id: "fc-4", type: "flashcard", review_id: "r4", concept_id: "c4" },
-      { id: "fc-5", type: "flashcard", review_id: "r5", concept_id: "c5" },
-    ],
-  };
-  const feySession = {
-    id: "sess-fey",
-    items: [
-      { id: "fey-1", type: "feynman", review_id: "r1", concept_id: "c1" },
-      { id: "fey-2", type: "feynman", review_id: "r2", concept_id: "c2" },
-      { id: "fey-3", type: "feynman", review_id: "r6", concept_id: "c6" },
-    ],
-  };
-  const matchSession = {
-    id: "sess-match",
-    items: [
-      {
-        id: "m-1",
-        type: "matching",
-        pairs: [
-          { concept_id: "c1", left: "A", right: "Desc A" },
-          { concept_id: "c2", left: "B", right: "Desc B" },
-        ],
-      },
-    ],
-  };
-
-  const queue = composeMixedReviewQueue(fcSession, feySession, matchSession, (t) => t);
-  assert.equal(queue.length, 5);
-  const flashcards = queue.filter((q) => q.item.type === "flashcard");
-  assert.equal(flashcards.length, 3);
-  assert.deepEqual(
-    flashcards.map((q) => q.item.concept_id),
-    ["c3", "c4", "c5"],
-  );
-  assert.ok(flashcards.every((q) => q.sessionId === "sess-fc"));
-  assert.equal(queue.find((q) => q.item.type === "matching")?.sessionId, "sess-match");
-  assert.equal(queue.find((q) => q.item.type === "feynman")?.item.concept_id, "c6");
 });
 
 test("toLocalDateKey and buildStudyHeatmap align local calendar dates and streaks", () => {
