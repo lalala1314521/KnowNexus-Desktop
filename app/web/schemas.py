@@ -154,6 +154,10 @@ class VaultImportRequest(BaseModel):
     generate_graphs: bool = True
 
 
+class SourceUpdateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=240)
+
+
 class LegacyMigrationRequest(BaseModel):
     dry_run: bool = True
     limit: int = Field(500, ge=1, le=5000)

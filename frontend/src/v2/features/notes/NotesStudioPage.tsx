@@ -35,11 +35,13 @@ import {
   Pin,
   Plus,
   Search,
+  SlidersHorizontal,
   StickyNote,
   Trash2,
   X,
 } from "lucide-react";
 import { useGalaxyQuery, useSourcesQuery } from "../../api/queries";
+import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Button } from "../../components/ui/Button";
@@ -103,6 +105,16 @@ import {
   WikiLinkPopover,
   type WikiLinkCandidate,
 } from "./WikiLinkPopover";
+import {
+  applyNoteTemplate,
+  formatCurrentTimestamp,
+  NOTE_TEMPLATE_PRESETS,
+  readNotePaperPrefs,
+  resolveNotePaperBackground,
+  writeNotePaperPrefs,
+  type NotePaperPrefs,
+  type NoteTemplatePreset,
+} from "./noteEditorPresets";
 
 const LazyNotesWallView = lazy(() =>
   import("../library/NotesWallView").then((m) => ({ default: m.NotesWallView })),
@@ -327,10 +339,20 @@ export default function NotesStudioPage() {
     params.get("id") ? "editor" : "list",
   );
   const [tagPopoverOpen, setTagPopoverOpen] = useState(false);
+  const [presetsOpen, setPresetsOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoTab, setInfoTab] = useState<InfoPopoverTab>("overview");
   const [editorMode, setEditorMode] = useState<EditorViewMode>("edit");
   const [expandedTags, setExpandedTags] = useState<Record<string, boolean>>({});
+  const [paperPrefs, setPaperPrefs] = useState<NotePaperPrefs>(() => readNotePaperPrefs());
+
+  const updatePaperPrefs = useCallback((patch: Partial<NotePaperPrefs>) => {
+    setPaperPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      writeNotePaperPrefs(next);
+      return next;
+    });
+  }, []);
 
   // Buffered local draft state for standalone notes
   const [draftNoteId, setDraftNoteId] = useState<string | null>(null);
@@ -361,6 +383,7 @@ export default function NotesStudioPage() {
 
   const titleInputRef = useRef<HTMLInputElement>(null);
   const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const paperPaneRef = useRef<HTMLElement>(null);
   const hydratedKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -818,6 +841,114 @@ export default function NotesStudioPage() {
       el.focus();
       el.setSelectionRange(result.selectionStart, result.selectionEnd);
     });
+  };
+
+  type QuickFormatAction =
+    | "h1"
+    | "h2"
+    | "h3"
+    | "bold"
+    | "italic"
+    | "code"
+    | "quote"
+    | "todo"
+    | "bullet"
+    | "codeblock"
+    | "math"
+    | "table"
+    | "hr"
+    | "timestamp";
+
+  const runFormatAction = (action: QuickFormatAction) => {
+    if (!activeItem || activeItem.kind !== "standalone") return;
+    if (editorMode === "preview") setEditorMode("edit");
+
+    const execute = () => {
+      const el = bodyTextareaRef.current;
+      if (!el) return;
+      const value = el.value;
+      const start = el.selectionStart ?? value.length;
+      const end = el.selectionEnd ?? value.length;
+      if (action === "h1") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "# "));
+      if (action === "h2") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "## "));
+      if (action === "h3") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "### "));
+      if (action === "quote") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "> "));
+      if (action === "todo") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "- [ ] "));
+      if (action === "bullet") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "- "));
+      if (action === "bold") return applyTextareaEdit(el, wrapSelection(value, start, end, "**"));
+      if (action === "italic") return applyTextareaEdit(el, wrapSelection(value, start, end, "*"));
+      if (action === "code") return applyTextareaEdit(el, wrapSelection(value, start, end, "`"));
+
+      const needsLeadingNewline = start > 0 && value[start - 1] !== "\n";
+      const lead = needsLeadingNewline ? "\n\n" : "";
+      if (action === "codeblock") {
+        const snippet = `${lead}\`\`\`\n\n\`\`\`\n`;
+        const caret = start + lead.length + 4;
+        return applyTextareaEdit(el, {
+          text: value.slice(0, start) + snippet + value.slice(end),
+          selectionStart: caret,
+          selectionEnd: caret,
+        });
+      }
+      if (action === "math") {
+        const selected = value.slice(start, end) || "E = mc^2";
+        const snippet = `${lead}$$\n${selected}\n$$\n`;
+        const caretStart = start + lead.length + 3;
+        return applyTextareaEdit(el, {
+          text: value.slice(0, start) + snippet + value.slice(end),
+          selectionStart: caretStart,
+          selectionEnd: caretStart + selected.length,
+        });
+      }
+      if (action === "table") {
+        const snippet = `${lead}| 列一 | 列二 | 列三 |\n| --- | --- | --- |\n|  |  |  |\n`;
+        const caret = start + lead.length + 2;
+        return applyTextareaEdit(el, {
+          text: value.slice(0, start) + snippet + value.slice(end),
+          selectionStart: caret,
+          selectionEnd: caret + 2,
+        });
+      }
+      if (action === "hr") {
+        const snippet = `${lead}---\n\n`;
+        const caret = start + snippet.length;
+        return applyTextareaEdit(el, {
+          text: value.slice(0, start) + snippet + value.slice(end),
+          selectionStart: caret,
+          selectionEnd: caret,
+        });
+      }
+      const stamp = formatCurrentTimestamp();
+      return applyTextareaEdit(el, {
+        text: value.slice(0, start) + stamp + value.slice(end),
+        selectionStart: start + stamp.length,
+        selectionEnd: start + stamp.length,
+      });
+    };
+
+    if (editorMode === "preview") {
+      window.setTimeout(execute, 0);
+    } else {
+      execute();
+    }
+  };
+
+  const handleApplyTemplate = (template: NoteTemplatePreset) => {
+    if (!activeItem || activeItem.kind !== "standalone") return;
+    if (editorMode === "preview") setEditorMode("edit");
+    const next = applyNoteTemplate(draftTitle, draftBody, template);
+    setDraftTitle(next.title);
+    setDraftBody(next.body);
+    scheduleStandaloneSave(activeItem.id, next.title, next.body);
+    setPresetsOpen(false);
+    pushToast({ kind: "success", title: `已应用「${template.label}」模板` });
+    window.setTimeout(() => {
+      const el = bodyTextareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(next.body.length, next.body.length);
+      }
+    }, 0);
   };
 
   const handleEditorPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -1722,13 +1853,23 @@ export default function NotesStudioPage() {
 
             {/* Pane 2: Pure Gallery Editorial Writing Canvas */}
             <section
+              ref={paperPaneRef}
               aria-label="笔记写作纸面"
               className={cn(
-                "flex-1 min-w-0 h-full relative flex-col overflow-hidden",
+                "flex-1 min-w-0 h-full relative flex-col overflow-hidden transition-colors duration-200",
                 mobilePane === "list" ? "hidden md:flex" : "flex",
               )}
-              style={{ backgroundColor: "var(--bg-paper)" }}
+              style={{ backgroundColor: resolveNotePaperBackground(paperPrefs.paper) }}
             >
+              <ContentWidthHandles
+                containerRef={paperPaneRef}
+                storageKey="nexus-v2-notes-content-width"
+                disabled={!activeItem || (activeItem.kind === "standalone" && editorMode === "split")}
+                minWidth={540}
+                edgeBudget={64}
+                handleGap={4}
+                safeEdge={16}
+              />
               <button
                 type="button"
                 onClick={() => setMobilePane("list")}
@@ -1815,6 +1956,212 @@ export default function NotesStudioPage() {
                         [[
                       </button>
                     </SimpleTooltip>
+
+                    {activeItem.kind === "standalone" ? (
+                      <Popover open={presetsOpen} onOpenChange={setPresetsOpen}>
+                        <SimpleTooltip label="快捷格式、笔记模板与纸面排版预设">
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label="编辑预设与排版"
+                              className={cn(
+                                "v2-pressable h-6 px-2 rounded-full text-xs font-medium inline-flex items-center gap-1 transition-colors",
+                                presetsOpen
+                                  ? "bg-[var(--bg-elevated)] text-[var(--accent)] shadow-xs"
+                                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                              )}
+                            >
+                              <SlidersHorizontal className="h-3 w-3" />
+                              <span className="hidden sm:inline">预设</span>
+                            </button>
+                          </PopoverTrigger>
+                        </SimpleTooltip>
+
+                        <PopoverContent
+                          align="end"
+                          sideOffset={8}
+                          aria-label="编辑预设与排版面板"
+                          className="w-80 max-w-[92vw] p-3.5 rounded-2xl space-y-3.5"
+                        >
+                          {/* Quick Markdown Format Inserts */}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-[var(--ink-muted)]">
+                                快捷格式插入
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updatePaperPrefs({ showFormatBar: !paperPrefs.showFormatBar })
+                                }
+                                className={cn(
+                                  "text-[11px] px-2 py-0.5 rounded-full transition-colors",
+                                  paperPrefs.showFormatBar
+                                    ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                                    : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                                )}
+                              >
+                                {paperPrefs.showFormatBar ? "格式栏：开" : "常驻格式栏"}
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-4 gap-1">
+                              {(
+                                [
+                                  { id: "h1", label: "H1 标题" },
+                                  { id: "h2", label: "H2 标题" },
+                                  { id: "h3", label: "H3 小节" },
+                                  { id: "bold", label: "加粗" },
+                                  { id: "italic", label: "斜体" },
+                                  { id: "code", label: "行内码" },
+                                  { id: "quote", label: "引用" },
+                                  { id: "todo", label: "待办" },
+                                  { id: "bullet", label: "列表" },
+                                  { id: "codeblock", label: "代码块" },
+                                  { id: "math", label: "公式" },
+                                  { id: "table", label: "表格" },
+                                  { id: "hr", label: "分割线" },
+                                  { id: "timestamp", label: "时间戳" },
+                                ] as const
+                              ).map((btn) => (
+                                <button
+                                  key={btn.id}
+                                  type="button"
+                                  onClick={() => {
+                                    runFormatAction(btn.id);
+                                    setPresetsOpen(false);
+                                  }}
+                                  className="v2-pressable h-7 px-1.5 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[11px] text-[var(--ink-primary)] transition-colors truncate"
+                                >
+                                  {btn.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Structured Note Templates */}
+                          <div className="space-y-1.5 pt-2.5 border-t border-[var(--border-default)]">
+                            <span className="text-[11px] font-semibold text-[var(--ink-muted)]">
+                              结构化模板预设
+                            </span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {NOTE_TEMPLATE_PRESETS.map((tpl) => (
+                                <button
+                                  key={tpl.id}
+                                  type="button"
+                                  onClick={() => handleApplyTemplate(tpl)}
+                                  className="v2-pressable p-2 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-left transition-colors"
+                                >
+                                  <p className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                                    {tpl.label}
+                                  </p>
+                                  <p className="text-[10px] text-[var(--ink-muted)] truncate mt-0.5">
+                                    {tpl.desc}
+                                  </p>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Paper Typography Presets */}
+                          <div className="space-y-2 pt-2.5 border-t border-[var(--border-default)]">
+                            <span className="text-[11px] font-semibold text-[var(--ink-muted)]">
+                              纸面排版预设
+                            </span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {(
+                                [
+                                  { id: "sans", label: "无衬线" },
+                                  { id: "serif", label: "衬线纸感" },
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => updatePaperPrefs({ font: opt.id })}
+                                  className={cn(
+                                    "h-7 rounded-lg text-xs transition-colors",
+                                    paperPrefs.font === opt.id
+                                      ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                                      : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(
+                                [
+                                  { size: 14 as const, label: "小 14" },
+                                  { size: 15 as const, label: "中 15" },
+                                  { size: 17 as const, label: "大 17" },
+                                ]
+                              ).map((opt) => (
+                                <button
+                                  key={opt.size}
+                                  type="button"
+                                  onClick={() => updatePaperPrefs({ fontSize: opt.size })}
+                                  className={cn(
+                                    "h-7 rounded-lg text-xs tabular-nums transition-colors",
+                                    paperPrefs.fontSize === opt.size
+                                      ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                                      : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(
+                                [
+                                  { lh: 1.65 as const, label: "紧凑行距" },
+                                  { lh: 1.85 as const, label: "标准行距" },
+                                  { lh: 2.05 as const, label: "宽松行距" },
+                                ]
+                              ).map((opt) => (
+                                <button
+                                  key={opt.lh}
+                                  type="button"
+                                  onClick={() => updatePaperPrefs({ lineHeight: opt.lh })}
+                                  className={cn(
+                                    "h-7 rounded-lg text-[11px] transition-colors",
+                                    paperPrefs.lineHeight === opt.lh
+                                      ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                                      : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(
+                                [
+                                  { id: "default" as const, label: "默认纸面" },
+                                  { id: "sepia" as const, label: "暖纸护眼" },
+                                  { id: "bamboo" as const, label: "竹青静读" },
+                                ]
+                              ).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => updatePaperPrefs({ paper: opt.id })}
+                                  className={cn(
+                                    "h-7 rounded-lg text-[11px] transition-colors",
+                                    paperPrefs.paper === opt.id
+                                      ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                                      : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </PopoverContent>
+                      </Popover>
+                    ) : null}
 
                     <Popover open={infoOpen} onOpenChange={setInfoOpen}>
                       <SimpleTooltip label="笔记信息（概览 / 大纲 / 反链）">
@@ -2208,8 +2555,13 @@ export default function NotesStudioPage() {
                         "relative flex-1 min-w-0 flex flex-col px-5 md:px-10 pt-14 pb-10",
                         editorMode === "split"
                           ? "border-r border-[var(--border-default)]"
-                          : "max-w-2xl w-full",
+                          : "w-full",
                       )}
+                      style={
+                        editorMode === "split"
+                          ? undefined
+                          : { maxWidth: "var(--kn-content-width, 680px)" }
+                      }
                     >
                       <input
                         key={`title-${activeItem.id}`}
@@ -2266,6 +2618,41 @@ export default function NotesStudioPage() {
                         </form>
                       </div>
 
+                      {paperPrefs.showFormatBar ? (
+                        <div
+                          role="toolbar"
+                          aria-label="精简 Markdown 格式栏"
+                          className="flex flex-wrap items-center gap-1 pb-2.5 mb-2.5 border-b border-[var(--border-default)] select-none"
+                        >
+                          {(
+                            [
+                              { id: "h1", label: "H1" },
+                              { id: "h2", label: "H2" },
+                              { id: "h3", label: "H3" },
+                              { id: "bold", label: "B" },
+                              { id: "italic", label: "I" },
+                              { id: "code", label: "</>" },
+                              { id: "quote", label: "引用" },
+                              { id: "todo", label: "待办" },
+                              { id: "bullet", label: "列表" },
+                              { id: "math", label: "$$" },
+                              { id: "table", label: "表格" },
+                              { id: "timestamp", label: "时间" },
+                            ] as const
+                          ).map((btn) => (
+                            <button
+                              key={btn.id}
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => runFormatAction(btn.id)}
+                              className="v2-pressable h-6 px-2 rounded-md text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                            >
+                              {btn.label}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+
                       <div className="relative flex-1 min-h-0 flex flex-col">
                         {wikiTrigger ? (
                           <WikiLinkPopover
@@ -2280,6 +2667,7 @@ export default function NotesStudioPage() {
                         <textarea
                           key={`body-${activeItem.id}`}
                           ref={bodyTextareaRef}
+                          data-width-scrollport="true"
                           value={draftBody}
                           onChange={(e) =>
                             handleBodyChange(
@@ -2300,7 +2688,14 @@ export default function NotesStudioPage() {
                           }}
                           placeholder="开始记录思考… 支持 Markdown、LaTeX 公式、#父/子标签#，输入 [[ 实时关联资料、概念或其他笔记。"
                           aria-label="笔记正文"
-                          className="ns-editor-textarea flex-1 w-full bg-transparent text-[15px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none ns-pane-scroll"
+                          style={{
+                            fontSize: `${paperPrefs.fontSize}px`,
+                            lineHeight: paperPrefs.lineHeight,
+                          }}
+                          className={cn(
+                            "ns-editor-textarea flex-1 w-full bg-transparent text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none ns-pane-scroll",
+                            paperPrefs.font === "serif" && "reader-serif",
+                          )}
                         />
                       </div>
                     </div>
@@ -2308,10 +2703,21 @@ export default function NotesStudioPage() {
 
                   {editorMode !== "edit" ? (
                     <div
+                      data-width-scrollport={editorMode === "preview" ? "true" : undefined}
                       className={cn(
                         "flex-1 min-w-0 overflow-y-auto ns-pane-scroll px-5 md:px-10 pt-14 pb-16",
-                        editorMode === "preview" && "max-w-2xl w-full",
+                        editorMode === "preview" && "w-full",
+                        paperPrefs.font === "serif" && "reader-serif",
                       )}
+                      style={
+                        {
+                          ...(editorMode === "preview"
+                            ? { maxWidth: "var(--kn-content-width, 680px)" }
+                            : {}),
+                          "--doc-font-size": `${paperPrefs.fontSize}px`,
+                          "--doc-line-height": String(paperPrefs.lineHeight),
+                        } as CSSProperties
+                      }
                     >
                       {editorMode === "preview" ? (
                         <h1
@@ -2338,8 +2744,14 @@ export default function NotesStudioPage() {
               </div>
             ) : (
               /* Editorial Annotation Inspector */
-              <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll">
-                <div className="max-w-2xl mx-auto px-5 md:px-10 pt-14 pb-16 space-y-6">
+              <div
+                data-width-scrollport="true"
+                className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll"
+              >
+                <div
+                  className="w-full mx-auto px-5 md:px-10 pt-14 pb-16 space-y-6"
+                  style={{ maxWidth: "var(--kn-content-width, 680px)" }}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs text-[var(--ink-secondary)] min-w-0">
                       <BookOpen className="h-4 w-4 text-[var(--accent)] shrink-0" />

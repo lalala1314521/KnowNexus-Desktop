@@ -484,6 +484,26 @@ def purge_expired_archived_sources(cutoff_iso: str) -> int:
         conn.close()
 
 
+def update_source_title(source_id: str, title: str) -> dict | None:
+    clean = (title or "").strip()
+    if not clean:
+        return None
+    conn = get_connection()
+    try:
+        now = datetime.now().isoformat()
+        cursor = conn.execute(
+            "UPDATE source_documents SET title = ?, updated_at = ? WHERE id = ?",
+            (clean[:240], now, source_id),
+        )
+        conn.commit()
+        if cursor.rowcount <= 0:
+            return None
+        row = conn.execute("SELECT * FROM source_documents WHERE id = ?", (source_id,)).fetchone()
+        return _source(dict(row)) if row else None
+    finally:
+        conn.close()
+
+
 def get_source(source_id: str) -> dict | None:
     conn = get_connection()
     try:

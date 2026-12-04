@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   AlertCircle,
   BookOpen,
@@ -26,12 +26,17 @@ import { Link, useNavigate } from "react-router-dom";
 import { api, createAskRequestId } from "../../../api";
 import type { AskResult, JobSnapshot, SourceSummary } from "../../../types";
 import { useGraphDetailQuery, useGraphsQuery } from "../../api/queries";
+import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { cn } from "../../lib/cn";
+import {
+  computeAutoTextareaHeight,
+  resolveComposerMaxHeight,
+} from "../../lib/contentWidthUtils";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanDisplayTitle, errorMessage, sourceTypeTint } from "../../lib/format";
 import { scrollIntoViewSafe } from "../../lib/motion";
@@ -181,6 +186,38 @@ export function AskPane({
   const consumedPromptIdRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const conversationColumnRef = useRef<HTMLDivElement>(null);
+  const threadScrollRef = useRef<HTMLDivElement>(null);
+
+  const syncTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const maxHeight = resolveComposerMaxHeight(window.innerHeight, compactIsland);
+    const { height, overflowY } = computeAutoTextareaHeight(el.scrollHeight, 38, maxHeight);
+    el.style.height = `${height}px`;
+    el.style.overflowY = overflowY;
+  }, [compactIsland]);
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [session.draft, session.threadId, syncTextareaHeight]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const onResize = () => syncTextareaHeight();
+    window.addEventListener("resize", onResize);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(onResize);
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener("resize", onResize);
+      observer?.disconnect();
+    };
+  }, [syncTextareaHeight]);
 
   useEffect(() => {
     if (compactIsland) setHistoryOpen(false);
@@ -700,7 +737,20 @@ export function AskPane({
         ) : null}
 
         {/* Main Agent Conversation Column */}
-        <div className="flex-1 min-w-0 flex flex-col h-full min-h-0">
+        <div
+          ref={conversationColumnRef}
+          className="relative flex-1 min-w-0 flex flex-col h-full min-h-0"
+        >
+          <ContentWidthHandles
+            containerRef={conversationColumnRef}
+            scrollportRef={threadScrollRef}
+            storageKey="nexus-v2-ask-content-width"
+            disabled={compactIsland}
+            minWidth={520}
+            edgeBudget={96}
+            handleGap={20}
+            safeEdge={16}
+          />
           {compactIsland ? (
             <div className="px-3 py-1.5 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
               <span className="text-xs text-[var(--ink-secondary)] truncate">
@@ -718,8 +768,18 @@ export function AskPane({
           ) : null}
 
         {/* Thread Stream */}
-        <div className={cn("flex-1 overflow-y-auto py-4", compactIsland ? "px-3.5" : "px-4 sm:px-6")}>
-          <div className="max-w-2xl mx-auto space-y-5">
+        <div
+          ref={threadScrollRef}
+          data-width-scrollport="true"
+          className={cn(
+            "flex-1 overflow-y-auto py-4",
+            compactIsland ? "px-3.5" : "px-4 sm:px-6 kn-width-scrollport",
+          )}
+        >
+          <div
+            className="w-full mx-auto space-y-5"
+            style={compactIsland ? undefined : { maxWidth: "var(--kn-content-width, 680px)" }}
+          >
             {session.turns.length === 0 ? (
               <div className="py-4 space-y-5">
                 {briefing ? (
@@ -950,12 +1010,20 @@ export function AskPane({
           </div>
         </div>
 
-        {/* Clean Border-Reduced Composer */}
-        <div className={cn("p-3 shrink-0", !compactIsland && "bg-[var(--bg-surface)]")}>
-          <div className="max-w-2xl mx-auto rounded-2xl bg-[var(--bg-subtle)] focus-within:bg-[var(--bg-surface)] border border-[var(--border-default)] focus-within:border-[var(--accent)] transition-colors overflow-hidden">
+        {/* Clean Border-Reduced Composer (width locked to response column, auto-grow height) */}
+        <div
+          className={cn(
+            "relative z-10 shrink-0",
+            compactIsland ? "p-2.5" : "px-4 sm:px-6 pt-2 pb-3 bg-[var(--bg-surface)]",
+          )}
+        >
+          <div
+            className="w-full mx-auto rounded-2xl bg-[var(--bg-subtle)] focus-within:bg-[var(--bg-surface)] border border-[var(--border-default)] focus-within:border-[var(--accent)] transition-colors overflow-hidden"
+            style={compactIsland ? undefined : { maxWidth: "var(--kn-content-width, 680px)" }}
+          >
             <textarea
               ref={textareaRef}
-              rows={2}
+              rows={1}
               value={session.draft}
               onChange={(e) =>
                 updateSession(session.threadId, (cur) => ({
@@ -964,11 +1032,11 @@ export function AskPane({
                 }))
               }
               onKeyDown={handleKeyDown}
-              placeholder={`向「${cleanScopeLabel}」提问…（Enter 发送）`}
+              placeholder={`向「${cleanScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`}
               aria-label="输入提问内容"
-              className="w-full px-3.5 pt-3 pb-2 bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none resize-none max-h-36"
+              className="block w-full px-3.5 pt-2.5 pb-1.5 bg-transparent text-sm leading-6 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none resize-none"
             />
-            <div className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="px-2.5 pt-1 pb-2 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
                 <Popover open={scopeOpen} onOpenChange={handleOpenScopePopover}>
                   <PopoverTrigger asChild>

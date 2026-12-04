@@ -20,6 +20,7 @@ import {
   Loader2,
   MessageSquare,
   MoreHorizontal,
+  Palette,
   Plus,
   RefreshCw,
   Search,
@@ -75,9 +76,10 @@ import { matchesReadingFlow, type ReadingFlowKey } from "../../lib/studioLogic";
 import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationStore";
 import { useContextMenuStore } from "../../stores/contextMenuStore";
 import { useTaskStore } from "../../stores/taskStore";
-import { useUiStore } from "../../stores/uiStore";
+import { useUiStore, type SourceCoverOverride } from "../../stores/uiStore";
 import "../../styles/library.css";
 import { BookCoverCard, getBookCoverStyle } from "./BookCoverCard";
+import { SourceCustomizeDialog } from "./SourceCustomizeDialog";
 
 const LazyNotesWallView = lazy(() =>
   import("./NotesWallView").then((m) => ({ default: m.NotesWallView })),
@@ -277,10 +279,27 @@ export default function LibraryPage() {
   const libraryView = useUiStore((s) => s.libraryView);
   const setLibraryView = useUiStore((s) => s.setLibraryView);
   const readingProgress = useUiStore((s) => s.readingProgressBySource);
+  const sourceCoversById = useUiStore((s) => s.sourceCoversById);
+  const setSourceCover = useUiStore((s) => s.setSourceCover);
   const collections = useUiStore((s) => s.collections);
   const createCollection = useUiStore((s) => s.createCollection);
   const deleteCollection = useUiStore((s) => s.deleteCollection);
   const toggleSourceInCollection = useUiStore((s) => s.toggleSourceInCollection);
+  const [customizeSource, setCustomizeSource] = useState<SourceSummary | null>(null);
+
+  const handleSaveSourceCustomization = async (
+    target: SourceSummary,
+    nextTitle: string,
+    nextCover: SourceCoverOverride | null,
+  ) => {
+    const currentTitle = cleanDisplayTitle(target.title || target.source_name);
+    if (nextTitle !== currentTitle) {
+      await api.updateSource(target.id, { title: nextTitle });
+      invalidateWorkspace();
+    }
+    setSourceCover(target.id, nextCover);
+    pushToast({ kind: "success", title: "已更新文档标题与封面展示" });
+  };
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
   const hydrateMultipleFromServer = useAnnotationStore((s) => s.hydrateMultipleFromServer);
@@ -591,6 +610,11 @@ export default function LibraryPage() {
           onSelect: () => setPeekId(source.id),
         },
         {
+          id: "customize-cover",
+          label: "自定义标题与封面",
+          onSelect: () => setCustomizeSource(source),
+        },
+        {
           id: "detach",
           label: "拆出为独立桌面窗口",
           onSelect: () => openDetachedSource(source, title),
@@ -771,6 +795,10 @@ export default function LibraryPage() {
           <DropdownMenuItem onSelect={() => setPeekId(source.id)}>
             <Eye className="h-3.5 w-3.5" />
             资料速览
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setCustomizeSource(source)}>
+            <Palette className="h-3.5 w-3.5" />
+            自定义标题与封面
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => openDetachedSource(source, title)}>
             <ExternalLink className="h-3.5 w-3.5" />
@@ -1382,6 +1410,7 @@ export default function LibraryPage() {
                         <BookCoverCard
                           source={source}
                           title={title}
+                          coverOverride={sourceCoversById[source.id]}
                           readPct={readingProgress[source.id] ?? 0}
                           graphCount={getGraphCount(source)}
                           annotationCount={getAnnotationCount(source.id)}
@@ -1410,7 +1439,11 @@ export default function LibraryPage() {
                         {group.items.map((source) => {
                           const title = cleanDisplayTitle(source.title || source.source_name);
                           const type = sourceTypeLabel(source.type);
-                          const { palette } = getBookCoverStyle(source.id, source.type);
+                          const { palette } = getBookCoverStyle(
+                            source.id,
+                            source.type,
+                            sourceCoversById[source.id],
+                          );
                           const isSelected = selectedIds.includes(source.id);
                           const isPeeked = peekId === source.id;
                           const isHighlighted = flashHighlightId === source.id;
@@ -1726,6 +1759,13 @@ export default function LibraryPage() {
             );
           })() : null}
         </Sheet>
+
+        <SourceCustomizeDialog
+          source={customizeSource}
+          initialCover={customizeSource ? sourceCoversById[customizeSource.id] : undefined}
+          onClose={() => setCustomizeSource(null)}
+          onSave={handleSaveSourceCustomization}
+        />
       </div>
     </TooltipProvider>
   );

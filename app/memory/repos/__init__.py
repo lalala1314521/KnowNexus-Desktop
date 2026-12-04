@@ -134,6 +134,7 @@ from app.memory.repos.source_repo import (
     restore_archived_source,
     restore_source,
     source_object_is_referenced,
+    update_source_title,
     update_version,
 )
 from app.memory.repos.workspace_repo import (

@@ -17,6 +17,13 @@ export type SourceCollection = {
   sourceIds: string[];
 };
 
+export type SourceCoverOverride = {
+  presetId?: string;
+  customBg?: string;
+  customImage?: string;
+  subtitle?: string;
+};
+
 export type ToastItem = {
   id: string;
   kind: "info" | "success" | "error";
@@ -41,6 +48,7 @@ const READER_WIDTH_KEY = "nexus-v2-reader-width";
 const SPLIT_RATIO_KEY = "nexus-v2-split-ratio";
 const LIBRARY_VIEW_KEY = "nexus-v2-library-view";
 const READING_PROGRESS_KEY = "nexus-v2-reading-progress";
+const SOURCE_COVERS_KEY = "nexus-v2-source-covers";
 const COLLECTIONS_KEY = "nexus-v2-collections";
 
 function readStorage(key: string): string | null {
@@ -158,6 +166,17 @@ function initialReadingProgress(): Record<string, number> {
   }
 }
 
+function initialSourceCovers(): Record<string, SourceCoverOverride> {
+  try {
+    const parsed = JSON.parse(readStorage(SOURCE_COVERS_KEY) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, SourceCoverOverride>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 function initialCollections(): SourceCollection[] {
   try {
     const parsed = JSON.parse(readStorage(COLLECTIONS_KEY) || "[]");
@@ -195,6 +214,7 @@ type UiState = {
   zenMode: boolean;
   libraryView: LibraryViewMode;
   readingProgressBySource: Record<string, number>;
+  sourceCoversById: Record<string, SourceCoverOverride>;
   collections: SourceCollection[];
   commandOpen: boolean;
   shortcutSheetOpen: boolean;
@@ -229,6 +249,7 @@ type UiState = {
   toggleZenMode: () => void;
   setLibraryView: (view: LibraryViewMode) => void;
   setSourceReadingProgress: (sourceId: string, pct: number) => void;
+  setSourceCover: (sourceId: string, cover: SourceCoverOverride | null) => void;
   createCollection: (name: string, color?: string, initialSourceIds?: string[]) => Promise<SourceCollection | null>;
   updateCollection: (id: string, patch: { name?: string; color?: string }) => Promise<boolean>;
   reorderCollections: (orderedIds: string[]) => Promise<boolean>;
@@ -268,6 +289,7 @@ export const useUiStore = create<UiState>((set, get) => {
       splitRatio: s.splitRatio,
       libraryView: s.libraryView,
       readingProgressBySource: s.readingProgressBySource,
+      sourceCoversById: s.sourceCoversById,
     };
   };
 
@@ -299,6 +321,7 @@ export const useUiStore = create<UiState>((set, get) => {
     zenMode: false,
     libraryView: initialLibraryView(),
     readingProgressBySource: initialReadingProgress(),
+    sourceCoversById: initialSourceCovers(),
     collections: initialCollections(),
     commandOpen: false,
     shortcutSheetOpen: false,
@@ -451,6 +474,25 @@ export const useUiStore = create<UiState>((set, get) => {
       const next = { ...get().readingProgressBySource, [sourceId]: Math.max(prev, rounded) };
       writeStorage(READING_PROGRESS_KEY, JSON.stringify(next));
       set({ readingProgressBySource: next });
+      schedulePrefsSync();
+    },
+
+    setSourceCover: (sourceId, cover) => {
+      if (!sourceId) return;
+      const prev = get().sourceCoversById;
+      const next = { ...prev };
+      const cleaned: SourceCoverOverride = {};
+      if (cover?.presetId?.trim()) cleaned.presetId = cover.presetId.trim();
+      if (cover?.customBg?.trim()) cleaned.customBg = cover.customBg.trim();
+      if (cover?.customImage?.trim()) cleaned.customImage = cover.customImage.trim();
+      if (cover?.subtitle?.trim()) cleaned.subtitle = cover.subtitle.trim().slice(0, 80);
+      if (Object.keys(cleaned).length === 0) {
+        delete next[sourceId];
+      } else {
+        next[sourceId] = cleaned;
+      }
+      writeStorage(SOURCE_COVERS_KEY, JSON.stringify(next));
+      set({ sourceCoversById: next });
       schedulePrefsSync();
     },
 
@@ -690,6 +732,15 @@ export const useUiStore = create<UiState>((set, get) => {
         const progress = payload.readingProgressBySource as Record<string, number>;
         writeStorage(READING_PROGRESS_KEY, JSON.stringify(progress));
         patch.readingProgressBySource = progress;
+      }
+      if (
+        payload.sourceCoversById &&
+        typeof payload.sourceCoversById === "object" &&
+        !Array.isArray(payload.sourceCoversById)
+      ) {
+        const covers = payload.sourceCoversById as Record<string, SourceCoverOverride>;
+        writeStorage(SOURCE_COVERS_KEY, JSON.stringify(covers));
+        patch.sourceCoversById = covers;
       }
       if (Object.keys(patch).length > 0) {
         set(patch);

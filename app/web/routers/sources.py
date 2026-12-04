@@ -22,6 +22,7 @@ from app.web.schemas import (
     LegacyMigrationRequest,
     SourceAnnotationCreate,
     SourceAnnotationUpdate,
+    SourceUpdateRequest,
     VaultImportRequest,
     VideoSubtitleRequest,
 )
@@ -115,6 +116,18 @@ def migrate_legacy_sources(payload: LegacyMigrationRequest):
     init_db()
     from app.services.legacy_migration import migrate_legacy_graphs
     return ok(migrate_legacy_graphs(limit=payload.limit, dry_run=payload.dry_run, after_id=payload.after_id, expected_hashes=payload.expected_hashes))
+
+
+@router.patch("/sources/{source_id}")
+def update_source_document(source_id: str, payload: SourceUpdateRequest):
+    init_db()
+    clean_title = payload.title.strip()
+    if not clean_title:
+        raise ApiError("标题不能为空", status=400)
+    updated = repository.update_source_title(source_id, clean_title)
+    if not updated:
+        raise ApiError("资料不存在", status=404)
+    return ok({"id": updated["id"], "title": updated["title"], "updated_at": updated.get("updated_at") or ""})
 
 
 @router.get("/sources/{source_id}")

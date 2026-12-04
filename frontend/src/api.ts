@@ -478,6 +478,11 @@ export const api = {
     { signal },
   ),
   sourceContent: (sourceId: string, versionId: string, signal?: AbortSignal) => request<{ source: SourceSummary; version: SourceDetail["versions"][number] }>(`/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/content`, { signal }),
+  updateSource: (sourceId: string, payload: { title: string }) =>
+    request<{ id: string; title: string; updated_at: string }>(
+      `/sources/${encodeURIComponent(sourceId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
   sourceAnnotations: (sourceId: string, versionId?: string, signal?: AbortSignal) =>
     request<SourceAnnotation[]>(
       `/sources/${encodeURIComponent(sourceId)}/annotations${versionId ? `?version_id=${encodeURIComponent(versionId)}` : ""}`,

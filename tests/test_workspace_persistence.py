@@ -406,6 +406,21 @@ class WorkspacePersistenceTests(unittest.TestCase):
         self.assertEqual(kept["mention_count"], 1)
         self.assertNotIn(g1, workspace_snapshot()["data"]["board_overlays"])
 
+    def test_update_source_title_persists_custom_title(self) -> None:
+        src = repository.get_or_create_source(
+            canonical_key="test:rename:doc",
+            title="stdtypes",
+            source_type="txt",
+            source_name="stdtypes.txt",
+        )
+        updated = repository.update_source_title(src["id"], "Python 内置类型参考")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["title"], "Python 内置类型参考")
+        reloaded = repository.get_source(src["id"])
+        self.assertEqual(reloaded["title"], "Python 内置类型参考")
+        self.assertIsNone(repository.update_source_title(src["id"], "   "))
+        self.assertIsNone(repository.update_source_title("nonexistent-id", "新标题"))
+
 
 if __name__ == "__main__":
     unittest.main()

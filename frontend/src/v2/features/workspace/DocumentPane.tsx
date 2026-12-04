@@ -34,6 +34,10 @@ import {
   useSourceDetailQuery,
   useSourceIndexQuery,
 } from "../../api/queries";
+import {
+  ContentWidthHandles,
+  setStoredContentWidth,
+} from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
@@ -178,11 +182,13 @@ function codePointRangeToUtf16(text: string, start?: number, end?: number): Text
   return null;
 }
 
-const WIDTH_MAX_PX: Record<ReaderWidth, string> = {
-  compact: "620px",
-  standard: "740px",
-  wide: "940px",
-  auto: "none",
+const READER_CONTENT_WIDTH_KEY = "nexus-v2-reader-content-width";
+
+const READER_WIDTH_PRESET_PX: Record<ReaderWidth, number | null> = {
+  compact: 620,
+  standard: 740,
+  wide: 940,
+  auto: null,
 };
 
 type ReaderPreset = {
@@ -233,14 +239,18 @@ export function ReaderTypographyPanel() {
               <button
                 key={preset.id}
                 type="button"
-                onClick={() =>
+                onClick={() => {
                   applyReaderPreset({
                     font: preset.font,
                     fontSize: preset.fontSize,
                     lineHeight: preset.lineHeight,
                     width: preset.width,
-                  })
-                }
+                  });
+                  setStoredContentWidth(
+                    READER_CONTENT_WIDTH_KEY,
+                    READER_WIDTH_PRESET_PX[preset.width],
+                  );
+                }}
                 className={cn(
                   "px-2.5 py-2 rounded-xl text-left transition-colors",
                   active
@@ -424,7 +434,10 @@ export function ReaderTypographyPanel() {
             <button
               key={opt.id}
               type="button"
-              onClick={() => setReaderWidth(opt.id)}
+              onClick={() => {
+                setReaderWidth(opt.id);
+                setStoredContentWidth(READER_CONTENT_WIDTH_KEY, READER_WIDTH_PRESET_PX[opt.id]);
+              }}
               className={cn(
                 "h-7 rounded-lg text-xs transition-colors",
                 readerWidth === opt.id
@@ -436,6 +449,9 @@ export function ReaderTypographyPanel() {
             </button>
           ))}
         </div>
+        <p className="text-[11px] text-[var(--ink-muted)]">
+          也可直接拖动阅读区左右边界调宽，双击边界恢复默认
+        </p>
       </div>
     </div>
   );
@@ -967,6 +983,7 @@ export function DocumentPane({
     void loadFromServer(sourceId, activeVersionId);
   }, [sourceId, activeVersionId, loadFromServer]);
 
+  const readerStageRef = useRef<HTMLDivElement>(null);
   const scrollWrapRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const lastScrolledLocatorKeyRef = useRef("");
@@ -1727,31 +1744,49 @@ export function DocumentPane({
         </Suspense>
       ) : (
         <div
-          ref={scrollWrapRef}
-          onScroll={handleScroll}
-          onMouseUp={handleSelectionCheck}
-          onKeyUp={handleSelectionCheck}
-          onClick={(e) => {
-            if (squeezeMode) return;
-            const mark = (e.target as HTMLElement | null)?.closest<HTMLElement>("mark[data-v2-hl]");
-            if (mark?.dataset.v2Hl) {
-              const container = scrollWrapRef.current;
-              if (container) {
-                const rect = mark.getBoundingClientRect();
-                const wrapRect = container.getBoundingClientRect();
-                const top = Math.max(8, rect.bottom - wrapRect.top + container.scrollTop + 8);
-                const left = Math.max(
-                  150,
-                  Math.min(wrapRect.width - 150, rect.left - wrapRect.left + rect.width / 2),
-                );
-                setMarkPopover({ id: mark.dataset.v2Hl, top, left });
-              }
-            } else if (!(e.target as HTMLElement | null)?.closest("[data-mark-popover]")) {
-              setMarkPopover(null);
-            }
-          }}
-          className="flex-1 min-w-0 overflow-y-auto px-6 sm:px-12 lg:px-16 py-8 relative"
+          ref={readerStageRef}
+          className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
         >
+          <ContentWidthHandles
+            containerRef={readerStageRef}
+            scrollportRef={scrollWrapRef}
+            storageKey={READER_CONTENT_WIDTH_KEY}
+            disabled={detailLoading || contentLoading || !text}
+            minWidth={520}
+            edgeBudget={96}
+            defaultMin={readerWidth === "compact" ? 620 : readerWidth === "wide" ? 920 : 740}
+            defaultMax={readerWidth === "auto" ? 1040 : readerWidth === "wide" ? 960 : 860}
+            defaultRatio={readerWidth === "auto" ? 0.74 : 0.66}
+            handleGap={20}
+            safeEdge={16}
+          />
+          <div
+            ref={scrollWrapRef}
+            data-width-scrollport="true"
+            onScroll={handleScroll}
+            onMouseUp={handleSelectionCheck}
+            onKeyUp={handleSelectionCheck}
+            onClick={(e) => {
+              if (squeezeMode) return;
+              const mark = (e.target as HTMLElement | null)?.closest<HTMLElement>("mark[data-v2-hl]");
+              if (mark?.dataset.v2Hl) {
+                const container = scrollWrapRef.current;
+                if (container) {
+                  const rect = mark.getBoundingClientRect();
+                  const wrapRect = container.getBoundingClientRect();
+                  const top = Math.max(8, rect.bottom - wrapRect.top + container.scrollTop + 8);
+                  const left = Math.max(
+                    150,
+                    Math.min(wrapRect.width - 150, rect.left - wrapRect.left + rect.width / 2),
+                  );
+                  setMarkPopover({ id: mark.dataset.v2Hl, top, left });
+                }
+              } else if (!(e.target as HTMLElement | null)?.closest("[data-mark-popover]")) {
+                setMarkPopover(null);
+              }
+            }}
+            className="flex-1 min-w-0 overflow-y-auto px-6 sm:px-12 lg:px-16 py-8 relative kn-width-scrollport"
+          >
           {/* Click Highlight Popover: Edit Note, Change Color/Style, Open Notes Island or Ask AI */}
           {!squeezeMode && markPopover ? (() => {
             const activeItem = annotations.find((a) => a.id === markPopover.id);
@@ -2012,8 +2047,7 @@ export function DocumentPane({
           ) : squeezeMode && annotations.length > 0 ? (
             <div
               style={{
-                maxWidth:
-                  WIDTH_MAX_PX[readerWidth] === "none" ? "760px" : WIDTH_MAX_PX[readerWidth],
+                maxWidth: "var(--kn-content-width, 740px)",
               }}
               className="mx-auto w-full"
             >
@@ -2043,13 +2077,13 @@ export function DocumentPane({
               ref={bodyRef}
               style={
                 {
-                  maxWidth: WIDTH_MAX_PX[readerWidth],
+                  maxWidth: "var(--kn-content-width, 740px)",
                   "--doc-font-size": `${readerFontSize}px`,
                   "--doc-line-height": String(readerLineHeight),
                 } as CSSProperties
               }
               className={cn(
-                "mx-auto w-full pb-20 transition-all duration-200",
+                "mx-auto w-full pb-20",
                 readerFont === "serif" && "reader-serif",
               )}
             >
@@ -2110,6 +2144,7 @@ export function DocumentPane({
               )}
             </article>
           )}
+          </div>
         </div>
       )}
     </section>

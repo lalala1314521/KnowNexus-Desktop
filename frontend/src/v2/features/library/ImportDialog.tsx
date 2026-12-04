@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+} from "react";
 import { CheckCircle2, FileUp, FolderOpen, Globe, Loader2, Sparkles, Type, Video, X } from "lucide-react";
 import { api } from "../../../api";
 import { useInvalidateWorkspace } from "../../api/queries";
@@ -11,6 +20,7 @@ import { AnimatedTabs, type AnimatedTabItem } from "../../components/ui/Tabs";
 import { cn } from "../../lib/cn";
 import { desktopBridge, isTauriDesktop } from "../../lib/desktopBridge";
 import { errorMessage, formatBytes } from "../../lib/format";
+import { prefersReducedMotion } from "../../lib/motion";
 import { useTaskStore } from "../../stores/taskStore";
 import { useUiStore } from "../../stores/uiStore";
 
@@ -127,6 +137,9 @@ export function ImportDialog() {
   const invalidateWorkspace = useInvalidateWorkspace();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [bodyMeasureEl, setBodyMeasureEl] = useState<HTMLDivElement | null>(null);
+  const [bodyHeight, setBodyHeight] = useState<number | null>(null);
+  const [heightAnimated, setHeightAnimated] = useState(false);
   const [tab, setTab] = useState<ImportTab>("file");
   const [files, setFiles] = useState<File[]>([]);
   const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
@@ -156,6 +169,34 @@ export function ImportDialog() {
     setError("");
     setDroppedFiles([]);
   }, [droppedFiles, setDroppedFiles]);
+
+  useLayoutEffect(() => {
+    if (!open || !bodyMeasureEl) {
+      if (!open) {
+        setBodyHeight(null);
+        setHeightAnimated(false);
+      }
+      return;
+    }
+    const measure = () => {
+      const next = Math.ceil(bodyMeasureEl.getBoundingClientRect().height);
+      if (next > 0) setBodyHeight(next);
+    };
+    measure();
+    const raf = window.requestAnimationFrame(() => {
+      measure();
+      setHeightAnimated(true);
+    });
+    if (typeof ResizeObserver === "undefined") {
+      return () => window.cancelAnimationFrame(raf);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(bodyMeasureEl);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [open, bodyMeasureEl]);
 
   const reset = () => {
     setFiles([]);
@@ -477,6 +518,18 @@ export function ImportDialog() {
             />
           </div>
 
+          <div
+            className="overflow-hidden -mx-1 px-1"
+            style={{
+              height: bodyHeight !== null ? `${bodyHeight}px` : undefined,
+              transition:
+                heightAnimated && !prefersReducedMotion()
+                  ? "height 240ms cubic-bezier(0.22, 1, 0.36, 1)"
+                  : "none",
+            }}
+          >
+            <div ref={setBodyMeasureEl} className="space-y-4 py-0.5">
+              <div key={tab} className="v2-tab-panel-enter">
           {tab === "file" ? (
             <div className="space-y-3">
               <label
@@ -794,6 +847,7 @@ export function ImportDialog() {
               ) : null}
             </div>
           )}
+              </div>
 
           {tab !== "vault" && !isMultiFileBatch ? (
             <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 space-y-3">
@@ -865,6 +919,8 @@ export function ImportDialog() {
               {error}
             </p>
           ) : null}
+            </div>
+          </div>
 
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-default)]">
             <Button variant="ghost" onClick={() => setOpen(false)} disabled={submitting}>
