@@ -43,7 +43,12 @@ def resolve_vault_key_path() -> Path:
 
 
 def resolve_log_dir() -> Path | None:
-    """Resolve persistent rotating log directory when KNOWNEXUS_DATA_DIR is set."""
+    """Resolve persistent rotating log directory: explicit KNOWNEXUS_LOG_DIR > data_dir/logs."""
+    cfg_obj = globals().get("config")
+    cfg_log = getattr(cfg_obj, "KNOWNEXUS_LOG_DIR", "") if cfg_obj is not None else ""
+    raw = (os.getenv("KNOWNEXUS_LOG_DIR", "") or cfg_log).strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
     data_dir = resolve_data_dir()
     if data_dir is None:
         return None
@@ -57,6 +62,7 @@ def is_sidecar_mode() -> bool:
 
 class Config:
     KNOWNEXUS_DATA_DIR: str = os.getenv("KNOWNEXUS_DATA_DIR", "").strip()
+    KNOWNEXUS_LOG_DIR: str = os.getenv("KNOWNEXUS_LOG_DIR", "").strip()
     SIDECAR_TOKEN: str = os.getenv("KNOWNEXUS_SIDECAR_TOKEN", "").strip()
     DEEPSEEK_API_KEY: str = os.getenv("DEEPSEEK_API_KEY", "")
     MOONSHOT_API_KEY: str = os.getenv("MOONSHOT_API_KEY", "")

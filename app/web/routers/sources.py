@@ -188,6 +188,49 @@ def rebuild_source_version_index(source_id: str, version_id: str):
     return ok(ensure_source_index(version_id, force=True))
 
 
+@router.post("/sources/{source_id}/versions/{version_id}/reparse")
+def reparse_source_version(source_id: str, version_id: str):
+    """使用最新文档解析器从已保存的原始文件重新解析正文并重建全文索引。"""
+    init_db()
+    source = repository.get_source(source_id)
+    version = repository.get_version(version_id)
+    if not source or not version or version.get("source_id") != source_id:
+        raise ApiError("资料版本不存在", status=404)
+    obj_key = version.get("object_key") or ""
+    path = object_path(obj_key)
+    if not path:
+        raise ApiError("此版本未保存原始文件，无法重新解析", status=404)
+    if not object_matches_hash(obj_key, version.get("content_hash") or ""):
+        raise ApiError("原件文件完整性校验失败，无法重新解析", status=409)
+
+    from app.tools.doc_parser import parse_document
+
+    parsed = parse_document(str(path))
+    if parsed.get("error"):
+        raise ApiError(f"重新解析失败：{parsed['error']}", status=422)
+    new_content = (parsed.get("content") or "").strip()
+    if not new_content:
+        raise ApiError("重新解析未提取到有效正文内容", status=422)
+
+    updated = repository.update_version(
+        version_id,
+        parsed_content=new_content,
+        parse_status="ready",
+        parse_error="",
+    )
+    if not updated:
+        raise ApiError("资料版本不存在", status=404)
+
+    from app.services.source_index import ensure_source_index
+
+    index_state = ensure_source_index(version_id, force=True)
+    return ok({
+        "version": updated,
+        "index_status": index_state,
+        "content_length": len(new_content),
+    })
+
+
 @router.get("/sources/{source_id}/versions/{version_id}/download")
 def download_source_object(source_id: str, version_id: str):
     init_db()

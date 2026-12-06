@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "identifier": "com.knownexus.desktop",
   "build": {
-    "beforeDevCommand": "npm --prefix ../frontend run dev",
-    "beforeBuildCommand": "npm --prefix ../frontend run build:desktop",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build:desktop",
     "frontendDist": "../src-tauri/dist",
     "devUrl": "http://127.0.0.1:5173/static/app/"
   },

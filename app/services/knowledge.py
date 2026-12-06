@@ -835,6 +835,7 @@ def answer_question(
     *,
     source_scope_id: str | None = None,
     scope_fingerprint: str | None = None,
+    on_token: Callable[[str], None] | None = None,
 ) -> dict:
     """混合 RAG 问答：知识库检索 → 覆盖率不足时联网兜底 → LLM 综合回答。
 
@@ -1090,6 +1091,8 @@ def answer_question(
     ask_options = {"conversation_context": conversation}
     if check_active is not None:
         ask_options["check_active"] = check_active
+    if on_token is not None:
+        ask_options["on_token"] = on_token
     answer = ask_llm(question, context, **ask_options)
     # Do not write cancelled or timed-out turns into conversation memory after
     # an in-flight model request returns.
@@ -1136,11 +1139,27 @@ def local_answer(question: str, context: str) -> str:
     )
 
 
+def _chunk_text(chunk) -> str:
+    content = getattr(chunk, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
 def ask_llm(
     question: str,
     context: str,
     conversation_context: str = "",
     check_active: Callable[[], None] | None = None,
+    on_token: Callable[[str], None] | None = None,
 ) -> str:
     """基于检索上下文（知识库 + 联网）回答问题。"""
     from langchain_core.messages import HumanMessage, SystemMessage
@@ -1156,6 +1175,24 @@ def ask_llm(
     try:
         llm = get_llm()
         messages = [SystemMessage(content=_ASK_SYSTEM), HumanMessage(content=user)]
+        if on_token is not None and hasattr(llm, "stream"):
+            collected: list[str] = []
+            try:
+                for chunk in llm.stream(messages):
+                    if check_active is not None:
+                        check_active()
+                    delta = _chunk_text(chunk)
+                    if delta:
+                        collected.append(delta)
+                        on_token(delta)
+                if collected:
+                    return "".join(collected)
+            except Exception as stream_exc:
+                if check_active is not None:
+                    check_active()
+                if collected:
+                    raise
+                logger.warning("流式问答回退至标准调用: %s", stream_exc)
         response = (
             invoke_safe(llm, messages, context="ask")
             if check_active is None

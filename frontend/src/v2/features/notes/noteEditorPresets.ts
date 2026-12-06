@@ -159,3 +159,72 @@ export function formatCurrentTimestamp(now = new Date()): string {
   const mm = String(now.getMinutes()).padStart(2, "0");
   return `${y}-${m}-${d} ${hh}:${mm}`;
 }
+
+export type SlashCommandTrigger = {
+  start: number;
+  end: number;
+  query: string;
+};
+
+/**
+ * Detect an open `/command` trigger at the cursor when `/` is at line start
+ * or immediately preceded by whitespace (ignoring URLs like `https://` and HTML closing tags `</`).
+ */
+export function detectSlashCommandTrigger(
+  text: string,
+  caret: number,
+): SlashCommandTrigger | null {
+  if (caret <= 0 || caret > text.length) return null;
+  const lineStart = text.lastIndexOf("\n", caret - 1) + 1;
+  const beforeCaret = text.slice(lineStart, caret);
+  const match = /(?:^|\s)\/([^\s/]{0,24})$/.exec(beforeCaret);
+  if (!match) return null;
+  const slashOffset = beforeCaret.lastIndexOf("/");
+  if (slashOffset < 0) return null;
+  return {
+    start: lineStart + slashOffset,
+    end: caret,
+    query: match[1] ?? "",
+  };
+}
+
+export type SlashCommandEntry = {
+  id: string;
+  label: string;
+  hint: string;
+  keywords: string;
+  category: "format" | "block" | "template" | "link";
+};
+
+export const SLASH_COMMAND_ITEMS: readonly SlashCommandEntry[] = [
+  { id: "h1", label: "一级标题", hint: "# 标题", keywords: "h1 title heading 标题 一级", category: "format" },
+  { id: "h2", label: "二级标题", hint: "## 小节", keywords: "h2 heading 标题 二级 小节", category: "format" },
+  { id: "h3", label: "三级标题", hint: "### 子节", keywords: "h3 heading 标题 三级 子节", category: "format" },
+  { id: "todo", label: "待办事项", hint: "- [ ] 任务", keywords: "todo task check 待办 任务 勾选", category: "format" },
+  { id: "bullet", label: "无序列表", hint: "- 列表项", keywords: "list bullet ul 列表 无序", category: "format" },
+  { id: "quote", label: "引用块", hint: "> 摘录", keywords: "quote blockquote 引用 摘录", category: "format" },
+  { id: "codeblock", label: "代码块", hint: "``` code ```", keywords: "code block snippet 代码 代码块", category: "block" },
+  { id: "math", label: "公式块", hint: "$$ LaTeX $$", keywords: "math latex formula 公式 数学", category: "block" },
+  { id: "table", label: "Markdown 表格", hint: "3 列表格", keywords: "table grid 表格", category: "block" },
+  { id: "hr", label: "分割线", hint: "---", keywords: "hr divider line 分割线 横线", category: "block" },
+  { id: "timestamp", label: "当前时间", hint: "YYYY-MM-DD HH:mm", keywords: "time date now 时间 日期", category: "block" },
+  { id: "wikilink", label: "插入双链", hint: "[[ 关联资料/概念", keywords: "link wiki embed 双链 引用 关联", category: "link" },
+  ...NOTE_TEMPLATE_PRESETS.map((tpl) => ({
+    id: `template:${tpl.id}`,
+    label: `模板：${tpl.label}`,
+    hint: tpl.desc,
+    keywords: `template 模板 ${tpl.label} ${tpl.desc}`,
+    category: "template" as const,
+  })),
+];
+
+export function filterSlashCommands(query: string): SlashCommandEntry[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...SLASH_COMMAND_ITEMS];
+  return SLASH_COMMAND_ITEMS.filter(
+    (item) =>
+      item.label.toLowerCase().includes(q) ||
+      item.keywords.toLowerCase().includes(q) ||
+      item.id.toLowerCase().includes(q),
+  );
+}

@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+import hashlib
+import re
+from pathlib import Path
 
+from fastapi import APIRouter, File, UploadFile
+from fastapi.responses import FileResponse
+
+from app.config import config
 from app.memory import repository
 from app.memory.database import init_db
 from app.memory.repos.workspace_repo import BoardVersionConflictError
@@ -350,3 +356,90 @@ def workspace_delete_watched_vault(vault_id: str):
     if not repository.delete_watched_vault(vault_id):
         raise ApiError("监听目录不存在", status=404)
     return ok({"deleted": True, "id": vault_id})
+
+
+# ---------------------------------------------------------------------------
+# Local Note Image Attachments (Content-Addressed, Path-Contained)
+# ---------------------------------------------------------------------------
+
+_ATTACHMENT_ID_RE = re.compile(r"^[0-9a-f]{64}\.(png|jpg|jpeg|webp|gif)$")
+_ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024
+_IMAGE_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _detect_image_ext(raw: bytes, filename: str, content_type: str) -> str | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    ext = Path(filename or "").suffix.lower()
+    if ext in _IMAGE_MIME_BY_EXT and (content_type or "").lower().startswith("image/"):
+        return ".jpg" if ext == ".jpeg" else ext
+    return None
+
+
+def _attachments_dir(*, create: bool = False) -> Path:
+    path = Path(config.DATABASE_PATH).parent / "note_attachments"
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise OSError("附件目录不能是符号链接")
+    return path
+
+
+def _store_image_attachment(raw: bytes, filename: str = "", content_type: str = "") -> dict:
+    if not raw:
+        raise ApiError("图片内容为空", status=400)
+    if len(raw) > _ATTACHMENT_MAX_BYTES:
+        raise ApiError("图片大小不能超过 15 MB", status=413)
+    ext = _detect_image_ext(raw, filename, content_type)
+    if not ext:
+        raise ApiError("仅支持 PNG / JPG / WebP / GIF 格式图片", status=400)
+    digest = hashlib.sha256(raw).hexdigest()
+    attachment_id = f"{digest}{ext}"
+    root = _attachments_dir(create=True)
+    target = (root / attachment_id).resolve()
+    if target.parent != root.resolve() or target.is_symlink():
+        raise ApiError("附件路径校验失败", status=400)
+    if not target.exists():
+        target.write_bytes(raw)
+    return {
+        "id": attachment_id,
+        "filename": filename or attachment_id,
+        "url": f"/api/v1/workspace/attachments/{attachment_id}",
+        "mime_type": _IMAGE_MIME_BY_EXT.get(ext, "image/png"),
+        "size": len(raw),
+    }
+
+
+@router.post("/workspace/attachments")
+async def workspace_upload_attachment(file: UploadFile = File(...)):
+    init_db()
+    raw = await file.read(_ATTACHMENT_MAX_BYTES + 1)
+    return ok(_store_image_attachment(raw, file.filename or "", file.content_type or ""))
+
+
+@router.get("/workspace/attachments/{attachment_id}")
+def workspace_get_attachment(attachment_id: str):
+    if not _ATTACHMENT_ID_RE.fullmatch(attachment_id or ""):
+        raise ApiError("无效的图片附件标识", status=400)
+    root = _attachments_dir(create=False)
+    target = (root / attachment_id).resolve()
+    if target.parent != root.resolve() or target.is_symlink() or not target.is_file():
+        raise ApiError("图片附件不存在", status=404)
+    ext = target.suffix.lower()
+    return FileResponse(
+        target,
+        media_type=_IMAGE_MIME_BY_EXT.get(ext, "application/octet-stream"),
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )

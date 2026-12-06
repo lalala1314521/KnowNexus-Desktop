@@ -12,6 +12,9 @@ export type CloseAction = "quit" | "tray";
 
 export type AppPreferences = {
   closeAction: CloseAction;
+  customDataDir?: string | null;
+  customBackupDir?: string | null;
+  customLogDir?: string | null;
 };
 
 export type SidecarState =
@@ -38,6 +41,19 @@ export type AppRuntimeInfo = {
   arch: string;
   dataDir: string | null;
   backupDir: string | null;
+  logDir?: string | null;
+};
+
+export type StorageDirectoriesResult = {
+  connection: {
+    apiBaseUrl: string;
+    authToken: string;
+    dataDir: string | null;
+    backupDir: string | null;
+    logDir: string | null;
+  };
+  preferences: AppPreferences;
+  migrated: boolean;
 };
 
 export type BackupProgressEvent = {
@@ -385,11 +401,42 @@ export const desktopBridge = {
     async getPreferences(): Promise<AppPreferences> {
       if (!isTauriDesktop()) return { closeAction: "quit" };
       try {
-        const prefs = await tauriInvoke<{ closeAction?: unknown }>("get_app_preferences");
-        return { closeAction: prefs?.closeAction === "tray" ? "tray" : "quit" };
+        const prefs = await tauriInvoke<{
+          closeAction?: unknown;
+          customDataDir?: string | null;
+          customBackupDir?: string | null;
+          customLogDir?: string | null;
+        }>("get_app_preferences");
+        return {
+          closeAction: prefs?.closeAction === "tray" ? "tray" : "quit",
+          customDataDir: typeof prefs?.customDataDir === "string" ? prefs.customDataDir : null,
+          customBackupDir: typeof prefs?.customBackupDir === "string" ? prefs.customBackupDir : null,
+          customLogDir: typeof prefs?.customLogDir === "string" ? prefs.customLogDir : null,
+        };
       } catch {
         return { closeAction: "quit" };
       }
+    },
+
+    async setStorageDirectories(input: {
+      dataDir?: string | null;
+      backupDir?: string | null;
+      logDir?: string | null;
+      migrateExisting?: boolean;
+    }): Promise<StorageDirectoriesResult> {
+      if (!isTauriDesktop()) {
+        throw new Error("当前非桌面原生模式");
+      }
+      const res = await tauriInvoke<StorageDirectoriesResult>("set_storage_directories", {
+        dataDir: input.dataDir === undefined ? null : (input.dataDir ?? ""),
+        backupDir: input.backupDir === undefined ? null : (input.backupDir ?? ""),
+        logDir: input.logDir === undefined ? null : (input.logDir ?? ""),
+        migrateExisting: input.migrateExisting ?? true,
+      });
+      if (!res) {
+        throw new Error("桌面壳未返回目录切换结果");
+      }
+      return res;
     },
 
     async setCloseAction(action: CloseAction): Promise<boolean> {

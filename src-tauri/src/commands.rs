@@ -4,8 +4,8 @@ use crate::files::{
 use crate::preferences::{AppPreferences, CloseAction, PreferencesState};
 use crate::shortcut::{GlobalShortcutStatus, ShortcutRegistryState};
 use crate::sidecar::{
-    port_from_base_url, sidecar_http_json, swap_data_dir_with_staging, SidecarConnection,
-    SidecarManager, SidecarStatus,
+    is_path_inside, migrate_data_dir_non_destructive, port_from_base_url, sidecar_http_json,
+    swap_data_dir_with_staging, SidecarConnection, SidecarManager, SidecarStatus,
 };
 use crate::window::{
     hide_quick_capture_window, open_detached_window, validate_safe_route, MAIN_WINDOW_LABEL,
@@ -29,6 +29,15 @@ pub struct AppRuntimeInfo {
     pub arch: String,
     pub data_dir: Option<String>,
     pub backup_dir: Option<String>,
+    pub log_dir: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageDirectoriesResult {
+    pub connection: SidecarConnection,
+    pub preferences: AppPreferences,
+    pub migrated: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -100,7 +109,130 @@ pub fn get_app_info(app: AppHandle, state: State<'_, Arc<SidecarManager>>) -> Ap
         arch: std::env::consts::ARCH.to_string(),
         data_dir: conn.data_dir,
         backup_dir: conn.backup_dir,
+        log_dir: conn.log_dir,
     }
+}
+
+fn validate_custom_dir_input(raw: &str, label: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(format!("{label}不能为空"));
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(format!("{label}不能使用网络共享或 UNC 路径"));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(format!("{label}必须是绝对路径"));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!("{label}不能包含上级目录跳转 (..)"));
+        }
+    }
+    if path.exists() {
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("无法读取{label}属性: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("{label}不能是符号链接"));
+        }
+        if !meta.is_dir() {
+            return Err(format!("{label}目标已存在且不是目录"));
+        }
+    }
+    if !crate::is_dir_writable(&path) {
+        return Err(format!("{label}不可写，请检查文件夹权限"));
+    }
+    Ok(path.canonicalize().unwrap_or(path))
+}
+
+#[tauri::command]
+pub async fn set_storage_directories(
+    app: AppHandle,
+    prefs: State<'_, PreferencesState>,
+    sidecar: State<'_, Arc<SidecarManager>>,
+    data_dir: Option<String>,
+    backup_dir: Option<String>,
+    log_dir: Option<String>,
+    migrate_existing: Option<bool>,
+) -> Result<StorageDirectoriesResult, String> {
+    let old_conn = sidecar.connection();
+    let old_data_dir = old_conn.data_dir.as_deref().map(PathBuf::from);
+
+    // Empty string resets to default (None); omitted (None) leaves unchanged.
+    let parsed_data = match data_dir {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => {
+            let valid = validate_custom_dir_input(&raw, "数据目录")?;
+            let clean = strip_windows_verbatim_prefix(&valid)?;
+            Some(Some(clean))
+        }
+    };
+    let parsed_backup = match backup_dir {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => {
+            let valid = validate_custom_dir_input(&raw, "备份目录")?;
+            let clean = strip_windows_verbatim_prefix(&valid)?;
+            Some(Some(clean))
+        }
+    };
+    let parsed_log = match log_dir {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => {
+            let valid = validate_custom_dir_input(&raw, "日志目录")?;
+            let clean = strip_windows_verbatim_prefix(&valid)?;
+            Some(Some(clean))
+        }
+    };
+
+    // Guard: backup_dir must never reside inside data_dir.
+    let target_data_for_check = match &parsed_data {
+        Some(Some(d)) => Some(PathBuf::from(d)),
+        Some(None) => app.path().app_data_dir().ok(),
+        None => old_data_dir.clone(),
+    };
+    if let (Some(Some(b)), Some(d)) = (&parsed_backup, &target_data_for_check) {
+        if is_path_inside(Path::new(b), d) {
+            return Err("备份目录不能位于数据目录内部，以免恢复时覆盖备份历史".to_string());
+        }
+    }
+
+    let next_prefs = prefs.set_storage_directories(
+        parsed_data.clone(),
+        parsed_backup,
+        parsed_log,
+    )?;
+
+    let should_migrate = migrate_existing.unwrap_or(true);
+    let target_new_data = match &parsed_data {
+        Some(Some(d)) => Some(PathBuf::from(d)),
+        _ => None,
+    };
+
+    let manager = sidecar.inner().clone();
+    let app_handle = app.clone();
+    let (connection, migrated) = tauri::async_runtime::spawn_blocking(move || {
+        manager.shutdown();
+        let mut did_migrate = false;
+        if should_migrate {
+            if let (Some(old_d), Some(new_d)) = (old_data_dir.as_deref(), target_new_data.as_deref()) {
+                did_migrate = migrate_data_dir_non_destructive(old_d, new_d)?;
+            }
+        }
+        let conn = manager.start(&app_handle)?;
+        Ok::<(SidecarConnection, bool), String>((conn, did_migrate))
+    })
+    .await
+    .map_err(|err| format!("切换目录任务异常中止: {err}"))??;
+
+    Ok(StorageDirectoriesResult {
+        connection,
+        preferences: next_prefs,
+        migrated,
+    })
 }
 
 #[tauri::command]
@@ -536,7 +668,11 @@ pub fn reveal_path_in_file_manager(
         .backup_dir
         .filter(|d| !d.trim().is_empty())
         .map(PathBuf::from);
-    let safe_path = validate_reveal_target(&path, &data_dir, backup_dir.as_deref())?;
+    let log_dir = conn
+        .log_dir
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from);
+    let safe_path = validate_reveal_target(&path, &data_dir, backup_dir.as_deref(), log_dir.as_deref())?;
 
     #[cfg(target_os = "windows")]
     {
@@ -574,6 +710,7 @@ pub(crate) fn validate_reveal_target(
     raw: &str,
     data_dir: &Path,
     backup_dir: Option<&Path>,
+    log_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -626,9 +763,18 @@ pub(crate) fn validate_reveal_target(
             }
         }
     }
+    if matched_root.is_none() {
+        if let Some(ldir) = log_dir {
+            if let Ok(canonical_log) = ldir.canonicalize() {
+                if canonical_target.starts_with(&canonical_log) {
+                    matched_root = Some(canonical_log);
+                }
+            }
+        }
+    }
 
     let Some(root_for_symlink_check) = matched_root else {
-        return Err("目标路径超出 KnowNexus 应用数据目录或备份目录范围".to_string());
+        return Err("目标路径超出 KnowNexus 应用数据目录、日志目录或备份目录范围".to_string());
     };
 
     // Ensure no intermediate component between root and candidate is a symlink.
@@ -647,7 +793,6 @@ pub(crate) fn validate_reveal_target(
     Ok(canonical_target)
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> Result<String, String> {
     let raw = path.to_string_lossy();
     if raw.starts_with(r"\\?\UNC\") {
@@ -667,34 +812,40 @@ mod tests {
     #[test]
     fn rejects_unc_and_parent_traversal_paths() {
         let root = std::env::temp_dir();
-        assert!(validate_reveal_target(r"\\evil\share\secret.pdf", &root, None).is_err());
-        assert!(validate_reveal_target("//evil/share/secret.pdf", &root, None).is_err());
-        assert!(validate_reveal_target(r"C:\Windows\..\System32\cmd.exe", &root, None).is_err());
-        assert!(validate_reveal_target("", &root, None).is_err());
+        assert!(validate_reveal_target(r"\\evil\share\secret.pdf", &root, None, None).is_err());
+        assert!(validate_reveal_target("//evil/share/secret.pdf", &root, None, None).is_err());
+        assert!(validate_reveal_target(r"C:\Windows\..\System32\cmd.exe", &root, None, None).is_err());
+        assert!(validate_reveal_target("", &root, None, None).is_err());
     }
 
     #[test]
     fn enforces_data_dir_and_managed_subdirectory_containment() {
         let base = std::env::temp_dir().join(format!("kn-reveal-test-{}", std::process::id()));
         let backups = std::env::temp_dir().join(format!("kn-reveal-backups-{}", std::process::id()));
+        let logs = std::env::temp_dir().join(format!("kn-reveal-logs-{}", std::process::id()));
         let objects = base.join("source_objects");
         let secrets = base.join("secrets");
         std::fs::create_dir_all(&objects).unwrap();
         std::fs::create_dir_all(&secrets).unwrap();
         std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
         let ok_file = objects.join("doc.pdf");
         let secret_file = secrets.join("vault.key");
         let backup_item = backups.join("backup-1");
+        let log_file = logs.join("backend.log");
         std::fs::create_dir_all(&backup_item).unwrap();
         std::fs::write(&ok_file, b"pdf").unwrap();
         std::fs::write(&secret_file, b"key").unwrap();
+        std::fs::write(&log_file, b"log").unwrap();
 
-        assert!(validate_reveal_target(&ok_file.to_string_lossy(), &base, Some(&backups)).is_ok());
-        assert!(validate_reveal_target(&backup_item.to_string_lossy(), &base, Some(&backups)).is_ok());
-        assert!(validate_reveal_target(&secret_file.to_string_lossy(), &base, Some(&backups)).is_err());
+        assert!(validate_reveal_target(&ok_file.to_string_lossy(), &base, Some(&backups), Some(&logs)).is_ok());
+        assert!(validate_reveal_target(&backup_item.to_string_lossy(), &base, Some(&backups), Some(&logs)).is_ok());
+        assert!(validate_reveal_target(&log_file.to_string_lossy(), &base, Some(&backups), Some(&logs)).is_ok());
+        assert!(validate_reveal_target(&secret_file.to_string_lossy(), &base, Some(&backups), Some(&logs)).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&backups);
+        let _ = std::fs::remove_dir_all(&logs);
     }
 
     #[test]

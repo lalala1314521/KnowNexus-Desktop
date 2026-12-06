@@ -324,6 +324,7 @@ def ask_knowledge_async(payload: AskRequest):
     def runner(job: dict | None = None) -> dict:
         started = time.time()
         trace: list[dict] = []
+        partial_chunks: list[str] = []
 
         def check_active() -> None:
             ensure_job_active(job)
@@ -339,6 +340,17 @@ def ask_knowledge_async(payload: AskRequest):
                 job["stage"] = "知识问答"
                 job["progress"] = min(90, 10 + len(trace) * 20)
 
+        def on_token(delta: str) -> None:
+            check_active()
+            if not delta:
+                return
+            partial_chunks.append(delta)
+            if job is not None:
+                job["partial_answer"] = "".join(partial_chunks)
+                job["stage"] = "正在流式输出回答…"
+                job["elapsed_ms"] = int((time.time() - started) * 1000)
+                job["progress"] = max(int(job.get("progress") or 0), 82)
+
         result = answer_question(
             payload.question,
             use_database=payload.use_database,
@@ -349,6 +361,7 @@ def ask_knowledge_async(payload: AskRequest):
             source_scope_id=source_scope_id,
             scope_fingerprint=scope_fingerprint,
             check_active=check_active,
+            on_token=on_token,
         )
         check_active()
         result["question"] = payload.question

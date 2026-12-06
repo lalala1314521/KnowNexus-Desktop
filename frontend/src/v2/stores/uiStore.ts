@@ -255,6 +255,11 @@ type UiState = {
   reorderCollections: (orderedIds: string[]) => Promise<boolean>;
   deleteCollection: (id: string) => Promise<boolean>;
   toggleSourceInCollection: (collectionId: string, sourceId: string) => Promise<boolean>;
+  batchUpdateCollectionSources: (
+    collectionId: string,
+    sourceIds: string[],
+    mode: "add" | "remove",
+  ) => Promise<boolean>;
   setCommandOpen: (open: boolean) => void;
   setShortcutSheetOpen: (open: boolean) => void;
   setImportOpen: (open: boolean) => void;
@@ -625,6 +630,36 @@ export const useUiStore = create<UiState>((set, get) => {
           kind: "error",
           title: "更新空间资料归属失败",
           description: err instanceof Error ? err.message : "已保持原状态。",
+        });
+        return false;
+      }
+      const next = get().collections.map((c) =>
+        c.id === collectionId ? { ...c, sourceIds: updatedIds } : c,
+      );
+      writeStorage(COLLECTIONS_KEY, JSON.stringify(next));
+      set({ collections: next });
+      desktopBridge.window.emitStateSync("spaces", collectionId);
+      return true;
+    },
+
+    batchUpdateCollectionSources: async (collectionId, sourceIds, mode) => {
+      const target = get().collections.find((c) => c.id === collectionId);
+      if (!target || sourceIds.length === 0) return false;
+      const incoming = new Set(sourceIds);
+      const updatedIds =
+        mode === "add"
+          ? Array.from(new Set([...target.sourceIds, ...sourceIds]))
+          : target.sourceIds.filter((id) => !incoming.has(id));
+      try {
+        await api.workspaceReplaceSpaceItems(
+          collectionId,
+          updatedIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+        );
+      } catch (err) {
+        get().pushToast({
+          kind: "error",
+          title: mode === "add" ? "批量加入专题失败" : "批量移出专题失败",
+          description: err instanceof Error ? err.message : "请稍后重试。",
         });
         return false;
       }

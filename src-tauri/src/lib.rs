@@ -163,6 +163,7 @@ pub fn run() {
             commands::reveal_path_in_file_manager,
             commands::get_app_preferences,
             commands::set_close_action,
+            commands::set_storage_directories,
             commands::quit_app,
         ])
         .on_window_event(|win, event| {

@@ -232,7 +232,7 @@ uv run python -m unittest tests.test_web_api tests.test_annotations tests.test_s
 - [PROJECT_STANDARDS.md:5](../docs/PROJECT_STANDARDS.md#L5) 把“统一重构方案”作为唯一产品依据，但 `docs/UNIFIED_REDESIGN_PLAN.md` 不存在。
 - [PROJECT_STANDARDS.md:106](../docs/PROJECT_STANDARDS.md#L106) 指定 `NEXUS_UI_REBASELINE.md` 为视觉基线，文件不存在；实际界面是“温暖私人书房”体系。
 - [PROJECT_STANDARDS.md:147](../docs/PROJECT_STANDARDS.md#L147) 仍称 `docs/USER_GUIDE.md` 由 `frontend/src/study-ui/components/ProductGuide.tsx` 打包，但 `study-ui` 已被删除并由测试断言（[v2-build-contract.test.mjs:69](../frontend/scripts/v2-build-contract.test.mjs#L69-L72)）。
-- [DESKTOP_UI_DESIGN.md:11](../docs/DESKTOP_UI_DESIGN.md#L11-L18) 的图稿指向 `C:/Users/LOVE1/.gemini/...` 外部绝对路径，换机即失效。
+- [DESKTOP_UI_DESIGN.md:11](../docs/DESKTOP_UI_DESIGN.md#L11-L18) 的图稿曾指向本机绝对路径，换机即失效（现已移除外部本地路径）。
 
 **目标**：任何施工者打开 `docs/` 能明确回答“产品要求看哪份、视觉基线看哪份、进度记在哪、验证怎么做”，不再遇到死链。
 

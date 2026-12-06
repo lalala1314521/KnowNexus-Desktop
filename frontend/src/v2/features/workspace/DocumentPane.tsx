@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { api } from "../../../api";
 import {
+  useInvalidateWorkspace,
   useSourceContentQuery,
   useSourceDetailQuery,
   useSourceIndexQuery,
@@ -39,6 +40,7 @@ import {
   setStoredContentWidth,
 } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { InPageFindBar } from "../../components/desktop/InPageFindBar";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
@@ -50,6 +52,7 @@ import { SimpleTooltip } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanDisplayTitle, errorMessage, formatDate, indexStatusLabel } from "../../lib/format";
+import { applyDomFindMarks, clearDomFindMarks } from "../../lib/inPageFind";
 import { prefersReducedMotion, scrollIntoViewSafe } from "../../lib/motion";
 import { hasMathSyntax, type NoteObjectEmbed } from "../../lib/noteSyntax";
 import { deleteAnnotationWithUndo } from "../../lib/trashActions";
@@ -898,6 +901,7 @@ export function DocumentPane({
   onClose?: () => void;
 }) {
   const navigate = useNavigate();
+  const invalidateWorkspace = useInvalidateWorkspace();
   const pushToast = useUiStore((s) => s.pushToast);
   const readerFont = useUiStore((s) => s.readerFont);
   const readerPaper = useUiStore((s) => s.readerPaper);
@@ -954,6 +958,29 @@ export function DocumentPane({
   const [selectionPopup, setSelectionPopup] = useState<SelectionPopup | null>(null);
   const [markdownRenderEpoch, setMarkdownRenderEpoch] = useState(0);
   const [renderedMathKey, setRenderedMathKey] = useState("");
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatchCount, setFindMatchCount] = useState(0);
+  const [findActiveIndex, setFindActiveIndex] = useState(0);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "f") {
+        if (pdfMode) return;
+        event.preventDefault();
+        setFindOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pdfMode]);
+
+  useEffect(() => {
+    setFindOpen(false);
+    setFindQuery("");
+    setFindMatchCount(0);
+    setFindActiveIndex(0);
+  }, [sourceId, activeVersionId]);
 
   useEffect(() => {
     return registerAnnotationIdReconciler((tempId, serverId) => {
@@ -988,9 +1015,24 @@ export function DocumentPane({
   const bodyRef = useRef<HTMLDivElement>(null);
   const lastScrolledLocatorKeyRef = useRef("");
   const pendingJumpHighlightIdRef = useRef<string | null>(null);
+  const pdfAutoInitKeyRef = useRef("");
 
   const version = contentData?.version;
   const text = version?.parsed_content ?? "";
+
+  useEffect(() => {
+    const root = bodyRef.current;
+    if (!findOpen || !findQuery.trim()) {
+      clearDomFindMarks(root);
+      setFindMatchCount(0);
+      return;
+    }
+    const count = applyDomFindMarks(root, findQuery, findActiveIndex);
+    setFindMatchCount(count);
+    return () => {
+      clearDomFindMarks(root);
+    };
+  }, [findOpen, findQuery, findActiveIndex, markdownRenderEpoch, text, squeezeMode]);
   const sections = useMemo(() => extractDocumentSections(text), [text]);
   const title = detail?.title || contentData?.source?.title || "原文阅读";
 
@@ -1076,10 +1118,16 @@ export function DocumentPane({
     if (hasLocator) {
       setSqueezeMode(false);
       setPdfMode(false);
-    } else {
-      lastScrolledLocatorKeyRef.current = "";
+      return;
     }
-  }, [hasLocator, locatorKey, locator?.page, isPdfSource, canDownload]);
+    lastScrolledLocatorKeyRef.current = "";
+    const docKey = `${sourceId}:${activeVersionId}`;
+    if (activeVersionId && version && pdfAutoInitKeyRef.current !== docKey) {
+      pdfAutoInitKeyRef.current = docKey;
+      // PDF 原件可用时默认打开原件视图，保留原始排版与页码标注，随时可切换至智能排版。
+      setPdfMode(isPdfSource && canDownload);
+    }
+  }, [hasLocator, locatorKey, locator?.page, isPdfSource, canDownload, sourceId, activeVersionId, version]);
 
   const renderMode: "markdown" | "raw" =
     manualViewMode ?? (markdownFallbackRaw && activeRange ? "raw" : "markdown");
@@ -1440,6 +1488,25 @@ export function DocumentPane({
     }
   };
 
+  const handleReparseVersion = async () => {
+    if (!version || !canDownload) return;
+    setBusyAction(true);
+    try {
+      await api.reparseSourceVersion(sourceId, version.id);
+      await Promise.all([refetchContent(), refetchIndex()]);
+      invalidateWorkspace();
+      pushToast({
+        kind: "success",
+        title: "已使用新版解析器重新排版",
+        description: "正文结构与全文检索索引均已更新。",
+      });
+    } catch (err) {
+      pushToast({ kind: "error", title: "重新解析失败", description: errorMessage(err) });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const handleGenerateGraph = async () => {
     if (!version || !text.trim()) return;
     const taskId = `gen-${sourceId}-${Date.now()}`;
@@ -1546,6 +1613,20 @@ export function DocumentPane({
         </SimpleTooltip>
       ) : null}
 
+      {canDownload && !pdfMode ? (
+        <SimpleTooltip label="从保存的原件重新解析排版并更新索引（适用于旧版导入的 DOCX/PDF）">
+          <button
+            type="button"
+            onClick={() => void handleReparseVersion()}
+            disabled={busyAction}
+            className="v2-pressable hidden sm:inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+          >
+            <RefreshCw className={cn("h-3 w-3", busyAction && "animate-spin")} />
+            重新解析
+          </button>
+        </SimpleTooltip>
+      ) : null}
+
       {indexStatus ? (
         <SimpleTooltip label="点击重建全文索引">
           <button
@@ -1636,6 +1717,21 @@ export function DocumentPane({
             { label: "资料库", to: "/sources" },
             { label: displayTitle },
           ]}
+          onTitleCommit={async (nextTitle) => {
+            try {
+              await api.updateSource(sourceId, { title: nextTitle });
+              invalidateWorkspace();
+              void refetchDetail();
+              pushToast({ kind: "success", title: `已更新标题为「${nextTitle}」` });
+            } catch (err) {
+              pushToast({
+                kind: "error",
+                title: "修改标题失败",
+                description: errorMessage(err, "请稍后重试"),
+              });
+              throw err;
+            }
+          }}
           borderless
           actions={headerActions}
         />
@@ -1747,6 +1843,29 @@ export function DocumentPane({
           ref={readerStageRef}
           className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
         >
+          <InPageFindBar
+            open={findOpen}
+            query={findQuery}
+            matchCount={findMatchCount}
+            activeIndex={findActiveIndex}
+            placeholder="在当前文档中查找…"
+            onQueryChange={(next) => {
+              setFindQuery(next);
+              setFindActiveIndex(0);
+            }}
+            onPrev={() =>
+              setFindActiveIndex((idx) =>
+                findMatchCount > 0 ? (idx - 1 + findMatchCount) % findMatchCount : 0,
+              )
+            }
+            onNext={() =>
+              setFindActiveIndex((idx) => (findMatchCount > 0 ? (idx + 1) % findMatchCount : 0))
+            }
+            onClose={() => {
+              setFindOpen(false);
+              setFindQuery("");
+            }}
+          />
           <ContentWidthHandles
             containerRef={readerStageRef}
             scrollportRef={scrollWrapRef}

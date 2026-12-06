@@ -683,6 +683,7 @@ export type JobSnapshot = {
   phases?: JobPhaseSnapshot[];
   metrics?: GenerationJobMetricsSnapshot | null;
   trace?: Array<{ text?: string; type?: string; detail?: string; ms?: number }>;
+  partial_answer?: string;
   result?: {
     id?: string;
     complete?: boolean;
@@ -779,7 +780,19 @@ export type AskResult = {
   retrieval_diagnostics?: AskRetrievalDiagnostics;
 };
 
-export type ModelProvider = "moonshot" | "deepseek" | "openai_compatible";
+export type ModelProvider = "moonshot" | "deepseek" | "openai_compatible" | "anthropic_compatible";
+
+export type ModelProbeResult = {
+  ok: boolean;
+  models?: string[];
+  endpoint?: string;
+  latency_ms?: number;
+  reply_preview?: string;
+  provider?: ModelProvider;
+  model?: string;
+  error?: string;
+  suggested_provider?: ModelProvider | null;
+};
 
 export type ModelProfileInput = {
   label: string;

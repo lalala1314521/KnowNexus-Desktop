@@ -47,42 +47,85 @@ def get_last_llm_error() -> str:
     return str(getattr(_last_llm_error_local, "message", "") or "")
 
 
-def get_llm(model: str | None = None, *, thinking_mode: str | None = None):
-    """统一的 LLM 工厂：所有调用点都应从这里获取模型实例。"""
-    if model is None:
-        from app.services.model_profiles import active_model_configuration
+def _model_disallows_custom_temperature(model_name: str) -> bool:
+    lower = (model_name or "").strip().lower()
+    return (
+        lower.startswith(("o1", "o3", "o4", "gpt-5"))
+        or "kimi-k2.5" in lower
+        or "deepseek-reasoner" in lower
+    )
 
-        provider, selected_model, api_key, endpoint_url = active_model_configuration()
-    elif model == config.MOONSHOT_MODEL:
-        provider, selected_model, api_key, endpoint_url = "moonshot", model, config.MOONSHOT_API_KEY, None
-    else:
-        provider, selected_model, api_key, endpoint_url = "deepseek", model, config.DEEPSEEK_API_KEY, None
+
+def build_llm(
+    provider: str,
+    selected_model: str,
+    api_key: str,
+    endpoint_url: str | None = None,
+    *,
+    thinking_mode: str | None = None,
+    timeout: int | None = None,
+):
+    """根据显式协议、模型标识、密钥与服务地址构造统一的 LangChain 兼容模型实例。"""
+    effective_timeout = timeout or config.LLM_REQUEST_TIMEOUT
+
     if provider == "moonshot":
         if thinking_mode is not None:
             raise ValueError("thinking_mode is only supported for DeepSeek")
+        if endpoint_url:
+            from langchain_openai import ChatOpenAI
+
+            kwargs: dict = {
+                "model": selected_model,
+                "api_key": api_key,
+                "base_url": endpoint_url,
+                "max_retries": 1,
+                "timeout": effective_timeout,
+            }
+            if not _model_disallows_custom_temperature(selected_model):
+                kwargs["temperature"] = 0.2
+            return ChatOpenAI(**kwargs)
         from app.services.moonshot_responses import MoonshotResponses
 
         return MoonshotResponses(selected_model, api_key)
+
+    if provider == "anthropic_compatible":
+        if thinking_mode is not None:
+            raise ValueError("thinking_mode is only supported for DeepSeek")
+        from app.services.anthropic_adapter import AnthropicCompatibleChat
+
+        return AnthropicCompatibleChat(
+            model=selected_model,
+            api_key=api_key,
+            endpoint_url=endpoint_url,
+            temperature=0.2,
+            timeout=effective_timeout,
+        )
+
     if provider == "openai_compatible":
-        is_deepseek_endpoint = "deepseek" in str(endpoint_url or "").lower()
+        from app.services.model_profiles import normalize_endpoint_url
+
+        normalized_url = normalize_endpoint_url(provider, endpoint_url) or endpoint_url
+        is_deepseek_endpoint = "deepseek" in str(normalized_url or "").lower()
         if thinking_mode is not None and not (is_deepseek_endpoint and thinking_mode == "disabled"):
             raise ValueError("thinking_mode is only supported for DeepSeek")
         from langchain_openai import ChatOpenAI
 
-        extra_kwargs = (
+        extra_kwargs: dict = (
             {"extra_body": {"thinking": {"type": "disabled"}}}
             if (is_deepseek_endpoint and thinking_mode == "disabled")
             else {}
         )
+        if not _model_disallows_custom_temperature(selected_model):
+            extra_kwargs["temperature"] = 0.2
         return ChatOpenAI(
             model=selected_model,
             api_key=api_key,
-            base_url=endpoint_url,
-            temperature=0.2,
+            base_url=normalized_url,
             max_retries=1,
-            timeout=config.LLM_REQUEST_TIMEOUT,
+            timeout=effective_timeout,
             **extra_kwargs,
         )
+
     from langchain_deepseek import ChatDeepSeek
 
     if thinking_mode not in (None, "disabled", "low"):
@@ -101,11 +144,30 @@ def get_llm(model: str | None = None, *, thinking_mode: str | None = None):
     return ChatDeepSeek(
         model=effective_model,
         api_key=api_key,
-        base_url=config.DEEPSEEK_BASE_URL,
+        base_url=endpoint_url or config.DEEPSEEK_BASE_URL,
         temperature=0.2,
         max_retries=1,
-        timeout=config.LLM_REQUEST_TIMEOUT,
+        timeout=effective_timeout,
         **thinking_options,
+    )
+
+
+def get_llm(model: str | None = None, *, thinking_mode: str | None = None):
+    """统一的 LLM 工厂：所有调用点都应从这里获取模型实例。"""
+    if model is None:
+        from app.services.model_profiles import active_model_configuration
+
+        provider, selected_model, api_key, endpoint_url = active_model_configuration()
+    elif model == config.MOONSHOT_MODEL:
+        provider, selected_model, api_key, endpoint_url = "moonshot", model, config.MOONSHOT_API_KEY, None
+    else:
+        provider, selected_model, api_key, endpoint_url = "deepseek", model, config.DEEPSEEK_API_KEY, None
+    return build_llm(
+        provider,
+        selected_model,
+        api_key,
+        endpoint_url,
+        thinking_mode=thinking_mode,
     )
 
 

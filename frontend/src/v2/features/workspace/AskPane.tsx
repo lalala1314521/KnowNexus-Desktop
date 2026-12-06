@@ -14,11 +14,13 @@ import {
   Loader2,
   MessageSquarePlus,
   PanelLeft,
+  Pencil,
   RotateCcw,
   Search,
   SendHorizontal,
   Sparkles,
   Square,
+  StickyNote,
   Trash2,
   X,
 } from "lucide-react";
@@ -43,6 +45,7 @@ import { scrollIntoViewSafe } from "../../lib/motion";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
 import { useAnnotationStore } from "../../stores/annotationStore";
+import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import {
   buildAllScope,
   buildSourceScope,
@@ -59,7 +62,7 @@ import {
 import { useUiStore } from "../../stores/uiStore";
 
 const ASK_TIMEOUT_MS = 125_000;
-const ASK_POLL_MS = 500;
+const ASK_POLL_MS = 180;
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -163,6 +166,7 @@ export function AskPane({
   const updateSession = useAskSessionStore((s) => s.updateSession);
   const deleteSession = useAskSessionStore((s) => s.deleteSession);
   const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
+  const addStandaloneNote = useNotesExtensionStore((s) => s.addStandaloneNote);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [historyOpen, setHistoryOpen] = useState(!compactIsland && !sourcePaneOpen);
@@ -174,10 +178,13 @@ export function AskPane({
   const [runStatus, setRunStatus] = useState<RunStatus>("idle");
   const [stageText, setStageText] = useState("");
   const [liveTrace, setLiveTrace] = useState<V2AskTraceStep[]>([]);
+  const [liveAnswer, setLiveAnswer] = useState("");
   const [runError, setRunError] = useState("");
   const [elapsedSec, setElapsedSec] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedNoteIds, setSavedNoteIds] = useState<Record<string, boolean>>({});
+  const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
+  const [editingTurnDraft, setEditingTurnDraft] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef("");
@@ -283,7 +290,7 @@ export function AskPane({
 
   useEffect(() => {
     scrollIntoViewSafe(scrollEndRef.current, { block: "end" });
-  }, [session.turns.length, runStatus, liveTrace.length]);
+  }, [session.turns.length, runStatus, liveTrace.length, liveAnswer]);
 
   useEffect(() => {
     if (runStatus !== "running" && runStatus !== "cancelling") {
@@ -361,19 +368,32 @@ export function AskPane({
     });
   };
 
-  const submitQuestion = async (rawQuestion: string, isRetry = false) => {
+  const submitQuestion = async (
+    rawQuestion: string,
+    isRetry = false,
+    replaceFromIndex?: number,
+  ) => {
     const question = rawQuestion.trim();
     if (!question || runStatus === "running" || runStatus === "cancelling") return;
 
     const threadId = session.threadId;
     lastQuestionRef.current = question;
     userCancelledRef.current = false;
+    setEditingTurnId(null);
+    setEditingTurnDraft("");
     setRunError("");
     setLiveTrace([]);
+    setLiveAnswer("");
     setRunStatus("running");
     setStageText("正在准备检索范围…");
 
-    if (!isRetry) {
+    if (typeof replaceFromIndex === "number" && replaceFromIndex >= 0) {
+      updateSession(threadId, (cur) => ({
+        ...cur,
+        turns: [...cur.turns.slice(0, replaceFromIndex), makeUserTurn(question)],
+        updatedAt: new Date().toISOString(),
+      }));
+    } else if (!isRetry) {
       updateSession(threadId, (cur) => ({
         ...cur,
         turns: [...cur.turns, makeUserTurn(question)],
@@ -429,6 +449,9 @@ export function AskPane({
           latestTrace = snap.trace;
           setLiveTrace(snap.trace);
         }
+        if (typeof snap.partial_answer === "string" && snap.partial_answer.length > 0) {
+          setLiveAnswer(snap.partial_answer);
+        }
         if (typeof snap.elapsed_ms === "number" && snap.elapsed_ms > 0) {
           latestElapsedMs = snap.elapsed_ms;
         }
@@ -441,6 +464,7 @@ export function AskPane({
           setRunStatus("cancelled");
           setStageText("");
           setLiveTrace([]);
+          setLiveAnswer("");
           return;
         }
         if (st === "failed" || st === "error") {
@@ -464,6 +488,7 @@ export function AskPane({
       setRunStatus("idle");
       setStageText("");
       setLiveTrace([]);
+      setLiveAnswer("");
     } catch (err) {
       if (controller.signal.aborted) {
         if (userCancelledRef.current) {
@@ -478,6 +503,7 @@ export function AskPane({
       }
       setStageText("");
       setLiveTrace([]);
+      setLiveAnswer("");
     } finally {
       window.clearTimeout(deadline);
       abortRef.current = null;
@@ -563,6 +589,47 @@ export function AskPane({
     else navigate("/notes");
   };
 
+  const handleSaveThreadAsNote = () => {
+    if (session.turns.length === 0) return;
+    const noteTitle = `伴读整理：${sessionDisplayTitle(session)}`;
+    const lines: string[] = [
+      `> 问答范围：${cleanScopeLabel} · 共 ${session.turns.length} 条记录`,
+      "",
+    ];
+    let qIndex = 0;
+    for (const turn of session.turns) {
+      if (turn.role === "user") {
+        qIndex += 1;
+        lines.push(`## 问 ${qIndex}：${turn.text.trim().replace(/\s+/g, " ")}`, "");
+      } else {
+        lines.push(turn.text.trim(), "");
+        if (turn.citations && turn.citations.length > 0) {
+          lines.push("**参考出处**");
+          turn.citations.forEach((cite, idx) => {
+            lines.push(
+              `- [${idx + 1}] ${cleanDisplayTitle(cite.title, cite.title)}${cite.locator ? `（${cite.locator}）` : ""}`,
+            );
+          });
+          lines.push("");
+        }
+      }
+    }
+    const created = addStandaloneNote({
+      title: noteTitle,
+      body: lines.join("\n").trim(),
+      tags: ["AI伴读"],
+      color: "sky",
+    });
+    pushToast({
+      kind: "success",
+      title: "已将整段对话沉淀为笔记",
+      action: {
+        label: "打开笔记",
+        onClick: () => navigate(`/notes?id=${encodeURIComponent(created.id)}`),
+      },
+    });
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
@@ -620,6 +687,18 @@ export function AskPane({
                 >
                   <BookOpen className="h-3.5 w-3.5" />
                   <span className="hidden sm:inline">{sourcePaneOpen ? "隐藏原文" : "查看原文"}</span>
+                </Button>
+              ) : null}
+              {session.turns.length > 0 ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={handleSaveThreadAsNote}
+                  title="将整段伴读对话整理沉淀为一篇独立笔记"
+                  className="h-7 px-2.5 text-xs"
+                >
+                  <StickyNote className="h-3.5 w-3.5 text-[var(--warm)]" />
+                  <span className="hidden sm:inline">沉淀为笔记</span>
                 </Button>
               ) : null}
               <Button
@@ -849,14 +928,69 @@ export function AskPane({
               </div>
             ) : (
               session.turns.map((turn, turnIdx) => (
-                <div key={turn.id} className={cn(turn.role === "user" ? "flex justify-end" : "")}>
+                <div key={turn.id} className={cn(turn.role === "user" ? "flex justify-end group" : "")}>
                   {turn.role === "user" ? (
-                    <div
-                      style={{ maxWidth: "85%" }}
-                      className="rounded-2xl rounded-tr-sm bg-[var(--bg-subtle)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--ink-primary)] whitespace-pre-wrap"
-                    >
-                      {turn.text}
-                    </div>
+                    editingTurnId === turn.id ? (
+                      <div className="w-full max-w-[85%] rounded-2xl border border-[var(--accent)] bg-[var(--bg-surface)] p-2.5 space-y-2">
+                        <textarea
+                          rows={2}
+                          autoFocus
+                          value={editingTurnDraft}
+                          onChange={(e) => setEditingTurnDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              setEditingTurnId(null);
+                            } else if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              if (editingTurnDraft.trim() && !isRunning) {
+                                void submitQuestion(editingTurnDraft, false, turnIdx);
+                              }
+                            }
+                          }}
+                          className="w-full bg-transparent text-sm leading-relaxed text-[var(--ink-primary)] focus:outline-none resize-none"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() => setEditingTurnId(null)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={!editingTurnDraft.trim() || isRunning}
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() => void submitQuestion(editingTurnDraft, false, turnIdx)}
+                          >
+                            重新发送
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-end gap-1.5 max-w-[85%]">
+                        {!isRunning ? (
+                          <button
+                            type="button"
+                            title="编辑此条提问并重新发送"
+                            aria-label="编辑并重发此条提问"
+                            onClick={() => {
+                              setEditingTurnId(turn.id);
+                              setEditingTurnDraft(turn.text);
+                            }}
+                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 h-6 w-6 rounded-full inline-flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-opacity shrink-0"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                        ) : null}
+                        <div className="rounded-2xl rounded-tr-sm bg-[var(--bg-subtle)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--ink-primary)] whitespace-pre-wrap">
+                          {turn.text}
+                        </div>
+                      </div>
+                    )
                   ) : (
                     <div className="space-y-3">
                       <div className="flex items-center justify-between gap-2">
@@ -959,9 +1093,9 @@ export function AskPane({
               ))
             )}
 
-            {/* Live Running Indicator + Real-Time Agent Trace */}
+            {/* Live Running Indicator + Real-Time Agent Trace + Streaming Answer */}
             {isRunning ? (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[var(--bg-subtle)]">
                   <div className="flex items-center gap-2.5 text-xs text-[var(--ink-secondary)]">
                     <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)] shrink-0" />
@@ -981,6 +1115,17 @@ export function AskPane({
                   </Button>
                 </div>
                 {liveTrace.length > 0 ? <AgentTraceAccordion trace={liveTrace} live /> : null}
+                {liveAnswer ? (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center gap-2">
+                      <span className="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
+                      <span className="text-xs font-medium text-[var(--ink-secondary)]">
+                        脉络 Agent · 正在输出
+                      </span>
+                    </div>
+                    <MarkdownView content={liveAnswer} onObjectClick={handleObjectClick} />
+                  </div>
+                ) : null}
               </div>
             ) : null}
 

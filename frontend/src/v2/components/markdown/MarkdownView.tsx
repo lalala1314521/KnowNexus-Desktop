@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { api } from "../../../api";
 import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanDisplayTitle } from "../../lib/format";
@@ -103,6 +104,71 @@ function MarkdownLink({ href, children, ...props }: ComponentPropsWithoutRef<"a"
     <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
       {children}
     </a>
+  );
+}
+
+const ATTACHMENT_URL_RE = /^\/api\/v1\/workspace\/attachments\/([0-9a-f]{64}\.(?:png|jpg|jpeg|webp|gif))$/;
+const attachmentBlobCache = new Map<string, string>();
+
+function MarkdownImage({ src, alt, className, ...props }: ComponentPropsWithoutRef<"img">) {
+  const attachmentMatch = src ? ATTACHMENT_URL_RE.exec(src) : null;
+  const attachmentId = attachmentMatch?.[1] ?? null;
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(() => {
+    if (!attachmentId) return src ?? null;
+    return attachmentBlobCache.get(attachmentId) ?? null;
+  });
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!attachmentId) {
+      setResolvedSrc(src ?? null);
+      setFailed(false);
+      return;
+    }
+    const cached = attachmentBlobCache.get(attachmentId);
+    if (cached) {
+      setResolvedSrc(cached);
+      setFailed(false);
+      return;
+    }
+    const controller = new AbortController();
+    setFailed(false);
+    void api
+      .fetchWorkspaceAttachmentBlob(attachmentId, controller.signal)
+      .then((blob) => {
+        const objectUrl = URL.createObjectURL(blob);
+        attachmentBlobCache.set(attachmentId, objectUrl);
+        setResolvedSrc(objectUrl);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      });
+    return () => controller.abort();
+  }, [attachmentId, src]);
+
+  if (attachmentId && failed) {
+    return (
+      <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-muted)]">
+        图片附件暂时无法加载（{alt || attachmentId.slice(0, 8)}）
+      </span>
+    );
+  }
+  if (attachmentId && !resolvedSrc) {
+    return (
+      <span className="inline-block h-28 w-44 rounded-xl bg-[var(--bg-subtle)] animate-pulse" />
+    );
+  }
+  return (
+    <img
+      src={resolvedSrc ?? undefined}
+      alt={alt ?? ""}
+      loading="lazy"
+      className={cn(
+        "my-3 max-w-full max-h-[480px] rounded-xl border border-[var(--border-default)] object-contain bg-[var(--bg-subtle)]",
+        className,
+      )}
+      {...props}
+    />
   );
 }
 
@@ -549,6 +615,7 @@ export function MarkdownView({
   const components = useMemo<Components>(
     () => ({
       a: MarkdownLink,
+      img: MarkdownImage,
       pre: CodeBlockFrame,
       p: ({ children, ...props }) => <p {...props}>{renderChildren(children)}</p>,
       li: ({ children, ...props }) => <li {...props}>{renderChildren(children)}</li>,

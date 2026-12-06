@@ -48,6 +48,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../../components/ui/DropdownMenu";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { LibraryEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { EmptyState } from "../../components/ui/EmptyState";
 import {
@@ -285,7 +286,42 @@ export default function LibraryPage() {
   const createCollection = useUiStore((s) => s.createCollection);
   const deleteCollection = useUiStore((s) => s.deleteCollection);
   const toggleSourceInCollection = useUiStore((s) => s.toggleSourceInCollection);
+  const batchUpdateCollectionSources = useUiStore((s) => s.batchUpdateCollectionSources);
   const [customizeSource, setCustomizeSource] = useState<SourceSummary | null>(null);
+  const [batchSpaceOpen, setBatchSpaceOpen] = useState(false);
+  const [batchSpaceName, setBatchSpaceName] = useState("");
+  const [batchArchiving, setBatchArchiving] = useState(false);
+
+  const handleBatchArchiveSelected = async () => {
+    const targets = sources.filter((s) => selectedIds.includes(s.id) && !s.archived_at);
+    if (targets.length === 0 || batchArchiving) return;
+    setBatchArchiving(true);
+    let archivedCount = 0;
+    try {
+      for (const item of targets) {
+        try {
+          await api.archiveSource(item.id);
+          archivedCount += 1;
+        } catch {
+          // Continue archiving remaining selected items.
+        }
+      }
+      if (archivedCount > 0) {
+        invalidateWorkspace();
+        setSelectedIds([]);
+        setStudySelectMode(false);
+        pushToast({
+          kind: "success",
+          title: `已批量归档 ${archivedCount} 份资料`,
+          description: "可在「含归档」或回收站中随时恢复。",
+        });
+      } else {
+        pushToast({ kind: "error", title: "批量归档失败，请重试" });
+      }
+    } finally {
+      setBatchArchiving(false);
+    }
+  };
 
   const handleSaveSourceCustomization = async (
     target: SourceSummary,
@@ -1290,7 +1326,7 @@ export default function LibraryPage() {
               </div>
             </div>
 
-            {/* Multi-Select Study Action Bar */}
+            {/* Multi-Select Study & Batch Management Bar */}
             {studySelectMode || selectedIds.length > 0 ? (
               <div className="mx-5 sm:mx-6 mt-2.5 px-4 py-2 rounded-xl bg-[var(--accent-soft)] flex flex-wrap items-center justify-between gap-3 shrink-0">
                 <div className="flex items-center gap-2 text-xs sm:text-sm text-[var(--accent)]">
@@ -1298,8 +1334,21 @@ export default function LibraryPage() {
                   {selectedIds.length > 0 ? (
                     <span className="font-medium tabular-nums">已选择 {selectedIds.length} 份资料</span>
                   ) : (
-                    <span>点选多份资料，发起跨文档 AI 联合问答或归入专题</span>
+                    <span>点选多份资料，发起跨文档 AI 联合问答、批量归入专题或批量归档</span>
                   )}
+                  {filtered.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const filteredIds = filtered.map((s) => s.id);
+                        const allPicked = filteredIds.every((id) => selectedIds.includes(id));
+                        setSelectedIds(allPicked ? [] : filteredIds);
+                      }}
+                      className="text-xs underline underline-offset-2 opacity-85 hover:opacity-100 ml-1"
+                    >
+                      {filtered.every((s) => selectedIds.includes(s.id)) ? "取消全选" : "全选当前"}
+                    </button>
+                  ) : null}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
@@ -1314,24 +1363,123 @@ export default function LibraryPage() {
                     <MessageSquare className="h-3.5 w-3.5" />
                     针对所选提问
                   </Button>
+
+                  <Popover open={batchSpaceOpen} onOpenChange={setBatchSpaceOpen}>
+                    <PopoverTrigger asChild>
+                      <Button size="sm" variant="secondary" disabled={selectedIds.length === 0}>
+                        <FolderPlus className="h-3.5 w-3.5" />
+                        归入 / 移出专题
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="end" sideOffset={6} className="w-68 p-2.5 rounded-2xl space-y-2">
+                      <p className="px-1 text-xs font-semibold text-[var(--ink-primary)]">
+                        管理所选 {selectedIds.length} 份资料的专题归属
+                      </p>
+                      {collections.length > 0 ? (
+                        <ul className="max-h-48 overflow-y-auto space-y-1">
+                          {collections.map((col) => {
+                            const matchedCount = selectedIds.filter((id) =>
+                              col.sourceIds.includes(id),
+                            ).length;
+                            const allIn = matchedCount === selectedIds.length;
+                            return (
+                              <li
+                                key={col.id}
+                                className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs"
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className="h-2.5 w-2.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: col.color }}
+                                  />
+                                  <span className="truncate text-[var(--ink-primary)]">{col.name}</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const mode = allIn ? "remove" : "add";
+                                    const ok = await batchUpdateCollectionSources(
+                                      col.id,
+                                      selectedIds,
+                                      mode,
+                                    );
+                                    if (ok) {
+                                      pushToast({
+                                        kind: "success",
+                                        title:
+                                          mode === "add"
+                                            ? `已将 ${selectedIds.length} 份资料加入「${col.name}」`
+                                            : `已从「${col.name}」移出 ${selectedIds.length} 份资料`,
+                                      });
+                                    }
+                                  }}
+                                  className={cn(
+                                    "px-2 py-0.5 rounded-md text-[11px] font-medium shrink-0 transition-colors",
+                                    allIn
+                                      ? "bg-[var(--danger-soft)] text-[var(--danger)]"
+                                      : "bg-[var(--accent-soft)] text-[var(--accent)]",
+                                  )}
+                                >
+                                  {allIn ? "全部移出" : matchedCount > 0 ? "补齐加入" : "批量加入"}
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      ) : (
+                        <p className="px-1 text-xs text-[var(--ink-muted)]">暂无专题，可在下方新建并直接归入。</p>
+                      )}
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          const clean = batchSpaceName.trim();
+                          if (!clean) return;
+                          const created = await createCollection(clean, undefined, selectedIds);
+                          if (created) {
+                            setBatchSpaceName("");
+                            setBatchSpaceOpen(false);
+                            pushToast({
+                              kind: "success",
+                              title: `已新建专题「${created.name}」并归入 ${selectedIds.length} 份资料`,
+                            });
+                          }
+                        }}
+                        className="flex items-center gap-1.5 pt-2 border-t border-[var(--border-default)]"
+                      >
+                        <input
+                          value={batchSpaceName}
+                          onChange={(e) => setBatchSpaceName(e.target.value)}
+                          placeholder="新建专题名…"
+                          className="flex-1 min-w-0 h-7 px-2.5 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                        />
+                        <Button size="sm" variant="primary" type="submit" disabled={!batchSpaceName.trim()} className="h-7 px-2.5 text-xs">
+                          新建
+                        </Button>
+                      </form>
+                    </PopoverContent>
+                  </Popover>
+
                   <Button
                     size="sm"
-                    variant="secondary"
-                    disabled={selectedIds.length === 0}
-                    onClick={() => {
-                      setActiveSpace("collections");
-                      setCreatingCollection(true);
-                    }}
+                    variant="outline"
+                    disabled={selectedIds.length === 0 || batchArchiving}
+                    onClick={() => void handleBatchArchiveSelected()}
                   >
-                    <FolderPlus className="h-3.5 w-3.5" />
-                    归入专题
+                    {batchArchiving ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Archive className="h-3.5 w-3.5" />
+                    )}
+                    批量归档
                   </Button>
+
                   <Button
                     size="sm"
                     variant="ghost"
                     onClick={() => {
                       setStudySelectMode(false);
                       setSelectedIds([]);
+                      setBatchSpaceOpen(false);
                     }}
                   >
                     退出

@@ -421,6 +421,44 @@ class WorkspacePersistenceTests(unittest.TestCase):
         self.assertIsNone(repository.update_source_title(src["id"], "   "))
         self.assertIsNone(repository.update_source_title("nonexistent-id", "新标题"))
 
+    def test_workspace_attachment_upload_and_path_containment(self) -> None:
+        from app.web.routers.workspace import _store_image_attachment, workspace_get_attachment
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        data = _store_image_attachment(png_bytes, "clip.png", "image/png")
+        self.assertTrue(data["id"].endswith(".png"))
+        self.assertEqual(data["url"], f"/api/v1/workspace/attachments/{data['id']}")
+
+        served = workspace_get_attachment(data["id"])
+        self.assertEqual(Path(served.path).read_bytes(), png_bytes)
+
+        with self.assertRaises(ApiError) as bad_id:
+            workspace_get_attachment("../secret.png")
+        self.assertEqual(bad_id.exception.status, 400)
+
+        with self.assertRaises(ApiError) as bad_magic:
+            _store_image_attachment(b"not-an-image", "evil.exe", "application/octet-stream")
+        self.assertEqual(bad_magic.exception.status, 400)
+
+    def test_ask_llm_streams_tokens_via_on_token(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.services import knowledge as ks
+
+        class FakeStreamLLM:
+            def stream(self, _messages):
+                yield SimpleNamespace(content="第一段")
+                yield SimpleNamespace(content="第二段")
+
+        tokens: list[str] = []
+        with (
+            patch("app.services.model_profiles.model_available", return_value=True),
+            patch.object(ks, "get_llm", return_value=FakeStreamLLM()),
+        ):
+            answer = ks.ask_llm("测试问题", "测试上下文", on_token=tokens.append)
+        self.assertEqual(answer, "第一段第二段")
+        self.assertEqual(tokens, ["第一段", "第二段"])
+
 
 if __name__ == "__main__":
     unittest.main()

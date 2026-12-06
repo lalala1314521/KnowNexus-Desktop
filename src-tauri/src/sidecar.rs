@@ -22,6 +22,7 @@ pub struct SidecarConnection {
     pub auth_token: String,
     pub data_dir: Option<String>,
     pub backup_dir: Option<String>,
+    pub log_dir: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +119,7 @@ impl SidecarManager {
                 auth_token: String::new(),
                 data_dir: None,
                 backup_dir: None,
+                log_dir: None,
             }),
             child: Mutex::new(None),
             status: Mutex::new(SidecarStatus {
@@ -207,6 +209,7 @@ impl SidecarManager {
                 auth_token: String::new(),
                 data_dir: None,
                 backup_dir: None,
+                log_dir: None,
             })
     }
 
@@ -297,9 +300,10 @@ impl SidecarManager {
         let data_dir = resolve_writable_data_dir(app)?;
         recover_pending_restore_if_needed(&data_dir);
         let backup_dir = resolve_writable_backup_dir(app, &data_dir);
+        let log_dir = resolve_writable_log_dir(app, &data_dir);
 
         let token = generate_hex_token();
-        let mut cmd = build_sidecar_command(&data_dir, &backup_dir, &token)?;
+        let mut cmd = build_sidecar_command(&data_dir, &backup_dir, &log_dir, &token)?;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -373,6 +377,7 @@ impl SidecarManager {
             auth_token: token,
             data_dir: Some(data_dir.to_string_lossy().to_string()),
             backup_dir: Some(backup_dir.to_string_lossy().to_string()),
+            log_dir: Some(log_dir.to_string_lossy().to_string()),
         };
 
         if let Ok(mut slot) = self.connection.lock() {
@@ -415,6 +420,7 @@ impl SidecarManager {
                     auth_token: String::new(),
                     data_dir: None,
                     backup_dir: None,
+                    log_dir: None,
                 },
             ),
             Err(_) => return,
@@ -643,6 +649,14 @@ fn resolve_writable_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
             candidates.push(PathBuf::from(trimmed));
         }
     }
+    if let Some(prefs) = app.try_state::<crate::preferences::PreferencesState>() {
+        if let Some(custom) = prefs.snapshot().custom_data_dir {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+    }
     if let Ok(app_data) = app.path().app_data_dir() {
         candidates.push(app_data);
     }
@@ -703,6 +717,14 @@ pub(crate) fn resolve_writable_backup_dir(app: &AppHandle, data_dir: &std::path:
             candidates.push(PathBuf::from(trimmed));
         }
     }
+    if let Some(prefs) = app.try_state::<crate::preferences::PreferencesState>() {
+        if let Some(custom) = prefs.snapshot().custom_backup_dir {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+    }
     if let Ok(local_data) = app.path().app_local_data_dir() {
         candidates.push(local_data.join("backups"));
     }
@@ -724,6 +746,112 @@ pub(crate) fn resolve_writable_backup_dir(app: &AppHandle, data_dir: &std::path:
     }
 
     std::env::temp_dir().join("knownexus-backups")
+}
+
+pub(crate) fn resolve_writable_log_dir(app: &AppHandle, data_dir: &std::path::Path) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(explicit) = std::env::var("KNOWNEXUS_LOG_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(prefs) = app.try_state::<crate::preferences::PreferencesState>() {
+        if let Some(custom) = prefs.snapshot().custom_log_dir {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    candidates.push(data_dir.join("logs"));
+
+    for cand in candidates {
+        if crate::is_dir_writable(&cand) {
+            return cand;
+        }
+    }
+    data_dir.join("logs")
+}
+
+fn copy_dir_recursive_no_symlinks(src: &std::path::Path, dst: &std::path::Path) -> Result<bool, String> {
+    if !src.is_dir() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("无法创建目标子目录 {}: {e}", dst.display()))?;
+    let mut copied_any = false;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("无法读取源目录 {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let meta = match std::fs::symlink_metadata(&src_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if meta.is_dir() {
+            if copy_dir_recursive_no_symlinks(&src_path, &dst_path)? {
+                copied_any = true;
+            }
+        } else if meta.is_file() && !dst_path.exists() {
+            std::fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("复制文件失败 ({}): {e}", src_path.display()))?;
+            copied_any = true;
+        }
+    }
+    Ok(copied_any)
+}
+
+/// Non-destructively migrate core KnowNexus files from `old_dir` to `new_dir` when
+/// switching `data_dir`. Skips migration if `new_dir/learning_agent.db` already exists.
+pub(crate) fn migrate_data_dir_non_destructive(
+    old_dir: &std::path::Path,
+    new_dir: &std::path::Path,
+) -> Result<bool, String> {
+    let old_norm = old_dir.canonicalize().unwrap_or_else(|_| old_dir.to_path_buf());
+    let new_norm = new_dir.canonicalize().unwrap_or_else(|_| new_dir.to_path_buf());
+    if old_norm == new_norm || !old_norm.is_dir() {
+        return Ok(false);
+    }
+    if new_norm.join("learning_agent.db").exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&new_norm)
+        .map_err(|e| format!("无法创建新数据目录 {}: {e}", new_norm.display()))?;
+    let mut copied = false;
+    for fname in ["learning_agent.db", "learning_agent.db-wal", "learning_agent.db-shm"] {
+        let src = old_norm.join(fname);
+        if src.is_file() {
+            let meta = std::fs::symlink_metadata(&src)
+                .map_err(|e| format!("无法读取源文件属性: {e}"))?;
+            if !meta.file_type().is_symlink() {
+                std::fs::copy(&src, new_norm.join(fname))
+                    .map_err(|e| format!("迁移数据库文件 {fname} 失败: {e}"))?;
+                copied = true;
+            }
+        }
+    }
+    for folder in ["source_objects", "note_attachments", "secrets"] {
+        let src_dir = old_norm.join(folder);
+        if src_dir.is_dir() {
+            let meta = std::fs::symlink_metadata(&src_dir)
+                .map_err(|e| format!("无法读取源目录属性: {e}"))?;
+            if !meta.file_type().is_symlink()
+                && copy_dir_recursive_no_symlinks(&src_dir, &new_norm.join(folder))?
+            {
+                copied = true;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+pub(crate) fn is_path_inside(candidate: &std::path::Path, root: &std::path::Path) -> bool {
+    path_is_inside(candidate, root)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -830,6 +958,7 @@ pub fn swap_data_dir_with_staging(
 fn build_sidecar_command(
     data_dir: &PathBuf,
     backup_dir: &PathBuf,
+    log_dir: &PathBuf,
     token: &str,
 ) -> Result<Command, String> {
     let parent_pid = std::process::id().to_string();
@@ -853,6 +982,7 @@ fn build_sidecar_command(
 
     cmd.env("KNOWNEXUS_DATA_DIR", data_dir)
         .env("KNOWNEXUS_BACKUP_DIR", backup_dir)
+        .env("KNOWNEXUS_LOG_DIR", log_dir)
         .env("KNOWNEXUS_SIDECAR_TOKEN", token)
         .env("KNOWNEXUS_PARENT_PID", parent_pid)
         .env("PYTHONUNBUFFERED", "1");

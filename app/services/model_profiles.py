@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from collections.abc import Iterator
@@ -11,6 +14,7 @@ import sqlite3
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
 from cryptography.fernet import Fernet, InvalidToken
 
 from app.config import PROJECT_ROOT, config, resolve_data_dir, resolve_vault_key_path
@@ -22,7 +26,14 @@ _ENV_MODELS = (
     ("env:deepseek", "DeepSeek（环境变量）", "deepseek"),
     ("env:moonshot", "Kimi（环境变量）", "moonshot"),
 )
-_ALLOWED_PROVIDERS = {"moonshot", "deepseek", "openai_compatible"}
+_ALLOWED_PROVIDERS = {"moonshot", "deepseek", "openai_compatible", "anthropic_compatible"}
+_LOCAL_NO_KEY_SENTINEL = "local-no-key"
+_STRIP_ENDPOINT_SUFFIXES = (
+    "/chat/completions",
+    "/messages",
+    "/responses",
+    "/models",
+)
 
 
 @contextmanager
@@ -206,22 +217,61 @@ def list_model_profiles() -> dict:
     return {"profiles": profiles, "active_id": _resolve_active_id(profiles, selected_id)}
 
 
+def _is_local_or_lan_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip().lower()
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def normalize_endpoint_url(provider: str, endpoint_url: str | None) -> str | None:
+    """规范化服务地址：自动剥离误粘贴的 /chat/completions、/messages 等接口后缀。"""
+    cleaned = (endpoint_url or "").strip().rstrip("/")
+    if not cleaned:
+        if provider == "anthropic_compatible":
+            return "https://api.anthropic.com/v1"
+        return None
+    lower = cleaned.lower()
+    for suffix in _STRIP_ENDPOINT_SUFFIXES:
+        if lower.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+            break
+    return cleaned or None
+
+
+def _is_local_http_endpoint(endpoint_url: str | None) -> bool:
+    if not endpoint_url:
+        return False
+    try:
+        parsed = urlsplit(endpoint_url)
+    except ValueError:
+        return False
+    return parsed.scheme == "http" and _is_local_or_lan_host(parsed.hostname)
+
+
 def _validated_profile_fields(
     label: str, provider: str, model: str, endpoint_url: str | None
 ) -> tuple[str, str, str, str | None]:
     if provider not in _ALLOWED_PROVIDERS:
-        raise ModelProfileError("不支持的模型供应商")
+        raise ModelProfileError("不支持的模型供应商协议")
     label, model = label.strip(), model.strip()
     if not label or not model:
         raise ModelProfileError("名称和模型标识不能为空")
-    endpoint_url = (endpoint_url or "").strip().rstrip("/") or None
-    if provider == "openai_compatible":
+    endpoint_url = normalize_endpoint_url(provider, endpoint_url)
+    requires_endpoint = provider in {"openai_compatible", "anthropic_compatible"}
+    if requires_endpoint or endpoint_url:
         try:
             parsed = urlsplit(endpoint_url or "")
-            local_http = parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+            local_http = parsed.scheme == "http" and _is_local_or_lan_host(parsed.hostname)
             if (
                 not parsed.hostname
-                or parsed.scheme != "https" and not local_http
+                or (parsed.scheme != "https" and not local_http)
                 or parsed.username
                 or parsed.password
                 or parsed.query
@@ -230,10 +280,8 @@ def _validated_profile_fields(
                 raise ValueError
         except ValueError:
             raise ModelProfileError(
-                "兼容接口地址必须是 HTTPS；本机调试可用 localhost HTTP，且不能带密钥、查询参数或片段"
+                "兼容接口地址必须是 HTTPS；本机或局域网服务（如 Ollama/LM Studio）可使用 HTTP，且不能带内嵌凭据、查询参数或片段"
             ) from None
-    elif endpoint_url:
-        raise ModelProfileError("只有 OpenAI 兼容接口需要填写自定义地址")
     return label, provider, model, endpoint_url
 
 
@@ -259,9 +307,12 @@ def add_model_profile(label: str, provider: str, model: str, api_key: str, endpo
     label, provider, model, endpoint_url = _validated_profile_fields(
         label, provider, model, endpoint_url
     )
-    api_key = api_key.strip()
+    api_key = (api_key or "").strip()
     if not api_key:
-        raise ModelProfileError("名称、模型标识和密钥不能为空")
+        if _is_local_http_endpoint(endpoint_url):
+            api_key = _LOCAL_NO_KEY_SENTINEL
+        else:
+            raise ModelProfileError("名称、模型标识和密钥不能为空（本机/局域网模型可留空密钥）")
     profile_id = uuid.uuid4().hex
     encrypted = _fernet(create_if_missing=True).encrypt(api_key.encode("utf-8")).decode("ascii")
     init_db()
@@ -391,3 +442,195 @@ def model_available() -> bool:
         return bool(active_model_configuration()[2])
     except ModelProfileError:
         return False
+
+
+def _resolve_probe_credentials(
+    provider: str,
+    model: str | None,
+    api_key: str | None,
+    endpoint_url: str | None,
+    profile_id: str | None = None,
+) -> tuple[str, str, str, str | None]:
+    resolved_provider = (provider or "").strip()
+    if resolved_provider not in _ALLOWED_PROVIDERS:
+        raise ModelProfileError("不支持的模型供应商协议")
+
+    resolved_model = (model or "").strip()
+    resolved_endpoint = normalize_endpoint_url(resolved_provider, endpoint_url)
+    resolved_key = (api_key or "").strip()
+
+    if not resolved_key and profile_id:
+        _profiles, _selected, stored = _read_profile_state()
+        if profile_id in stored:
+            enc = stored[profile_id].get("encrypted_key")
+            if enc:
+                try:
+                    resolved_key = _fernet().decrypt(enc.encode("ascii")).decode("utf-8")
+                except (InvalidToken, UnicodeError, AttributeError) as exc:
+                    raise ModelProfileError("无法读取已保存密钥，请重新粘贴 API Key") from exc
+        elif profile_id == "env:deepseek":
+            resolved_key = config.DEEPSEEK_API_KEY
+        elif profile_id == "env:moonshot":
+            resolved_key = config.MOONSHOT_API_KEY
+
+    if not resolved_key and _is_local_http_endpoint(resolved_endpoint):
+        resolved_key = _LOCAL_NO_KEY_SENTINEL
+
+    if resolved_endpoint:
+        # 复用完整 URL 安全校验
+        _validated_profile_fields("probe", resolved_provider, resolved_model or "probe", resolved_endpoint)
+    elif resolved_provider in {"openai_compatible", "anthropic_compatible"}:
+        _validated_profile_fields("probe", resolved_provider, resolved_model or "probe", resolved_endpoint)
+
+    return resolved_provider, resolved_model, resolved_key, resolved_endpoint
+
+
+def _models_list_url(provider: str, endpoint_url: str | None) -> str:
+    if endpoint_url:
+        base = endpoint_url.rstrip("/")
+        if re.search(r"/v\d+(?:beta\d*)?$", base, re.IGNORECASE) or "/compatible-mode" in base.lower() or "/openai" in base.lower():
+            return f"{base}/models"
+        return f"{base}/models"
+    if provider == "deepseek":
+        return f"{config.DEEPSEEK_BASE_URL.rstrip('/')}/models"
+    if provider == "moonshot":
+        return "https://api.moonshot.cn/v1/models"
+    return "https://api.anthropic.com/v1/models"
+
+
+def _suggest_alternate_protocol(provider: str, model: str, endpoint_url: str | None, err_text: str) -> str | None:
+    lower_err = err_text.lower()
+    lower_ep = (endpoint_url or "").lower()
+    lower_model = (model or "").lower()
+    if provider == "openai_compatible":
+        if (
+            "/messages" in lower_err
+            or "anthropic" in lower_err
+            or "not supported on /chat/completions" in lower_err
+            or (
+                "opencode.ai" in lower_ep
+                and any(k in lower_model for k in ("claude", "minimax", "qwen"))
+                and any(code in lower_err for code in ("400", "404", "405", "not found", "unsupported"))
+            )
+        ):
+            return "anthropic_compatible"
+    elif provider == "anthropic_compatible":
+        if (
+            "/chat/completions" in lower_err
+            or "openai" in lower_err
+            or (
+                "opencode.ai" in lower_ep
+                and any(k in lower_model for k in ("gpt", "deepseek", "glm", "kimi", "mimo"))
+                and any(code in lower_err for code in ("400", "404", "405", "not found", "unsupported"))
+            )
+        ):
+            return "openai_compatible"
+    return None
+
+
+def probe_model_endpoint(
+    *,
+    action: str,
+    provider: str,
+    model: str | None = None,
+    api_key: str | None = None,
+    endpoint_url: str | None = None,
+    profile_id: str | None = None,
+) -> dict:
+    """探测模型接口：支持拉取可用模型列表（models）或发起最小连通性测试（test）。"""
+    resolved_provider, resolved_model, resolved_key, resolved_endpoint = _resolve_probe_credentials(
+        provider, model, api_key, endpoint_url, profile_id
+    )
+    if not resolved_key:
+        raise ModelProfileError("请先填写 API Key 再进行探测（本机/局域网 HTTP 服务可留空）")
+
+    if action == "models":
+        url = _models_list_url(resolved_provider, resolved_endpoint)
+        header_variants = (
+            [
+                {"x-api-key": resolved_key, "anthropic-version": "2023-06-01"},
+                {"Authorization": f"Bearer {resolved_key}"},
+            ]
+            if resolved_provider == "anthropic_compatible"
+            else [
+                {"Authorization": f"Bearer {resolved_key}"},
+                {"x-api-key": resolved_key, "anthropic-version": "2023-06-01"},
+            ]
+        )
+        last_error = "未能拉取模型列表"
+        try:
+            with httpx.Client(timeout=15) as client:
+                for headers in header_variants:
+                    resp = client.get(url, headers=headers)
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        raw_items = (
+                            payload.get("data")
+                            if isinstance(payload, dict) and isinstance(payload.get("data"), list)
+                            else payload.get("models")
+                            if isinstance(payload, dict) and isinstance(payload.get("models"), list)
+                            else payload
+                            if isinstance(payload, list)
+                            else []
+                        )
+                        ids: list[str] = []
+                        seen: set[str] = set()
+                        for item in raw_items:
+                            mid = (
+                                item.get("id") or item.get("name")
+                                if isinstance(item, dict)
+                                else item if isinstance(item, str) else None
+                            )
+                            if isinstance(mid, str):
+                                clean_id = mid.strip()
+                                if clean_id and clean_id not in seen:
+                                    seen.add(clean_id)
+                                    ids.append(clean_id)
+                        ids.sort()
+                        return {"ok": True, "models": ids, "endpoint": url}
+                    last_error = f"HTTP {resp.status_code}"
+                    if resp.status_code not in (401, 403):
+                        break
+        except (httpx.HTTPError, ValueError) as exc:
+            last_error = str(exc)
+        return {"ok": False, "models": [], "error": f"拉取模型列表失败：{last_error}"}
+
+    if action == "test":
+        if not resolved_model:
+            raise ModelProfileError("请先填写模型标识再测试连接")
+        from langchain_core.messages import HumanMessage
+        from app.services.llm import build_llm
+
+        started = time.monotonic()
+        try:
+            client = build_llm(
+                resolved_provider,
+                resolved_model,
+                resolved_key,
+                resolved_endpoint,
+                timeout=20,
+            )
+            resp = client.invoke([HumanMessage(content="Reply with OK.")])
+            latency_ms = max(1, round((time.monotonic() - started) * 1000))
+            preview = str(getattr(resp, "content", resp) or "").strip()[:80]
+            return {
+                "ok": True,
+                "latency_ms": latency_ms,
+                "reply_preview": preview or "OK",
+                "provider": resolved_provider,
+                "model": resolved_model,
+            }
+        except Exception as exc:
+            latency_ms = max(1, round((time.monotonic() - started) * 1000))
+            err_msg = " ".join(str(exc).split())[:260]
+            suggested = _suggest_alternate_protocol(
+                resolved_provider, resolved_model, resolved_endpoint, err_msg
+            )
+            return {
+                "ok": False,
+                "latency_ms": latency_ms,
+                "error": err_msg or type(exc).__name__,
+                "suggested_provider": suggested,
+            }
+
+    raise ModelProfileError("不支持的探测动作，仅支持 models 或 test")

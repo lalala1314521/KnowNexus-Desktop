@@ -1,4 +1,4 @@
-import type { Achievement, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProfile, ModelProfileInput, ModelProfileState, NewModelProfileInput, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
+import type { Achievement, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
 
 export const SIDECAR_TOKEN_HEADER = "X-KnowNexus-Token";
 
@@ -366,6 +366,18 @@ export const api = {
   deleteModelProfile: (id: string) => requestModel<{ id: string; deleted: boolean; active_id?: string }>(
     `/models/${encodeURIComponent(id)}`, { method: "DELETE" },
   ),
+  probeModelEndpoint: (input: {
+    action: "models" | "test";
+    provider: ModelProvider;
+    model?: string;
+    endpoint_url?: string | null;
+    api_key?: string;
+    profile_id?: string | null;
+  }) =>
+    request<ModelProbeResult>("/models/probe", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
   weatherLocations: (query: string, signal?: AbortSignal) => request<{ results: WeatherLocation[]; provider: string; location_attribution: string }>(
     `/environment/locations?q=${encodeURIComponent(query)}`, { signal },
   ),
@@ -472,6 +484,11 @@ export const api = {
     `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/index/rebuild`,
     { method: "POST" },
   ),
+  reparseSourceVersion: (sourceId: string, versionId: string) =>
+    request<{ version: SourceDetail["versions"][number]; index_status: SourceIndexStatus; content_length: number }>(
+      `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/reparse`,
+      { method: "POST" },
+    ),
   sourceChunk: (sourceId: string, versionId: string, chunkId: string) => request<SourceVersionChunk>(`/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/chunks/${encodeURIComponent(chunkId)}`),
   sourceVersionChunks: (sourceId: string, versionId: string, limit = 500, afterId = "", signal?: AbortSignal) => request<SourceVersionChunkPage>(
     `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/chunks?limit=${Math.max(1, Math.min(limit, 500))}${afterId ? `&after_id=${encodeURIComponent(afterId)}` : ""}`,
@@ -579,6 +596,22 @@ export const api = {
   retryJob: (id: string) => request<{ id: string }>(`/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   resumeJob: (id: string, input: ResumeJobInput, signal?: AbortSignal) => requestResumeJob(id, input, signal),
   systemInfo: () => request<SystemRuntimeInfo>("/system/info"),
+  updateStoragePaths: (payload: {
+    data_dir?: string | null;
+    backup_dir?: string | null;
+    log_dir?: string | null;
+    migrate_existing?: boolean;
+  }) =>
+    request<{
+      data_dir: string | null;
+      database_path: string;
+      backup_dir: string;
+      log_dir: string | null;
+      migrated: boolean;
+    }>("/system/storage-paths", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
   systemDiagnostics: () => request<SystemDiagnostics>("/system/diagnostics"),
   systemSourceObjectPath: (sourceId: string, versionId?: string) =>
     request<{ source_id: string; version_id: string; path: string; filename: string }>(
@@ -790,4 +823,22 @@ export const api = {
       `/workspace/watched-vaults/${encodeURIComponent(vaultId)}`,
       { method: "DELETE" },
     ),
+  uploadWorkspaceAttachment: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<{ id: string; filename: string; url: string; mime_type: string; size: number }>(
+      "/workspace/attachments",
+      { method: "POST", headers: {}, body: form },
+    );
+  },
+  fetchWorkspaceAttachmentBlob: async (attachmentId: string, signal?: AbortSignal): Promise<Blob> => {
+    const response = await fetch(
+      `${apiRoot}/workspace/attachments/${encodeURIComponent(attachmentId)}`,
+      { method: "GET", headers: withAuthHeaders(), signal },
+    );
+    if (!response.ok) {
+      throw new ApiHttpError(`无法读取图片附件（${response.status}）`, response.status);
+    }
+    return response.blob();
+  },
 };

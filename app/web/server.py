@@ -155,6 +155,9 @@ class SidecarAuthMiddleware:
 def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from app.web.routers.system import apply_web_storage_overrides_if_present
+
+        apply_web_storage_overrides_if_present()
         init_db()
         report = reconcile_source_objects()
         if report["recovered"]:

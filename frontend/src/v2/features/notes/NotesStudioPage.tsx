@@ -40,9 +40,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { api } from "../../../api";
 import { useGalaxyQuery, useSourcesQuery } from "../../api/queries";
 import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { InPageFindBar } from "../../components/desktop/InPageFindBar";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -53,6 +55,7 @@ import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
 import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
 import { cleanDisplayTitle, formatShortDate } from "../../lib/format";
+import { applyDomFindMarks, clearDomFindMarks, findTextRanges } from "../../lib/inPageFind";
 import {
   autoLinkPaste,
   continueList,
@@ -105,8 +108,11 @@ import {
   WikiLinkPopover,
   type WikiLinkCandidate,
 } from "./WikiLinkPopover";
+import { SlashCommandPopover } from "./SlashCommandPopover";
 import {
   applyNoteTemplate,
+  detectSlashCommandTrigger,
+  filterSlashCommands,
   formatCurrentTimestamp,
   NOTE_TEMPLATE_PRESETS,
   readNotePaperPrefs,
@@ -114,6 +120,8 @@ import {
   writeNotePaperPrefs,
   type NotePaperPrefs,
   type NoteTemplatePreset,
+  type SlashCommandEntry,
+  type SlashCommandTrigger,
 } from "./noteEditorPresets";
 
 const LazyNotesWallView = lazy(() =>
@@ -380,11 +388,66 @@ export default function NotesStudioPage() {
 
   const [wikiTrigger, setWikiTrigger] = useState<WikiLinkTrigger | null>(null);
   const [wikiActiveIdx, setWikiActiveIdx] = useState(0);
+  const [slashTrigger, setSlashTrigger] = useState<SlashCommandTrigger | null>(null);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
 
   const titleInputRef = useRef<HTMLInputElement>(null);
   const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
   const paperPaneRef = useRef<HTMLElement>(null);
+  const previewScrollRef = useRef<HTMLDivElement>(null);
   const hydratedKeysRef = useRef<Set<string>>(new Set());
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findActiveIndex, setFindActiveIndex] = useState(0);
+  const [previewFindCount, setPreviewFindCount] = useState(0);
+
+  const editFindMatches = useMemo(
+    () => (findOpen && findQuery.trim() ? findTextRanges(draftBody, findQuery) : []),
+    [findOpen, findQuery, draftBody],
+  );
+  const activeFindCount =
+    editorMode === "preview" ? previewFindCount : editFindMatches.length;
+
+  useEffect(() => {
+    if (viewMode !== "studio") return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        setFindOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewMode]);
+
+  const focusEditFindMatch = useCallback(
+    (index: number) => {
+      if (editFindMatches.length === 0) return;
+      const safe = ((index % editFindMatches.length) + editFindMatches.length) % editFindMatches.length;
+      const range = editFindMatches[safe];
+      const el = bodyTextareaRef.current;
+      if (!el || !range) return;
+      el.setSelectionRange(range.start, range.end);
+      const beforeLines = draftBody.slice(0, range.start).split("\n").length - 1;
+      const linePx = paperPrefs.fontSize * paperPrefs.lineHeight;
+      el.scrollTop = Math.max(0, beforeLines * linePx - el.clientHeight / 3);
+    },
+    [editFindMatches, draftBody, paperPrefs.fontSize, paperPrefs.lineHeight],
+  );
+
+  useEffect(() => {
+    const previewEl = previewScrollRef.current;
+    if (!findOpen || !findQuery.trim() || editorMode !== "preview") {
+      clearDomFindMarks(previewEl);
+      setPreviewFindCount(0);
+      return;
+    }
+    const count = applyDomFindMarks(previewEl, findQuery, findActiveIndex);
+    setPreviewFindCount(count);
+    return () => {
+      clearDomFindMarks(previewEl);
+    };
+  }, [findOpen, findQuery, findActiveIndex, editorMode, draftBody]);
 
   useEffect(() => {
     if (sources.length === 0) return;
@@ -723,6 +786,15 @@ export default function NotesStudioPage() {
     setWikiActiveIdx(0);
   }, [wikiTrigger?.query]);
 
+  const slashCommands = useMemo(
+    () => (slashTrigger ? filterSlashCommands(slashTrigger.query) : []),
+    [slashTrigger],
+  );
+
+  useEffect(() => {
+    setSlashActiveIdx(0);
+  }, [slashTrigger?.query]);
+
   const updateActiveBody = useCallback(
     (nextBody: string) => {
       if (!activeItem) return;
@@ -951,17 +1023,93 @@ export default function NotesStudioPage() {
     }, 0);
   };
 
+  const handleSelectSlashCommand = (item: SlashCommandEntry) => {
+    const trigger = slashTrigger;
+    const el = bodyTextareaRef.current;
+    setSlashTrigger(null);
+    if (!trigger || !el || !activeItem || activeItem.kind !== "standalone") return;
+
+    const current = el.value;
+    const stripped = current.slice(0, trigger.start) + current.slice(trigger.end);
+    const caret = trigger.start;
+
+    if (item.id === "wikilink") {
+      const next = `${stripped.slice(0, caret)}[[${stripped.slice(caret)}`;
+      updateActiveBody(next);
+      setWikiTrigger({ start: caret, end: caret + 2, query: "" });
+      window.setTimeout(() => {
+        el.focus();
+        el.setSelectionRange(caret + 2, caret + 2);
+      }, 0);
+      return;
+    }
+
+    if (item.id.startsWith("template:")) {
+      const tplId = item.id.slice("template:".length);
+      const tpl = NOTE_TEMPLATE_PRESETS.find((t) => t.id === tplId);
+      if (tpl) {
+        const next = applyNoteTemplate(draftTitle, stripped, tpl);
+        setDraftTitle(next.title);
+        setDraftBody(next.body);
+        scheduleStandaloneSave(activeItem.id, next.title, next.body);
+        pushToast({ kind: "success", title: `已插入「${tpl.label}」模板` });
+        window.setTimeout(() => {
+          el.focus();
+          el.setSelectionRange(next.body.length, next.body.length);
+        }, 0);
+      }
+      return;
+    }
+
+    // First remove `/query`, then apply the requested formatting action at the caret.
+    applyTextareaEdit(el, { text: stripped, selectionStart: caret, selectionEnd: caret });
+    window.setTimeout(() => {
+      runFormatAction(item.id as QuickFormatAction);
+    }, 0);
+  };
+
   const handleEditorPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
     if (items) {
       for (const item of Array.from(items)) {
         if (item.type.startsWith("image/")) {
+          const imageFile = item.getAsFile();
+          if (!imageFile) continue;
           e.preventDefault();
-          pushToast({
-            kind: "info",
-            title: "暂不支持直接粘贴图片",
-            description: "可先通过「放入资料」导入本地图片文件，再用 [[ 双链引用。",
+          const el = e.currentTarget;
+          const insertAt = el.selectionStart ?? el.value.length;
+          const insertEnd = el.selectionEnd ?? insertAt;
+          const placeholder = "![正在保存图片…]()";
+          applyTextareaEdit(el, {
+            text: el.value.slice(0, insertAt) + placeholder + el.value.slice(insertEnd),
+            selectionStart: insertAt,
+            selectionEnd: insertAt + placeholder.length,
           });
+          void api
+            .uploadWorkspaceAttachment(imageFile)
+            .then((uploaded) => {
+              const targetEl = bodyTextareaRef.current;
+              const currentText = targetEl ? targetEl.value : draftLatestRef.current.body;
+              const altName = (imageFile.name || "粘贴图片").replace(/\.[^.]+$/, "") || "粘贴图片";
+              const markdownImg = `![${altName}](${uploaded.url})`;
+              const replaced = currentText.includes(placeholder)
+                ? currentText.replace(placeholder, markdownImg)
+                : `${currentText.replace(/\s+$/, "")}\n\n${markdownImg}\n`;
+              updateActiveBody(replaced);
+              pushToast({ kind: "success", title: "图片已保存至本地并插入笔记" });
+            })
+            .catch((err) => {
+              const targetEl = bodyTextareaRef.current;
+              const currentText = targetEl ? targetEl.value : draftLatestRef.current.body;
+              if (currentText.includes(placeholder)) {
+                updateActiveBody(currentText.replace(placeholder, ""));
+              }
+              pushToast({
+                kind: "error",
+                title: "粘贴图片失败",
+                description: err instanceof Error ? err.message : "请确认后端服务正常运行",
+              });
+            });
           return;
         }
       }
@@ -986,6 +1134,32 @@ export default function NotesStudioPage() {
   const handleEditorKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     // Protect Chinese/CJK IME composition completely.
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+    if (slashTrigger) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashTrigger(null);
+        return;
+      }
+      if (slashCommands.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setSlashActiveIdx((idx) => (idx + 1) % slashCommands.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setSlashActiveIdx((idx) => (idx - 1 + slashCommands.length) % slashCommands.length);
+          return;
+        }
+        if (e.key === "Enter" || e.key === "Tab") {
+          e.preventDefault();
+          const target = slashCommands[slashActiveIdx] ?? slashCommands[0];
+          if (target) handleSelectSlashCommand(target);
+          return;
+        }
+      }
+    }
 
     if (wikiTrigger) {
       if (e.key === "Escape") {
@@ -1098,7 +1272,13 @@ export default function NotesStudioPage() {
 
   const handleBodyChange = (nextVal: string, selectionStart: number) => {
     updateActiveBody(nextVal);
-    setWikiTrigger(detectWikiLinkTrigger(nextVal, selectionStart));
+    const nextWiki = detectWikiLinkTrigger(nextVal, selectionStart);
+    setWikiTrigger(nextWiki);
+    setSlashTrigger(
+      nextWiki || activeItem?.kind !== "standalone"
+        ? null
+        : detectSlashCommandTrigger(nextVal, selectionStart),
+    );
   };
 
   const handleSelectItem = (id: string) => {
@@ -1869,6 +2049,44 @@ export default function NotesStudioPage() {
                 edgeBudget={64}
                 handleGap={4}
                 safeEdge={16}
+              />
+              <InPageFindBar
+                open={findOpen && Boolean(activeItem)}
+                query={findQuery}
+                matchCount={activeFindCount}
+                activeIndex={findActiveIndex}
+                placeholder="在当前笔记中查找…"
+                className="top-12"
+                onQueryChange={(next) => {
+                  setFindQuery(next);
+                  setFindActiveIndex(0);
+                  if (editorMode !== "preview" && next.trim()) {
+                    const nextRanges = findTextRanges(draftBody, next);
+                    if (nextRanges.length > 0 && bodyTextareaRef.current) {
+                      bodyTextareaRef.current.setSelectionRange(
+                        nextRanges[0].start,
+                        nextRanges[0].end,
+                      );
+                    }
+                  }
+                }}
+                onPrev={() => {
+                  const nextIdx =
+                    activeFindCount > 0
+                      ? (findActiveIndex - 1 + activeFindCount) % activeFindCount
+                      : 0;
+                  setFindActiveIndex(nextIdx);
+                  if (editorMode !== "preview") focusEditFindMatch(nextIdx);
+                }}
+                onNext={() => {
+                  const nextIdx = activeFindCount > 0 ? (findActiveIndex + 1) % activeFindCount : 0;
+                  setFindActiveIndex(nextIdx);
+                  if (editorMode !== "preview") focusEditFindMatch(nextIdx);
+                }}
+                onClose={() => {
+                  setFindOpen(false);
+                  setFindQuery("");
+                }}
               />
               <button
                 type="button"
@@ -2663,6 +2881,15 @@ export default function NotesStudioPage() {
                             onSelect={handleInsertWikiCandidate}
                             onClose={() => setWikiTrigger(null)}
                           />
+                        ) : slashTrigger ? (
+                          <SlashCommandPopover
+                            query={slashTrigger.query}
+                            items={slashCommands}
+                            activeIndex={slashActiveIdx}
+                            onHoverIndex={setSlashActiveIdx}
+                            onSelect={handleSelectSlashCommand}
+                            onClose={() => setSlashTrigger(null)}
+                          />
                         ) : null}
                         <textarea
                           key={`body-${activeItem.id}`}
@@ -2677,16 +2904,22 @@ export default function NotesStudioPage() {
                           }
                           onClick={(e) => {
                             const el = e.currentTarget;
-                            setWikiTrigger(detectWikiLinkTrigger(el.value, el.selectionStart ?? 0));
+                            const caret = el.selectionStart ?? 0;
+                            const nextWiki = detectWikiLinkTrigger(el.value, caret);
+                            setWikiTrigger(nextWiki);
+                            setSlashTrigger(
+                              nextWiki ? null : detectSlashCommandTrigger(el.value, caret),
+                            );
                           }}
                           onKeyDown={handleEditorKeyDown}
                           onPaste={handleEditorPaste}
                           onBlur={() => {
                             setWikiTrigger(null);
+                            setSlashTrigger(null);
                             const latest = draftLatestRef.current;
                             flushDraftNow(latest.id, latest.title, latest.body);
                           }}
-                          placeholder="开始记录思考… 支持 Markdown、LaTeX 公式、#父/子标签#，输入 [[ 实时关联资料、概念或其他笔记。"
+                          placeholder="开始记录思考… 输入 / 唤起格式与模板命令，输入 [[ 关联资料或概念，支持直接粘贴本地图片与 LaTeX 公式。"
                           aria-label="笔记正文"
                           style={{
                             fontSize: `${paperPrefs.fontSize}px`,
@@ -2703,6 +2936,7 @@ export default function NotesStudioPage() {
 
                   {editorMode !== "edit" ? (
                     <div
+                      ref={previewScrollRef}
                       data-width-scrollport={editorMode === "preview" ? "true" : undefined}
                       className={cn(
                         "flex-1 min-w-0 overflow-y-auto ns-pane-scroll px-5 md:px-10 pt-14 pb-16",

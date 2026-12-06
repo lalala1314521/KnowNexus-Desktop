@@ -559,6 +559,315 @@ def parse_document(file_path: str) -> dict:
         return {"title": title, "content": "", "file_type": suffix, "error": str(e)}
 
 
+_INLINE_BULLET_GLYPHS = "▸▪•●◆◦➢➤"
+_LEADING_BULLET_RE = re.compile(rf"^[{_INLINE_BULLET_GLYPHS}·\-*]\s*")
+_INLINE_BULLET_SPLIT_RE = re.compile(
+    rf"(?<=[\u3002\uff01\uff1f\uff1b.!?;\s])\s*[{_INLINE_BULLET_GLYPHS}]\s+"
+)
+_INLINE_CLAUSE_SPLIT_RE = re.compile(r"(?<=[。！？；])\s*(?=\d{1,2}[.、]\s*\S)")
+
+
+def _split_inline_bullets(block: str) -> list[str]:
+    """将简历/任务书段落中内联拼接的项符号（▸ / • / ▪ 等）拆分为独立 Markdown 列表项。"""
+    stripped = block.strip()
+    if not stripped:
+        return []
+    if stripped.startswith(("```", "~~~", "|", "#", ">")):
+        return [stripped]
+
+    # 检测段落内部是否存在多个内联项符号（如 "foo。▸ Agent 工程化: ... ▸ 评测与前端: ..."）
+    parts = _INLINE_BULLET_SPLIT_RE.split(stripped)
+    if len(parts) > 1:
+        out: list[str] = []
+        first = parts[0].strip()
+        if first:
+            if re.match(rf"^[{_INLINE_BULLET_GLYPHS}]\s*", first):
+                out.append("- " + re.sub(rf"^[{_INLINE_BULLET_GLYPHS}]\s*", "", first).strip())
+            else:
+                out.append(first)
+        for item in parts[1:]:
+            cleaned = re.sub(rf"^[{_INLINE_BULLET_GLYPHS}]\s*", "", item).strip()
+            if cleaned:
+                out.append(f"- {cleaned}")
+        return out
+
+    # 超长单段中文任务书/规范文档若包含连续顺序编号（如 "。1. ...。2. ...。3. ..."），拆分为可读条目
+    if len(stripped) >= 240:
+        clause_parts = _INLINE_CLAUSE_SPLIT_RE.split(stripped)
+        if len(clause_parts) >= 3:
+            nums: list[int] = []
+            for seg in clause_parts[1:]:
+                m = re.match(r"^(\d{1,2})[.、]", seg.strip())
+                if m:
+                    nums.append(int(m.group(1)))
+            if len(nums) >= 2 and nums[0] == 1 and nums == list(range(1, len(nums) + 1)):
+                out = [clause_parts[0].strip()] if clause_parts[0].strip() else []
+                for seg in clause_parts[1:]:
+                    cleaned = seg.strip()
+                    if cleaned:
+                        out.append(cleaned)
+                return out
+
+    return [stripped]
+
+
+def _extract_pdf_page_layout(page) -> str:
+    """利用 PyPDF2 visitor_text 获取文本片段坐标与字号，按真实视觉阅读顺序重建段落、标题与列表。"""
+    fragments: list[dict] = []
+
+    def visitor(text: str, cm, tm, _font_dict, font_size: float) -> None:
+        if not text:
+            return
+        cleaned = text.replace("\r", "\n")
+        if not cleaned.strip():
+            return
+        try:
+            x = float(cm[0]) * float(tm[4]) + float(cm[2]) * float(tm[5]) + float(cm[4])
+            y = float(cm[1]) * float(tm[4]) + float(cm[3]) * float(tm[5]) + float(cm[5])
+            scale_y = abs(float(tm[3]) * float(cm[3])) or abs(float(tm[0]) * float(cm[0])) or 1.0
+            eff_size = abs(float(font_size or 0.0)) * scale_y
+            if eff_size <= 0.5 or eff_size > 120:
+                eff_size = abs(float(font_size or 10.5)) or 10.5
+        except Exception:
+            return
+
+        # 某些 PDF 一次回调里会包含换行，按行拆成独立片段保持顺序
+        sub_lines = cleaned.split("\n")
+        for idx, sub in enumerate(sub_lines):
+            seg = sub.strip("\t")
+            if not seg.strip():
+                continue
+            fragments.append({
+                "x": x,
+                "y": y - idx * max(eff_size * 1.15, 10.0),
+                "size": eff_size,
+                "text": seg,
+            })
+
+    try:
+        page.extract_text(visitor_text=visitor)
+    except Exception:
+        return ""
+
+    if not fragments:
+        return ""
+
+    # 计算页面中位正文字号
+    sizes = sorted(f["size"] for f in fragments if len(f["text"].strip()) >= 2)
+    body_size = sizes[len(sizes) // 2] if sizes else 10.5
+    body_size = max(6.0, min(body_size, 36.0))
+
+    def cluster_into_lines(frags: list[dict]) -> list[dict]:
+        if not frags:
+            return []
+        ordered = sorted(frags, key=lambda item: (-item["y"], item["x"]))
+        lines_out: list[dict] = []
+        for frag in ordered:
+            y_tol = max(2.8, min(frag["size"], body_size) * 0.45)
+            placed = False
+            # 向前回看最近几行以容忍轻微基线偏移（上下标/粗体字体基线差）
+            for existing in reversed(lines_out[-4:]):
+                if abs(existing["y"] - frag["y"]) <= y_tol:
+                    existing["frags"].append(frag)
+                    placed = True
+                    break
+            if not placed:
+                lines_out.append({"y": frag["y"], "frags": [frag]})
+
+        lines_out.sort(key=lambda ln: -ln["y"])
+        result: list[dict] = []
+        for ln in lines_out:
+            ln_frags = sorted(ln["frags"], key=lambda item: item["x"])
+            joined = ""
+            prev_end_x: float | None = None
+            max_size = 0.0
+            total_chars = 0
+            weighted_size = 0.0
+            for f in ln_frags:
+                seg = f["text"].strip()
+                if not seg:
+                    continue
+                char_len = len(seg)
+                max_size = max(max_size, f["size"])
+                total_chars += char_len
+                weighted_size += f["size"] * char_len
+                if not joined:
+                    joined = seg
+                else:
+                    gap = (f["x"] - prev_end_x) if prev_end_x is not None else 0.0
+                    cjk_join = bool(
+                        _CJK_CHAR_RE.match(joined[-1]) and _CJK_CHAR_RE.match(seg[0])
+                    )
+                    if cjk_join and gap < f["size"] * 0.85:
+                        joined += seg
+                    elif (
+                        gap > f["size"] * 0.32
+                        or (
+                            not _CJK_CHAR_RE.match(joined[-1])
+                            and not _CJK_CHAR_RE.match(seg[0])
+                            and joined[-1] not in "([{\"'/-"
+                            and seg[0] not in ")]}\"',.:;!?/"
+                        )
+                    ):
+                        joined += " " + seg
+                    else:
+                        joined += seg
+                # 估算片段右边界，避免中英文粘连或过度加空格
+                est_w = sum(
+                    f["size"] * (0.95 if _CJK_CHAR_RE.match(ch) else 0.52) for ch in seg
+                )
+                prev_end_x = f["x"] + est_w
+
+            joined = re.sub(r"[ \t]{2,}", " ", joined).strip()
+            if not joined:
+                continue
+            avg_size = (weighted_size / total_chars) if total_chars else max_size
+            result.append({
+                "y": ln["y"],
+                "x_min": min(f["x"] for f in ln_frags),
+                "x_max": max(
+                    f["x"] + len(f["text"].strip()) * f["size"] * 0.55 for f in ln_frags
+                ),
+                "size": avg_size,
+                "max_size": max_size,
+                "text": joined,
+            })
+        return result
+
+    # 检测清晰的双栏布局（论文/双栏简历），避免左右栏文字跨栏混拼
+    all_x_min = min(f["x"] for f in fragments)
+    all_x_max = max(f["x"] + len(f["text"]) * f["size"] * 0.5 for f in fragments)
+    page_width = max(1.0, all_x_max - all_x_min)
+    mid_x = all_x_min + page_width * 0.5
+
+    raw_lines = cluster_into_lines(fragments)
+    if len(raw_lines) >= 14 and page_width >= 260:
+        left_frags = [f for f in fragments if f["x"] < mid_x - page_width * 0.04]
+        right_frags = [f for f in fragments if f["x"] >= mid_x + page_width * 0.04]
+        # 计算真正跨过中线的长片段数量
+        spanning = [
+            f
+            for f in fragments
+            if f["x"] < mid_x - 10
+            and (f["x"] + len(f["text"]) * f["size"] * 0.52) > mid_x + 15
+        ]
+        if (
+            len(left_frags) >= 8
+            and len(right_frags) >= 8
+            and len(spanning) <= max(3, int(len(fragments) * 0.08))
+        ):
+            # 区分页眉全宽区与下方双栏区
+            right_top_y = max(f["y"] for f in right_frags)
+            header_frags = [
+                f for f in fragments if f["y"] > right_top_y + body_size * 1.6
+            ]
+            body_left = [f for f in left_frags if f["y"] <= right_top_y + body_size * 1.6]
+            body_right = [f for f in right_frags if f["y"] <= right_top_y + body_size * 1.6]
+            ordered_lines = (
+                cluster_into_lines(header_frags)
+                + cluster_into_lines(body_left)
+                + cluster_into_lines(body_right)
+            )
+        else:
+            ordered_lines = raw_lines
+    else:
+        ordered_lines = raw_lines
+
+    if not ordered_lines:
+        return ""
+
+    # 计算相邻行距中位数作为自然行高
+    line_gaps = [
+        ordered_lines[i - 1]["y"] - ordered_lines[i]["y"]
+        for i in range(1, len(ordered_lines))
+        if 0.5 < (ordered_lines[i - 1]["y"] - ordered_lines[i]["y"]) < body_size * 3.5
+    ]
+    typical_gap = (
+        sorted(line_gaps)[len(line_gaps) // 2] if line_gaps else body_size * 1.35
+    )
+    typical_gap = max(body_size * 1.05, typical_gap)
+
+    heading_pattern = re.compile(
+        r"^(?:#{1,6}\s+|第[一二三四五六七八九十百零〇\d]+[章节篇]|[一二三四五六七八九十]+、|\d+(?:\.\d+){0,2}\s+\S)"
+    )
+    list_pattern = re.compile(rf"^(?:[-*·{_INLINE_BULLET_GLYPHS}]|\d+[.)、])\s*")
+
+    blocks: list[str] = []
+    buf: list[str] = []
+
+    def flush_buf() -> None:
+        if not buf:
+            return
+        joined = ""
+        for seg in buf:
+            if not joined:
+                joined = seg
+            elif joined.endswith("-") and re.match(r"^[a-z]", seg):
+                joined = joined[:-1] + seg
+            elif _CJK_CHAR_RE.match(joined[-1]) or _CJK_CHAR_RE.match(seg[0]):
+                joined += seg
+            else:
+                joined += " " + seg
+        for item in _split_inline_bullets(joined):
+            blocks.append(item)
+        buf.clear()
+
+    prev_line: dict | None = None
+    for ln in ordered_lines:
+        text = ln["text"]
+        # 跳过纯页码孤行
+        if re.fullmatch(r"[-—–\s]*\d{1,4}[-—–\s]*", text):
+            continue
+
+        # 检测视觉段落间距或切换分栏
+        if prev_line is not None:
+            dy = prev_line["y"] - ln["y"]
+            if dy < -body_size * 2 or dy > max(typical_gap * 1.48, body_size * 1.75):
+                flush_buf()
+
+        size_ratio = ln["size"] / body_size
+        # 按视觉字号识别标题
+        if size_ratio >= 1.55 and len(text) <= 80 and not re.search(r"[。！？.!?]$", text):
+            flush_buf()
+            blocks.append(text if text.startswith("#") else f"# {text}")
+            prev_line = ln
+            continue
+        if size_ratio >= 1.25 and len(text) <= 70 and not re.search(r"[。！？，,;；]$", text):
+            flush_buf()
+            blocks.append(text if text.startswith("#") else f"## {text}")
+            prev_line = ln
+            continue
+        if heading_pattern.match(text) and len(text) <= 65 and not re.search(r"[。！？]$", text):
+            flush_buf()
+            blocks.append(text if text.startswith("#") else f"### {text}")
+            prev_line = ln
+            continue
+
+        # 识别列表行（含 ▸ • ▪ 等）
+        if list_pattern.match(text) and not re.match(r"^\d{4}\s", text):
+            flush_buf()
+            normalized_item = re.sub(rf"^[{_INLINE_BULLET_GLYPHS}·]\s*", "- ", text)
+            for item in _split_inline_bullets(normalized_item):
+                blocks.append(item)
+            prev_line = ln
+            continue
+
+        # 联系方式/元数据短行（含竖线分隔或邮箱/链接）单独成行不与正文合并
+        if ("|" in text or "｜" in text) and len(text) <= 120:
+            flush_buf()
+            blocks.append(text)
+            prev_line = ln
+            continue
+
+        buf.append(text)
+        if re.search(r"[。！？.!?]$", text) and len(text) < 42:
+            flush_buf()
+        prev_line = ln
+
+    flush_buf()
+    return "\n\n".join(blocks)
+
+
 def _clean_pdf_page_text(raw: str) -> str:
     """修复 PDF 提取中常见的英文连字符断词与句中硬换行，同时保留真实分段与标题。"""
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
@@ -575,17 +884,18 @@ def _clean_pdf_page_text(raw: str) -> str:
         for seg in buf:
             if not joined:
                 joined = seg
-            elif re.search(r"[\u4e00-\u9fff]$", joined) and re.match(r"^[\u4e00-\u9fff]", seg):
+            elif _CJK_CHAR_RE.match(joined[-1]) or _CJK_CHAR_RE.match(seg[0]):
                 joined += seg
             else:
                 joined += " " + seg
-        paragraphs.append(joined)
+        for item in _split_inline_bullets(joined):
+            paragraphs.append(item)
         buf.clear()
 
     heading_pattern = re.compile(
         r"^(?:#{1,6}\s+|第[一二三四五六七八九十百零〇\d]+[章节篇]|[一二三四五六七八九十]+、|\d+(?:\.\d+){0,2}\s+\S)"
     )
-    list_pattern = re.compile(r"^(?:[-*•·▪]|\d+[.)、])\s+")
+    list_pattern = re.compile(rf"^(?:[-*·{_INLINE_BULLET_GLYPHS}]|\d+[.)、])\s+")
 
     for line in lines:
         if not line:
@@ -600,8 +910,9 @@ def _clean_pdf_page_text(raw: str) -> str:
             continue
         if list_pattern.match(line):
             flush()
-            cleaned_item = re.sub(r"^[•·▪]\s+", "- ", line)
-            paragraphs.append(cleaned_item)
+            cleaned_item = re.sub(rf"^[{_INLINE_BULLET_GLYPHS}·]\s+", "- ", line)
+            for item in _split_inline_bullets(cleaned_item):
+                paragraphs.append(item)
             continue
         buf.append(line)
         # 句末标点且长度足够时自然成段
@@ -630,7 +941,9 @@ def _parse_pdf(fp: Path) -> dict:
     sections: list[str] = []
     total_pages = len(reader.pages)
     for idx, page in enumerate(reader.pages, start=1):
-        cleaned = _clean_pdf_page_text(page.extract_text() or "")
+        cleaned = _extract_pdf_page_layout(page)
+        if not cleaned:
+            cleaned = _clean_pdf_page_text(page.extract_text() or "")
         if not cleaned:
             continue
         if total_pages > 1:
@@ -642,26 +955,40 @@ def _parse_pdf(fp: Path) -> dict:
     return {"title": title, "content": content, "file_type": ".pdf"}
 
 
-def _docx_table_to_markdown(table) -> str:
-    rows: list[list[str]] = []
-    for row in table.rows:
-        cells = [re.sub(r"\s+", " ", cell.text.strip()).replace("|", "\\|") for cell in row.cells]
-        if any(cells):
-            rows.append(cells)
-    if not rows:
-        return ""
-    col_count = max(len(r) for r in rows)
-    padded = [r + [""] * (col_count - len(r)) for r in rows]
-    header = "| " + " | ".join(padded[0]) + " |"
-    sep = "| " + " | ".join(["---"] * col_count) + " |"
-    body = ["| " + " | ".join(r) + " |" for r in padded[1:]]
-    return "\n".join([header, sep, *body])
+def _docx_run_text_with_breaks(run_elem) -> str:
+    """提取 w:r 内文本并保留 w:br / w:cr 软换行与 w:tab 制表符。"""
+    from docx.oxml.ns import qn
+
+    chunks: list[str] = []
+    for child in run_elem:
+        tag = child.tag
+        if tag == qn("w:t"):
+            chunks.append(child.text or "")
+        elif tag in (qn("w:br"), qn("w:cr")):
+            chunks.append("\n")
+        elif tag == qn("w:tab"):
+            chunks.append(" ")
+    return "".join(chunks)
 
 
 def _docx_run_to_markdown(run) -> str:
-    text = run.text or ""
+    text = _docx_run_text_with_breaks(run._r)
     if not text:
         return ""
+    if "\n" in text:
+        # 软换行分别包装，避免 **跨行** 破坏 Markdown 解析
+        lines = text.split("\n")
+        rendered_lines: list[str] = []
+        for seg in lines:
+            if not seg.strip():
+                rendered_lines.append("")
+            else:
+                rendered_lines.append(_format_docx_inline_segment(seg, run))
+        return "\n".join(rendered_lines)
+    return _format_docx_inline_segment(text, run)
+
+
+def _format_docx_inline_segment(text: str, run) -> str:
     stripped = text.strip()
     if not stripped:
         return text
@@ -680,6 +1007,33 @@ def _docx_run_to_markdown(run) -> str:
         elif run.italic:
             formatted = f"*{formatted}*"
     return f"{lead}{formatted}{trail}"
+
+
+def _docx_extract_textbox_paragraphs(elem, doc) -> list[str]:
+    """提取 w:drawing / w:pict 文本框内段落，跳过 mc:Fallback 防止双份重复。"""
+    from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
+
+    mc_fallback_tag = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+    txbx_tag = qn("w:txbxContent")
+    p_tag = qn("w:p")
+    collected: list[str] = []
+
+    def walk(node) -> None:
+        if node.tag == mc_fallback_tag:
+            return
+        if node.tag == txbx_tag:
+            for child in node:
+                if child.tag == p_tag:
+                    rendered = _docx_paragraph_to_markdown(Paragraph(child, doc))
+                    if rendered:
+                        collected.append(rendered)
+            return
+        for child in node:
+            walk(child)
+
+    walk(elem)
+    return collected
 
 
 def _docx_paragraph_to_markdown(p) -> str:
@@ -704,8 +1058,219 @@ def _docx_paragraph_to_markdown(p) -> str:
                 parts.append(f"[{link_text}]({url})")
             elif link_text:
                 parts.append(link_text)
+        elif tag in (qn("w:ins"), qn("w:smartTag"), qn("w:sdt")):
+            for sub_r in elem.iter(qn("w:r")):
+                parts.append(_docx_run_to_markdown(Run(sub_r, p)))
     rendered = "".join(parts).strip()
+    # 合并相邻同类加粗/斜体标记（如 **foo****bar** -> **foobar**）
+    rendered = rendered.replace("****", "")
     return rendered or p.text.strip()
+
+
+def _docx_paragraph_blocks(p, doc) -> tuple[list[str], str]:
+    """将单个 DOCX 段落（含内嵌文本框）转为结构化 Markdown 块列表，并返回可能检测到的文档标题。"""
+    from docx.oxml.ns import qn
+
+    detected_title = ""
+    out: list[str] = []
+    plain_text = p.text.strip()
+    if plain_text:
+        style_name = (p.style.name if p.style else "") or ""
+        lower_style = style_name.lower().strip()
+        p_pr = p._p.find(qn("w:pPr"))
+        outline_lvl = None
+        if p_pr is not None:
+            ol = p_pr.find(qn("w:outlineLvl"))
+            if ol is not None:
+                val = ol.get(qn("w:val"))
+                if val is not None and val.isdigit():
+                    outline_lvl = int(val)
+
+        has_num_pr = p_pr is not None and p_pr.find(qn("w:numPr")) is not None
+        ilvl = 0
+        if has_num_pr and p_pr is not None:
+            ilvl_el = p_pr.find(f".//{qn('w:ilvl')}")
+            if ilvl_el is not None:
+                v = ilvl_el.get(qn("w:val"))
+                if v and v.isdigit():
+                    ilvl = min(3, int(v))
+
+        if lower_style in ("title", "标题"):
+            detected_title = plain_text
+            out.append(f"# {plain_text}")
+        elif lower_style in ("subtitle", "副标题"):
+            out.append(f"## {plain_text}")
+        elif lower_style.startswith("heading") or re.match(r"^标题\s*\d+$", style_name.strip()):
+            m = re.search(r"(\d)", style_name)
+            level = min(6, max(1, int(m.group(1)))) if m else 2
+            if level == 1:
+                detected_title = plain_text
+            out.append(f"{'#' * level} {plain_text}")
+        elif outline_lvl is not None and outline_lvl <= 5 and len(plain_text) <= 80:
+            level = min(6, outline_lvl + 1)
+            if level == 1:
+                detected_title = plain_text
+            out.append(f"{'#' * level} {plain_text}")
+        else:
+            md_text = _docx_paragraph_to_markdown(p)
+            indent = "  " * ilvl
+            if "list bullet" in lower_style or "项目符号" in style_name:
+                out.append(f"{indent}- {md_text}")
+            elif "list number" in lower_style or "编号" in style_name:
+                out.append(f"{indent}1. {md_text}")
+            elif has_num_pr and not re.match(r"^(?:[-*+]|\d+[.)、])\s", plain_text):
+                out.append(f"{indent}- {md_text}")
+            else:
+                for sub_line in md_text.split("\n"):
+                    seg = sub_line.strip()
+                    if not seg:
+                        continue
+                    if re.match(rf"^[{_INLINE_BULLET_GLYPHS}·]\s*", seg):
+                        seg = "- " + re.sub(rf"^[{_INLINE_BULLET_GLYPHS}·]\s*", "", seg).strip()
+                    out.extend(_split_inline_bullets(seg))
+
+    # 提取段落内嵌文本框（常见于简历顶部信息栏或侧栏）
+    textbox_blocks = _docx_extract_textbox_paragraphs(p._p, doc)
+    for tb in textbox_blocks:
+        if tb and tb not in out:
+            out.extend(_split_inline_bullets(tb))
+
+    return out, detected_title
+
+
+def _docx_cell_blocks(cell, doc) -> list[str]:
+    """保留单元格内部的多段落、标题、列表与嵌套表格结构，不再压扁为单行。"""
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    blocks: list[str] = []
+    for child in cell._tc.iterchildren():
+        if isinstance(child, CT_P):
+            p_blocks, _ = _docx_paragraph_blocks(Paragraph(child, doc), doc)
+            blocks.extend(p_blocks)
+        elif isinstance(child, CT_Tbl):
+            nested = _docx_table_to_markdown(Table(child, doc), doc)
+            if nested:
+                blocks.append(nested)
+    return blocks
+
+
+def _docx_cell_is_vmerge_continue(tc) -> bool:
+    from docx.oxml.ns import qn
+
+    tc_pr = tc.find(qn("w:tcPr"))
+    if tc_pr is None:
+        return False
+    vmerge = tc_pr.find(qn("w:vMerge"))
+    if vmerge is None:
+        return False
+    return (vmerge.get(qn("w:val")) or "").lower() != "restart"
+
+
+def _docx_table_to_markdown(table, doc=None) -> str:
+    """智能识别数据表与排版/表单长文本表（如任务书、简历），避免长段落被压进单行表格框。"""
+    logical_rows: list[list[list[str]]] = []
+    for row in table.rows:
+        seen_tc: set[int] = set()
+        row_cells: list[list[str]] = []
+        for cell in row.cells:
+            tc_id = id(cell._tc)
+            if tc_id in seen_tc:
+                continue
+            seen_tc.add(tc_id)
+            if _docx_cell_is_vmerge_continue(cell._tc):
+                row_cells.append([])
+                continue
+            if doc is not None:
+                c_blocks = _docx_cell_blocks(cell, doc)
+            else:
+                raw_lines = [ln.strip() for ln in (cell.text or "").splitlines() if ln.strip()]
+                c_blocks = []
+                for ln in raw_lines:
+                    c_blocks.extend(_split_inline_bullets(ln))
+            row_cells.append(c_blocks)
+        if any(row_cells):
+            logical_rows.append(row_cells)
+
+    if not logical_rows:
+        return ""
+
+    def is_prose_row(row_cells: list[list[str]]) -> bool:
+        non_empty = [c for c in row_cells if c]
+        if len(non_empty) <= 1:
+            # 单列行若包含多段或较长正文，按正文区块输出
+            if non_empty and (len(non_empty[0]) >= 2 or len(" ".join(non_empty[0])) > 60):
+                return True
+        for cell_blocks in non_empty:
+            joined_len = sum(len(b) for b in cell_blocks)
+            if len(cell_blocks) >= 3 or joined_len > 140:
+                return True
+        return False
+
+    # 如果整个表格都是单列布局，直接逐格展开为标准 Markdown 段落
+    if max(len(r) for r in logical_rows) <= 1:
+        expanded: list[str] = []
+        for r in logical_rows:
+            for cell_blocks in r:
+                expanded.extend(cell_blocks)
+        return "\n\n".join(expanded)
+
+    # 混合表单表（如论文任务书：上方为短信息表，下方为长正文格子）：分段渲染，互不破坏
+    sections: list[str] = []
+    compact_buffer: list[list[str]] = []
+
+    def flush_compact() -> None:
+        if not compact_buffer:
+            return
+        col_count = max(len(r) for r in compact_buffer)
+        if col_count == 1:
+            sections.extend(r[0] for r in compact_buffer if r and r[0])
+        else:
+            padded = [r + [""] * (col_count - len(r)) for r in compact_buffer]
+            header = "| " + " | ".join(padded[0]) + " |"
+            sep = "| " + " | ".join(["---"] * col_count) + " |"
+            body = ["| " + " | ".join(r) + " |" for r in padded[1:]]
+            sections.append("\n".join([header, sep, *body]))
+        compact_buffer.clear()
+
+    for row_cells in logical_rows:
+        if is_prose_row(row_cells):
+            flush_compact()
+            non_empty = [c for c in row_cells if c]
+            if (
+                len(non_empty) == 2
+                and len(non_empty[0]) == 1
+                and len(non_empty[0][0]) <= 32
+                and not non_empty[0][0].startswith("#")
+            ):
+                label = re.sub(r"^[#*\s]+|[*\s]+$", "", non_empty[0][0])
+                sections.append(f"### {label}\n\n" + "\n\n".join(non_empty[1]))
+            else:
+                for cell_blocks in non_empty:
+                    if not cell_blocks:
+                        continue
+                    first = cell_blocks[0]
+                    # 识别中文一级标题开头（如 "一、主要研究内容 ..."）并提升为清晰小节
+                    m_sec = re.match(r"^([一二三四五六七八九十]+、[^\s。；：:]{1,24})\s+(.+)$", first)
+                    if m_sec and len(first) > 48:
+                        sections.append(f"### {m_sec.group(1)}")
+                        sections.extend(_split_inline_bullets(m_sec.group(2)))
+                        sections.extend(cell_blocks[1:])
+                    else:
+                        sections.extend(cell_blocks)
+        else:
+            row_strs = [
+                "<br>".join(c).replace("|", "\\|").strip() if c else ""
+                for c in row_cells
+            ]
+            if compact_buffer and len(row_strs) != len(compact_buffer[-1]):
+                flush_compact()
+            compact_buffer.append(row_strs)
+
+    flush_compact()
+    return "\n\n".join(s for s in sections if s.strip())
 
 
 def _parse_docx(fp: Path) -> dict:
@@ -724,30 +1289,12 @@ def _parse_docx(fp: Path) -> dict:
 
     for child in doc.element.body.iterchildren():
         if isinstance(child, CT_P):
-            p = Paragraph(child, doc)
-            plain_text = p.text.strip()
-            if not plain_text:
-                continue
-            style_name = (p.style.name if p.style else "") or ""
-            lower_style = style_name.lower()
-            if lower_style == "title":
-                if not detected_title:
-                    detected_title = plain_text
-                blocks.append(f"# {plain_text}")
-            elif lower_style.startswith("heading"):
-                m = re.search(r"(\d)", lower_style)
-                level = min(6, max(1, int(m.group(1)))) if m else 2
-                if level == 1 and not detected_title:
-                    detected_title = plain_text
-                blocks.append(f"{'#' * level} {plain_text}")
-            elif "list bullet" in lower_style:
-                blocks.append(f"- {_docx_paragraph_to_markdown(p)}")
-            elif "list number" in lower_style:
-                blocks.append(f"1. {_docx_paragraph_to_markdown(p)}")
-            else:
-                blocks.append(_docx_paragraph_to_markdown(p))
+            p_blocks, found_title = _docx_paragraph_blocks(Paragraph(child, doc), doc)
+            if found_title and not detected_title:
+                detected_title = found_title
+            blocks.extend(p_blocks)
         elif isinstance(child, CT_Tbl):
-            md_table = _docx_table_to_markdown(Table(child, doc))
+            md_table = _docx_table_to_markdown(Table(child, doc), doc)
             if md_table:
                 blocks.append(md_table)
 

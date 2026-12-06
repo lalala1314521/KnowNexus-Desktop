@@ -10,16 +10,19 @@ import {
   Download,
   Eye,
   EyeOff,
+  FolderCog,
   FolderOpen,
   FolderSync,
   Info,
   KeyRound,
   Keyboard,
+  ListFilter,
   Loader2,
   Monitor,
   Moon,
   Palette,
   Pencil,
+  PlugZap,
   Plus,
   Power,
   RefreshCw,
@@ -35,6 +38,7 @@ import { api, configureApiConnection, ModelMutationOutcomeUnknownError } from ".
 import type {
   BackupRecord,
   BackupVerifyResult,
+  ModelProbeResult,
   ModelProfile,
   ModelProvider,
   SystemRuntimeInfo,
@@ -56,6 +60,7 @@ import {
   desktopBridge,
   desktopRuntimeLabel,
   isTauriDesktop,
+  type AppPreferences,
   type AppRuntimeInfo,
   type BackupProgressEvent,
   type GlobalShortcutStatus,
@@ -65,6 +70,13 @@ import { scrollIntoViewSafe } from "../../lib/motion";
 import { ALLOWED_RETENTION_DAYS, formatRetentionLabel } from "../../lib/trashUtils";
 import { exportWorkspaceBundleJson, importWorkspaceBundleJson } from "../../lib/workspaceHydrator";
 import { useUiStore, type ReaderPaper, type ThemePreference } from "../../stores/uiStore";
+import {
+  isLocalEndpointUrl,
+  MODEL_PRESETS,
+  PROTOCOL_OPTIONS,
+  protocolShortLabel,
+  type ModelPreset,
+} from "./modelPresets";
 import "../../styles/settings.css";
 
 type SettingsTabId = "models" | "appearance" | "data" | "keyboard" | "about";
@@ -85,15 +97,32 @@ function resolveSettingsTab(rawTab: string | null, hash: string): SettingsTabId 
   return "models";
 }
 
-const PROVIDERS: Array<{ value: ModelProvider; label: string; defaultModel: string; hint: string }> = [
-  { value: "deepseek", label: "DeepSeek", defaultModel: "deepseek-chat", hint: "DeepSeek 官方接口" },
-  { value: "moonshot", label: "Moonshot / Kimi", defaultModel: "kimi-k3", hint: "月之暗面原生接口" },
-  { value: "openai_compatible", label: "OpenAI 兼容接口", defaultModel: "gpt-4o-mini", hint: "需填写自定义 Base URL" },
-];
-
 function providerLabel(provider: ModelProvider): string {
-  return PROVIDERS.find((p) => p.value === provider)?.label ?? provider;
+  return protocolShortLabel(provider);
 }
+
+type StorageDirKind = "data" | "logs" | "backup";
+
+const STORAGE_DIR_META: Record<
+  StorageDirKind,
+  { title: string; placeholder: string; note: string }
+> = {
+  data: {
+    title: "数据目录",
+    placeholder: "例如：D:\\KnowNexus\\Data",
+    note: "存放 SQLite 数据库、导入的资料原件、笔记图片附件与本地加密密钥；切换时本地服务会短暂重启。",
+  },
+  logs: {
+    title: "日志目录",
+    placeholder: "例如：D:\\KnowNexus\\Logs",
+    note: "存放本地服务滚动运行日志（backend.log），便于排查问题。",
+  },
+  backup: {
+    title: "备份目录",
+    placeholder: "例如：D:\\KnowNexus\\Backups",
+    note: "存放 SHA-256 联合备份，必须位于数据目录之外以免恢复时覆盖备份历史。",
+  },
+};
 
 type Draft = {
   label: string;
@@ -106,8 +135,8 @@ type Draft = {
 function emptyDraft(): Draft {
   return {
     label: "",
-    provider: "deepseek",
-    model: "deepseek-chat",
+    provider: "openai_compatible",
+    model: "",
     endpointUrl: "",
     apiKey: "",
   };
@@ -183,7 +212,13 @@ export default function SettingsPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<ModelProfile | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>("opencode-go");
   const [showKey, setShowKey] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [modelFilter, setModelFilter] = useState("");
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [probeFeedback, setProbeFeedback] = useState<ModelProbeResult | null>(null);
 
   const [keyTarget, setKeyTarget] = useState<ModelProfile | null>(null);
   const [newApiKey, setNewApiKey] = useState("");
@@ -207,6 +242,14 @@ export default function SettingsPage() {
   const [restoring, setRestoring] = useState(false);
   const [restoreProgress, setRestoreProgress] = useState<BackupProgressEvent | null>(null);
 
+  // Custom Storage Directories (data / logs / backup)
+  const [appPrefs, setAppPrefs] = useState<AppPreferences | null>(null);
+  const [dirDialogKind, setDirDialogKind] = useState<StorageDirKind | null>(null);
+  const [dirDraftPath, setDirDraftPath] = useState("");
+  const [dirMigrateExisting, setDirMigrateExisting] = useState(true);
+  const [savingDir, setSavingDir] = useState(false);
+  const [dirError, setDirError] = useState("");
+
   // Watched Vaults (WP-12)
   const [vaultPathInput, setVaultPathInput] = useState("");
   const [addingVault, setAddingVault] = useState(false);
@@ -222,6 +265,9 @@ export default function SettingsPage() {
     let alive = true;
     void desktopBridge.app.getAppInfo().then((info) => {
       if (alive) setAppInfo(info);
+    });
+    void desktopBridge.app.getPreferences().then((prefs) => {
+      if (alive) setAppPrefs(prefs);
     });
     void desktopBridge.app.getShortcutStatuses().then((list) => {
       if (alive) setShortcutStatuses(list);
@@ -320,11 +366,25 @@ export default function SettingsPage() {
   const activeId = data?.active_id ?? "";
   const systemInfo = systemQuery.data;
   const dataDir = systemInfo?.data_dir?.trim() || appInfo?.dataDir || null;
-  const logDir = systemInfo?.log_dir?.trim() || null;
+  const logDir = systemInfo?.log_dir?.trim() || appInfo?.logDir || null;
   const backupDir = readBackupDir(systemInfo) || appInfo?.backupDir || null;
   const backups = backupsQuery.data ?? [];
   const watchedVaults = watchedVaultsQuery.data?.vaults ?? [];
   const canRevealDirs = isTauriDesktop();
+
+  const activePreset = useMemo(
+    () => MODEL_PRESETS.find((p) => p.id === selectedPresetId) ?? null,
+    [selectedPresetId],
+  );
+  const localEndpointOptionalKey = useMemo(
+    () => isLocalEndpointUrl(draft.endpointUrl),
+    [draft.endpointUrl],
+  );
+  const visibleFetchedModels = useMemo(() => {
+    const q = modelFilter.trim().toLowerCase();
+    const list = q ? fetchedModels.filter((m) => m.toLowerCase().includes(q)) : fetchedModels;
+    return list.slice(0, 60);
+  }, [fetchedModels, modelFilter]);
 
   const groupedCommands = useMemo(
     () =>
@@ -341,9 +401,35 @@ export default function SettingsPage() {
     await refetch();
   };
 
+  const applyPreset = (preset: ModelPreset) => {
+    setSelectedPresetId(preset.id);
+    setFetchedModels([]);
+    setModelFilter("");
+    setProbeFeedback(null);
+    setFormError("");
+    setDraft((cur) => ({
+      ...cur,
+      label: !editing ? (preset.id === "custom" ? cur.label : preset.name) : cur.label,
+      provider: preset.provider,
+      endpointUrl: preset.endpointUrl,
+      model: preset.defaultModel || cur.model,
+    }));
+  };
+
   const openCreate = () => {
+    const defaultPreset = MODEL_PRESETS[0];
     setEditing(null);
-    setDraft(emptyDraft());
+    setSelectedPresetId(defaultPreset.id);
+    setDraft({
+      label: defaultPreset.name,
+      provider: defaultPreset.provider,
+      model: defaultPreset.defaultModel,
+      endpointUrl: defaultPreset.endpointUrl,
+      apiKey: "",
+    });
+    setFetchedModels([]);
+    setModelFilter("");
+    setProbeFeedback(null);
     setShowKey(false);
     setFormError("");
     setFormOpen(true);
@@ -351,6 +437,13 @@ export default function SettingsPage() {
 
   const openEdit = (profile: ModelProfile) => {
     setEditing(profile);
+    const matched = MODEL_PRESETS.find(
+      (p) =>
+        p.endpointUrl &&
+        profile.endpoint_url &&
+        profile.endpoint_url.toLowerCase().startsWith(p.endpointUrl.toLowerCase()),
+    );
+    setSelectedPresetId(matched?.id ?? (profile.provider === "deepseek" ? "deepseek" : "custom"));
     setDraft({
       label: profile.label,
       provider: profile.provider,
@@ -358,22 +451,110 @@ export default function SettingsPage() {
       endpointUrl: profile.endpoint_url ?? "",
       apiKey: "",
     });
+    setFetchedModels([]);
+    setModelFilter("");
+    setProbeFeedback(null);
     setShowKey(false);
     setFormError("");
     setFormOpen(true);
   };
 
   const handleProviderChange = (provider: ModelProvider) => {
-    const preset = PROVIDERS.find((p) => p.value === provider);
-    const prevPreset = PROVIDERS.find((p) => p.value === draft.provider);
+    const proto = PROTOCOL_OPTIONS.find((p) => p.value === provider);
+    const prevProto = PROTOCOL_OPTIONS.find((p) => p.value === draft.provider);
+    setProbeFeedback(null);
     setDraft((cur) => ({
       ...cur,
       provider,
+      endpointUrl:
+        provider === "anthropic_compatible" && !cur.endpointUrl.trim()
+          ? "https://api.anthropic.com/v1"
+          : cur.endpointUrl,
       model:
-        !cur.model.trim() || cur.model === prevPreset?.defaultModel
-          ? (preset?.defaultModel ?? cur.model)
+        !cur.model.trim() || cur.model === prevProto?.defaultModel
+          ? (proto?.defaultModel ?? cur.model)
           : cur.model,
     }));
+  };
+
+  const handleFetchModels = async () => {
+    setFormError("");
+    setProbeFeedback(null);
+    const endpoint = draft.endpointUrl.trim();
+    const key = draft.apiKey.trim();
+    if ((draft.provider === "openai_compatible" || draft.provider === "anthropic_compatible") && !endpoint) {
+      setFormError("请先填写服务地址 (Base URL) 再拉取模型列表。");
+      return;
+    }
+    if (!key && !editing && !localEndpointOptionalKey) {
+      setFormError("请先填写 API Key 再拉取模型列表（本机/局域网 HTTP 服务可留空）。");
+      return;
+    }
+    setFetchingModels(true);
+    try {
+      const res = await api.probeModelEndpoint({
+        action: "models",
+        provider: draft.provider,
+        endpoint_url: endpoint || null,
+        api_key: key || undefined,
+        profile_id: editing?.id ?? null,
+      });
+      if (res.ok && res.models && res.models.length > 0) {
+        setFetchedModels(res.models);
+        setModelFilter("");
+        if (!draft.model.trim()) {
+          setDraft((cur) => ({ ...cur, model: res.models![0] }));
+        }
+        pushToast({ kind: "success", title: `已拉取 ${res.models.length} 个可用模型` });
+      } else {
+        setFetchedModels([]);
+        setProbeFeedback(res);
+      }
+    } catch (err) {
+      setFormError(errorMessage(err));
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const handleTestConnection = async (overrideProvider?: ModelProvider) => {
+    setFormError("");
+    setProbeFeedback(null);
+    const provider = overrideProvider ?? draft.provider;
+    const model = draft.model.trim();
+    const endpoint = draft.endpointUrl.trim();
+    const key = draft.apiKey.trim();
+    if (!model) {
+      setFormError("请先填写模型标识再测试连通性。");
+      return;
+    }
+    if ((provider === "openai_compatible" || provider === "anthropic_compatible") && !endpoint) {
+      setFormError("兼容协议需要先填写服务地址 (Base URL)。");
+      return;
+    }
+    if (!key && !editing && !isLocalEndpointUrl(endpoint)) {
+      setFormError("请先填写 API Key 再测试连通性。");
+      return;
+    }
+    if (overrideProvider && overrideProvider !== draft.provider) {
+      setDraft((cur) => ({ ...cur, provider: overrideProvider }));
+    }
+    setTestingConnection(true);
+    try {
+      const res = await api.probeModelEndpoint({
+        action: "test",
+        provider,
+        model,
+        endpoint_url: endpoint || null,
+        api_key: key || undefined,
+        profile_id: editing?.id ?? null,
+      });
+      setProbeFeedback(res);
+    } catch (err) {
+      setProbeFeedback({ ok: false, error: errorMessage(err) });
+    } finally {
+      setTestingConnection(false);
+    }
   };
 
   const handleSubmitForm = async (event: FormEvent) => {
@@ -389,15 +570,15 @@ export default function SettingsPage() {
       return;
     }
     if (!model) {
-      setFormError("请填写模型标识（例如 deepseek-chat）。");
+      setFormError("请填写模型标识（例如 glm-5 或 deepseek-chat）。");
       return;
     }
-    if (draft.provider === "openai_compatible" && !endpoint) {
-      setFormError("OpenAI 兼容接口需要填写服务地址（Endpoint URL）。");
+    if ((draft.provider === "openai_compatible" || draft.provider === "anthropic_compatible") && !endpoint) {
+      setFormError("兼容协议需要填写服务地址（Base URL）。");
       return;
     }
-    if (!editing && !key) {
-      setFormError("新增配置需要填写 API Key。");
+    if (!editing && !key && !localEndpointOptionalKey) {
+      setFormError("新增云端配置需要填写 API Key（本机/局域网模型如 Ollama 可留空）。");
       return;
     }
 
@@ -584,6 +765,85 @@ export default function SettingsPage() {
       setRestoring(false);
       setRestoreProgress(null);
       pushToast({ kind: "error", title: "无法启动恢复", description: errorMessage(err) });
+    }
+  };
+
+  const openStorageDirDialog = (kind: StorageDirKind) => {
+    const current = kind === "data" ? dataDir : kind === "logs" ? logDir : backupDir;
+    setDirDialogKind(kind);
+    setDirDraftPath(current ?? "");
+    setDirMigrateExisting(true);
+    setDirError("");
+  };
+
+  const handlePickStorageDir = async () => {
+    const picked = await desktopBridge.fs.pickDirectory();
+    if (picked) {
+      setDirDraftPath(picked);
+      setDirError("");
+    }
+  };
+
+  const handleSaveStorageDir = async (resetToDefault = false) => {
+    if (!dirDialogKind || savingDir) return;
+    const nextPath = resetToDefault ? "" : dirDraftPath.trim();
+    if (!resetToDefault && !nextPath) {
+      setDirError("请输入或选择一个本地绝对文件夹路径。");
+      return;
+    }
+    setSavingDir(true);
+    setDirError("");
+    try {
+      const label = STORAGE_DIR_META[dirDialogKind].title;
+      if (isTauriDesktop()) {
+        const res = await desktopBridge.app.setStorageDirectories({
+          ...(dirDialogKind === "data" ? { dataDir: nextPath } : {}),
+          ...(dirDialogKind === "backup" ? { backupDir: nextPath } : {}),
+          ...(dirDialogKind === "logs" ? { logDir: nextPath } : {}),
+          migrateExisting: dirDialogKind === "data" ? dirMigrateExisting && !resetToDefault : false,
+        });
+        if (res.connection.apiBaseUrl || res.connection.authToken) {
+          configureApiConnection({
+            apiBaseUrl: res.connection.apiBaseUrl,
+            authToken: res.connection.authToken,
+          });
+        }
+        setAppPrefs(res.preferences);
+        const freshInfo = await desktopBridge.app.getAppInfo();
+        if (freshInfo) setAppInfo(freshInfo);
+        await qc.invalidateQueries();
+        pushToast({
+          kind: "success",
+          title: resetToDefault ? `${label}已恢复默认位置` : `${label}已更新`,
+          description: res.migrated
+            ? "已将原有数据安全复制至新目录并重启本地服务。"
+            : "本地服务已重启并切换至目标目录。",
+        });
+      } else {
+        const res = await api.updateStoragePaths({
+          ...(dirDialogKind === "data" ? { data_dir: nextPath } : {}),
+          ...(dirDialogKind === "backup" ? { backup_dir: nextPath } : {}),
+          ...(dirDialogKind === "logs" ? { log_dir: nextPath } : {}),
+          migrate_existing: dirDialogKind === "data" ? dirMigrateExisting && !resetToDefault : false,
+        });
+        await qc.invalidateQueries({ queryKey: ["systemInfo"] });
+        await qc.invalidateQueries({ queryKey: ["systemBackups"] });
+        if (dirDialogKind === "data") {
+          await qc.invalidateQueries();
+        }
+        pushToast({
+          kind: "success",
+          title: resetToDefault ? `${label}已恢复默认位置` : `${label}已更新`,
+          description: res.migrated
+            ? "已将原有数据安全复制至新目录并立即生效。"
+            : "新目录已立即生效并保存。",
+        });
+      }
+      setDirDialogKind(null);
+    } catch (err) {
+      setDirError(errorMessage(err));
+    } finally {
+      setSavingDir(false);
     }
   };
 
@@ -1162,26 +1422,39 @@ export default function SettingsPage() {
                   ) : (
                     <dl className="divide-y divide-[var(--border-default)]">
                       <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
-                        <dt className="text-sm text-[var(--ink-secondary)] shrink-0">数据目录</dt>
+                        <dt className="text-sm text-[var(--ink-secondary)] shrink-0 flex items-center gap-1.5">
+                          <span>数据目录</span>
+                          {appPrefs?.customDataDir ? <Badge variant="brand">自定义</Badge> : null}
+                        </dt>
                         <dd className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0 sm:justify-end">
                           {dataDir ? (
                             <code className="text-xs text-[var(--ink-primary)] break-all" title={dataDir}>
                               {dataDir}
                             </code>
                           ) : (
-                            <span className="text-xs text-[var(--ink-muted)]">未启用</span>
+                            <span className="text-xs text-[var(--ink-muted)]">默认目录</span>
                           )}
-                          {canRevealDirs && dataDir ? (
+                          <div className="flex items-center gap-1.5 shrink-0">
                             <Button
                               size="sm"
                               variant="outline"
-                              disabled={revealingDir !== null}
-                              onClick={() => void handleRevealDirectory("data")}
+                              onClick={() => openStorageDirDialog("data")}
                             >
-                              <FolderOpen className="h-3.5 w-3.5" />
-                              打开
+                              <FolderCog className="h-3.5 w-3.5" />
+                              更改位置
                             </Button>
-                          ) : null}
+                            {canRevealDirs && dataDir ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={revealingDir !== null}
+                                onClick={() => void handleRevealDirectory("data")}
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                                打开
+                              </Button>
+                            ) : null}
+                          </div>
                         </dd>
                       </div>
 
@@ -1216,7 +1489,10 @@ export default function SettingsPage() {
                       </div>
 
                       <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
-                        <dt className="text-sm text-[var(--ink-secondary)] shrink-0">日志目录</dt>
+                        <dt className="text-sm text-[var(--ink-secondary)] shrink-0 flex items-center gap-1.5">
+                          <span>日志目录</span>
+                          {appPrefs?.customLogDir ? <Badge variant="brand">自定义</Badge> : null}
+                        </dt>
                         <dd className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0 sm:justify-end">
                           {logDir ? (
                             <code className="text-xs text-[var(--ink-primary)] break-all" title={logDir}>
@@ -1225,20 +1501,35 @@ export default function SettingsPage() {
                           ) : (
                             <span className="text-xs text-[var(--ink-muted)]">未启用</span>
                           )}
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={!canRevealDirs || !logDir || revealingDir !== null}
-                            onClick={() => void handleRevealDirectory("logs")}
-                          >
-                            <ScrollText className="h-3.5 w-3.5" />
-                            查看日志目录
-                          </Button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openStorageDirDialog("logs")}
+                            >
+                              <FolderCog className="h-3.5 w-3.5" />
+                              更改位置
+                            </Button>
+                            {canRevealDirs ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!logDir || revealingDir !== null}
+                                onClick={() => void handleRevealDirectory("logs")}
+                              >
+                                <ScrollText className="h-3.5 w-3.5" />
+                                打开
+                              </Button>
+                            ) : null}
+                          </div>
                         </dd>
                       </div>
 
                       <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
-                        <dt className="text-sm text-[var(--ink-secondary)] shrink-0">备份目录</dt>
+                        <dt className="text-sm text-[var(--ink-secondary)] shrink-0 flex items-center gap-1.5">
+                          <span>备份目录</span>
+                          {appPrefs?.customBackupDir ? <Badge variant="brand">自定义</Badge> : null}
+                        </dt>
                         <dd className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0 sm:justify-end">
                           {backupDir ? (
                             <code className="text-xs text-[var(--ink-primary)] break-all" title={backupDir}>
@@ -1247,15 +1538,27 @@ export default function SettingsPage() {
                           ) : (
                             <span className="text-xs text-[var(--ink-muted)]">未启用</span>
                           )}
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={!canRevealDirs || !backupDir || revealingDir !== null}
-                            onClick={() => void handleRevealDirectory("backup")}
-                          >
-                            <FolderOpen className="h-3.5 w-3.5" />
-                            打开备份目录
-                          </Button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openStorageDirDialog("backup")}
+                            >
+                              <FolderCog className="h-3.5 w-3.5" />
+                              更改位置
+                            </Button>
+                            {canRevealDirs ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!backupDir || revealingDir !== null}
+                                onClick={() => void handleRevealDirectory("backup")}
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                                打开
+                              </Button>
+                            ) : null}
+                          </div>
                         </dd>
                       </div>
                     </dl>
@@ -1776,39 +2079,122 @@ export default function SettingsPage() {
       <Dialog open={formOpen} onOpenChange={setFormOpen}>
         <DialogContent
           title={editing ? "编辑模型配置" : "新增模型配置"}
-          description="密钥仅发送到本地后端并加密存储，页面不会回显明文。"
+          description="支持 OpenCode Go/Zen、DeepSeek、Claude、Gemini、Ollama 及任意 OpenAI/Anthropic 兼容接口；密钥仅加密保存在本地。"
+          className="max-w-2xl"
         >
           <form onSubmit={(e) => void handleSubmitForm(e)} className="space-y-4">
+            {/* Quick Provider Presets */}
             <div>
-              <FieldLabel htmlFor="model-label">配置名称</FieldLabel>
-              <Input
-                id="model-label"
-                placeholder="例如：DeepSeek 主力"
-                value={draft.label}
-                onChange={(e) => setDraft((d) => ({ ...d, label: e.target.value }))}
-                autoFocus
-              />
+              <FieldLabel hint="点击一键填入地址与推荐模型">快速预设</FieldLabel>
+              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+                {MODEL_PRESETS.map((preset) => {
+                  const active = selectedPresetId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyPreset(preset)}
+                      className={cn(
+                        "v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors",
+                        active
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      <span>{preset.name}</span>
+                      {preset.badge ? (
+                        <span className="text-[10px] px-1 py-0.2 rounded bg-[var(--bg-subtle)] text-[var(--ink-muted)]">
+                          {preset.badge}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+              {activePreset ? (
+                <p className="mt-1.5 text-xs text-[var(--ink-muted)] leading-relaxed">
+                  {activePreset.hint}
+                </p>
+              ) : null}
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <FieldLabel htmlFor="model-label">配置名称</FieldLabel>
+                <Input
+                  id="model-label"
+                  placeholder="例如：OpenCode Go · GLM-5"
+                  value={draft.label}
+                  onChange={(e) => setDraft((d) => ({ ...d, label: e.target.value }))}
+                  autoFocus
+                />
+              </div>
+
+              <div>
+                <FieldLabel htmlFor="model-key" hint={editing ? "留空则保留原密钥" : localEndpointOptionalKey ? "本机可留空" : "必填"}>
+                  API Key
+                </FieldLabel>
+                <div className="relative">
+                  <Input
+                    id="model-key"
+                    type={showKey ? "text" : "password"}
+                    autoComplete="off"
+                    placeholder={
+                      editing
+                        ? "如需更换请粘贴新密钥"
+                        : localEndpointOptionalKey
+                          ? "本机/局域网模型可留空"
+                          : "sk-..."
+                    }
+                    value={draft.apiKey}
+                    onChange={(e) => setDraft((d) => ({ ...d, apiKey: e.target.value }))}
+                    className="pr-9"
+                  />
+                  <button
+                    type="button"
+                    aria-label={showKey ? "隐藏密钥" : "显示密钥"}
+                    onClick={() => setShowKey((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  >
+                    {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Interface Protocol */}
             <div>
-              <FieldLabel>服务提供商</FieldLabel>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {PROVIDERS.map((p) => {
+              <FieldLabel hint="部分网关（如 OpenCode Go）按模型区分 OpenAI / Anthropic 协议">
+                接口协议
+              </FieldLabel>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {PROTOCOL_OPTIONS.map((p) => {
                   const active = draft.provider === p.value;
                   return (
                     <button
                       key={p.value}
                       type="button"
                       onClick={() => handleProviderChange(p.value)}
+                      title={p.hint}
                       className={cn(
-                        "text-left p-2.5 rounded-lg border transition-colors",
+                        "text-left px-2.5 py-2 rounded-lg border transition-colors",
                         active
                           ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                           : "border-[var(--border-default)] hover:bg-[var(--bg-subtle)]",
                       )}
                     >
-                      <p className="text-sm font-medium text-[var(--ink-primary)]">{p.label}</p>
-                      <p className="text-xs text-[var(--ink-muted)] mt-0.5">{p.hint}</p>
+                      <p className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                        {p.shortLabel}
+                      </p>
+                      <p className="text-[11px] text-[var(--ink-muted)] mt-0.5 truncate">
+                        {p.value === "openai_compatible"
+                          ? "/chat/completions"
+                          : p.value === "anthropic_compatible"
+                            ? "/messages"
+                            : p.value === "deepseek"
+                              ? "官方原生"
+                              : "Responses / 兼容"}
+                      </p>
                     </button>
                   );
                 })}
@@ -1816,55 +2202,149 @@ export default function SettingsPage() {
             </div>
 
             <div>
-              <FieldLabel htmlFor="model-id">模型标识</FieldLabel>
-              <Input
-                id="model-id"
-                placeholder="deepseek-chat"
-                value={draft.model}
-                onChange={(e) => setDraft((d) => ({ ...d, model: e.target.value }))}
-              />
-            </div>
-
-            <div>
               <FieldLabel
                 htmlFor="model-endpoint"
-                hint={draft.provider === "openai_compatible" ? "必填" : "可选，留空使用官方地址"}
+                hint={
+                  draft.provider === "openai_compatible" || draft.provider === "anthropic_compatible"
+                    ? "必填（自动剥离多余的 /chat/completions 或 /messages 后缀）"
+                    : "可选，留空使用官方地址"
+                }
               >
                 服务地址 (Base URL)
               </FieldLabel>
               <Input
                 id="model-endpoint"
                 type="url"
-                placeholder="https://api.example.com/v1"
+                placeholder={
+                  draft.provider === "anthropic_compatible"
+                    ? "https://api.anthropic.com/v1"
+                    : "https://opencode.ai/zen/go/v1"
+                }
                 value={draft.endpointUrl}
                 onChange={(e) => setDraft((d) => ({ ...d, endpointUrl: e.target.value }))}
               />
             </div>
 
             <div>
-              <FieldLabel htmlFor="model-key" hint={editing ? "留空则保留原密钥" : "必填"}>
-                API Key
-              </FieldLabel>
-              <div className="relative">
-                <Input
-                  id="model-key"
-                  type={showKey ? "text" : "password"}
-                  autoComplete="off"
-                  placeholder={editing ? "如需更换请粘贴新密钥" : "sk-..."}
-                  value={draft.apiKey}
-                  onChange={(e) => setDraft((d) => ({ ...d, apiKey: e.target.value }))}
-                  className="pr-9"
-                />
-                <button
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <FieldLabel htmlFor="model-id" className="mb-0">
+                  模型标识 (Model ID)
+                </FieldLabel>
+                <Button
                   type="button"
-                  aria-label={showKey ? "隐藏密钥" : "显示密钥"}
-                  onClick={() => setShowKey((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-xs"
+                  disabled={fetchingModels || saving}
+                  onClick={() => void handleFetchModels()}
                 >
-                  {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
+                  {fetchingModels ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <ListFilter className="h-3 w-3" />
+                  )}
+                  拉取模型列表
+                </Button>
               </div>
+              <Input
+                id="model-id"
+                placeholder="例如：glm-5、kimi-k2.5、claude-sonnet-4-5"
+                value={draft.model}
+                onChange={(e) => setDraft((d) => ({ ...d, model: e.target.value }))}
+              />
+
+              {/* Recommended Model Chips */}
+              {activePreset && activePreset.recommendedModels.length > 0 && fetchedModels.length === 0 ? (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--ink-muted)]">常用：</span>
+                  {activePreset.recommendedModels.map((mid) => (
+                    <button
+                      key={mid}
+                      type="button"
+                      onClick={() => setDraft((d) => ({ ...d, model: mid }))}
+                      className={cn(
+                        "px-2 py-0.5 rounded-md border text-[11px] font-mono transition-colors",
+                        draft.model === mid
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                      )}
+                    >
+                      {mid}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              {/* Live Fetched Model Chips */}
+              {fetchedModels.length > 0 ? (
+                <div className="mt-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                      服务端返回 {fetchedModels.length} 个可用模型（点击选中）
+                    </span>
+                    {fetchedModels.length > 8 ? (
+                      <Input
+                        value={modelFilter}
+                        onChange={(e) => setModelFilter(e.target.value)}
+                        placeholder="筛选模型…"
+                        className="h-6 w-36 text-xs"
+                      />
+                    ) : null}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                    {visibleFetchedModels.map((mid) => (
+                      <button
+                        key={mid}
+                        type="button"
+                        onClick={() => setDraft((d) => ({ ...d, model: mid }))}
+                        className={cn(
+                          "px-2 py-0.5 rounded-md border text-[11px] font-mono transition-colors",
+                          draft.model === mid
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--accent)]",
+                        )}
+                      >
+                        {mid}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
+
+            {/* Probe / Connection Test Feedback */}
+            {probeFeedback ? (
+              <div
+                role={probeFeedback.ok ? "status" : "alert"}
+                className={cn(
+                  "rounded-xl px-3 py-2 text-xs space-y-1.5",
+                  probeFeedback.ok ? "bg-[var(--ok-soft)] text-[var(--ink-primary)]" : "bg-[var(--danger-soft)] text-[var(--ink-primary)]",
+                )}
+              >
+                <p className="font-medium">
+                  {probeFeedback.ok
+                    ? `连通成功${probeFeedback.latency_ms ? ` · ${probeFeedback.latency_ms} ms` : ""}${probeFeedback.reply_preview ? `（回复：${probeFeedback.reply_preview}）` : ""}`
+                    : probeFeedback.error || "探测失败，请检查地址、协议或密钥。"}
+                </p>
+                {!probeFeedback.ok && probeFeedback.suggested_provider ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <span className="text-[var(--ink-secondary)]">
+                      该模型可能要求使用 {protocolShortLabel(probeFeedback.suggested_provider)} 协议：
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-xs"
+                      disabled={testingConnection}
+                      onClick={() => void handleTestConnection(probeFeedback.suggested_provider!)}
+                    >
+                      切换为「{protocolShortLabel(probeFeedback.suggested_provider)}」并重试
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
 
             {formError ? (
               <p role="alert" className="text-xs text-[var(--danger)]">
@@ -1872,16 +2352,136 @@ export default function SettingsPage() {
               </p>
             ) : null}
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-default)]">
-              <Button variant="ghost" onClick={() => setFormOpen(false)} disabled={saving}>
-                取消
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-default)]">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={testingConnection || saving}
+                onClick={() => void handleTestConnection()}
+              >
+                {testingConnection ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <PlugZap className="h-3.5 w-3.5" />
+                )}
+                {testingConnection ? "正在测试…" : "测试连接"}
               </Button>
-              <Button variant="primary" type="submit" disabled={saving}>
-                {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                {editing ? "保存修改" : "添加配置"}
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" onClick={() => setFormOpen(false)} disabled={saving}>
+                  取消
+                </Button>
+                <Button variant="primary" type="submit" disabled={saving}>
+                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  {editing ? "保存修改" : "添加配置"}
+                </Button>
+              </div>
             </div>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Custom Storage Directory Dialog */}
+      <Dialog
+        open={Boolean(dirDialogKind)}
+        onOpenChange={(open) => {
+          if (!open && !savingDir) {
+            setDirDialogKind(null);
+            setDirError("");
+          }
+        }}
+      >
+        <DialogContent
+          title={dirDialogKind ? `自定义${STORAGE_DIR_META[dirDialogKind].title}` : "自定义目录"}
+          description={dirDialogKind ? STORAGE_DIR_META[dirDialogKind].note : ""}
+        >
+          <div className="space-y-4">
+            <div>
+              <FieldLabel htmlFor="custom-storage-dir-input">保存路径（本地绝对文件夹）</FieldLabel>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="custom-storage-dir-input"
+                  value={dirDraftPath}
+                  onChange={(e) => {
+                    setDirDraftPath(e.target.value);
+                    setDirError("");
+                  }}
+                  placeholder={dirDialogKind ? STORAGE_DIR_META[dirDialogKind].placeholder : ""}
+                  disabled={savingDir}
+                  className="flex-1 font-mono text-xs"
+                  autoFocus
+                />
+                {isTauriDesktop() ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={savingDir}
+                    onClick={() => void handlePickStorageDir()}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    选择文件夹…
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+
+            {dirDialogKind === "data" ? (
+              <label className="flex items-start gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2.5 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={dirMigrateExisting}
+                  onChange={(e) => setDirMigrateExisting(e.target.checked)}
+                  disabled={savingDir}
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span className="text-[var(--ink-secondary)] leading-relaxed">
+                  <strong className="text-[var(--ink-primary)] font-medium">
+                    自动迁移现有数据库与资料原件到新目录
+                  </strong>
+                  （仅复制不删除原目录；若目标目录已存在 KnowNexus 数据库则直接切换而不覆盖）。
+                </span>
+              </label>
+            ) : null}
+
+            {dirError ? (
+              <p role="alert" className="text-xs text-[var(--danger)]">
+                {dirError}
+              </p>
+            ) : null}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-default)]">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={savingDir}
+                onClick={() => void handleSaveStorageDir(true)}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                恢复默认位置
+              </Button>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={savingDir}
+                  onClick={() => setDirDialogKind(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={savingDir || !dirDraftPath.trim()}
+                  onClick={() => void handleSaveStorageDir(false)}
+                >
+                  {savingDir ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  {savingDir ? "正在应用…" : "保存并应用"}
+                </Button>
+              </div>
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
 

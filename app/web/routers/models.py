@@ -10,6 +10,7 @@ from app.services.model_profiles import (
     add_model_profile,
     delete_model_profile,
     list_model_profiles,
+    probe_model_endpoint,
     replace_model_key,
     select_model_profile,
     update_model_profile,
@@ -29,8 +30,8 @@ router = APIRouter()
 class ModelProfileCreate(BaseModel):
     label: str = Field(min_length=1, max_length=80)
     provider: str
-    model: str = Field(min_length=1, max_length=100)
-    api_key: str
+    model: str = Field(min_length=1, max_length=160)
+    api_key: str = ""
     endpoint_url: str | None = Field(default=None, max_length=500)
 
 
@@ -41,9 +42,18 @@ class ModelKeyUpdate(BaseModel):
 class ModelProfileUpdate(BaseModel):
     label: str = Field(min_length=1, max_length=80)
     provider: str
-    model: str = Field(min_length=1, max_length=100)
+    model: str = Field(min_length=1, max_length=160)
     endpoint_url: str | None = Field(default=None, max_length=500)
     api_key: str | None = None
+
+
+class ModelProbeRequest(BaseModel):
+    action: str = Field(pattern="^(models|test)$")
+    provider: str
+    model: str | None = Field(default=None, max_length=160)
+    endpoint_url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = None
+    profile_id: str | None = None
 
 
 def _same_origin(request: Request) -> None:
@@ -121,3 +131,22 @@ def models_delete(request: Request, profile_id: str):
     _same_origin(request)
     active_id = _profile_action(delete_model_profile, profile_id)
     return ok({"id": profile_id, "deleted": True, "active_id": active_id})
+
+
+@router.post("/models/probe")
+def models_probe(request: Request, payload: ModelProbeRequest):
+    _same_origin(request)
+    if payload.api_key and len(payload.api_key) > 4096:
+        raise ApiError("密钥过长")
+    try:
+        result = probe_model_endpoint(
+            action=payload.action,
+            provider=payload.provider,
+            model=payload.model,
+            api_key=payload.api_key,
+            endpoint_url=payload.endpoint_url,
+            profile_id=payload.profile_id,
+        )
+    except ModelProfileError as exc:
+        raise ApiError(str(exc), 400) from None
+    return ok(result)

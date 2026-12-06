@@ -83,6 +83,43 @@ type RecentImportItem = {
 };
 
 const RECENT_IMPORTS_KEY = "nexus-v2:recent-imports";
+const IMPORT_PREFS_KEY = "nexus-v2:import-prefs";
+
+type ImportPrefs = {
+  autoGenerate: boolean;
+  learningGoal: string;
+  depth: GenDepth;
+};
+
+function readImportPrefs(): ImportPrefs {
+  try {
+    const raw = window.localStorage.getItem(IMPORT_PREFS_KEY);
+    if (!raw) {
+      return { autoGenerate: true, learningGoal: "理解核心主线与关键概念", depth: "standard" };
+    }
+    const parsed = JSON.parse(raw) as Partial<ImportPrefs>;
+    const depth: GenDepth =
+      parsed.depth === "overview" || parsed.depth === "deep" ? parsed.depth : "standard";
+    return {
+      autoGenerate: typeof parsed.autoGenerate === "boolean" ? parsed.autoGenerate : true,
+      learningGoal:
+        typeof parsed.learningGoal === "string" && parsed.learningGoal.trim()
+          ? parsed.learningGoal
+          : "理解核心主线与关键概念",
+      depth,
+    };
+  } catch {
+    return { autoGenerate: true, learningGoal: "理解核心主线与关键概念", depth: "standard" };
+  }
+}
+
+function writeImportPrefs(prefs: ImportPrefs): void {
+  try {
+    window.localStorage.setItem(IMPORT_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Restricted storage is non-fatal.
+  }
+}
 
 const DEPTH_OPTIONS: ReadonlyArray<SelectOption<GenDepth>> = [
   { value: "overview", label: "精简（快且省 Token）" },
@@ -155,11 +192,16 @@ export function ImportDialog() {
   const [dragging, setDragging] = useState(false);
   const [recentImports, setRecentImports] = useState<RecentImportItem[]>(() => readRecentImports());
 
-  const [autoGenerate, setAutoGenerate] = useState(true);
-  const [learningGoal, setLearningGoal] = useState("理解核心主线与关键概念");
-  const [depth, setDepth] = useState<GenDepth>("standard");
+  const initialPrefs = useMemo(() => readImportPrefs(), []);
+  const [autoGenerate, setAutoGenerate] = useState(initialPrefs.autoGenerate);
+  const [learningGoal, setLearningGoal] = useState(initialPrefs.learningGoal);
+  const [depth, setDepth] = useState<GenDepth>(initialPrefs.depth);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    writeImportPrefs({ autoGenerate, learningGoal, depth });
+  }, [autoGenerate, learningGoal, depth]);
 
   useEffect(() => {
     if (droppedFiles.length === 0) return;

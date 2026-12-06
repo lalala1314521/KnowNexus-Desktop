@@ -22,6 +22,12 @@ pub enum CloseAction {
 pub struct AppPreferences {
     #[serde(default)]
     pub close_action: CloseAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_data_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_backup_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_log_dir: Option<String>,
 }
 
 /// Managed state holding the current preferences and where they are persisted.
@@ -66,6 +72,42 @@ impl PreferencesState {
             write_preferences(path, &next)?;
         }
 
+        *guard = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_storage_directories(
+        &self,
+        data_dir: Option<Option<String>>,
+        backup_dir: Option<Option<String>>,
+        log_dir: Option<Option<String>>,
+    ) -> Result<AppPreferences, String> {
+        let mut guard = self
+            .prefs
+            .lock()
+            .map_err(|_| "目录偏好当前不可用".to_string())?;
+        let mut next = guard.clone();
+        if let Some(d) = data_dir {
+            next.custom_data_dir = d.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
+        }
+        if let Some(b) = backup_dir {
+            next.custom_backup_dir = b.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
+        }
+        if let Some(l) = log_dir {
+            next.custom_log_dir = l.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
+        }
+        if let Some(path) = self.path.as_deref() {
+            write_preferences(path, &next)?;
+        }
         *guard = next.clone();
         Ok(next)
     }
@@ -122,6 +164,7 @@ mod tests {
     fn serializes_camel_case_contract_for_frontend() {
         let json = serde_json::to_string(&super::AppPreferences {
             close_action: CloseAction::Tray,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(json, r#"{"closeAction":"tray"}"#);
@@ -159,6 +202,44 @@ mod tests {
         }
 
         assert_eq!(read_preferences(&target), state.snapshot());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persists_and_resets_custom_storage_directories() {
+        use super::{read_preferences, AppPreferences, PreferencesState};
+        use std::sync::Mutex;
+
+        let root = std::env::temp_dir().join(format!("kn-prefs-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("preferences.json");
+
+        let state = PreferencesState {
+            prefs: Mutex::new(AppPreferences::default()),
+            path: Some(target.clone()),
+        };
+
+        let updated = state
+            .set_storage_directories(
+                Some(Some(r"D:\KnowNexus\Data".to_string())),
+                Some(Some(r"D:\KnowNexus\Backups".to_string())),
+                Some(Some(r"D:\KnowNexus\Logs".to_string())),
+            )
+            .unwrap();
+        assert_eq!(updated.custom_data_dir.as_deref(), Some(r"D:\KnowNexus\Data"));
+        assert_eq!(updated.custom_backup_dir.as_deref(), Some(r"D:\KnowNexus\Backups"));
+        assert_eq!(updated.custom_log_dir.as_deref(), Some(r"D:\KnowNexus\Logs"));
+        assert_eq!(read_preferences(&target), updated);
+
+        // Passing empty string resets that directory back to None while preserving others
+        let reset_logs = state
+            .set_storage_directories(None, None, Some(Some("   ".to_string())))
+            .unwrap();
+        assert_eq!(reset_logs.custom_data_dir.as_deref(), Some(r"D:\KnowNexus\Data"));
+        assert_eq!(reset_logs.custom_log_dir, None);
+        assert_eq!(read_preferences(&target), reset_logs);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

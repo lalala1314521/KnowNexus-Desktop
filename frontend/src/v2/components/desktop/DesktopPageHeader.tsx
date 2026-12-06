@@ -1,4 +1,4 @@
-import { createContext, Fragment, useContext, useEffect, type ReactNode } from "react";
+import { createContext, Fragment, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, ChevronRight, PanelLeft } from "lucide-react";
 import { cn } from "../../lib/cn";
@@ -22,6 +22,7 @@ export type DesktopPageHeaderProps = {
   actions?: ReactNode;
   borderless?: boolean;
   className?: string;
+  onTitleCommit?: (nextTitle: string) => Promise<void> | void;
 };
 
 function readHistoryIndex(): number {
@@ -51,11 +52,45 @@ export function DesktopPageHeader({
   actions,
   borderless = false,
   className,
+  onTitleCommit,
 }: DesktopPageHeaderProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const registerHeader = useContext(PageHeaderRegistrationContext);
   const detached = isDetachedWindow();
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(title);
+  const [savingTitle, setSavingTitle] = useState(false);
+
+  useEffect(() => {
+    if (!editingTitle) setTitleDraft(title);
+  }, [title, editingTitle]);
+
+  const beginTitleEdit = () => {
+    if (!onTitleCommit || savingTitle) return;
+    setTitleDraft(title);
+    setEditingTitle(true);
+  };
+
+  const commitTitleEdit = async () => {
+    if (!onTitleCommit || savingTitle) {
+      setEditingTitle(false);
+      return;
+    }
+    const clean = titleDraft.trim();
+    if (!clean || clean === title.trim()) {
+      setEditingTitle(false);
+      setTitleDraft(title);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      await onTitleCommit(clean);
+      setEditingTitle(false);
+    } finally {
+      setSavingTitle(false);
+    }
+  };
 
   useEffect(() => {
     if (!registerHeader) return;
@@ -140,12 +175,45 @@ export function DesktopPageHeader({
                         {segment.label}
                       </Link>
                     ) : isCurrentLeaf ? (
-                      <h1
-                        aria-current="page"
-                        className="text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate"
-                      >
-                        {segment.label}
-                      </h1>
+                      editingTitle ? (
+                        <input
+                          value={titleDraft}
+                          disabled={savingTitle}
+                          autoFocus
+                          aria-label="修改标题"
+                          maxLength={240}
+                          onChange={(e) => setTitleDraft(e.target.value)}
+                          onBlur={() => void commitTitleEdit()}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void commitTitleEdit();
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setTitleDraft(title);
+                              setEditingTitle(false);
+                            }
+                          }}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          className="h-7 px-2 rounded-md border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--ink-primary)] focus:outline-none min-w-36 max-w-80"
+                        />
+                      ) : (
+                        <h1
+                          aria-current="page"
+                          title={onTitleCommit ? "双击修改标题" : undefined}
+                          onDoubleClick={(e) => {
+                            if (!onTitleCommit) return;
+                            e.stopPropagation();
+                            beginTitleEdit();
+                          }}
+                          className={cn(
+                            "text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate",
+                            onTitleCommit && "cursor-text rounded px-1 -mx-1 hover:bg-[var(--bg-hover)] transition-colors",
+                          )}
+                        >
+                          {segment.label}
+                        </h1>
+                      )
                     ) : (
                       <span className="text-xs text-[var(--ink-secondary)] truncate max-w-36">
                         {segment.label}
@@ -169,8 +237,41 @@ export function DesktopPageHeader({
                 </>
               ) : null}
             </nav>
+          ) : editingTitle ? (
+            <input
+              value={titleDraft}
+              disabled={savingTitle}
+              autoFocus
+              aria-label="修改标题"
+              maxLength={240}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={() => void commitTitleEdit()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitTitleEdit();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setTitleDraft(title);
+                  setEditingTitle(false);
+                }
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className="h-7 px-2 rounded-md border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--ink-primary)] focus:outline-none min-w-36 max-w-80"
+            />
           ) : (
-            <h1 className="text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate">
+            <h1
+              title={onTitleCommit ? "双击修改标题" : undefined}
+              onDoubleClick={(e) => {
+                if (!onTitleCommit) return;
+                e.stopPropagation();
+                beginTitleEdit();
+              }}
+              className={cn(
+                "text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate",
+                onTitleCommit && "cursor-text rounded px-1 -mx-1 hover:bg-[var(--bg-hover)] transition-colors",
+              )}
+            >
               {title}
             </h1>
           )}

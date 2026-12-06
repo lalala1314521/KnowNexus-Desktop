@@ -10,8 +10,11 @@ import {
 } from "../src/v2/lib/contentWidthUtils.ts";
 import {
   applyNoteTemplate,
+  detectSlashCommandTrigger,
+  filterSlashCommands,
   NOTE_TEMPLATE_PRESETS,
 } from "../src/v2/features/notes/noteEditorPresets.ts";
+import { findTextRanges } from "../src/v2/lib/inPageFind.ts";
 
 test("resolveContentColumnWidth computes adaptive defaults and clamps user drag preferences", () => {
   // Adaptive default on wide desktop column (1400 * 0.64 = 896)
@@ -124,4 +127,85 @@ test("applyNoteTemplate populates blank notes and preserves existing body when a
   assert.equal(appended.title, "已有标题");
   assert.ok(appended.body.startsWith("已有正文内容\n\n---\n\n"));
   assert.ok(appended.body.endsWith(tpl.body));
+});
+
+test("detectSlashCommandTrigger detects / commands at line start or whitespace and ignores URLs", () => {
+  assert.deepEqual(detectSlashCommandTrigger("/h2", 3), { start: 0, end: 3, query: "h2" });
+  assert.deepEqual(detectSlashCommandTrigger("笔记 /todo", 8), { start: 3, end: 8, query: "todo" });
+  assert.equal(detectSlashCommandTrigger("https://example.com", 19), null);
+  assert.equal(detectSlashCommandTrigger("<div></div>", 9), null);
+
+  const todoMatches = filterSlashCommands("待办");
+  assert.ok(todoMatches.some((item) => item.id === "todo"));
+  const tplMatches = filterSlashCommands("康奈尔");
+  assert.ok(tplMatches.some((item) => item.id === "template:cornell"));
+});
+
+test("findTextRanges finds case-insensitive literal matches safely including regex metacharacters", () => {
+  const ranges = findTextRanges("Alpha [1] beta alpha [1]", "[1]");
+  assert.deepEqual(ranges, [
+    { start: 6, end: 9 },
+    { start: 21, end: 24 },
+  ]);
+  assert.equal(findTextRanges("Alpha beta ALPHA", "alpha").length, 2);
+  assert.deepEqual(findTextRanges("hello", "   "), []);
+});
+
+test("streaming ask, edit-resend, thread-to-note, batch library actions, and Ctrl+F find bar are wired", () => {
+  const askSrc = fs.readFileSync(path.resolve("src/v2/features/workspace/AskPane.tsx"), "utf8");
+  assert.match(askSrc, /partial_answer/);
+  assert.match(askSrc, /handleSaveThreadAsNote/);
+  assert.match(askSrc, /editingTurnId/);
+
+  const libSrc = fs.readFileSync(path.resolve("src/v2/features/library/LibraryPage.tsx"), "utf8");
+  assert.match(libSrc, /batchUpdateCollectionSources/);
+  assert.match(libSrc, /handleBatchArchiveSelected/);
+
+  const headerSrc = fs.readFileSync(
+    path.resolve("src/v2/components/desktop/DesktopPageHeader.tsx"),
+    "utf8",
+  );
+  assert.match(headerSrc, /onTitleCommit/);
+
+  const importSrc = fs.readFileSync(path.resolve("src/v2/features/library/ImportDialog.tsx"), "utf8");
+  assert.match(importSrc, /IMPORT_PREFS_KEY/);
+
+  const mdSrc = fs.readFileSync(
+    path.resolve("src/v2/components/markdown/MarkdownView.tsx"),
+    "utf8",
+  );
+  assert.match(mdSrc, /fetchWorkspaceAttachmentBlob/);
+});
+
+test("modelPresets includes OpenCode Go, Anthropic protocol, and local endpoint detection", async () => {
+  const { MODEL_PRESETS, PROTOCOL_OPTIONS, isLocalEndpointUrl } = await import(
+    "../src/v2/features/settings/modelPresets.ts"
+  );
+  const opencodeGo = MODEL_PRESETS.find((p) => p.id === "opencode-go");
+  assert.ok(opencodeGo, "OpenCode Go preset must exist");
+  assert.equal(opencodeGo.endpointUrl, "https://opencode.ai/zen/go/v1");
+  assert.ok(
+    PROTOCOL_OPTIONS.some((p) => p.value === "anthropic_compatible"),
+    "Anthropic compatible protocol must be offered",
+  );
+  assert.equal(isLocalEndpointUrl("http://127.0.0.1:11434/v1"), true);
+  assert.equal(isLocalEndpointUrl("http://192.168.1.20:11434/v1"), true);
+  assert.equal(isLocalEndpointUrl("http://10.0.0.8:8000/v1"), true);
+  assert.equal(isLocalEndpointUrl("https://opencode.ai/zen/go/v1"), false);
+  assert.equal(isLocalEndpointUrl("http://8.8.8.8/v1"), false);
+
+  const settingsSrc = fs.readFileSync(
+    path.resolve("src/v2/features/settings/SettingsPage.tsx"),
+    "utf8",
+  );
+  assert.match(settingsSrc, /handleSaveStorageDir/);
+  assert.match(settingsSrc, /handleFetchModels/);
+  assert.match(settingsSrc, /handleTestConnection/);
+
+  const docSrc = fs.readFileSync(
+    path.resolve("src/v2/features/workspace/DocumentPane.tsx"),
+    "utf8",
+  );
+  assert.match(docSrc, /handleReparseVersion/);
+  assert.match(docSrc, /reparseSourceVersion/);
 });

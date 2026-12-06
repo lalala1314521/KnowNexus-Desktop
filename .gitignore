@@ -13,6 +13,10 @@ data/*.db
 data/*.db-*
 data/uploads/
 data/source_objects/
+data/note_attachments/
+data/secrets/
+data/logs/
+data/storage_paths.json
 data/.vault-import-locks/
 data/dev-sandbox*/
 data/edge-diag-profile/
@@ -21,6 +25,7 @@ data/backups/
 data/desktop-webview2*/
 data/preview-*/
 data/verify-*/
+.tmp.driveupload/
 models/
 .workbuddy/
 review-runtime/

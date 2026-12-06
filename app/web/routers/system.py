@@ -2,22 +2,33 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import platform
 import re
+import shutil
 import sys
 import threading
 import time
 from pathlib import Path
 
 from fastapi import APIRouter
+from pydantic import BaseModel
 
-from app.config import config, is_sidecar_mode, resolve_data_dir, resolve_log_dir
+from app.config import (
+    PROJECT_ROOT,
+    config,
+    is_sidecar_mode,
+    resolve_data_dir,
+    resolve_database_path,
+    resolve_log_dir,
+)
+from app.logging_config import setup_logging
 from app.memory import repository
-from app.memory.database import get_connection
+from app.memory.database import get_connection, init_db
 from app.services import domain_refresh_jobs, jobs, source_storage
-from app.services.source_backup import resolve_backup_dir
+from app.services.source_backup import BACKUP_DIR_ENV, is_link_like, resolve_backup_dir
 from app.web.routers.common import ApiError, ok
 from app.web.sidecar import trigger_shutdown_callback
 
@@ -124,6 +135,192 @@ def system_diagnostics():
         "database_bytes": database_bytes,
         "object_count": _count_source_objects(),
         "recent_logs": _read_sanitized_log_tail(log_dir, max_lines=50),
+    })
+
+
+class StoragePathsUpdateRequest(BaseModel):
+    data_dir: str | None = None
+    backup_dir: str | None = None
+    log_dir: str | None = None
+    migrate_existing: bool = True
+
+
+def _validate_custom_directory(raw: str | None, *, label: str) -> Path | None:
+    if raw is None:
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    if "\0" in trimmed or trimmed.startswith(r"\\") or trimmed.startswith("//"):
+        raise ApiError(f"{label}不能包含空字符或网络共享 (UNC) 路径", status=400)
+    candidate = Path(trimmed).expanduser()
+    if ".." in candidate.parts:
+        raise ApiError(f"{label}不能包含上级目录跳转 (..)", status=400)
+    if not candidate.is_absolute():
+        raise ApiError(f"{label}必须是绝对路径", status=400)
+    if candidate.exists():
+        if is_link_like(candidate):
+            raise ApiError(f"{label}不能是符号链接或目录联接", status=400)
+        if not candidate.is_dir():
+            raise ApiError(f"{label}目标已存在且不是文件夹", status=400)
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        probe = candidate / f".kn-write-probe-{os.getpid()}"
+        probe.write_bytes(b"ok")
+        probe.unlink(missing_ok=True)
+    except OSError as exc:
+        raise ApiError(f"{label}不可写：{exc}", status=400) from None
+    return candidate.resolve()
+
+
+def _copy_data_dir_non_destructive(old_dir: Path, new_dir: Path) -> bool:
+    """将已有数据库、原件、附件与密钥复制到新数据目录（若目标已有数据库则不覆盖）。"""
+    old_resolved = old_dir.resolve()
+    new_resolved = new_dir.resolve()
+    if old_resolved == new_resolved or not old_resolved.is_dir():
+        return False
+    target_db = new_resolved / "learning_agent.db"
+    if target_db.exists():
+        return False
+
+    copied = False
+    for name in ("learning_agent.db", "learning_agent.db-wal", "learning_agent.db-shm"):
+        src = old_resolved / name
+        if src.is_file() and not is_link_like(src):
+            shutil.copy2(src, new_resolved / name)
+            copied = True
+    for folder in ("source_objects", "note_attachments", "secrets"):
+        src_folder = old_resolved / folder
+        if src_folder.is_dir() and not is_link_like(src_folder):
+            dst_folder = new_resolved / folder
+            shutil.copytree(src_folder, dst_folder, dirs_exist_ok=True, symlinks=False)
+            copied = True
+    return copied
+
+
+def _storage_paths_config_file() -> Path:
+    return PROJECT_ROOT / "data" / "storage_paths.json"
+
+
+def apply_web_storage_overrides_if_present() -> None:
+    """Web 模式下启动时加载已保存的自定义目录配置（不覆盖显式环境变量，不作用于 Sidecar）。"""
+    if is_sidecar_mode():
+        return
+    cfg_path = _storage_paths_config_file()
+    if not cfg_path.is_file() or is_link_like(cfg_path):
+        return
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+    except (OSError, json.JSONDecodeError):
+        return
+
+    changed_log = False
+    if not os.getenv("KNOWNEXUS_DATA_DIR") and not os.getenv("DATABASE_PATH"):
+        d = raw.get("data_dir")
+        if isinstance(d, str) and d.strip():
+            p = Path(d.strip()).expanduser()
+            if p.is_absolute() and not is_link_like(p):
+                os.environ["KNOWNEXUS_DATA_DIR"] = str(p)
+                config.KNOWNEXUS_DATA_DIR = str(p)
+                config.DATABASE_PATH = str(resolve_database_path())
+    if not os.getenv(BACKUP_DIR_ENV):
+        b = raw.get("backup_dir")
+        if isinstance(b, str) and b.strip():
+            p = Path(b.strip()).expanduser()
+            if p.is_absolute() and not is_link_like(p):
+                os.environ[BACKUP_DIR_ENV] = str(p)
+    if not os.getenv("KNOWNEXUS_LOG_DIR"):
+        l = raw.get("log_dir")
+        if isinstance(l, str) and l.strip():
+            p = Path(l.strip()).expanduser()
+            if p.is_absolute() and not is_link_like(p):
+                os.environ["KNOWNEXUS_LOG_DIR"] = str(p)
+                config.KNOWNEXUS_LOG_DIR = str(p)
+                changed_log = True
+    if changed_log:
+        setup_logging(force_reconfigure=True)
+
+
+def _persist_web_storage_overrides(
+    data_dir: Path | None,
+    backup_dir: Path | None,
+    log_dir: Path | None,
+) -> None:
+    cfg_path = _storage_paths_config_file()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "data_dir": str(data_dir) if data_dir is not None else None,
+        "backup_dir": str(backup_dir) if backup_dir is not None else None,
+        "log_dir": str(log_dir) if log_dir is not None else None,
+    }
+    cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+@router.put("/system/storage-paths")
+def update_storage_paths(payload: StoragePathsUpdateRequest):
+    """自定义数据目录、日志目录与备份目录（Web 模式直接生效并持久化；桌面端优先经由 Tauri 命令编排重启）。"""
+    new_data_dir = _validate_custom_directory(payload.data_dir, label="数据目录")
+    new_backup_dir = _validate_custom_directory(payload.backup_dir, label="备份目录")
+    new_log_dir = _validate_custom_directory(payload.log_dir, label="日志目录")
+
+    effective_data_dir = new_data_dir or resolve_data_dir() or (PROJECT_ROOT / "data").resolve()
+    if new_backup_dir is not None:
+        if new_backup_dir == effective_data_dir or new_backup_dir.is_relative_to(effective_data_dir):
+            raise ApiError("备份目录不能位于数据目录内部，以免恢复时覆盖备份历史", status=400)
+
+    migrated = False
+    if payload.data_dir is not None:
+        old_db_dir = Path(config.DATABASE_PATH).expanduser().resolve().parent
+        if new_data_dir is not None:
+            if payload.migrate_existing and old_db_dir != new_data_dir:
+                try:
+                    migrated = _copy_data_dir_non_destructive(old_db_dir, new_data_dir)
+                except OSError as exc:
+                    raise ApiError(f"迁移现有数据目录失败：{exc}", status=500) from None
+            os.environ["KNOWNEXUS_DATA_DIR"] = str(new_data_dir)
+            config.KNOWNEXUS_DATA_DIR = str(new_data_dir)
+            os.environ.pop("DATABASE_PATH", None)
+            config.DATABASE_PATH = str(resolve_database_path())
+        else:
+            os.environ.pop("KNOWNEXUS_DATA_DIR", None)
+            os.environ.pop("DATABASE_PATH", None)
+            config.KNOWNEXUS_DATA_DIR = ""
+            config.DATABASE_PATH = str(resolve_database_path())
+        init_db()
+
+    if payload.backup_dir is not None:
+        if new_backup_dir is not None:
+            os.environ[BACKUP_DIR_ENV] = str(new_backup_dir)
+        else:
+            os.environ.pop(BACKUP_DIR_ENV, None)
+
+    if payload.log_dir is not None:
+        if new_log_dir is not None:
+            os.environ["KNOWNEXUS_LOG_DIR"] = str(new_log_dir)
+            config.KNOWNEXUS_LOG_DIR = str(new_log_dir)
+        else:
+            os.environ.pop("KNOWNEXUS_LOG_DIR", None)
+            config.KNOWNEXUS_LOG_DIR = ""
+        setup_logging(force_reconfigure=True)
+
+    if not is_sidecar_mode():
+        try:
+            _persist_web_storage_overrides(
+                resolve_data_dir(),
+                Path(os.environ[BACKUP_DIR_ENV]).resolve() if os.environ.get(BACKUP_DIR_ENV) else None,
+                Path(os.environ["KNOWNEXUS_LOG_DIR"]).resolve() if os.environ.get("KNOWNEXUS_LOG_DIR") else None,
+            )
+        except OSError:
+            logger.warning("无法持久化 Web 模式目录配置")
+
+    return ok({
+        "data_dir": str(resolve_data_dir()) if resolve_data_dir() is not None else str(Path(config.DATABASE_PATH).resolve().parent),
+        "database_path": str(Path(config.DATABASE_PATH).expanduser().resolve()),
+        "backup_dir": str(resolve_backup_dir()),
+        "log_dir": str(resolve_log_dir()) if resolve_log_dir() is not None else None,
+        "migrated": migrated,
     })
 
 
