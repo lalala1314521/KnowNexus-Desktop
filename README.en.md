@@ -13,7 +13,7 @@
   <img alt="React 19" src="https://img.shields.io/badge/React-19%20%2B%20TypeScript%205.9-61DAFB?style=flat-square&logo=react&logoColor=black" />
   <img alt="Python 3.13" src="https://img.shields.io/badge/Python-3.13%20FastAPI%20%2B%20LangGraph-3776AB?style=flat-square&logo=python&logoColor=white" />
   <img alt="Local-First SQLite" src="https://img.shields.io/badge/Storage-Local--First%20SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white" />
-  <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-green?style=flat-square" />
+  <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square" />
 </p>
 
 **KnowNexus Desktop** is built for students, researchers, and knowledge workers. It brings scattered PDFs, DOCX files, Markdown documents, web articles, video subtitles, and fleeting notes into a single local SQLite database with content-addressed file storage, forming a complete learning loop: **Explore Home → Deep Reader & AI Companion → Notes Studio → Spatial Clue Board → Concept Galaxy**.
@@ -209,4 +209,4 @@ uv run python -m unittest tests.test_doc_parser_and_models tests.test_desktop_co
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [Apache License 2.0](LICENSE).

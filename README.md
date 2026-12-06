@@ -13,7 +13,7 @@
   <img alt="React 19" src="https://img.shields.io/badge/React-19%20%2B%20TypeScript%205.9-61DAFB?style=flat-square&logo=react&logoColor=black" />
   <img alt="Python 3.13" src="https://img.shields.io/badge/Python-3.13%20FastAPI%20%2B%20LangGraph-3776AB?style=flat-square&logo=python&logoColor=white" />
   <img alt="Local-First SQLite" src="https://img.shields.io/badge/Storage-Local--First%20SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white" />
-  <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-green?style=flat-square" />
+  <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square" />
 </p>
 
 **KnowNexus Desktop** 面向学生、科研人员与知识工作者，将散落的 PDF、DOCX、Markdown、网页、视频字幕与零散随记统一沉淀在本地 SQLite 与内容寻址原件库中，通过 **「探索首页 → 资料阅读与 AI 伴读 → 三栏笔记室 → 空间线索白板 → 概念星图」** 闭环，让资料吸收、结构化整理与长期知识串联在一个原生桌面应用内完成。
@@ -216,4 +216,4 @@ uv run python -m unittest tests.test_doc_parser_and_models tests.test_desktop_co
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [Apache License 2.0](LICENSE) 开源。
