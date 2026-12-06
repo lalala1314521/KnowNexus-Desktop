@@ -1,5 +1,7 @@
 # KnowNexus Desktop 图文功能导览
 
+> **简体中文** | [English](FEATURE_SHOWCASE.en.md) · [返回中文 README](../README.md)
+
 本文档通过实景界面截图与核心工作流图解，完整展示 **KnowNexus Desktop（脉络桌面端）** 的七大核心模块与典型知识处理闭环。
 
 > 说明：文档中所有演示界面均使用公开领域合成示例数据生成，不包含任何个人隐私信息或真实 API 密钥。

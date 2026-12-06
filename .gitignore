@@ -54,7 +54,16 @@ src-tauri/dist/*
 webui.err.log
 webui.out.log
 
-# Local-only archived docs (kept on disk, not tracked by Git)
+# Local-only internal development & agent docs (kept on disk, not tracked by Git)
+AGENTS.md
+.agents/
+docs/DESKTOP_PARITY_PLAN.md
+docs/DESKTOP_UI_DESIGN.md
+docs/MAINTENANCE.md
+docs/PROJECT_STANDARDS.md
+docs/RELEASE_CHECKLIST.md
+docs/STUDIO_UI_REFACTOR_PLAN.md
+docs/TERMINOLOGY.md
 AGENT_DESIGN.md
 FEATURE_DESIGN_GRAPH_REVIEW.md
 IMPLEMENTATION_PLAN.md

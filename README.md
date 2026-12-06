@@ -1,6 +1,10 @@
 # KnowNexus Desktop（脉络桌面端）
 
 <p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a>
+</p>
+
+<p align="center">
   <strong>本地优先的原生桌面个人资料库、三栏笔记室、高自由度线索白板与 AI 深度研读工作台</strong>
 </p>
 
@@ -148,21 +152,33 @@ cd ..
 
 ---
 
+## 技术栈与语言构成
+
+| 层级 | 主要语言 | 核心框架与职责 |
+| :--- | :--- | :--- |
+| **原生桌面壳** (`src-tauri/`) | **Rust** | Tauri v2、多窗口与托盘管理、全局快捷键、自定义存储目录与 Sidecar 生命周期管理 |
+| **前端工作台** (`frontend/`) | **TypeScript / React / CSS** | React 19、Vite 7、Tailwind CSS 4、React Flow、Sigma WebGL、PDF.js、本地 KaTeX |
+| **本地 AI Sidecar** (`app/`) | **Python 3.13** | FastAPI、LangGraph / LangChain、多协议 LLM 网关（OpenAI / Anthropic / 原生）、DOCX/PDF 解析与 SQLite FTS5 |
+
+---
+
 ## 目录结构
 
 ```text
 KnowNexus-Desktop/
-├── src-tauri/               # Tauri v2 Rust 桌面壳（托盘、快捷键、独立窗口、自定义目录与 Sidecar 管理）
-├── frontend/                # React 19 + TypeScript 5.9 + Vite 7 原生桌面 UI 源码与 V2 契约测试
-├── app/                     # 本地 Python Sidecar 后端（FastAPI / LangGraph / 多协议 LLM / 解析器 / SQLite）
-├── tests/                   # 后端单元测试（文档解析、模型协议、桌面配置、Sidecar 鉴权、工作区持久化）
-├── docs/                    # 图文展示、用户指南、工程规范、架构设计与维护手册
-│   ├── FEATURE_SHOWCASE.md  # 项目图文功能导览
-│   └── images/              # 展示截图（全部基于合成演示数据，无个人数据）
-├── data/                    # 本地运行时目录（已 gitignore，仅保留 .gitkeep）
-├── .github/workflows/       # 自动化 Release 打包工作流
-├── pyproject.toml           # Python 项目与依赖声明
-└── uv.lock                  # Python 锁定文件
+├── src-tauri/                  # Tauri v2 Rust 桌面壳（托盘、快捷键、独立窗口、自定义目录与 Sidecar 管理）
+├── frontend/                   # React 19 + TypeScript 5.9 + Vite 7 原生桌面 UI 源码与 V2 契约测试
+├── app/                        # 本地 Python Sidecar 后端（FastAPI / LangGraph / 多协议 LLM / 解析器 / SQLite）
+├── tests/                      # 后端单元测试（文档解析、模型协议、桌面配置、Sidecar 鉴权、工作区持久化）
+├── docs/                       # 面向用户的图文展示与使用指南
+│   ├── FEATURE_SHOWCASE.md     # 项目图文功能导览（简体中文）
+│   ├── FEATURE_SHOWCASE.en.md  # Visual Feature Showcase (English)
+│   ├── USER_GUIDE.md           # 用户使用指南
+│   └── images/                 # 展示截图（全部基于合成演示数据，无个人数据）
+├── data/                       # 本地运行时目录（已 gitignore，仅保留 .gitkeep）
+├── .github/workflows/          # 自动化 Release 打包工作流
+├── pyproject.toml              # Python 项目与依赖声明
+└── uv.lock                     # Python 锁定文件
 ```
 
 ---
@@ -192,13 +208,9 @@ uv run python -m unittest tests.test_doc_parser_and_models tests.test_desktop_co
 
 ## 相关文档
 
-- **[项目图文功能导览（FEATURE_SHOWCASE.md）](docs/FEATURE_SHOWCASE.md)** — 7 大工作区实景截图与完整使用流程
+- **[项目图文功能导览（中文）](docs/FEATURE_SHOWCASE.md)** | **[Visual Feature Showcase (English)](docs/FEATURE_SHOWCASE.en.md)** — 7 大工作区实景截图与完整使用流程
 - **[用户使用指南（USER_GUIDE.md）](docs/USER_GUIDE.md)** — 详细功能说明与快捷键速查
-- **[工程规范与验证门禁（PROJECT_STANDARDS.md）](docs/PROJECT_STANDARDS.md)** — 架构边界、API 契约与性能预算
-- **[发版检查单（RELEASE_CHECKLIST.md）](docs/RELEASE_CHECKLIST.md)** — 构建、包体与数据安全验收清单
-- **[日常维护手册（MAINTENANCE.md）](docs/MAINTENANCE.md)** — 运维架构与常见故障排查
-- **[桌面端演进计划（DESKTOP_PARITY_PLAN.md）](docs/DESKTOP_PARITY_PLAN.md)** — 里程碑与工作包记录
-- **[用户术语表（TERMINOLOGY.md）](docs/TERMINOLOGY.md)** — 产品概念统一命名
+- **[English README](README.en.md)** — Complete English documentation
 
 ---
 
