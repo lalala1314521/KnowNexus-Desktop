@@ -176,24 +176,32 @@ class ModelProfileApiTest(unittest.TestCase):
             active_model_configuration()
 
     def test_no_env_fallback_stable_order_and_delete_last_profile(self):
+        from app.memory.database import init_db
         from app.services import model_profiles
         from app.services.model_profiles import ModelProfileError
 
         with patch.object(config, "MOONSHOT_API_KEY", ""), \
-             patch.object(config, "DEEPSEEK_API_KEY", ""), \
-             patch.object(model_profiles.uuid, "uuid4", side_effect=[
-                 SimpleNamespace(hex="profile-b"), SimpleNamespace(hex="profile-a"),
-             ]):
+             patch.object(config, "DEEPSEEK_API_KEY", ""):
             empty = self.client.get("/api/v1/models").json()["data"]
+            self.assertEqual(empty["profiles"], [])
             self.assertEqual(empty["active_id"], "")
             self.assertFalse(model_available())
 
-            first = self.client.post("/api/v1/models", json={
-                "label": "B", "provider": "moonshot", "model": "model-b", "api_key": "key-b",
-            })
-            second = self.client.post("/api/v1/models", json={
-                "label": "A", "provider": "deepseek", "model": "model-a", "api_key": "key-a",
-            })
+            from unittest.mock import Mock
+
+            with patch.object(
+                model_profiles,
+                "uuid",
+                SimpleNamespace(uuid4=Mock(side_effect=[
+                    SimpleNamespace(hex="profile-b"), SimpleNamespace(hex="profile-a"),
+                ])),
+            ):
+                first = self.client.post("/api/v1/models", json={
+                    "label": "B", "provider": "moonshot", "model": "model-b", "api_key": "key-b",
+                })
+                second = self.client.post("/api/v1/models", json={
+                    "label": "A", "provider": "deepseek", "model": "model-a", "api_key": "key-a",
+                })
             self.assertEqual(first.status_code, 200)
             self.assertEqual(second.status_code, 200)
             connection = sqlite3.connect(self.path)

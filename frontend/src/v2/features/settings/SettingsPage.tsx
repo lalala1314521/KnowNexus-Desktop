@@ -1102,7 +1102,7 @@ export default function SettingsPage() {
                     <EmptyState
                       icon={<KeyRound className="h-5 w-5" />}
                       title="尚未配置 AI 模型"
-                      description="添加 DeepSeek、Kimi 或任意 OpenAI 兼容接口后，即可使用问答与脉络生成。"
+                      description="添加 DeepSeek、OpenCode Go、Kimi、本地 Ollama 或任意 OpenAI / Anthropic 兼容接口后，即可使用伴读问答与脉络生成。"
                       action={
                         <Button variant="primary" size="sm" onClick={openCreate}>
                           <Plus className="h-3.5 w-3.5" />

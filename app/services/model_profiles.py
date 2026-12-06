@@ -137,18 +137,23 @@ def _fernet(*, create_if_missing: bool = False, replacing_profile_id: str | None
 
 
 def _env_profiles() -> list[dict]:
-    return [
-        {
-            "id": profile_id,
-            "label": label,
-            "provider": provider,
-            "model": config.MOONSHOT_MODEL if provider == "moonshot" else config.DEEPSEEK_CHAT_MODEL,
-            "endpoint_url": None,
-            "configured": bool(config.MOONSHOT_API_KEY if provider == "moonshot" else config.DEEPSEEK_API_KEY),
-            "source": "environment",
-        }
-        for profile_id, label, provider in _ENV_MODELS
-    ]
+    profiles: list[dict] = []
+    for profile_id, label, provider in _ENV_MODELS:
+        api_key = config.MOONSHOT_API_KEY if provider == "moonshot" else config.DEEPSEEK_API_KEY
+        if not (api_key or "").strip():
+            continue
+        profiles.append(
+            {
+                "id": profile_id,
+                "label": label,
+                "provider": provider,
+                "model": config.MOONSHOT_MODEL if provider == "moonshot" else config.DEEPSEEK_CHAT_MODEL,
+                "endpoint_url": None,
+                "configured": True,
+                "source": "environment",
+            }
+        )
+    return profiles
 
 
 def _read_profile_state() -> tuple[list[dict], str | None, dict[str, dict]]:

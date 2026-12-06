@@ -47,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           uv sync --frozen
-          uv run python -m unittest tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
+          uv run python -m unittest tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 
       - name: Install frontend dependencies & verify budgets
         working-directory: frontend
@@ -123,8 +123,8 @@ jobs:
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = "Stop"
           if ($exists) {
-            gh release edit $tag --title "KnowNexus Desktop $tag" --notes-file release_notes.md
             gh release upload $tag @assets --clobber
+            gh release edit $tag --title "KnowNexus Desktop $tag" --notes-file release_notes.md --draft=false --latest
           } else {
             gh release create $tag @assets --title "KnowNexus Desktop $tag" --notes-file release_notes.md --latest
           }

@@ -235,8 +235,9 @@ def smoke_test_sidecar(exe_path: Path) -> None:
                 "PYTHONUNBUFFERED": "1",
             }
         )
-        # Ensure we don't leak workspace paths via PYTHONPATH
-        env.pop("PYTHONPATH", None)
+        # Ensure we don't leak workspace paths or developer API keys into the clean smoke test
+        for leak_var in ("PYTHONPATH", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "MODEL_VAULT_KEY"):
+            env.pop(leak_var, None)
 
         print(f"[smoke_test] Spawning {exe_path} from neutral cwd {neutral_cwd} ...")
         started = time.monotonic()
@@ -295,6 +296,10 @@ def smoke_test_sidecar(exe_path: Path) -> None:
                 status, data = _http_json(f"http://127.0.0.1:{port}{path}", token=token)
                 if status != 200 or not data.get("ok"):
                     raise RuntimeError(f"Endpoint {path} failed: status={status} body={data}")
+                if path == "/api/v1/models":
+                    profiles = (data.get("data") or {}).get("profiles")
+                    if profiles != []:
+                        raise RuntimeError(f"Expected empty model profiles on clean boot, got: {profiles}")
                 print(f"[smoke_test] GET {path} -> 200 OK")
 
             # Verify clean shutdown endpoint
