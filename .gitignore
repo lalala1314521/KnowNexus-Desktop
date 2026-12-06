@@ -48,6 +48,8 @@ src-tauri/target/
 src-tauri/gen/
 src-tauri/dist/*
 !src-tauri/dist/.gitkeep
+src-tauri/sidecar/*
+!src-tauri/sidecar/.gitkeep
 
 # Logs
 *.log

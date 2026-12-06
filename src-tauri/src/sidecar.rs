@@ -303,7 +303,7 @@ impl SidecarManager {
         let log_dir = resolve_writable_log_dir(app, &data_dir);
 
         let token = generate_hex_token();
-        let mut cmd = build_sidecar_command(&data_dir, &backup_dir, &log_dir, &token)?;
+        let mut cmd = build_sidecar_command(app, &data_dir, &backup_dir, &log_dir, &token)?;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -355,7 +355,7 @@ impl SidecarManager {
             }
         });
 
-        let port = match rx.recv_timeout(Duration::from_secs(20)) {
+        let port = match rx.recv_timeout(Duration::from_secs(35)) {
             Ok(Ok(p)) => p,
             Ok(Err(err)) => {
                 terminate_and_reap(&mut child);
@@ -363,7 +363,7 @@ impl SidecarManager {
             }
             Err(_) => {
                 terminate_and_reap(&mut child);
-                return Err("等待 Python Sidecar 就绪握手超时 (20s)".to_string());
+                return Err("等待 Python Sidecar 就绪握手超时 (35s)".to_string());
             }
         };
 
@@ -622,21 +622,35 @@ fn generate_hex_token() -> String {
     out
 }
 
-fn resolve_bundled_sidecar() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
+fn resolve_bundled_sidecar(app: &AppHandle) -> Option<PathBuf> {
     let binary_name = if cfg!(windows) {
         "knownexus-sidecar.exe"
     } else {
         "knownexus-sidecar"
     };
-    let direct = dir.join(binary_name);
-    if direct.is_file() {
-        return Some(direct);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join(binary_name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            let nested = dir.join("sidecar").join(binary_name);
+            if nested.is_file() {
+                return Some(nested);
+            }
+        }
     }
-    let nested = dir.join("sidecar").join(binary_name);
-    if nested.is_file() {
-        return Some(nested);
+    if !cfg!(debug_assertions) {
+        if let Ok(res_dir) = app.path().resource_dir() {
+            let res_nested = res_dir.join("sidecar").join(binary_name);
+            if res_nested.is_file() {
+                return Some(res_nested);
+            }
+            let res_direct = res_dir.join(binary_name);
+            if res_direct.is_file() {
+                return Some(res_direct);
+            }
+        }
     }
     None
 }
@@ -956,14 +970,17 @@ pub fn swap_data_dir_with_staging(
 }
 
 fn build_sidecar_command(
+    app: &AppHandle,
     data_dir: &PathBuf,
     backup_dir: &PathBuf,
     log_dir: &PathBuf,
     token: &str,
 ) -> Result<Command, String> {
     let parent_pid = std::process::id().to_string();
-    let mut cmd = if let Some(bundled) = resolve_bundled_sidecar() {
-        Command::new(bundled)
+    let mut cmd = if let Some(bundled) = resolve_bundled_sidecar(app) {
+        let mut bin_cmd = Command::new(bundled);
+        bin_cmd.current_dir(data_dir);
+        bin_cmd
     } else {
         let root = crate::resolve_repo_root()
             .ok_or_else(|| "未找到打包的 Sidecar 可执行文件，也未定位到项目根目录".to_string())?;
@@ -985,6 +1002,7 @@ fn build_sidecar_command(
         .env("KNOWNEXUS_LOG_DIR", log_dir)
         .env("KNOWNEXUS_SIDECAR_TOKEN", token)
         .env("KNOWNEXUS_PARENT_PID", parent_pid)
+        .env("PYTHONUTF8", "1")
         .env("PYTHONUNBUFFERED", "1");
 
     if cfg!(debug_assertions) {

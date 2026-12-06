@@ -32,10 +32,22 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup uv & Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+
+      - name: Install Python dependencies & run backend tests
+        shell: pwsh
+        run: |
+          uv sync --frozen
+          uv run python -m unittest tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 
       - name: Install frontend dependencies & verify budgets
         working-directory: frontend
@@ -49,6 +61,10 @@ jobs:
       - name: Run Rust desktop shell unit tests
         working-directory: src-tauri
         run: cargo test --lib
+
+      - name: Build & smoke-test standalone Python Sidecar
+        shell: pwsh
+        run: uv run --with pyinstaller python scripts/build_sidecar.py --smoke-test
 
       - name: Build Windows NSIS & MSI Release installers
         shell: pwsh

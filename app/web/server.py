@@ -219,11 +219,13 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(router, prefix="/api/v1")
-    app.mount(
-        "/static",
-        NoCacheStaticFiles(directory=BASE_DIR / "static"),
-        name="static",
-    )
+    static_dir = BASE_DIR / "static"
+    if static_dir.is_dir():
+        app.mount(
+            "/static",
+            NoCacheStaticFiles(directory=static_dir),
+            name="static",
+        )
 
     @app.get("/", include_in_schema=False)
     def index():
