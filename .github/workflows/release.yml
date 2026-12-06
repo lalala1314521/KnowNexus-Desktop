@@ -5,20 +5,18 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
 
 permissions:
   contents: write
 
 jobs:
   publish-tauri:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            args: ""
-
-    runs-on: ${{ matrix.platform }}
+    runs-on: windows-latest
 
     steps:
       - name: Checkout repository
@@ -52,58 +50,65 @@ jobs:
         working-directory: src-tauri
         run: cargo test --lib
 
+      - name: Build Windows NSIS & MSI Release installers
+        shell: pwsh
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis,msi
+
       - name: Prepare bilingual release notes
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          @"
-          ## KnowNexus Desktop $tag
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $notes = @(
+            "## KnowNexus Desktop $tag",
+            "",
+            "> **简体中文** · **English** | [中文文档](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/README.md) · [English Docs](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/README.en.md) · [图文导览 / Visual Showcase](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/docs/FEATURE_SHOWCASE.md)",
+            "",
+            "---",
+            "",
+            "### 语言与技术栈 / Languages & Tech Stack",
+            "",
+            "- **编程语言 / Programming Languages**: **Rust** (Tauri v2 原生桌面壳 / Native Shell) · **TypeScript** (React 19 + Vite 7 + Tailwind CSS 4 前端工作台 / Workspace UI) · **Python 3.13** (FastAPI + LangGraph 本地 AI Sidecar / Local Sidecar) · **SQLite** (本地优先持久化与 FTS5 全文索引 / Local-First Persistence)",
+            "- **界面与文档语言 / UI & Docs Language**: 应用界面为 **简体中文**（内容全面兼容中/英文文档、LaTeX 公式与多语种模型），仓库文档提供 **简体中文 / English** 双语一键切换。",
+            "",
+            "---",
+            "",
+            "### 简体中文更新亮点",
+            "",
+            "- **DOCX / PDF 阅读深度适配**：重构 DOCX 合并单元格与长正文表单/任务书排版、PDF 坐标视觉排序与双栏/字号识别，PDF 默认原件视图并支持旧资料一键「重新解析」。",
+            "- **自定义存储目录**：数据目录、日志目录与备份目录均支持自定义保存位置（桌面端原生目录选择 + 数据目录非破坏性迁移 + 一键恢复默认）。",
+            "- **多协议 AI 模型中心（含 OpenCode Go）**：新增 Anthropic Messages 兼容适配器、15 组一键厂商预设、Endpoint 自动规范化、一键拉取模型列表与实测连通性（含协议纠偏建议）。",
+            "- **深度写作与研读体验升级**：通用居中栏边缘拖拽调宽、笔记 `/` 斜杠命令与剪贴板图片本地保存、资料库批量专题与标题双击重命名、AI 伴读流式输出/单轮重发/整段沉淀笔记，以及 `Ctrl+F` 页内查找。",
+            "",
+            "---",
+            "",
+            "### English Highlights",
+            "",
+            "- **Enhanced DOCX & PDF Reading**: Smart DOCX table/prose extraction with merged-cell deduplication, coordinate-based PDF visual reading order & two-column detection, native PDF.js original viewer by default, and one-click **Reparse** for existing sources.",
+            "- **Customizable Storage Locations**: Configure custom **Data**, **Log**, and **Backup** directories in Settings with native folder picker, non-destructive data migration, and one-click reset to defaults.",
+            "- **Universal Multi-Protocol AI Hub (incl. OpenCode Go)**: Supports **OpenAI-compatible (`/chat/completions`)**, **Anthropic-compatible (`/messages`)**, DeepSeek, and Moonshot protocols with 15 built-in presets, automatic URL normalization, live `/models` discovery, and connection testing with protocol auto-suggestions.",
+            "- **Refined Reading & Authoring**: Edge-drag column width handles, Notes `/` slash commands & local clipboard image paste, bulk Library space management, inline title rename, streaming AI Companion with edit-resend & save-thread-to-note, and `Ctrl+F` in-page search."
+          )
+          $notes -join "`n" | Set-Content -Path release_notes.md -Encoding utf8
 
-          > **简体中文** · **English** | [中文文档](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/README.md) · [English Docs](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/README.en.md)
-
-          ---
-
-          ### 语言与技术栈 / Languages & Tech Stack
-
-          - **编程语言 / Languages**: **Rust** (Tauri v2 原生桌面壳 / Native Shell) · **TypeScript** (React 19 + Vite 7 + Tailwind CSS 4 前端工作台 / Workspace UI) · **Python 3.13** (FastAPI + LangGraph 本地 AI Sidecar / Local Sidecar) · **SQLite** (本地优先持久化与 FTS5 全文索引 / Local-First Persistence)
-          - **界面与文档语言 / UI & Docs Language**: 应用界面支持 **简体中文**（内容全面兼容中/英文文档、公式与多语种模型），仓库文档提供 **简体中文 / English** 双语切换。
-
-          ---
-
-          ### 简体中文更新亮点
-
-          - **DOCX / PDF 阅读深度适配**：重构 DOCX 合并单元格与长正文表单/任务书排版、PDF 坐标视觉排序与双栏/字号识别，PDF 默认原件视图并支持旧资料一键「重新解析」。
-          - **自定义存储目录**：数据目录、日志目录与备份目录均支持自定义保存位置（桌面端原生目录选择 + 数据目录非破坏性迁移 + 一键恢复默认）。
-          - **多协议 AI 模型中心（含 OpenCode Go）**：新增 Anthropic Messages 兼容适配器、15 组一键厂商预设、Endpoint 自动规范化、一键拉取模型列表与实测连通性（含协议纠偏建议）。
-          - **深度写作与研读体验升级**：通用居中栏边缘拖拽调宽、笔记 `/` 斜杠命令与剪贴板图片本地保存、资料库批量专题与标题双击重命名、AI 伴读流式输出/单轮重发/整段沉淀笔记，以及 `Ctrl+F` 页内查找。
-
-          ---
-
-          ### English Highlights
-
-          - **Enhanced DOCX & PDF Reading**: Smart DOCX table/prose extraction with merged-cell deduplication, coordinate-based PDF visual reading order & two-column detection, native PDF.js original viewer by default, and one-click **Reparse** for existing sources.
-          - **Customizable Storage Locations**: Configure custom **Data**, **Log**, and **Backup** directories in Settings with native folder picker, non-destructive data migration, and one-click reset to defaults.
-          - **Universal Multi-Protocol AI Hub (incl. OpenCode Go)**: Supports **OpenAI-compatible (`/chat/completions`)**, **Anthropic-compatible (`/messages`)**, DeepSeek, and Moonshot protocols with 15 built-in presets, automatic URL normalization, live `/models` discovery, and connection testing with protocol auto-suggestions.
-          - **Refined Reading & Authoring**: Edge-drag column width handles, Notes `/` slash commands & local clipboard image paste, bulk Library space management, inline title rename, streaming AI Companion with edit-resend & save-thread-to-note, and `Ctrl+F` in-page search.
-          "@ | Set-Content -Path release_notes.md -Encoding utf8
-
-      - name: Build Tauri Release & Publish GitHub Release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: .
-          tagName: ${{ github.ref_name }}
-          releaseName: "KnowNexus Desktop ${{ github.ref_name }}"
-          releaseBodyPath: release_notes.md
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
-
-      - name: Sync bilingual release notes on existing release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Create or update GitHub Release with installers
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${{ github.ref_name }}" --notes-file release_notes.md
-        continue-on-error: true
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $assets = @(Get-ChildItem -Path "src-tauri/target/release/bundle" -Recurse -File -Include *.exe,*.msi | Select-Object -ExpandProperty FullName)
+          if ($assets.Count -eq 0) {
+            throw "No installer artifacts found under src-tauri/target/release/bundle"
+          }
+          Write-Host "Uploading release assets:"
+          $assets | ForEach-Object { Write-Host " - $_" }
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($exists) {
+            gh release edit $tag --title "KnowNexus Desktop $tag" --notes-file release_notes.md
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "KnowNexus Desktop $tag" --notes-file release_notes.md --latest
+          }

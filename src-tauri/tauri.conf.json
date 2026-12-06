@@ -42,25 +42,25 @@
       {
         "ext": ["pdf"],
         "name": "PDF Document",
-        "description": "PDF 文档",
+        "description": "PDF Document",
         "role": "Editor"
       },
       {
         "ext": ["md", "markdown"],
         "name": "Markdown Document",
-        "description": "Markdown 文档",
+        "description": "Markdown Document",
         "role": "Editor"
       },
       {
         "ext": ["docx"],
         "name": "Word Document",
-        "description": "Word 文档",
+        "description": "Word Document",
         "role": "Editor"
       },
       {
         "ext": ["txt"],
         "name": "Plain Text",
-        "description": "纯文本文档",
+        "description": "Plain Text Document",
         "role": "Editor"
       }
     ]
