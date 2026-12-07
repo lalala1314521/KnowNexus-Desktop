@@ -56,6 +56,47 @@ def _model_disallows_custom_temperature(model_name: str) -> bool:
     )
 
 
+def infer_model_context_window(provider: str | None, model_name: str | None) -> int:
+    """根据模型标识估算上下文窗口上限（tokens），用于前端上下文占用展示。"""
+    lower = (model_name or "").strip().lower()
+    prov = (provider or "").strip().lower()
+    if "gemini" in lower:
+        return 1_000_000
+    if "claude" in lower or prov == "anthropic_compatible":
+        return 200_000
+    if "kimi-k2" in lower or "kimi-k3" in lower or "moonshot-v1-128k" in lower:
+        return 128_000
+    if "moonshot-v1-32k" in lower:
+        return 32_000
+    if "moonshot-v1-8k" in lower:
+        return 8_192
+    if lower.startswith(("o1", "o3", "o4", "gpt-5")):
+        return 200_000
+    if "gpt-4.1" in lower:
+        return 1_000_000
+    if "gpt-4o" in lower or "gpt-4-turbo" in lower:
+        return 128_000
+    if "deepseek" in lower or prov == "deepseek":
+        return 64_000 if "reasoner" in lower or "r1" in lower else 128_000
+    if "qwen" in lower or "glm" in lower or "minimax" in lower:
+        return 128_000
+    return 128_000
+
+
+def _supports_openai_reasoning_effort(model_name: str, endpoint_url: str | None) -> bool:
+    lower = (model_name or "").strip().lower()
+    url_lower = str(endpoint_url or "").lower()
+    return (
+        lower.startswith(("o1", "o3", "o4", "gpt-5"))
+        or "gemini-2.5" in lower
+        or "gemini-3" in lower
+        or "gemini-4" in lower
+        or "deepseek-r1" in lower
+        or "deepseek-reasoner" in lower
+        or "openrouter.ai" in url_lower
+    )
+
+
 def build_llm(
     provider: str,
     selected_model: str,
@@ -63,10 +104,14 @@ def build_llm(
     endpoint_url: str | None = None,
     *,
     thinking_mode: str | None = None,
+    reasoning_effort: str | None = None,
     timeout: int | None = None,
 ):
     """根据显式协议、模型标识、密钥与服务地址构造统一的 LangChain 兼容模型实例。"""
     effective_timeout = timeout or config.LLM_REQUEST_TIMEOUT
+    effort = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
+    if effort not in (None, "off", "low", "medium", "high"):
+        raise ValueError("reasoning_effort must be off, low, medium, high or None")
 
     if provider == "moonshot":
         if thinking_mode is not None:
@@ -99,22 +144,31 @@ def build_llm(
             endpoint_url=endpoint_url,
             temperature=0.2,
             timeout=effective_timeout,
+            reasoning_effort=effort,
         )
 
     if provider == "openai_compatible":
         from app.services.model_profiles import normalize_endpoint_url
 
         normalized_url = normalize_endpoint_url(provider, endpoint_url) or endpoint_url
-        is_deepseek_endpoint = "deepseek" in str(normalized_url or "").lower()
+        is_deepseek_endpoint = (
+            "deepseek" in str(normalized_url or "").lower()
+            or "deepseek" in str(selected_model or "").lower()
+        )
         if thinking_mode is not None and not (is_deepseek_endpoint and thinking_mode == "disabled"):
             raise ValueError("thinking_mode is only supported for DeepSeek")
         from langchain_openai import ChatOpenAI
 
-        extra_kwargs: dict = (
-            {"extra_body": {"thinking": {"type": "disabled"}}}
-            if (is_deepseek_endpoint and thinking_mode == "disabled")
-            else {}
-        )
+        extra_kwargs: dict = {}
+        if is_deepseek_endpoint and (thinking_mode == "disabled" or effort == "off"):
+            extra_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        elif is_deepseek_endpoint and effort in ("low", "medium", "high"):
+            extra_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+            extra_kwargs["reasoning_effort"] = effort
+        elif effort in ("low", "medium", "high") and _supports_openai_reasoning_effort(
+            selected_model, normalized_url
+        ):
+            extra_kwargs["reasoning_effort"] = effort
         if not _model_disallows_custom_temperature(selected_model):
             extra_kwargs["temperature"] = 0.2
         return ChatOpenAI(
@@ -130,17 +184,23 @@ def build_llm(
 
     if thinking_mode not in (None, "disabled", "low"):
         raise ValueError("thinking_mode must be disabled, low or None")
+    effective_thinking = thinking_mode
+    if effective_thinking is None and effort is not None:
+        effective_thinking = "disabled" if effort == "off" else effort
     effective_model = (
         config.DEEPSEEK_CHAT_MODEL
-        if thinking_mode == "disabled" and str(selected_model or "").strip().lower() == "deepseek-reasoner"
+        if effective_thinking == "disabled" and str(selected_model or "").strip().lower() == "deepseek-reasoner"
         else selected_model
     )
-    thinking_options = (
-        {"extra_body": {"thinking": {"type": "disabled"}}}
-        if thinking_mode == "disabled" else
-        {"extra_body": {"thinking": {"type": "enabled"}}, "reasoning_effort": "low"}
-        if thinking_mode == "low" else {}
-    )
+    if effective_thinking == "disabled":
+        thinking_options = {"extra_body": {"thinking": {"type": "disabled"}}}
+    elif effective_thinking in ("low", "medium", "high"):
+        thinking_options = {
+            "extra_body": {"thinking": {"type": "enabled"}},
+            "reasoning_effort": effective_thinking,
+        }
+    else:
+        thinking_options = {}
     return ChatDeepSeek(
         model=effective_model,
         api_key=api_key,
@@ -152,7 +212,12 @@ def build_llm(
     )
 
 
-def get_llm(model: str | None = None, *, thinking_mode: str | None = None):
+def get_llm(
+    model: str | None = None,
+    *,
+    thinking_mode: str | None = None,
+    reasoning_effort: str | None = None,
+):
     """统一的 LLM 工厂：所有调用点都应从这里获取模型实例。"""
     if model is None:
         from app.services.model_profiles import active_model_configuration
@@ -168,6 +233,7 @@ def get_llm(model: str | None = None, *, thinking_mode: str | None = None):
         api_key,
         endpoint_url,
         thinking_mode=thinking_mode,
+        reasoning_effort=reasoning_effort,
     )
 
 

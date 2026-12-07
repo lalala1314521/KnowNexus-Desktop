@@ -15,10 +15,117 @@ use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+
+const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Session-scoped allowlist of files explicitly written by the user through the native Save dialog,
+/// enabling safe "Reveal in File Manager" without exposing arbitrary host paths.
+pub struct ExportedFilesAllowlist {
+    paths: Mutex<Vec<PathBuf>>,
+}
+
+impl ExportedFilesAllowlist {
+    pub fn new() -> Self {
+        Self {
+            paths: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn record(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.paths.lock() {
+            if let Some(pos) = guard.iter().position(|p| p == &path) {
+                guard.remove(pos);
+            }
+            guard.push(path);
+            if guard.len() > 32 {
+                let overflow = guard.len() - 32;
+                guard.drain(0..overflow);
+            }
+        }
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.paths
+            .lock()
+            .map(|guard| guard.iter().any(|p| p == path))
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveExportFileResult {
+    pub saved: bool,
+    pub cancelled: bool,
+    pub path: Option<String>,
+}
+
+pub(crate) fn sanitize_export_filename(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    let cleaned: String = trimmed
+        .chars()
+        .map(|ch| match ch {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').trim().to_string();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.chars().take(120).collect()
+    }
+}
+
+pub(crate) fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        return Err("导出数据 Base64 长度不合法".to_string());
+    }
+    let estimated = (clean.len() / 4) * 3;
+    if estimated > MAX_EXPORT_BYTES {
+        return Err("导出文件超过大小限制 (32 MiB)".to_string());
+    }
+    let decode_char = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("导出数据包含非法 Base64 字符".to_string()),
+        }
+    };
+    let mut out = Vec::with_capacity(estimated);
+    for chunk in clean.chunks_exact(4) {
+        let a = decode_char(chunk[0])?;
+        let b = decode_char(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = decode_char(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = decode_char(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("导出数据 Base64 填充不合法".to_string());
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -671,25 +778,123 @@ pub fn set_quick_capture_shortcut(
 }
 
 #[tauri::command]
+pub async fn save_export_file_with_dialog(
+    app: AppHandle,
+    allowlist: State<'_, ExportedFilesAllowlist>,
+    default_filename: String,
+    filter_name: String,
+    extensions: Vec<String>,
+    data_base64: String,
+) -> Result<SaveExportFileResult, String> {
+    let bytes = decode_base64_bytes(&data_base64)?;
+    let safe_name = sanitize_export_filename(&default_filename, "knownexus-export.png");
+    let clean_filter = if filter_name.trim().is_empty() {
+        "导出文件".to_string()
+    } else {
+        filter_name.trim().chars().take(48).collect()
+    };
+    let clean_exts: Vec<String> = extensions
+        .into_iter()
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect();
+    let is_image = clean_exts.iter().any(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"));
+
+    let default_dir = if is_image {
+        app.path()
+            .picture_dir()
+            .or_else(|_| app.path().download_dir())
+            .or_else(|_| app.path().desktop_dir())
+            .ok()
+    } else {
+        app.path()
+            .download_dir()
+            .or_else(|_| app.path().document_dir())
+            .or_else(|_| app.path().desktop_dir())
+            .ok()
+    };
+
+    let app_handle = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app_handle.dialog().file().set_file_name(&safe_name);
+        if let Some(dir) = default_dir.filter(|d| d.is_dir()) {
+            builder = builder.set_directory(dir);
+        }
+        if !clean_exts.is_empty() {
+            let ext_refs: Vec<&str> = clean_exts.iter().map(String::as_str).collect();
+            builder = builder.add_filter(&clean_filter, &ext_refs);
+        }
+        builder.blocking_save_file()
+    })
+    .await
+    .map_err(|err| format!("保存对话框任务异常: {err}"))?;
+
+    let Some(file_path) = picked else {
+        return Ok(SaveExportFileResult {
+            saved: false,
+            cancelled: true,
+            path: None,
+        });
+    };
+
+    let target_path = file_path
+        .into_path()
+        .map_err(|err| format!("无法解析所选保存路径: {err}"))?;
+    let target_raw = target_path.to_string_lossy();
+    if target_raw.starts_with(r"\\") || target_raw.starts_with("//") {
+        return Err("不支持直接保存到 UNC 网络共享路径".to_string());
+    }
+    if target_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+            if meta.file_type().is_symlink() {
+                return Err("拒绝覆盖符号链接文件".to_string());
+            }
+        }
+    }
+
+    let write_target = target_path.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::atomic_write_bytes(&write_target, &bytes))
+        .await
+        .map_err(|err| format!("写入导出文件任务异常: {err}"))??;
+
+    let canonical = target_path.canonicalize().unwrap_or_else(|_| target_path.clone());
+    allowlist.record(canonical.clone());
+    let display_path = strip_windows_verbatim_prefix(&canonical)
+        .unwrap_or_else(|_| target_path.to_string_lossy().into_owned());
+
+    Ok(SaveExportFileResult {
+        saved: true,
+        cancelled: false,
+        path: Some(display_path),
+    })
+}
+
+#[tauri::command]
 pub fn reveal_path_in_file_manager(
     state: State<'_, Arc<SidecarManager>>,
+    allowlist: State<'_, ExportedFilesAllowlist>,
     path: String,
 ) -> Result<(), String> {
-    let conn = state.connection();
-    let data_dir_str = conn
-        .data_dir
-        .filter(|d| !d.trim().is_empty())
-        .ok_or_else(|| "Sidecar 应用数据目录尚未初始化，拒绝访问本地文件系统".to_string())?;
-    let data_dir = PathBuf::from(data_dir_str);
-    let backup_dir = conn
-        .backup_dir
-        .filter(|d| !d.trim().is_empty())
-        .map(PathBuf::from);
-    let log_dir = conn
-        .log_dir
-        .filter(|d| !d.trim().is_empty())
-        .map(PathBuf::from);
-    let safe_path = validate_reveal_target(&path, &data_dir, backup_dir.as_deref(), log_dir.as_deref())?;
+    let safe_path = match validate_exported_reveal_target(&path, &allowlist) {
+        Some(exported) => exported,
+        None => {
+            let conn = state.connection();
+            let data_dir_str = conn
+                .data_dir
+                .filter(|d| !d.trim().is_empty())
+                .ok_or_else(|| "Sidecar 应用数据目录尚未初始化，拒绝访问本地文件系统".to_string())?;
+            let data_dir = PathBuf::from(data_dir_str);
+            let backup_dir = conn
+                .backup_dir
+                .filter(|d| !d.trim().is_empty())
+                .map(PathBuf::from);
+            let log_dir = conn
+                .log_dir
+                .filter(|d| !d.trim().is_empty())
+                .map(PathBuf::from);
+            validate_reveal_target(&path, &data_dir, backup_dir.as_deref(), log_dir.as_deref())?
+        }
+    };
 
     #[cfg(target_os = "windows")]
     {
@@ -718,6 +923,32 @@ pub fn reveal_path_in_file_manager(
             .spawn()
             .map_err(|e| format!("打开文件管理器失败: {e}"))?;
         return Ok(());
+    }
+}
+
+fn validate_exported_reveal_target(
+    raw: &str,
+    allowlist: &ExportedFilesAllowlist,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir) {
+            return None;
+        }
+    }
+    let meta = std::fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let canonical = candidate.canonicalize().ok()?;
+    if allowlist.contains(&canonical) {
+        Some(canonical)
+    } else {
+        None
     }
 }
 
@@ -823,8 +1054,42 @@ pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> Result<String, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_windows_verbatim_prefix, validate_reveal_target};
+    use super::{
+        decode_base64_bytes, sanitize_export_filename, strip_windows_verbatim_prefix,
+        validate_exported_reveal_target, validate_reveal_target, ExportedFilesAllowlist,
+    };
     use std::path::Path;
+
+    #[test]
+    fn decodes_base64_and_sanitizes_export_filenames() {
+        assert_eq!(decode_base64_bytes("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_base64_bytes("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        assert!(decode_base64_bytes("not-valid!").is_err());
+        assert_eq!(
+            sanitize_export_filename("a/b:c*d?e.png", "fallback.png"),
+            "a_b_c_d_e.png"
+        );
+        assert_eq!(sanitize_export_filename("   ...  ", "fallback.png"), "fallback.png");
+    }
+
+    #[test]
+    fn exported_allowlist_only_permits_recorded_files() {
+        let dir = std::env::temp_dir().join(format!("kn-export-allow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let allowed = dir.join("poster.png");
+        let other = dir.join("other.png");
+        std::fs::write(&allowed, b"png").unwrap();
+        std::fs::write(&other, b"png").unwrap();
+
+        let list = ExportedFilesAllowlist::new();
+        let canon = allowed.canonicalize().unwrap();
+        list.record(canon);
+        assert!(validate_exported_reveal_target(&allowed.to_string_lossy(), &list).is_some());
+        assert!(validate_exported_reveal_target(&other.to_string_lossy(), &list).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rejects_unc_and_parent_traversal_paths() {

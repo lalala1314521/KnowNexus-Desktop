@@ -35,8 +35,22 @@ def _parse_response(payload: Any) -> AIMessage:
     if payload.get("status") not in (None, "completed"):
         raise MoonshotResponseError("Moonshot response did not complete")
     chunks: list[str] = []
+    reasoning_chunks: list[str] = []
     for item in payload.get("output") or []:
-        if not isinstance(item, dict) or item.get("type") != "message":
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "reasoning":
+            for content in item.get("content") or []:
+                if isinstance(content, dict) and content.get("type") in ("reasoning_text", "text", "summary_text"):
+                    value = content.get("text")
+                    if isinstance(value, str) and value:
+                        reasoning_chunks.append(value)
+            for summary in item.get("summary") or []:
+                if isinstance(summary, dict) and isinstance(summary.get("text"), str) and summary["text"]:
+                    reasoning_chunks.append(summary["text"])
+            continue
+        if item_type != "message":
             continue
         for content in item.get("content") or []:
             if isinstance(content, dict) and content.get("type") == "output_text":
@@ -47,6 +61,9 @@ def _parse_response(payload: Any) -> AIMessage:
         chunks.append(payload["output_text"])
     if not chunks:
         raise MoonshotResponseError("Moonshot returned no output text")
+    extra_kwargs: dict[str, Any] = {}
+    if reasoning_chunks:
+        extra_kwargs["additional_kwargs"] = {"reasoning_content": "\n".join(reasoning_chunks)}
     return AIMessage(
         content="\n".join(chunks),
         response_metadata={
@@ -56,6 +73,7 @@ def _parse_response(payload: Any) -> AIMessage:
             "status": payload.get("status"),
             "usage": payload.get("usage"),
         },
+        **extra_kwargs,
     )
 
 

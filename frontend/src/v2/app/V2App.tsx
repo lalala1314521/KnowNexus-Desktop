@@ -3,6 +3,7 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { AppShell } from "./AppShell";
+import { ErrorBoundary } from "../components/desktop/ErrorBoundary";
 import { normalizeLegacyLocation } from "../lib/navigation";
 import { useUiStore } from "../stores/uiStore";
 import { EmptyState } from "../components/ui/EmptyState";
@@ -90,42 +91,44 @@ function LegacyRouteNormalizer() {
 
 export function V2App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <Routes>
-        <Route
-          path="/quick-capture"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <QuickCapturePage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="/*"
-          element={
-            <AppShell importModal={<ImportDialog />}>
-              <LegacyRouteNormalizer />
+    <ErrorBoundary variant="app" title="界面渲染遇到意外异常">
+      <QueryClientProvider client={queryClient}>
+        <Routes>
+          <Route
+            path="/quick-capture"
+            element={
               <Suspense fallback={<RouteFallback />}>
-                <Routes>
-                  <Route path="/" element={<HomePage />} />
-                  <Route path="/search" element={<SearchPage />} />
-                  <Route path="/sources" element={<LibraryPage />} />
-                  <Route path="/notes" element={<NotesStudioPage />} />
-                  <Route path="/sources/:sourceId" element={<WorkspacePage mode="source" />} />
-                  <Route path="/ask" element={<WorkspacePage mode="ask" />} />
-                  <Route path="/knowledge" element={<KnowledgePage />} />
-                  <Route path="/galaxy" element={<GalaxyPage />} />
-                  <Route path="/report" element={<ReportPage />} />
-                  <Route path="/settings" element={<SettingsPage />} />
-                  <Route path="/trash" element={<TrashPage />} />
-                  <Route path="/materials" element={<MaterialsRedirect />} />
-                  <Route path="*" element={<NotFoundView />} />
-                </Routes>
+                <QuickCapturePage />
               </Suspense>
-            </AppShell>
-          }
-        />
-      </Routes>
-    </QueryClientProvider>
+            }
+          />
+          <Route
+            path="/*"
+            element={
+              <AppShell importModal={<ImportDialog />}>
+                <LegacyRouteNormalizer />
+                <Suspense fallback={<RouteFallback />}>
+                  <Routes>
+                    <Route path="/" element={<HomePage />} />
+                    <Route path="/search" element={<SearchPage />} />
+                    <Route path="/sources" element={<LibraryPage />} />
+                    <Route path="/notes" element={<NotesStudioPage />} />
+                    <Route path="/sources/:sourceId" element={<WorkspacePage mode="source" />} />
+                    <Route path="/ask" element={<WorkspacePage mode="ask" />} />
+                    <Route path="/knowledge" element={<KnowledgePage />} />
+                    <Route path="/galaxy" element={<GalaxyPage />} />
+                    <Route path="/report" element={<ReportPage />} />
+                    <Route path="/settings" element={<SettingsPage />} />
+                    <Route path="/trash" element={<TrashPage />} />
+                    <Route path="/materials" element={<MaterialsRedirect />} />
+                    <Route path="*" element={<NotFoundView />} />
+                  </Routes>
+                </Suspense>
+              </AppShell>
+            }
+          />
+        </Routes>
+      </QueryClientProvider>
+    </ErrorBoundary>
   );
 }

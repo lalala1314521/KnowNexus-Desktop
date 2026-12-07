@@ -151,6 +151,7 @@ def _parse_anthropic_response(payload: Any) -> AIMessage:
         raise AnthropicCompatibleError(f"模型返回错误：{err_msg}")
 
     text_parts: list[str] = []
+    thinking_parts: list[str] = []
     tool_calls: list[dict[str, Any]] = []
     for block in payload.get("content") or []:
         if not isinstance(block, dict):
@@ -158,6 +159,8 @@ def _parse_anthropic_response(payload: Any) -> AIMessage:
         btype = block.get("type")
         if btype == "text" and isinstance(block.get("text"), str):
             text_parts.append(block["text"])
+        elif btype == "thinking" and isinstance(block.get("thinking"), str):
+            thinking_parts.append(block["thinking"])
         elif btype == "tool_use":
             tool_calls.append({
                 "id": str(block.get("id") or ""),
@@ -189,6 +192,8 @@ def _parse_anthropic_response(payload: Any) -> AIMessage:
             "usage": usage,
         },
     }
+    if thinking_parts:
+        kwargs["additional_kwargs"] = {"reasoning_content": "".join(thinking_parts)}
     if tool_calls:
         kwargs["tool_calls"] = tool_calls
     if usage_metadata:
@@ -225,6 +230,7 @@ class AnthropicCompatibleChat:
         max_tokens: int = 4096,
         timeout: int | None = None,
         tools: list[dict[str, Any]] | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.model = model
         self.api_key = api_key
@@ -234,6 +240,7 @@ class AnthropicCompatibleChat:
         self.max_tokens = max_tokens
         self.timeout = timeout or config.LLM_REQUEST_TIMEOUT
         self._tools = tools or []
+        self.reasoning_effort = reasoning_effort
 
     def bind_tools(self, tools: list[Any], **_kwargs: Any) -> AnthropicCompatibleChat:
         return AnthropicCompatibleChat(
@@ -244,6 +251,7 @@ class AnthropicCompatibleChat:
             max_tokens=self.max_tokens,
             timeout=self.timeout,
             tools=_convert_tools(tools),
+            reasoning_effort=self.reasoning_effort,
         )
 
     def _headers(self, *, use_bearer: bool = False) -> dict[str, str]:
@@ -262,12 +270,16 @@ class AnthropicCompatibleChat:
 
     def _build_body(self, messages: list[BaseMessage], *, stream: bool = False) -> dict[str, Any]:
         system_text, converted = _convert_messages(messages)
+        thinking_budgets = {"low": 1024, "medium": 2048, "high": 4096}
+        budget = thinking_budgets.get(str(self.reasoning_effort or "").lower())
         body: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": max(self.max_tokens, budget + 2048) if budget else self.max_tokens,
             "messages": converted,
-            "temperature": self.temperature,
+            "temperature": 1.0 if budget else self.temperature,
         }
+        if budget:
+            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
         if system_text:
             body["system"] = system_text
         if self._tools:
@@ -352,6 +364,8 @@ class AnthropicCompatibleChat:
                                 f"Anthropic 兼容流式请求失败 (HTTP {response.status_code}): {detail}",
                                 status_code=response.status_code,
                             )
+                        in_tokens = 0
+                        out_tokens = 0
                         for raw_line in response.iter_lines():
                             line = raw_line.strip()
                             if not line.startswith("data:"):
@@ -365,16 +379,43 @@ class AnthropicCompatibleChat:
                                 continue
                             if not isinstance(event, dict):
                                 continue
-                            if event.get("type") == "content_block_delta":
+                            etype = event.get("type")
+                            if etype == "message_start":
+                                msg_obj = event.get("message")
+                                if isinstance(msg_obj, dict) and isinstance(msg_obj.get("usage"), dict):
+                                    in_tokens = int(msg_obj["usage"].get("input_tokens") or in_tokens)
+                            elif etype == "message_delta":
+                                u = event.get("usage")
+                                if isinstance(u, dict):
+                                    out_tokens = int(u.get("output_tokens") or out_tokens)
+                            elif etype == "content_block_delta":
                                 delta = event.get("delta")
-                                if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                                    text = delta.get("text")
-                                    if isinstance(text, str) and text:
-                                        yield AIMessageChunk(content=text)
-                            elif event.get("type") == "error":
+                                if isinstance(delta, dict):
+                                    dtype = delta.get("type")
+                                    if dtype == "text_delta":
+                                        text = delta.get("text")
+                                        if isinstance(text, str) and text:
+                                            yield AIMessageChunk(content=text)
+                                    elif dtype == "thinking_delta":
+                                        thinking = delta.get("thinking")
+                                        if isinstance(thinking, str) and thinking:
+                                            yield AIMessageChunk(
+                                                content="",
+                                                additional_kwargs={"reasoning_content": thinking},
+                                            )
+                            elif etype == "error":
                                 err = event.get("error")
                                 msg = err.get("message") if isinstance(err, dict) else str(err)
                                 raise AnthropicCompatibleError(f"流式响应错误：{msg}")
+                        if in_tokens or out_tokens:
+                            yield AIMessageChunk(
+                                content="",
+                                usage_metadata={
+                                    "input_tokens": in_tokens,
+                                    "output_tokens": out_tokens,
+                                    "total_tokens": in_tokens + out_tokens,
+                                },
+                            )
                         return
         except AnthropicCompatibleError:
             raise

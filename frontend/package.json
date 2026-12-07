@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "build:desktop": "tsc -b && vite build --base ./ --outDir ../src-tauri/dist",
     "preview": "vite preview",
-    "test:v2": "node --test scripts/v2-build-contract.test.mjs scripts/perf-budget.test.mjs scripts/v2-studio-logic.test.mjs scripts/desktop-bridge.test.mjs scripts/commands.test.mjs scripts/navigation-contract.test.mjs scripts/ui-motion-contract.test.mjs scripts/trash.test.mjs scripts/search.test.mjs scripts/markdown-edit.test.mjs scripts/board-overlay.test.mjs scripts/pdf-annotation.test.mjs scripts/content-width.test.mjs"
+    "test:v2": "node --test scripts/v2-build-contract.test.mjs scripts/perf-budget.test.mjs scripts/v2-studio-logic.test.mjs scripts/desktop-bridge.test.mjs scripts/commands.test.mjs scripts/navigation-contract.test.mjs scripts/ui-motion-contract.test.mjs scripts/trash.test.mjs scripts/search.test.mjs scripts/markdown-edit.test.mjs scripts/board-overlay.test.mjs scripts/pdf-annotation.test.mjs scripts/content-width.test.mjs scripts/ask-telemetry.test.mjs"
   },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.4.1",

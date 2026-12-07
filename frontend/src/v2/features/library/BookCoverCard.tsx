@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
-import { Check, FileCode2, FileText, Globe, Highlighter, GitBranch, Loader2 } from "lucide-react";
+import { Check, FileCode2, FileText, Globe, Highlighter, GitBranch, Loader2, Stamp } from "lucide-react";
 import type { SourceSummary } from "../../../types";
 import { cn } from "../../lib/cn";
 import {
@@ -13,7 +13,7 @@ import {
   type WatercolorPalette,
 } from "../../components/ui/WatercolorArt";
 import type { BackgroundTask } from "../../stores/taskStore";
-import type { SourceCollection, SourceCoverOverride } from "../../stores/uiStore";
+import type { ExLibrisEntry, SourceCollection, SourceCoverOverride } from "../../stores/uiStore";
 
 export type BookCoverPalette = {
   id: string;
@@ -249,6 +249,7 @@ export type BookCoverCardProps = {
   source: SourceSummary;
   title: string;
   coverOverride?: SourceCoverOverride;
+  exLibris?: ExLibrisEntry | null;
   readPct: number;
   graphCount: number;
   annotationCount: number;
@@ -272,6 +273,7 @@ export function BookCoverCard({
   source,
   title,
   coverOverride,
+  exLibris,
   readPct,
   graphCount,
   annotationCount,
@@ -293,9 +295,13 @@ export function BookCoverCard({
   const meta = extractSourceDisplayMeta(source);
   const hasCustomTitle = title && title !== source.source_name && !/^[a-z0-9_.-]{1,36}$/i.test(title);
   const headline = hasCustomTitle ? title : meta.displayTitle;
-  const excerpt = coverOverride?.subtitle?.trim() || meta.excerpt || collections[0]?.name || "点击展开研读";
-  const isCompleted = readPct >= 95;
-  const isReading = readPct > 0 && readPct < 95;
+  const excerpt =
+    exLibris?.reflection?.trim()
+      ? `「${exLibris.reflection.trim()}」`
+      : coverOverride?.subtitle?.trim() || meta.excerpt || collections[0]?.name || "点击展开研读";
+  const isStamped = Boolean(exLibris);
+  const isCompleted = isStamped || readPct >= 95;
+  const isReading = !isStamped && readPct > 0 && readPct < 95;
   const hasCustomSurface = Boolean(coverOverride?.customImage || coverOverride?.customBg);
 
   return (
@@ -348,7 +354,19 @@ export function BookCoverCard({
               {isArchived ? " · 归档" : ""}
             </span>
 
-            {isReading || isCompleted ? (
+            {isStamped ? (
+              <span
+                title={
+                  exLibris?.reflection
+                    ? `已落印收藏 · ${exLibris.reflection}`
+                    : "已落印收藏（已收入藏书票印册）"
+                }
+                className="h-5 px-2 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 bg-[var(--warm-soft)] text-[var(--warm)] border border-[var(--border-default)] v2-backdrop-blur"
+              >
+                <Stamp className="h-2.5 w-2.5" />
+                已落印
+              </span>
+            ) : isReading || isCompleted ? (
               <span
                 className={cn(
                   "h-5 px-1.5 rounded-full text-[11px] font-medium tabular-nums inline-flex items-center v2-backdrop-blur",

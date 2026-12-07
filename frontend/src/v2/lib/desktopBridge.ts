@@ -99,6 +99,14 @@ export type RecentFileEntry = {
   exists: boolean;
 };
 
+export type SaveExportResult = {
+  saved: boolean;
+  cancelled: boolean;
+  path: string | null;
+  filename: string;
+  usedNativeDialog: boolean;
+};
+
 export type SidecarStatus = {
   state: SidecarState;
   pid: number | null;
@@ -853,6 +861,60 @@ export const desktopBridge = {
       } catch {
         return false;
       }
+    },
+
+    async saveExportFile(options: {
+      defaultFilename: string;
+      filterName: string;
+      extensions: string[];
+      blob: Blob;
+    }): Promise<SaveExportResult> {
+      const { defaultFilename, filterName, extensions, blob } = options;
+      if (isTauriDesktop()) {
+        const buffer = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        const dataBase64 = btoa(binary);
+        const res = await tauriInvoke<{
+          saved: boolean;
+          cancelled: boolean;
+          path: string | null;
+        }>("save_export_file_with_dialog", {
+          defaultFilename,
+          filterName,
+          extensions,
+          dataBase64,
+        });
+        if (res) {
+          return {
+            saved: Boolean(res.saved),
+            cancelled: Boolean(res.cancelled),
+            path: res.path ?? null,
+            filename: defaultFilename,
+            usedNativeDialog: true,
+          };
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = defaultFilename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      return {
+        saved: true,
+        cancelled: false,
+        path: null,
+        filename: defaultFilename,
+        usedNativeDialog: false,
+      };
     },
 
     async getRecentFiles(): Promise<RecentFileEntry[]> {

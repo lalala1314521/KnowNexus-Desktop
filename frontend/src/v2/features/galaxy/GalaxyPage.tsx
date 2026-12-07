@@ -23,7 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../../api";
-import type { Concept, GalaxyData } from "../../../types";
+import type { Concept } from "../../../types";
 import { useConceptDetailQuery, useGalaxyQuery, useSourcesQuery } from "../../api/queries";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { Badge, type BadgeVariant } from "../../components/ui/Badge";
@@ -187,64 +187,9 @@ export default function GalaxyPage() {
   } | null>(null);
   const [refreshingDomains, setRefreshingDomains] = useState(false);
 
-  const isSourcePreviewNebula = (data?.concepts?.length ?? 0) === 0 && librarySources.length > 0;
-
-  const previewGalaxyData = useMemo<GalaxyData | null>(() => {
-    if (!isSourcePreviewNebula) return null;
-    const domainMap = new Map<string, { id: string; name: string; count: number }>();
-    const previewConcepts: Array<Concept & { created_at?: string }> = [];
-    const byFolder = new Map<string, string[]>();
-
-    for (const src of librarySources) {
-      const meta = extractSourceDisplayMeta(src);
-      const groupName = meta.folderName || meta.format || "资料收录";
-      const domainId = `src-dom:${groupName}`;
-      const existingDom = domainMap.get(domainId);
-      if (existingDom) existingDom.count += 1;
-      else domainMap.set(domainId, { id: domainId, name: groupName, count: 1 });
-
-      const cid = `src-node:${src.id}`;
-      previewConcepts.push({
-        id: cid,
-        canonical_label: meta.displayTitle,
-        summary: meta.excerpt || meta.fileName || "收录资料",
-        domain_id: domainId,
-        mention_count: Math.max(1, src.graph_count || 1),
-        created_at: src.captured_at || undefined,
-      });
-      const list = byFolder.get(domainId) ?? [];
-      list.push(cid);
-      byFolder.set(domainId, list);
-    }
-
-    const previewLinks: GalaxyData["links"] = [];
-    for (const ids of byFolder.values()) {
-      for (let i = 1; i < ids.length; i += 1) {
-        previewLinks.push({
-          id: `src-link:${ids[i - 1]}:${ids[i]}`,
-          from_concept: ids[i - 1],
-          to_concept: ids[i],
-          relation_type: "related",
-          directed: false,
-          confidence: 0.8,
-        });
-      }
-    }
-    return {
-      concepts: previewConcepts,
-      links: previewLinks,
-      domains: Array.from(domainMap.values()).map((d) => ({
-        id: d.id,
-        name: d.name,
-        concept_count: d.count,
-      })),
-    };
-  }, [isSourcePreviewNebula, librarySources]);
-
-  const effectiveGalaxyData = previewGalaxyData ?? data;
-  const concepts = effectiveGalaxyData?.concepts ?? [];
-  const links = effectiveGalaxyData?.links ?? [];
-  const domains = effectiveGalaxyData?.domains ?? [];
+  const concepts = data?.concepts ?? [];
+  const links = data?.links ?? [];
+  const domains = data?.domains ?? [];
 
   const conceptSelectOptions = useMemo(
     () => concepts.map((c) => ({ value: c.id, label: c.canonical_label })),
@@ -591,31 +536,66 @@ export default function GalaxyPage() {
                 }
               />
             ) : concepts.length === 0 ? (
-              <EmptyState
-                illustration={<GalaxyEmptyArt />}
-                title="还没有全局概念"
-                description="导入资料并生成知识脉络后，跨文档的概念网络会自动在这里汇聚成矿物星图。"
-                action={
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
-                      <Plus className="h-3.5 w-3.5" />
-                      导入资料
-                    </Button>
-                    <Link
-                      to="/sources"
-                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                    >
-                      前往书架与资料
-                    </Link>
-                    <Link
-                      to="/knowledge"
-                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                    >
-                      前往线索白板
-                    </Link>
-                  </div>
-                }
-              />
+              <div className="h-full flex items-center justify-center p-6">
+                <EmptyState
+                  illustration={<GalaxyEmptyArt />}
+                  title={librarySources.length > 0 ? "概念星图尚未点亮" : "还没有全局概念"}
+                  description={
+                    librarySources.length > 0
+                      ? `资料库已有 ${librarySources.length} 份资料，尚未提取跨文档概念脉络。打开任意资料并点击顶栏「提取线索」，即可将核心概念与跨文档关联汇聚到星图中。`
+                      : "导入资料并生成知识脉络后，跨文档的概念网络会自动在这里汇聚成概念星图。"
+                  }
+                  action={
+                    <div className="flex flex-col items-center gap-3.5 max-w-lg">
+                      {librarySources.length > 0 ? (
+                        <div className="flex flex-wrap items-center justify-center gap-1.5">
+                          {librarySources.slice(0, 5).map((src) => {
+                            const meta = extractSourceDisplayMeta(src);
+                            return (
+                              <Link
+                                key={src.id}
+                                to={`/sources/${encodeURIComponent(src.id)}`}
+                                className="inline-flex items-center gap-1.5 max-w-48 h-7 px-2.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
+                              >
+                                <Sparkles className="h-3 w-3 text-[var(--accent)] shrink-0" />
+                                <span className="truncate">{meta.displayTitle}</span>
+                              </Link>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {librarySources.length > 0 ? (
+                          <Link
+                            to={`/sources/${encodeURIComponent(librarySources[0].id)}`}
+                            className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium hover:opacity-90 transition-opacity"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            打开资料并提取线索
+                          </Link>
+                        ) : (
+                          <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
+                            <Plus className="h-3.5 w-3.5" />
+                            导入资料
+                          </Button>
+                        )}
+                        <Link
+                          to="/sources"
+                          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                        >
+                          前往资料库{librarySources.length > 0 ? ` (${librarySources.length})` : ""}
+                        </Link>
+                        <Link
+                          to="/knowledge"
+                          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                        >
+                          前往线索白板
+                        </Link>
+                      </div>
+                    </div>
+                  }
+                />
+              </div>
             ) : viewMode === "list" ? (
               <div className="h-full overflow-y-auto py-6 px-4 sm:px-8 max-w-4xl mx-auto space-y-3">
             <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
@@ -733,7 +713,7 @@ export default function GalaxyPage() {
         ) : (
           <GalaxySigmaCanvas
             ref={canvasRef}
-            data={effectiveGalaxyData!}
+            data={data!}
             dark={resolvedTheme === "dark"}
             domainFilter={domainFilter}
             edgeKindFilter={edgeKindFilter}
@@ -750,14 +730,6 @@ export default function GalaxyPage() {
             onFallbackList={() => setViewMode("list")}
           />
         )}
-
-        {/* Gentle indicator when rendering Source-Import Preview Starfield */}
-        {isSourcePreviewNebula && viewMode === "canvas" ? (
-          <div className="absolute top-3 left-4 z-10 pointer-events-auto v2-glass-bar rounded-full px-3 py-1.5 text-xs text-[var(--ink-secondary)] flex items-center gap-2">
-            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-            <span>资料收录星云预览（配置 AI 生成脉络后自动升维为概念星图）</span>
-          </div>
-        ) : null}
 
         {/* Top-Right Floating Editorial Observatory Legend & Search Card (Canvas Mode Only) */}
         {concepts.length > 0 && viewMode === "canvas" ? (
@@ -1058,7 +1030,7 @@ export default function GalaxyPage() {
                     </div>
                   </div>
                   <span className="text-xs font-medium text-[var(--ink-secondary)] tabular-nums shrink-0">
-                    {safeTimelapseStep} / {chronologicalConcepts.length} {isSourcePreviewNebula ? "份资料" : "颗星辰"}
+                    {safeTimelapseStep} / {chronologicalConcepts.length} 颗星辰
                   </span>
                 </div>
               ) : null}

@@ -3,6 +3,26 @@
  * Lazy-loaded on demand from ReportPage and RelationGraphCanvas so it adds 0 bytes to the entry bundle.
  */
 
+import { desktopBridge, type SaveExportResult } from "./desktopBridge";
+
+export type RenderedPoster = {
+  title: string;
+  defaultFilename: string;
+  blob: Blob;
+  dataUrl: string;
+  width: number;
+  height: number;
+};
+
+export type ExLibrisPosterInput = {
+  title: string;
+  reflection?: string;
+  stampedAt: string;
+  annotationCount?: number;
+  folderName?: string;
+  dark?: boolean;
+};
+
 export type ReportPosterInput = {
   weekEnd: string;
   story: string;
@@ -142,25 +162,42 @@ function drawSealStamp(
   ctx.restore();
 }
 
-function triggerCanvasDownload(canvas: HTMLCanvasElement, filename: string): Promise<void> {
+function canvasToRenderedPoster(
+  canvas: HTMLCanvasElement,
+  title: string,
+  defaultFilename: string,
+  logicalWidth: number,
+  logicalHeight: number,
+): Promise<RenderedPoster> {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (!blob) {
         reject(new Error("无法生成 PNG 图片"));
         return;
       }
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      a.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-      resolve();
+      const dataUrl = URL.createObjectURL(blob);
+      resolve({
+        title,
+        defaultFilename,
+        blob,
+        dataUrl,
+        width: logicalWidth,
+        height: logicalHeight,
+      });
     }, "image/png");
   });
 }
 
-export async function exportWeeklyReportPosterPng(input: ReportPosterInput): Promise<void> {
+export async function saveRenderedPoster(poster: RenderedPoster): Promise<SaveExportResult> {
+  return desktopBridge.fs.saveExportFile({
+    defaultFilename: poster.defaultFilename,
+    filterName: "PNG 高清海报图片",
+    extensions: ["png"],
+    blob: poster.blob,
+  });
+}
+
+export async function renderWeeklyReportPoster(input: ReportPosterInput): Promise<RenderedPoster> {
   const dark = Boolean(input.dark);
   const W = 960;
   const H = 1320;
@@ -346,10 +383,25 @@ export async function exportWeeklyReportPosterPng(input: ReportPosterInput): Pro
   drawSealStamp(ctx, W - 110, H - 58, "脉络藏书");
 
   const stamp = input.weekEnd || new Date().toISOString().slice(0, 10);
-  await triggerCanvasDownload(canvas, `knownexus-report-poster-${stamp}.png`);
+  return canvasToRenderedPoster(
+    canvas,
+    `知识生长周报 (${stamp})`,
+    `knownexus-report-poster-${stamp}.png`,
+    W,
+    H,
+  );
 }
 
-export async function exportBoardPosterPng(input: BoardPosterInput): Promise<void> {
+export async function exportWeeklyReportPosterPng(input: ReportPosterInput): Promise<SaveExportResult> {
+  const poster = await renderWeeklyReportPoster(input);
+  try {
+    return await saveRenderedPoster(poster);
+  } finally {
+    URL.revokeObjectURL(poster.dataUrl);
+  }
+}
+
+export async function renderBoardPoster(input: BoardPosterInput): Promise<RenderedPoster> {
   const dark = Boolean(input.dark);
   const nodes = input.nodes;
   const W = 1440;
@@ -498,5 +550,138 @@ export async function exportBoardPosterPng(input: BoardPosterInput): Promise<voi
   drawSealStamp(ctx, W - 102, H - 40, "脉络白板");
 
   const safeName = (input.title || "board").replace(/[\\/:*?"<>|]/g, "_").slice(0, 40);
-  await triggerCanvasDownload(canvas, `knownexus-board-${safeName}-${today}.png`);
+  return canvasToRenderedPoster(
+    canvas,
+    input.title || "空间线索白板",
+    `knownexus-board-${safeName}-${today}.png`,
+    W,
+    H,
+  );
+}
+
+export async function exportBoardPosterPng(input: BoardPosterInput): Promise<SaveExportResult> {
+  const poster = await renderBoardPoster(input);
+  try {
+    return await saveRenderedPoster(poster);
+  } finally {
+    URL.revokeObjectURL(poster.dataUrl);
+  }
+}
+
+export async function renderExLibrisCardPoster(input: ExLibrisPosterInput): Promise<RenderedPoster> {
+  const dark = Boolean(input.dark);
+  const W = 720;
+  const H = 1040;
+  const dpr = 2;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas 上下文不可用");
+  ctx.scale(dpr, dpr);
+
+  const inkPrimary = dark ? "#f4f2ec" : "#181a20";
+  const inkSecondary = dark ? "#a9b0bf" : "#4b5563";
+  const inkMuted = dark ? "#7a8296" : "#7c8496";
+  const frameCol = dark ? "rgba(251, 146, 60, 0.34)" : "rgba(194, 65, 12, 0.28)";
+  const cardBg = dark ? "rgba(22, 25, 34, 0.88)" : "rgba(255, 253, 249, 0.9)";
+  const fontSans = '"Inter", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif';
+  const fontSerif = 'Georgia, "Songti SC", "SimSun", serif';
+
+  paintWatercolorBackdrop(ctx, W, H, dark);
+
+  // Double fine stationery frame
+  drawRoundRect(ctx, 36, 36, W - 72, H - 72, 24);
+  ctx.fillStyle = cardBg;
+  ctx.fill();
+  ctx.strokeStyle = frameCol;
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  drawRoundRect(ctx, 48, 48, W - 96, H - 96, 18);
+  ctx.strokeStyle = dark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.07)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Top Ex-Libris Header
+  ctx.fillStyle = dark ? "#fb923c" : "#c2410c";
+  ctx.font = `700 13px ${fontSans}`;
+  ctx.textAlign = "center";
+  ctx.fillText("EX LIBRIS · 脉 络 藏 书 票", W / 2, 114);
+
+  // Decorative divider
+  ctx.strokeStyle = frameCol;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(W / 2 - 72, 134);
+  ctx.lineTo(W / 2 + 72, 134);
+  ctx.stroke();
+
+  // Book / Source Title
+  ctx.fillStyle = inkPrimary;
+  ctx.font = `700 32px ${fontSerif}`;
+  const titleLines = wrapTextLines(ctx, `《${input.title || "未命名资料"}》`, W - 168, 3);
+  titleLines.forEach((line, idx) => {
+    ctx.fillText(line, W / 2, 224 + idx * 46);
+  });
+
+  if (input.folderName) {
+    ctx.fillStyle = inkMuted;
+    ctx.font = `500 14px ${fontSans}`;
+    ctx.fillText(`收录于 · ${input.folderName}`, W / 2, 236 + titleLines.length * 46);
+  }
+
+  // Reflection Quote Panel
+  const quoteTop = 410;
+  drawRoundRect(ctx, 92, quoteTop, W - 184, 280, 18);
+  ctx.fillStyle = dark ? "rgba(255,255,255,0.035)" : "rgba(194, 65, 12, 0.04)";
+  ctx.fill();
+  ctx.strokeStyle = dark ? "rgba(255,255,255,0.08)" : "rgba(194, 65, 12, 0.14)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.textAlign = "left";
+  ctx.fillStyle = dark ? "#fb923c" : "#c2410c";
+  ctx.font = `600 13px ${fontSans}`;
+  ctx.fillText("读后感言", 122, quoteTop + 40);
+
+  ctx.fillStyle = inkSecondary;
+  ctx.font = `400 20px ${fontSerif}`;
+  const quoteText =
+    input.reflection?.trim() || "静心精读完卷，核心脉络已收纳入个人知识库。";
+  const quoteLines = wrapTextLines(ctx, `“${quoteText}”`, W - 244, 5);
+  quoteLines.forEach((line, idx) => {
+    ctx.fillText(line, 122, quoteTop + 92 + idx * 36);
+  });
+
+  // Stamp Seal & Metadata Colophon
+  const stampDate = (input.stampedAt || new Date().toISOString()).slice(0, 10);
+  drawSealStamp(ctx, W / 2, 796, "已读落印");
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = inkMuted;
+  ctx.font = `500 14px ${fontSans}`;
+  const metaLine = [
+    `落印日期 ${stampDate}`,
+    typeof input.annotationCount === "number" && input.annotationCount > 0
+      ? `沉淀 ${input.annotationCount} 条划线批注`
+      : null,
+  ]
+    .filter(Boolean)
+    .join("  ·  ");
+  ctx.fillText(metaLine, W / 2, 872);
+
+  ctx.font = `500 12px ${fontSans}`;
+  ctx.fillText("KnowNexus Desktop · 本地优先个人知识工作台", W / 2, H - 84);
+  ctx.textAlign = "left";
+
+  const safeTitle = (input.title || "exlibris").replace(/[\\/:*?"<>|]/g, "_").slice(0, 36);
+  return canvasToRenderedPoster(
+    canvas,
+    `藏书票 · ${input.title}`,
+    `knownexus-exlibris-${safeTitle}-${stampDate}.png`,
+    W,
+    H,
+  );
 }

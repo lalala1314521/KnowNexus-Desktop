@@ -63,6 +63,7 @@ def _raw_ask_request_fingerprint(payload: AskRequest) -> str:
         "question": payload.question,
         "use_database": payload.use_database,
         "web_search_enabled": payload.web_search_enabled,
+        "reasoning_effort": payload.reasoning_effort,
         "thread_id": payload.thread_id,
         "source_version_ids": payload.source_version_ids,
         "source_scope_id": payload.source_scope_id,
@@ -270,6 +271,7 @@ def ask_knowledge(payload: AskRequest):
             source_version_ids=source_version_ids,
             source_scope_id=source_scope_id,
             scope_fingerprint=_scope_fingerprint,
+            reasoning_effort=payload.reasoning_effort,
         )
     except ScopeError as e:
         raise ApiError(str(e), status=e.status) from e
@@ -278,6 +280,9 @@ def ask_knowledge(payload: AskRequest):
     return ok({
         "question": payload.question,
         "answer": result["answer"],
+        "reasoning": result.get("reasoning") or "",
+        "reasoning_effort": result.get("reasoning_effort"),
+        "context_usage": result.get("context_usage"),
         "sources": result["sources"],
         "has_sources": result["has_sources"],
         "web_fallback_used": result["web_fallback_used"],
@@ -325,6 +330,7 @@ def ask_knowledge_async(payload: AskRequest):
         started = time.time()
         trace: list[dict] = []
         partial_chunks: list[str] = []
+        partial_reasoning_chunks: list[str] = []
 
         def check_active() -> None:
             ensure_job_active(job)
@@ -337,8 +343,19 @@ def ask_knowledge_async(payload: AskRequest):
                 job["trace"] = list(trace)
                 job["total_tokens"] = sum(int(e.get("tokens") or 0) for e in trace)
                 job["elapsed_ms"] = int((time.time() - started) * 1000)
-                job["stage"] = "知识问答"
-                job["progress"] = min(90, 10 + len(trace) * 20)
+                job["stage"] = str(event.get("text") or "知识问答")[:48]
+                job["progress"] = min(85, 10 + len(trace) * 14)
+
+        def on_reasoning(delta: str) -> None:
+            check_active()
+            if not delta:
+                return
+            partial_reasoning_chunks.append(delta)
+            if job is not None:
+                job["partial_reasoning"] = "".join(partial_reasoning_chunks)
+                job["stage"] = "模型深度思考推理中…"
+                job["elapsed_ms"] = int((time.time() - started) * 1000)
+                job["progress"] = max(int(job.get("progress") or 0), 74)
 
         def on_token(delta: str) -> None:
             check_active()
@@ -349,7 +366,11 @@ def ask_knowledge_async(payload: AskRequest):
                 job["partial_answer"] = "".join(partial_chunks)
                 job["stage"] = "正在流式输出回答…"
                 job["elapsed_ms"] = int((time.time() - started) * 1000)
-                job["progress"] = max(int(job.get("progress") or 0), 82)
+                job["progress"] = max(int(job.get("progress") or 0), 86)
+
+        def on_context(usage: dict) -> None:
+            if job is not None:
+                job["context_usage"] = usage
 
         result = answer_question(
             payload.question,
@@ -362,11 +383,19 @@ def ask_knowledge_async(payload: AskRequest):
             scope_fingerprint=scope_fingerprint,
             check_active=check_active,
             on_token=on_token,
+            reasoning_effort=payload.reasoning_effort,
+            on_reasoning=on_reasoning,
+            on_context=on_context,
         )
         check_active()
         result["question"] = payload.question
         result["trace"] = trace
-        result["total_tokens"] = sum(int(e.get("tokens") or 0) for e in trace)
+        ctx = result.get("context_usage")
+        result["total_tokens"] = (
+            int(ctx["total_tokens"])
+            if isinstance(ctx, dict) and ctx.get("total_tokens")
+            else sum(int(e.get("tokens") or 0) for e in trace)
+        )
         return result
 
     try:

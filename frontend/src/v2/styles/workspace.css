@@ -194,7 +194,7 @@
 }
 
 /* Split Pane */
-@media (min-width: 1024px) {
+@media (min-width: 768px) {
   .v2-split-left { width: var(--split-w, 58%); }
 }
 
@@ -417,4 +417,11 @@
   stroke-linecap: round;
   stroke-dasharray: 7 6;
   animation: v2-tether-dash 0.7s linear infinite;
+}
+
+/* Reserve clean right gutter for the floating plugin dock when a panel is docked right */
+@media (min-width: 768px) {
+  .v2-docked-island-body {
+    padding-right: 58px;
+  }
 }

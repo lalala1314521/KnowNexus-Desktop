@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -69,6 +71,7 @@ import {
 import { cn } from "../../lib/cn";
 import { nodeTypeLabel, relationTypeLabel } from "../../lib/format";
 import { motionDuration, prefersReducedMotion } from "../../lib/motion";
+import type { RenderedPoster } from "../../lib/posterExport";
 import {
   CARD_COLOR_PALETTE,
   CLUE_EDGE_PRESETS,
@@ -138,6 +141,43 @@ const NODE_TYPES = {
   boardStack: BoardStackNode,
   boardDivider: BoardDividerNode,
 };
+
+const LazyPosterPreviewDialog = lazy(() =>
+  import("../../components/desktop/PosterPreviewDialog").then((m) => ({
+    default: m.PosterPreviewDialog,
+  })),
+);
+
+const RF_FIT_VIEW_OPTIONS = { padding: 0.22 };
+const RF_PAN_ON_DRAG: number[] = [1, 2];
+const RF_DELETE_KEYS = ["Backspace", "Delete"];
+const RF_SNAP_GRID: [number, number] = [8, 8];
+const RF_PRO_OPTIONS = { hideAttribution: true };
+
+function resolveCanvasColor(raw: unknown, fallback = "#2563eb"): string {
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith("var(") && typeof document !== "undefined") {
+    const match = trimmed.match(/^var\(\s*(--[^,\s)]+)/);
+    if (match) {
+      const resolved = getComputedStyle(document.documentElement)
+        .getPropertyValue(match[1])
+        .trim();
+      if (resolved) return resolved;
+    }
+    return fallback;
+  }
+  return trimmed;
+}
+
+function sameIdSet(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const id of a) {
+    if (!b.has(id)) return false;
+  }
+  return true;
+}
 
 function classifyNodeType(nodeType?: string | null): NodeSemanticKind {
   const t = (nodeType || "").trim().toLowerCase();
@@ -366,6 +406,16 @@ function RelationGraphCanvasInner({
   const lastFocusedRef = useRef<string | null>(null);
   const lastHandledExcerptNonceRef = useRef<number>(0);
   const excerptCascadeRef = useRef<number>(0);
+  const onSelectNodeRef = useRef(onSelectNode);
+  onSelectNodeRef.current = onSelectNode;
+  const onSelectEdgeRef = useRef(onSelectEdge);
+  onSelectEdgeRef.current = onSelectEdge;
+  const selectedNodeIdRef = useRef(selectedNodeId);
+  selectedNodeIdRef.current = selectedNodeId;
+  const selectedEdgeIdRef = useRef(selectedEdgeId);
+  selectedEdgeIdRef.current = selectedEdgeId;
+  const onHoverSourceAnchorRef = useRef(onHoverSourceAnchor);
+  onHoverSourceAnchorRef.current = onHoverSourceAnchor;
 
   const overlay = useBoardStore((s) => s.byGraph[graphId] ?? EMPTY_BOARD_OVERLAY);
   const history = useBoardStore((s) => s.historyByGraph[graphId]);
@@ -410,6 +460,7 @@ function RelationGraphCanvasInner({
   const [dropActive, setDropActive] = useState(false);
   const [confirmAutoLayout, setConfirmAutoLayout] = useState(false);
   const [autoLayoutTrigger, setAutoLayoutTrigger] = useState(0);
+  const [previewPoster, setPreviewPoster] = useState<RenderedPoster | null>(null);
   const laidOutGraphIdRef = useRef<string | null>(null);
 
   const canUndo = (history?.past.length ?? 0) > 0;
@@ -441,26 +492,33 @@ function RelationGraphCanvasInner({
     });
   }, [screenToFlowPosition]);
 
-  // Handle imperative excerpt pulls ("摘录到白板") from the parallel left DocumentPane.
+  // Handle imperative excerpt pulls ("摘录到白板" / 关联雷达拉入) after the canvas is mounted & ready.
   useEffect(() => {
-    if (!pendingExcerpt || pendingExcerpt.nonce === lastHandledExcerptNonceRef.current) return;
+    if (!layoutReady || !pendingExcerpt || pendingExcerpt.nonce === lastHandledExcerptNonceRef.current) {
+      return;
+    }
     lastHandledExcerptNonceRef.current = pendingExcerpt.nonce;
     const center = viewportCenterFlow();
     const step = excerptCascadeRef.current % 6;
     excerptCascadeRef.current += 1;
+    const x = center.x - 136 + step * 24;
+    const y = center.y - 60 + step * 28;
     const created = addPinnedNote(graphId, {
       title: pendingExcerpt.anchor.sourceTitle,
       body: "",
       color: pendingExcerpt.color || "#d97706",
       kind: "excerpt",
       width: 272,
-      x: center.x - 136 + step * 24,
-      y: center.y - 60 + step * 28,
+      x,
+      y,
       sourceAnchor: pendingExcerpt.anchor,
     });
     setSelectedIds(new Set([created.id]));
+    window.requestAnimationFrame(() => {
+      void setCenter(x + 136, y + 60, { zoom: 0.96, duration: motionDuration(240) });
+    });
     pushToast({ kind: "success", title: "已摘录到白板（点击来源标签可随时回跳原文）" });
-  }, [pendingExcerpt, graphId, addPinnedNote, viewportCenterFlow, pushToast]);
+  }, [layoutReady, pendingExcerpt, graphId, addPinnedNote, viewportCenterFlow, setCenter, pushToast]);
 
   const selectedEdgeObj = useMemo(
     () => (selectedEdgeId ? edges.find((e) => e.id === selectedEdgeId) ?? null : null),
@@ -503,7 +561,7 @@ function RelationGraphCanvasInner({
     let alive = true;
     const isGraphSwitch = laidOutGraphIdRef.current !== graphId;
     if (nodes.length === 0) {
-      setPositions(new Map());
+      setPositions((prev) => (prev.size === 0 ? prev : new Map()));
       laidOutGraphIdRef.current = graphId;
       setLayoutReady(true);
       return () => {
@@ -1470,38 +1528,136 @@ function RelationGraphCanvasInner({
   );
 
   const handleNodesChange = useCallback((changes: NodeChange[]) => {
-    setLiveDragPositions((prev) => {
-      let next = prev;
-      for (const change of changes) {
-        if (change.type === "position" && change.position) {
-          if (next === prev) next = { ...prev };
-          next[change.id] = change.position;
+    let hasPositionChange = false;
+    let hasSelectChange = false;
+    for (const change of changes) {
+      if (change.type === "position" && change.position) hasPositionChange = true;
+      else if (change.type === "select") hasSelectChange = true;
+    }
+    if (hasPositionChange) {
+      setLiveDragPositions((prev) => {
+        let next = prev;
+        for (const change of changes) {
+          if (change.type === "position" && change.position) {
+            if (next === prev) next = { ...prev };
+            next[change.id] = change.position;
+          }
         }
+        return next;
+      });
+    }
+    if (hasSelectChange) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const change of changes) {
+          if (change.type === "select") {
+            if (change.selected) next.add(change.id);
+            else next.delete(change.id);
+          }
+        }
+        return sameIdSet(prev, next) ? prev : next;
+      });
+    }
+  }, []);
+
+  const handleSelectionChange = useCallback((params: OnSelectionChangeParams) => {
+    const nextIds = new Set(params.nodes.map((n) => n.id));
+    setSelectedIds((prev) => (sameIdSet(prev, nextIds) ? prev : nextIds));
+    if (params.nodes.length === 1) {
+      const only = params.nodes[0];
+      if (
+        !only.id.startsWith("stage-") &&
+        !only.id.startsWith("grp-") &&
+        !only.id.startsWith("pnote-") &&
+        !only.id.startsWith("stack-") &&
+        !only.id.startsWith("div-")
+      ) {
+        if (selectedEdgeIdRef.current !== null) onSelectEdgeRef.current(null);
+        if (selectedNodeIdRef.current !== only.id) onSelectNodeRef.current(only.id);
       }
-      return next;
+    }
+  }, []);
+
+  const handleNodeMouseEnter = useCallback((event: ReactMouseEvent, node: Node) => {
+    const cb = onHoverSourceAnchorRef.current;
+    if (!cb) return;
+    const dataObj = node.data as
+      | { note?: BoardPinnedNote; sourceAnchor?: BoardSourceAnchor }
+      | undefined;
+    const anchor = dataObj?.note?.sourceAnchor ?? dataObj?.sourceAnchor;
+    if (!anchor) return;
+    const targetEl = (event.target as HTMLElement | null)?.closest(".react-flow__node");
+    const rect = targetEl?.getBoundingClientRect();
+    cb({
+      anchor,
+      x: rect ? rect.left : event.clientX,
+      y: rect ? rect.top + rect.height / 2 : event.clientY,
     });
   }, []);
 
-  const handleSelectionChange = useCallback(
-    (params: OnSelectionChangeParams) => {
-      const nextIds = new Set(params.nodes.map((n) => n.id));
-      setSelectedIds(nextIds);
-      if (params.nodes.length === 1) {
-        const only = params.nodes[0];
-        if (
-          !only.id.startsWith("stage-") &&
-          !only.id.startsWith("grp-") &&
-          !only.id.startsWith("pnote-") &&
-          !only.id.startsWith("stack-") &&
-          !only.id.startsWith("div-")
-        ) {
-          onSelectEdge(null);
-          onSelectNode(only.id);
-        }
+  const handleNodeMouseLeave = useCallback(() => {
+    onHoverSourceAnchorRef.current?.(null);
+  }, []);
+
+  const handleNodeClick = useCallback((_event: ReactMouseEvent, node: Node) => {
+    setSelectedCustomEdgeId(null);
+    if (
+      node.id.startsWith("stage-") ||
+      node.id.startsWith("grp-") ||
+      node.id.startsWith("pnote-") ||
+      node.id.startsWith("stack-") ||
+      node.id.startsWith("div-")
+    ) {
+      return;
+    }
+    if (selectedEdgeIdRef.current !== null) onSelectEdgeRef.current(null);
+    if (selectedNodeIdRef.current !== node.id) onSelectNodeRef.current(node.id);
+  }, []);
+
+  const handleNodeDoubleClick = useCallback(
+    (event: ReactMouseEvent, node: Node) => {
+      event.stopPropagation();
+      if (
+        node.id.startsWith("stage-") ||
+        node.id.startsWith("grp-") ||
+        node.id.startsWith("pnote-") ||
+        node.id.startsWith("stack-") ||
+        node.id.startsWith("div-")
+      ) {
+        return;
+      }
+      if (selectedEdgeIdRef.current !== null) onSelectEdgeRef.current(null);
+      if (selectedNodeIdRef.current !== node.id) onSelectNodeRef.current(node.id);
+      const center = getNodeAbsoluteCenter(node.id);
+      if (center) {
+        void setCenter(center.x, center.y, { zoom: 1.08, duration: motionDuration(240) });
       }
     },
-    [onSelectEdge, onSelectNode],
+    [getNodeAbsoluteCenter, setCenter],
   );
+
+  const handleEdgeClick = useCallback(
+    (_event: ReactMouseEvent, edge: Edge) => {
+      const custom = overlay.customEdges.find((ce) => ce.id === edge.id) ?? null;
+      if (custom) {
+        if (selectedNodeIdRef.current !== null) onSelectNodeRef.current(null);
+        if (selectedEdgeIdRef.current !== null) onSelectEdgeRef.current(null);
+        setSelectedCustomEdgeId(custom.id);
+        return;
+      }
+      setSelectedCustomEdgeId(null);
+      if (selectedNodeIdRef.current !== null) onSelectNodeRef.current(null);
+      if (selectedEdgeIdRef.current !== edge.id) onSelectEdgeRef.current(edge.id);
+    },
+    [overlay.customEdges],
+  );
+
+  const handlePaneClick = useCallback(() => {
+    setSelectedCustomEdgeId(null);
+    setSelectedIds((prev) => (prev.size === 0 ? prev : new Set()));
+    if (selectedNodeIdRef.current !== null) onSelectNodeRef.current(null);
+    if (selectedEdgeIdRef.current !== null) onSelectEdgeRef.current(null);
+  }, []);
 
   const handleNodeDragStop = useCallback(
     (_event: unknown, draggedNode: Node, draggedNodes?: Node[]) => {
@@ -1964,22 +2120,104 @@ function RelationGraphCanvasInner({
                   const rfEdges = getEdges();
                   const nodeMap = new Map(rfNodes.map((n) => [n.id, n]));
                   const posterNodes = rfNodes.map((n) => {
-                    const dataObj = (n.data ?? {}) as Record<string, unknown>;
-                    const w = Number(n.measured?.width ?? n.width ?? 220);
+                    const w = Number(n.measured?.width ?? n.width ?? 228);
                     const h = Number(n.measured?.height ?? n.height ?? 96);
-                    const label = String(dataObj.label ?? dataObj.title ?? dataObj.text ?? n.id);
-                    const subtext = String(dataObj.summary ?? dataObj.excerpt ?? dataObj.quote ?? "").slice(0, 80);
-                    const accent = String(dataObj.color ?? "#2563eb");
+                    if (n.type === "knowledgeCard") {
+                      const d = n.data as KnowledgeCardNodeData;
+                      return {
+                        id: n.id,
+                        label: d.node?.label || "未命名概念",
+                        subtext: (d.node?.note || "").replace(/\s+/g, " ").trim().slice(0, 96) || undefined,
+                        x: n.position.x,
+                        y: n.position.y,
+                        width: w,
+                        height: h,
+                        accent: resolveCanvasColor(d.spec?.accent, "#0f766e"),
+                        kind: "concept" as const,
+                      };
+                    }
+                    if (n.type === "spatialCard") {
+                      const d = n.data as SpatialCardNodeData;
+                      const note = d.note;
+                      const isExcerpt = note?.kind === "excerpt" || Boolean(note?.sourceAnchor);
+                      const label =
+                        (isExcerpt ? note?.sourceAnchor?.sourceTitle : note?.title) ||
+                        note?.title ||
+                        note?.sourceAnchor?.sourceTitle ||
+                        "自由卡片";
+                      const rawSub = isExcerpt
+                        ? [note?.sourceAnchor?.quote, note?.body].filter(Boolean).join(" — ")
+                        : note?.body || "";
+                      return {
+                        id: n.id,
+                        label,
+                        subtext: rawSub.replace(/\s+/g, " ").trim().slice(0, 110) || undefined,
+                        x: n.position.x,
+                        y: n.position.y,
+                        width: w,
+                        height: h,
+                        accent: resolveCanvasColor(note?.color, "#d97706"),
+                        kind: (isExcerpt ? "excerpt" : "note") as "excerpt" | "note",
+                      };
+                    }
+                    if (n.type === "boardGroup") {
+                      const d = n.data as GroupNodeData;
+                      return {
+                        id: n.id,
+                        label: d.group?.title || "分组",
+                        x: n.position.x,
+                        y: n.position.y,
+                        width: d.group?.width ?? w,
+                        height: d.group?.collapsed ? 48 : (d.group?.height ?? h),
+                        accent: resolveCanvasColor(d.group?.color, "#2563eb"),
+                        kind: "group" as const,
+                      };
+                    }
+                    if (n.type === "boardStack") {
+                      const d = n.data as BoardStackNodeData;
+                      const preview = (d.items ?? [])
+                        .slice(0, 2)
+                        .map((it) => it.title || it.sourceAnchor?.quote || it.body)
+                        .filter(Boolean)
+                        .join(" · ");
+                      return {
+                        id: n.id,
+                        label: d.stack?.title || "卡片栈",
+                        subtext: preview.slice(0, 96) || undefined,
+                        x: n.position.x,
+                        y: n.position.y,
+                        width: d.stack?.width ?? w,
+                        height: h,
+                        accent: resolveCanvasColor(d.stack?.color, "#0f766e"),
+                        kind: "group" as const,
+                      };
+                    }
+                    if (n.type === "boardDivider") {
+                      const d = n.data as BoardDividerNodeData;
+                      return {
+                        id: n.id,
+                        label: d.divider?.title || "章节分隔",
+                        x: n.position.x,
+                        y: n.position.y,
+                        width: Math.min(w, 320),
+                        height: 44,
+                        accent: resolveCanvasColor(d.divider?.color, "#0f766e"),
+                        kind: "group" as const,
+                      };
+                    }
+                    const dataObj = (n.data ?? {}) as Record<string, unknown>;
+                    const label = typeof dataObj.title === "string" && dataObj.title.trim()
+                      ? dataObj.title
+                      : "白板卡片";
                     return {
                       id: n.id,
                       label,
-                      subtext: subtext && subtext !== label ? subtext : undefined,
                       x: n.position.x,
                       y: n.position.y,
                       width: w,
                       height: h,
-                      accent,
-                      kind: (n.type === "boardGroup" ? "group" : "concept") as "group" | "concept",
+                      accent: resolveCanvasColor(dataObj.color, "#2563eb"),
+                      kind: "concept" as const,
                     };
                   });
                   const posterEdges = rfEdges
@@ -2000,16 +2238,16 @@ function RelationGraphCanvasInner({
                       };
                     })
                     .filter((item): item is NonNullable<typeof item> => item !== null);
-                  const { exportBoardPosterPng } = await import("../../lib/posterExport");
-                  await exportBoardPosterPng({
+                  const { renderBoardPoster } = await import("../../lib/posterExport");
+                  const rendered = await renderBoardPoster({
                     title: graphId.startsWith("source-board:") ? "空间阅读白板" : "线索脉络白板",
                     nodes: posterNodes,
                     edges: posterEdges,
                     dark: useUiStore.getState().resolvedTheme === "dark",
                   });
-                  pushToast({ kind: "success", title: "已导出高清 PNG 水彩白板海报" });
+                  setPreviewPoster(rendered);
                 } catch {
-                  pushToast({ kind: "error", title: "白板海报导出失败" });
+                  pushToast({ kind: "error", title: "白板海报生成失败" });
                 }
               }}
               className="v2-pressable v2-board-dock-btn"
@@ -2254,18 +2492,18 @@ function RelationGraphCanvasInner({
           edges={rfEdges}
           nodeTypes={NODE_TYPES}
           fitView
-          fitViewOptions={{ padding: 0.22 }}
+          fitViewOptions={RF_FIT_VIEW_OPTIONS}
           minZoom={0.25}
           maxZoom={1.8}
           zoomOnDoubleClick={false}
           nodesDraggable
           nodesConnectable
           selectionOnDrag
-          panOnDrag={[1, 2]}
+          panOnDrag={RF_PAN_ON_DRAG}
           multiSelectionKeyCode="Shift"
-          deleteKeyCode={["Backspace", "Delete"]}
+          deleteKeyCode={RF_DELETE_KEYS}
           snapToGrid
-          snapGrid={[8, 8]}
+          snapGrid={RF_SNAP_GRID}
           elevateNodesOnSelect
           onNodesChange={handleNodesChange}
           onSelectionChange={handleSelectionChange}
@@ -2275,54 +2513,13 @@ function RelationGraphCanvasInner({
           onNodeDragStop={handleNodeDragStop}
           onNodesDelete={handleNodesDelete}
           onEdgesDelete={handleEdgesDelete}
-          onNodeMouseEnter={(event, node) => {
-            if (!onHoverSourceAnchor) return;
-            const anchor = (node.data as { sourceAnchor?: BoardSourceAnchor } | undefined)?.sourceAnchor;
-            if (!anchor) return;
-            const targetEl = (event.target as HTMLElement | null)?.closest(".react-flow__node");
-            const rect = targetEl?.getBoundingClientRect();
-            onHoverSourceAnchor({
-              anchor,
-              x: rect ? rect.left : event.clientX,
-              y: rect ? rect.top + rect.height / 2 : event.clientY,
-            });
-          }}
-          onNodeMouseLeave={() => {
-            onHoverSourceAnchor?.(null);
-          }}
-          onNodeClick={(_event, node) => {
-            setSelectedCustomEdgeId(null);
-            if (
-              node.id.startsWith("stage-") ||
-              node.id.startsWith("grp-") ||
-              node.id.startsWith("pnote-") ||
-              node.id.startsWith("stack-") ||
-              node.id.startsWith("div-")
-            ) {
-              return;
-            }
-            onSelectEdge(null);
-            onSelectNode(node.id);
-          }}
-          onEdgeClick={(_event, edge) => {
-            const custom = overlay.customEdges.find((ce) => ce.id === edge.id) ?? null;
-            if (custom) {
-              onSelectNode(null);
-              onSelectEdge(null);
-              setSelectedCustomEdgeId(custom.id);
-              return;
-            }
-            setSelectedCustomEdgeId(null);
-            onSelectNode(null);
-            onSelectEdge(edge.id);
-          }}
-          onPaneClick={() => {
-            setSelectedCustomEdgeId(null);
-            setSelectedIds(new Set());
-            onSelectNode(null);
-            onSelectEdge(null);
-          }}
-          proOptions={{ hideAttribution: true }}
+          onNodeMouseEnter={handleNodeMouseEnter}
+          onNodeMouseLeave={handleNodeMouseLeave}
+          onNodeClick={handleNodeClick}
+          onNodeDoubleClick={handleNodeDoubleClick}
+          onEdgeClick={handleEdgeClick}
+          onPaneClick={handlePaneClick}
+          proOptions={RF_PRO_OPTIONS}
         >
           <Background gap={18} size={1.1} color="var(--border-strong)" />
           {showMinimap ? (
@@ -2369,6 +2566,15 @@ function RelationGraphCanvasInner({
             </div>
           </DialogContent>
         </Dialog>
+
+        {previewPoster ? (
+          <Suspense fallback={null}>
+            <LazyPosterPreviewDialog
+              poster={previewPoster}
+              onClose={() => setPreviewPoster(null)}
+            />
+          </Suspense>
+        ) : null}
       </div>
     </TooltipProvider>
   );

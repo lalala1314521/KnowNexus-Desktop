@@ -24,6 +24,15 @@ export type SourceCoverOverride = {
   subtitle?: string;
 };
 
+export type ExLibrisEntry = {
+  sourceId: string;
+  title: string;
+  stampedAt: string;
+  reflection: string;
+  annotationCount?: number;
+  paletteIndex?: number;
+};
+
 export type ToastItem = {
   id: string;
   kind: "info" | "success" | "error";
@@ -48,6 +57,8 @@ const READER_WIDTH_KEY = "nexus-v2-reader-width";
 const SPLIT_RATIO_KEY = "nexus-v2-split-ratio";
 const LIBRARY_VIEW_KEY = "nexus-v2-library-view";
 const READING_PROGRESS_KEY = "nexus-v2-reading-progress";
+const EXLIBRIS_KEY = "nexus-v2-exlibris";
+const SEEN_MILESTONES_KEY = "nexus-v2-seen-milestones";
 const SOURCE_COVERS_KEY = "nexus-v2-source-covers";
 const COLLECTIONS_KEY = "nexus-v2-collections";
 
@@ -166,6 +177,26 @@ function initialReadingProgress(): Record<string, number> {
   }
 }
 
+function initialExLibris(): Record<string, ExLibrisEntry> {
+  try {
+    const parsed = JSON.parse(readStorage(EXLIBRIS_KEY) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, ExLibrisEntry>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function initialSeenMilestones(): string[] {
+  try {
+    const parsed = JSON.parse(readStorage(SEEN_MILESTONES_KEY) || "[]");
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 function initialSourceCovers(): Record<string, SourceCoverOverride> {
   try {
     const parsed = JSON.parse(readStorage(SOURCE_COVERS_KEY) || "{}");
@@ -214,6 +245,8 @@ type UiState = {
   zenMode: boolean;
   libraryView: LibraryViewMode;
   readingProgressBySource: Record<string, number>;
+  exLibrisBySource: Record<string, ExLibrisEntry>;
+  seenMilestoneIds: string[];
   sourceCoversById: Record<string, SourceCoverOverride>;
   collections: SourceCollection[];
   commandOpen: boolean;
@@ -249,6 +282,10 @@ type UiState = {
   toggleZenMode: () => void;
   setLibraryView: (view: LibraryViewMode) => void;
   setSourceReadingProgress: (sourceId: string, pct: number) => void;
+  stampExLibris: (entry: Omit<ExLibrisEntry, "stampedAt"> & { stampedAt?: string }) => ExLibrisEntry;
+  updateExLibrisReflection: (sourceId: string, reflection: string) => void;
+  removeExLibris: (sourceId: string) => void;
+  markMilestonesSeen: (ids: string[]) => void;
   setSourceCover: (sourceId: string, cover: SourceCoverOverride | null) => void;
   createCollection: (name: string, color?: string, initialSourceIds?: string[]) => Promise<SourceCollection | null>;
   updateCollection: (id: string, patch: { name?: string; color?: string }) => Promise<boolean>;
@@ -294,6 +331,8 @@ export const useUiStore = create<UiState>((set, get) => {
       splitRatio: s.splitRatio,
       libraryView: s.libraryView,
       readingProgressBySource: s.readingProgressBySource,
+      exLibrisBySource: s.exLibrisBySource,
+      seenMilestoneIds: s.seenMilestoneIds,
       sourceCoversById: s.sourceCoversById,
     };
   };
@@ -326,6 +365,8 @@ export const useUiStore = create<UiState>((set, get) => {
     zenMode: false,
     libraryView: initialLibraryView(),
     readingProgressBySource: initialReadingProgress(),
+    exLibrisBySource: initialExLibris(),
+    seenMilestoneIds: initialSeenMilestones(),
     sourceCoversById: initialSourceCovers(),
     collections: initialCollections(),
     commandOpen: false,
@@ -479,6 +520,59 @@ export const useUiStore = create<UiState>((set, get) => {
       const next = { ...get().readingProgressBySource, [sourceId]: Math.max(prev, rounded) };
       writeStorage(READING_PROGRESS_KEY, JSON.stringify(next));
       set({ readingProgressBySource: next });
+      schedulePrefsSync();
+    },
+
+    stampExLibris: (input) => {
+      const existing = get().exLibrisBySource[input.sourceId];
+      const hash = Array.from(input.sourceId).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+      const entry: ExLibrisEntry = {
+        sourceId: input.sourceId,
+        title: input.title.trim() || existing?.title || "未命名资料",
+        stampedAt: input.stampedAt ?? existing?.stampedAt ?? new Date().toISOString(),
+        reflection:
+          input.reflection !== undefined
+            ? input.reflection.trim().slice(0, 140)
+            : (existing?.reflection ?? ""),
+        annotationCount: input.annotationCount ?? existing?.annotationCount ?? 0,
+        paletteIndex: input.paletteIndex ?? existing?.paletteIndex ?? (hash % 6),
+      };
+      const nextEx = { ...get().exLibrisBySource, [input.sourceId]: entry };
+      const nextProg = { ...get().readingProgressBySource, [input.sourceId]: 100 };
+      writeStorage(EXLIBRIS_KEY, JSON.stringify(nextEx));
+      writeStorage(READING_PROGRESS_KEY, JSON.stringify(nextProg));
+      set({ exLibrisBySource: nextEx, readingProgressBySource: nextProg });
+      schedulePrefsSync();
+      return entry;
+    },
+
+    updateExLibrisReflection: (sourceId, reflection) => {
+      const existing = get().exLibrisBySource[sourceId];
+      if (!existing) return;
+      const nextEx = {
+        ...get().exLibrisBySource,
+        [sourceId]: { ...existing, reflection: reflection.trim().slice(0, 140) },
+      };
+      writeStorage(EXLIBRIS_KEY, JSON.stringify(nextEx));
+      set({ exLibrisBySource: nextEx });
+      schedulePrefsSync();
+    },
+
+    removeExLibris: (sourceId) => {
+      if (!get().exLibrisBySource[sourceId]) return;
+      const nextEx = { ...get().exLibrisBySource };
+      delete nextEx[sourceId];
+      writeStorage(EXLIBRIS_KEY, JSON.stringify(nextEx));
+      set({ exLibrisBySource: nextEx });
+      schedulePrefsSync();
+    },
+
+    markMilestonesSeen: (ids) => {
+      if (ids.length === 0) return;
+      const merged = Array.from(new Set([...get().seenMilestoneIds, ...ids]));
+      if (merged.length === get().seenMilestoneIds.length) return;
+      writeStorage(SEEN_MILESTONES_KEY, JSON.stringify(merged));
+      set({ seenMilestoneIds: merged });
       schedulePrefsSync();
     },
 
@@ -767,6 +861,29 @@ export const useUiStore = create<UiState>((set, get) => {
         const progress = payload.readingProgressBySource as Record<string, number>;
         writeStorage(READING_PROGRESS_KEY, JSON.stringify(progress));
         patch.readingProgressBySource = progress;
+      }
+      if (
+        payload.exLibrisBySource &&
+        typeof payload.exLibrisBySource === "object" &&
+        !Array.isArray(payload.exLibrisBySource)
+      ) {
+        const incoming = payload.exLibrisBySource as Record<string, ExLibrisEntry>;
+        const mergedEx: Record<string, ExLibrisEntry> = { ...get().exLibrisBySource };
+        for (const [sid, entry] of Object.entries(incoming)) {
+          if (!entry || typeof entry !== "object") continue;
+          const prev = mergedEx[sid];
+          if (!prev || (entry.stampedAt && (!prev.stampedAt || entry.stampedAt >= prev.stampedAt))) {
+            mergedEx[sid] = entry;
+          }
+        }
+        writeStorage(EXLIBRIS_KEY, JSON.stringify(mergedEx));
+        patch.exLibrisBySource = mergedEx;
+      }
+      if (Array.isArray(payload.seenMilestoneIds)) {
+        const incoming = payload.seenMilestoneIds.filter((x): x is string => typeof x === "string");
+        const seen = Array.from(new Set([...get().seenMilestoneIds, ...incoming]));
+        writeStorage(SEEN_MILESTONES_KEY, JSON.stringify(seen));
+        patch.seenMilestoneIds = seen;
       }
       if (
         payload.sourceCoversById &&

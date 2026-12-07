@@ -298,7 +298,7 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
 
   return (
     <div
-      className="v2-spatial-card group relative text-left leading-snug px-3 py-2.5 pr-7 transition-shadow"
+      className="v2-spatial-card group relative select-none text-left leading-snug px-3 py-2.5 pr-7 transition-shadow"
       style={cardStyle}
     >
       <span

@@ -106,6 +106,8 @@ class AskRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     use_database: bool = True
     web_search_enabled: bool = False
+    # 可选思考强度：关闭 / 轻度 / 标准 / 深度（向后兼容，缺省按模型默认行为）。
+    reasoning_effort: Optional[str] = Field(None, pattern="^(off|low|medium|high)$")
     # 稳定的客户端请求身份，用于启动响应丢失时按 request key 取消。
     request_id: Optional[str] = Field(None, min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
     # 可选会话 ID：用于多轮对话状态隔离

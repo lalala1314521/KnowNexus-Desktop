@@ -1,5 +1,5 @@
-import { useMemo, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { Link } from "react-router-dom";
+import { lazy, Suspense, useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Link, useLocation } from "react-router-dom";
 import {
   AlertCircle,
   Award,
@@ -10,9 +10,12 @@ import {
   Download,
   Flame,
   GitBranch,
+  ImageDown,
   Loader2,
+  Pencil,
   RefreshCw,
   Stamp,
+  Trash2,
 } from "lucide-react";
 import type { LibraryOverview, WeeklyReport } from "../../../types";
 import {
@@ -25,7 +28,12 @@ import {
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
-import { WatercolorHeroWash, WatercolorSpotArt } from "../../components/ui/WatercolorArt";
+import {
+  pickWatercolorPalette,
+  WatercolorHeroWash,
+  WatercolorSpotArt,
+  WatercolorWashStrip,
+} from "../../components/ui/WatercolorArt";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -36,22 +44,26 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { cleanDisplayTitle, errorMessage, formatShortDate } from "../../lib/format";
+import { desktopBridge } from "../../lib/desktopBridge";
+import {
+  cleanDisplayTitle,
+  errorMessage,
+  extractSourceDisplayMeta,
+  formatShortDate,
+} from "../../lib/format";
 import { buildKnowledgeHref } from "../../lib/navigation";
+import type { RenderedPoster } from "../../lib/posterExport";
 import { buildStudyHeatmap, toLocalDateKey } from "../../lib/studioLogic";
-import { useUiStore } from "../../stores/uiStore";
+import { useUiStore, type ExLibrisEntry } from "../../stores/uiStore";
 import "../../styles/report.css";
 
-type DayRange = 7 | 5 | 3;
+const LazyPosterPreviewDialog = lazy(() =>
+  import("../../components/desktop/PosterPreviewDialog").then((m) => ({
+    default: m.PosterPreviewDialog,
+  })),
+);
 
-function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 3000);
-}
+type DayRange = 7 | 5 | 3;
 
 function formatNum(value?: number | null): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
@@ -121,19 +133,68 @@ function buildWeeklyStory(report: WeeklyReport, streak: number): string {
 }
 
 export default function ReportPage() {
+  const location = useLocation();
   const { data: report, isLoading, isError, error, refetch, isFetching } = useWeeklyReportQuery();
   const { data: achievements = [] } = useAchievementsQuery();
   const { data: graphs = [] } = useGraphsQuery(false);
-  const { data: sources = [] } = useSourcesQuery(false);
+  const { data: sources = [] } = useSourcesQuery(false, 500);
   const { data: overview } = useLibraryOverviewQuery();
   const pushToast = useUiStore((s) => s.pushToast);
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
+  const exLibrisBySource = useUiStore((s) => s.exLibrisBySource);
+  const updateExLibrisReflection = useUiStore((s) => s.updateExLibrisReflection);
+  const removeExLibris = useUiStore((s) => s.removeExLibris);
+  const seenMilestoneIds = useUiStore((s) => s.seenMilestoneIds);
+  const markMilestonesSeen = useUiStore((s) => s.markMilestonesSeen);
 
   const [range, setRange] = useState<DayRange>(7);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [chartMode, setChartMode] = useState<"auto" | "reading" | "knowledge">("auto");
   const [stampingId, setStampingId] = useState<string | null>(null);
   const [exportingPoster, setExportingPoster] = useState(false);
+  const [previewPoster, setPreviewPoster] = useState<RenderedPoster | null>(null);
+  const [editingExId, setEditingExId] = useState<string | null>(null);
+  const [editingExDraft, setEditingExDraft] = useState("");
+
+  const sourceById = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
+
+  const exLibrisList = useMemo(
+    () =>
+      Object.values(exLibrisBySource).sort((a, b) =>
+        (b.stampedAt || "").localeCompare(a.stampedAt || ""),
+      ),
+    [exLibrisBySource],
+  );
+
+  // Scroll smoothly to Ex-Libris collection when landing via `/report#exlibris`
+  useEffect(() => {
+    if (location.hash === "#exlibris") {
+      window.requestAnimationFrame(() => {
+        document.getElementById("exlibris")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+  }, [location.hash, isLoading]);
+
+  // Auto-trigger damped-spring stamp animation for newly unlocked milestones once
+  useEffect(() => {
+    const newlyUnlocked = achievements.filter(
+      (a) => a.unlocked && !seenMilestoneIds.includes(a.id),
+    );
+    if (newlyUnlocked.length === 0) return;
+    markMilestonesSeen(newlyUnlocked.map((a) => a.id));
+    const first = newlyUnlocked[0];
+    setStampingId(first.id);
+    const timer = window.setTimeout(() => {
+      setStampingId((cur) => (cur === first.id ? null : cur));
+    }, 900);
+    pushToast({
+      kind: "success",
+      title: `自动落印新里程碑：${newlyUnlocked.map((a) => a.name).join("、")}`,
+      description: "已自动收藏至你的阶段里程碑藏书票。",
+      timeoutMs: 5500,
+    });
+    return () => window.clearTimeout(timer);
+  }, [achievements, seenMilestoneIds, markMilestonesSeen, pushToast]);
 
   const handleStampReplay = (id: string) => {
     setStampingId(null);
@@ -164,8 +225,8 @@ export default function ReportPage() {
     if (!report || exportingPoster) return;
     setExportingPoster(true);
     try {
-      const { exportWeeklyReportPosterPng } = await import("../../lib/posterExport");
-      await exportWeeklyReportPosterPng({
+      const { renderWeeklyReportPoster } = await import("../../lib/posterExport");
+      const rendered = await renderWeeklyReportPoster({
         weekEnd: report.week_end || new Date().toISOString().slice(0, 10),
         story: buildWeeklyStory(report, heatmap.streak),
         streak: heatmap.streak,
@@ -202,9 +263,32 @@ export default function ReportPage() {
         })),
         dark: resolvedTheme === "dark",
       });
-      pushToast({ kind: "success", title: "已生成高清 PNG 水彩周报海报" });
+      setPreviewPoster(rendered);
     } catch (err) {
-      pushToast({ kind: "error", title: "海报导出失败", description: errorMessage(err) });
+      pushToast({ kind: "error", title: "海报生成失败", description: errorMessage(err) });
+    } finally {
+      setExportingPoster(false);
+    }
+  };
+
+  const handleExportExLibrisPoster = async (entry: ExLibrisEntry) => {
+    if (exportingPoster) return;
+    setExportingPoster(true);
+    try {
+      const src = sourceById.get(entry.sourceId);
+      const meta = src ? extractSourceDisplayMeta(src) : null;
+      const { renderExLibrisCardPoster } = await import("../../lib/posterExport");
+      const rendered = await renderExLibrisCardPoster({
+        title: meta?.displayTitle || entry.title,
+        reflection: entry.reflection,
+        stampedAt: entry.stampedAt,
+        annotationCount: entry.annotationCount,
+        folderName: meta?.folderName || undefined,
+        dark: resolvedTheme === "dark",
+      });
+      setPreviewPoster(rendered);
+    } catch (err) {
+      pushToast({ kind: "error", title: "藏书票生成失败", description: errorMessage(err) });
     } finally {
       setExportingPoster(false);
     }
@@ -263,28 +347,59 @@ export default function ReportPage() {
     return { date: focusedDate, activityRow, daySources, dayGraphs, cellCount };
   }, [focusedDate, report?.activity, sources, graphs, heatmap.cells]);
 
-  const handleExportText = (format: "md" | "csv" | "json") => {
+  const handleExportText = async (format: "md" | "csv" | "json") => {
     if (!report) return;
     const stamp = report.week_end || new Date().toISOString().slice(0, 10);
+    let blob: Blob;
+    let defaultFilename: string;
+    let filterName: string;
     if (format === "md") {
-      downloadBlob(
-        new Blob([buildMarkdownReport(report, range, overview, sources.length)], {
-          type: "text/markdown;charset=utf-8",
-        }),
-        `knownexus-report-${stamp}.md`,
-      );
+      blob = new Blob([buildMarkdownReport(report, range, overview, sources.length)], {
+        type: "text/markdown;charset=utf-8",
+      });
+      defaultFilename = `knownexus-report-${stamp}.md`;
+      filterName = "Markdown 报告";
     } else if (format === "csv") {
-      downloadBlob(
-        new Blob([buildCsvReport(report, range)], { type: "text/csv;charset=utf-8" }),
-        `knownexus-activity-${stamp}.csv`,
-      );
+      blob = new Blob([buildCsvReport(report, range)], { type: "text/csv;charset=utf-8" });
+      defaultFilename = `knownexus-activity-${stamp}.csv`;
+      filterName = "CSV 表格";
     } else {
-      downloadBlob(
-        new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" }),
-        `knownexus-report-${stamp}.json`,
-      );
+      blob = new Blob([JSON.stringify(report, null, 2)], {
+        type: "application/json;charset=utf-8",
+      });
+      defaultFilename = `knownexus-report-${stamp}.json`;
+      filterName = "JSON 原始数据";
     }
-    pushToast({ kind: "success", title: `已导出 ${format.toUpperCase()} 知识统计报告` });
+    try {
+      const res = await desktopBridge.fs.saveExportFile({
+        defaultFilename,
+        filterName,
+        extensions: [format],
+        blob,
+      });
+      if (res.cancelled) return;
+      if (res.path) {
+        pushToast({
+          kind: "success",
+          title: `已导出 ${format.toUpperCase()} 知识统计报告`,
+          description: res.path,
+          timeoutMs: 8000,
+          action: {
+            label: "打开文件夹",
+            onClick: () => void desktopBridge.fs.revealInFileManager(res.path!),
+          },
+        });
+      } else {
+        pushToast({
+          kind: "success",
+          title: `已导出 ${format.toUpperCase()} 知识统计报告`,
+          description: `已保存至浏览器默认下载目录：${res.filename}`,
+          timeoutMs: 6000,
+        });
+      }
+    } catch (err) {
+      pushToast({ kind: "error", title: "导出失败", description: errorMessage(err) });
+    }
   };
 
   return (
@@ -318,15 +433,15 @@ export default function ReportPage() {
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem onSelect={() => void handleExportPoster()} disabled={exportingPoster}>
-                    导出水彩周报海报 (.png)
+                    预览并导出水彩周报海报 (.png)
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => handleExportText("md")}>
+                  <DropdownMenuItem onSelect={() => void handleExportText("md")}>
                     导出 Markdown (.md)
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => handleExportText("csv")}>
+                  <DropdownMenuItem onSelect={() => void handleExportText("csv")}>
                     导出活动明细 (.csv)
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => handleExportText("json")}>
+                  <DropdownMenuItem onSelect={() => void handleExportText("json")}>
                     导出原始数据 (.json)
                   </DropdownMenuItem>
                 </DropdownMenuContent>
@@ -812,10 +927,183 @@ export default function ReportPage() {
                 </section>
               ) : null}
             </div>
+            {/* Collected Reading Ex-Libris Album (Real Stamped Books + Reflections + PNG Export) */}
+            <section id="exlibris" className="v2-section-group p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Stamp className="h-4 w-4 text-[var(--warm)]" />
+                  <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">
+                    我的藏书票印册
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-muted)] tabular-nums">
+                    已收藏 {exLibrisList.length} 枚
+                  </span>
+                </div>
+                <span className="text-xs text-[var(--ink-muted)]">
+                  在阅读器精读至文末自动落印 · 支持记录读后感与导出实体藏书票 PNG
+                </span>
+              </div>
+
+              {exLibrisList.length === 0 ? (
+                <div className="py-7 px-4 rounded-2xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-col items-center text-center gap-2.5">
+                  <span className="h-10 w-10 rounded-full bg-[var(--warm-soft)] text-[var(--warm)] inline-flex items-center justify-center">
+                    <Stamp className="h-5 w-5" />
+                  </span>
+                  <p className="text-sm font-medium text-[var(--ink-primary)]">印册还空着，等你盖下第一枚藏书票</p>
+                  <p className="text-xs text-[var(--ink-muted)] max-w-md leading-relaxed">
+                    阅读任意资料滚动到文末时会自动触发「已读落印」并弹出读后感卡片，你也可以随时在阅读器顶栏手动落印；已落印资料会在资料库书架中高亮标记并归入此处。
+                  </p>
+                  <Link
+                    to="/sources"
+                    className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium hover:opacity-90 transition-opacity"
+                  >
+                    <BookOpen className="h-3.5 w-3.5" />
+                    去资料库挑一篇精读
+                  </Link>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {exLibrisList.map((entry) => {
+                    const src = sourceById.get(entry.sourceId);
+                    const meta = src ? extractSourceDisplayMeta(src) : null;
+                    const displayTitle = meta?.displayTitle || entry.title;
+                    const wc = pickWatercolorPalette(entry.sourceId);
+                    const isEditing = editingExId === entry.sourceId;
+
+                    return (
+                      <article
+                        key={entry.sourceId}
+                        onPointerMove={handleExlibrisTilt}
+                        onPointerLeave={resetExlibrisTilt}
+                        data-unlocked="true"
+                        className="v2-exlibris-card relative overflow-hidden p-0 flex flex-col justify-between"
+                      >
+                        <div className="relative h-14 overflow-hidden border-b border-[var(--border-default)]">
+                          <WatercolorWashStrip
+                            palette={wc}
+                            variant={(entry.paletteIndex ?? 0) % 4}
+                            className="v2-wc-strip"
+                          />
+                          <div className="absolute inset-x-3 top-2.5 flex items-center justify-between gap-2">
+                            <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-[10px] font-mono tracking-wider text-[var(--ink-secondary)]">
+                              EX LIBRIS · {formatShortDate(entry.stampedAt)}
+                            </span>
+                            <span className="v2-exlibris-seal">已落印</span>
+                          </div>
+                        </div>
+
+                        <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                          <div className="space-y-1.5">
+                            <Link
+                              to={`/sources/${encodeURIComponent(entry.sourceId)}`}
+                              className="reader-serif text-sm font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)] line-clamp-2 transition-colors"
+                            >
+                              《{displayTitle}》
+                            </Link>
+                            {meta?.folderName ? (
+                              <p className="text-[11px] font-mono text-[var(--ink-muted)] truncate">
+                                {meta.folderName}/{meta.fileName}
+                              </p>
+                            ) : null}
+
+                            {isEditing ? (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  updateExLibrisReflection(entry.sourceId, editingExDraft);
+                                  setEditingExId(null);
+                                  pushToast({ kind: "success", title: "已更新藏书票读后感" });
+                                }}
+                                className="pt-1 space-y-1.5"
+                              >
+                                <input
+                                  autoFocus
+                                  value={editingExDraft}
+                                  onChange={(e) => setEditingExDraft(e.target.value)}
+                                  maxLength={140}
+                                  placeholder="写下一句读后感或核心结论…"
+                                  className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--accent)] text-xs text-[var(--ink-primary)] focus:outline-none"
+                                />
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingExId(null)}
+                                    className="px-2 h-6 rounded text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    className="px-2.5 h-6 rounded bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium"
+                                  >
+                                    保存
+                                  </button>
+                                </div>
+                              </form>
+                            ) : (
+                              <p className="pt-1 text-xs text-[var(--ink-secondary)] leading-relaxed italic line-clamp-3">
+                                {entry.reflection
+                                  ? `“${entry.reflection}”`
+                                  : "尚未写读后感，点击下方「写感言」即可印在此藏书票上。"}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-default)]">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingExId(entry.sourceId);
+                                  setEditingExDraft(entry.reflection || "");
+                                }}
+                                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                {entry.reflection ? "改感言" : "写感言"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={exportingPoster}
+                                onClick={() => void handleExportExLibrisPoster(entry)}
+                                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors"
+                              >
+                                <ImageDown className="h-3 w-3" />
+                                导出藏书票 PNG
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="移除该藏书票"
+                              onClick={() => {
+                                removeExLibris(entry.sourceId);
+                                pushToast({ kind: "info", title: `已从印册移除《${displayTitle}》` });
+                              }}
+                              className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition-colors"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           </div>
         )}
       </div>
       </div>
+
+      {previewPoster ? (
+        <Suspense fallback={null}>
+          <LazyPosterPreviewDialog
+            poster={previewPoster}
+            onClose={() => setPreviewPoster(null)}
+          />
+        </Suspense>
+      ) : null}
     </TooltipProvider>
   );
 }

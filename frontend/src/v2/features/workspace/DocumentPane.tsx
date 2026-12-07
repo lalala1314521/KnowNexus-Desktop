@@ -972,20 +972,21 @@ export function DocumentPane({
   const readerFontSize = useUiStore((s) => s.readerFontSize);
   const readerLineHeight = useUiStore((s) => s.readerLineHeight);
   const readerWidth = useUiStore((s) => s.readerWidth);
-  const readingProgressBySource = useUiStore((s) => s.readingProgressBySource);
   const setSourceReadingProgress = useUiStore((s) => s.setSourceReadingProgress);
-  const currentReadPct = readingProgressBySource[sourceId] ?? 0;
+  const exLibrisBySource = useUiStore((s) => s.exLibrisBySource);
+  const stampExLibris = useUiStore((s) => s.stampExLibris);
+  const updateExLibrisReflection = useUiStore((s) => s.updateExLibrisReflection);
+  const removeExLibris = useUiStore((s) => s.removeExLibris);
+  const currentExLibris = exLibrisBySource[sourceId] ?? null;
+  const isStamped = Boolean(currentExLibris);
   const [stampOverlayOpen, setStampOverlayOpen] = useState(false);
-
-  const handleStampReadComplete = () => {
-    setSourceReadingProgress(sourceId, 100);
-    setStampOverlayOpen(false);
-    window.requestAnimationFrame(() => {
-      setStampOverlayOpen(true);
-      window.setTimeout(() => setStampOverlayOpen(false), 1200);
-    });
-    pushToast({ kind: "success", title: `已为《${title}》落印收藏`, description: "阅读进度已标记为 100%" });
-  };
+  const [reflectionCardOpen, setReflectionCardOpen] = useState(false);
+  const [reflectionDraft, setReflectionDraft] = useState("");
+  const [reflectionInteracting, setReflectionInteracting] = useState(false);
+  const dwellSecondsRef = useRef(0);
+  const autoStampedDocRef = useRef<string>("");
+  const stampTimerRef = useRef<number | null>(null);
+  const reflectionDismissTimerRef = useRef<number | null>(null);
 
   const addTask = useTaskStore((s) => s.addTask);
   const updateTask = useTaskStore((s) => s.updateTask);
@@ -1335,6 +1336,102 @@ export function DocumentPane({
     mathPending,
   ]);
 
+  const triggerExLibrisStamp = useCallback(
+    (autoTriggered: boolean) => {
+      const cleanName = cleanDisplayTitle(title, "未命名资料");
+      const saved = stampExLibris({
+        sourceId,
+        title: cleanName,
+        reflection: currentExLibris?.reflection ?? "",
+        annotationCount: annotations.length,
+      });
+      setReflectionDraft(saved.reflection);
+      setReflectionInteracting(false);
+      setReflectionCardOpen(true);
+
+      if (stampTimerRef.current !== null) window.clearTimeout(stampTimerRef.current);
+      setStampOverlayOpen(false);
+      window.requestAnimationFrame(() => {
+        setStampOverlayOpen(true);
+        stampTimerRef.current = window.setTimeout(() => {
+          setStampOverlayOpen(false);
+          stampTimerRef.current = null;
+        }, 1150);
+      });
+
+      if (autoTriggered) {
+        pushToast({
+          kind: "success",
+          title: `已自动为《${cleanName}》落印收藏`,
+          description: "已归入藏书票印册，可顺手写下一句读后感。",
+          action: { label: "查看印册", onClick: () => navigate("/report#exlibris") },
+          timeoutMs: 6000,
+        });
+      }
+    },
+    [sourceId, title, currentExLibris?.reflection, annotations.length, stampExLibris, pushToast, navigate],
+  );
+
+  const handleStampButtonClick = () => {
+    if (isStamped) {
+      setReflectionDraft(currentExLibris?.reflection ?? "");
+      setReflectionCardOpen((open) => !open);
+      return;
+    }
+    triggerExLibrisStamp(false);
+  };
+
+  // Track active reading dwell time & auto-stamp short non-scrollable documents after focused reading
+  useEffect(() => {
+    dwellSecondsRef.current = 0;
+    autoStampedDocRef.current = "";
+    setReflectionCardOpen(false);
+    setReflectionInteracting(false);
+    if (!sourceId) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden || editingContent) return;
+      dwellSecondsRef.current += 1;
+      const el = scrollWrapRef.current;
+      if (
+        el &&
+        !useUiStore.getState().exLibrisBySource[sourceId] &&
+        autoStampedDocRef.current !== sourceId &&
+        text.trim().length >= 80
+      ) {
+        const maxScroll = el.scrollHeight - el.clientHeight;
+        const pct = maxScroll <= 10 ? 100 : (el.scrollTop / maxScroll) * 100;
+        if ((maxScroll <= 10 && dwellSecondsRef.current >= 18) || (pct >= 96 && dwellSecondsRef.current >= 15)) {
+          autoStampedDocRef.current = sourceId;
+          triggerExLibrisStamp(true);
+        }
+      }
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+      if (stampTimerRef.current !== null) window.clearTimeout(stampTimerRef.current);
+      if (reflectionDismissTimerRef.current !== null) window.clearTimeout(reflectionDismissTimerRef.current);
+    };
+  }, [sourceId, activeVersionId, editingContent, text, triggerExLibrisStamp]);
+
+  // Gently auto-dismiss the bottom reflection prompt after 9s if user hasn't started typing
+  useEffect(() => {
+    if (reflectionDismissTimerRef.current !== null) {
+      window.clearTimeout(reflectionDismissTimerRef.current);
+      reflectionDismissTimerRef.current = null;
+    }
+    if (!reflectionCardOpen || reflectionInteracting) return;
+    reflectionDismissTimerRef.current = window.setTimeout(() => {
+      setReflectionCardOpen(false);
+      reflectionDismissTimerRef.current = null;
+    }, 9500);
+    return () => {
+      if (reflectionDismissTimerRef.current !== null) {
+        window.clearTimeout(reflectionDismissTimerRef.current);
+        reflectionDismissTimerRef.current = null;
+      }
+    };
+  }, [reflectionCardOpen, reflectionInteracting]);
+
   const handleScroll = useCallback(() => {
     const el = scrollWrapRef.current;
     if (!el) return;
@@ -1345,10 +1442,19 @@ export function DocumentPane({
       const pct = Math.min(100, Math.max(0, (el.scrollTop / maxScroll) * 100));
       setScrollProgress(pct);
       setSourceReadingProgress(sourceId, pct);
+      if (
+        pct >= 96 &&
+        dwellSecondsRef.current >= 15 &&
+        !useUiStore.getState().exLibrisBySource[sourceId] &&
+        autoStampedDocRef.current !== sourceId
+      ) {
+        autoStampedDocRef.current = sourceId;
+        triggerExLibrisStamp(true);
+      }
     }
     setSelectionPopup(null);
     setMarkPopover(null);
-  }, [sourceId, setSourceReadingProgress]);
+  }, [sourceId, setSourceReadingProgress, triggerExLibrisStamp]);
 
   const handleSelectionCheck = useCallback(() => {
     if (squeezeMode || pdfMode) return;
@@ -1780,15 +1886,21 @@ export function DocumentPane({
       ) : null}
 
       {!pdfMode && !editingContent ? (
-        <SimpleTooltip label={currentReadPct >= 95 ? "已读落印 · 点击重播落印动画" : "标记已读完并加盖藏书票印章"}>
+        <SimpleTooltip
+          label={
+            isStamped
+              ? "已落印收藏 · 点击编辑一句话读后感或查看藏书票"
+              : "手动标记读完并落印收藏（精读至文末也会自动落印）"
+          }
+        >
           <Button
             size="sm"
-            variant={currentReadPct >= 95 ? "secondary" : "ghost"}
-            onClick={handleStampReadComplete}
+            variant={isStamped ? "secondary" : "ghost"}
+            onClick={handleStampButtonClick}
             className="h-7 px-2 text-xs"
           >
-            <Stamp className={cn("h-3 w-3", currentReadPct >= 95 && "text-[var(--warm)]")} />
-            <span className="hidden sm:inline">{currentReadPct >= 95 ? "已落印" : "已读落印"}</span>
+            <Stamp className={cn("h-3 w-3", isStamped && "text-[var(--warm)]")} />
+            <span className="hidden sm:inline">{isStamped ? "已落印" : "已读落印"}</span>
           </Button>
         </SimpleTooltip>
       ) : null}
@@ -2140,6 +2252,84 @@ export function DocumentPane({
                   <span className="text-[11px] opacity-80">EX LIBRIS · 脉络藏书</span>
                 </div>
               </div>
+            </div>
+          ) : null}
+
+          {/* Post-Stamp Ex-Libris Reflection Bar (auto-appears on finish or when clicking 已落印) */}
+          {reflectionCardOpen && currentExLibris ? (
+            <div
+              role="region"
+              aria-label="藏书票读后感"
+              onMouseEnter={() => setReflectionInteracting(true)}
+              style={{ width: "min(560px, calc(100% - 2rem))" }}
+              className="v2-glass-surface absolute bottom-4 left-1/2 -translate-x-1/2 z-30 rounded-2xl border border-[var(--border-strong)] p-3.5 shadow-lg space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="h-6 w-6 rounded-full bg-[var(--warm-soft)] text-[var(--warm)] inline-flex items-center justify-center shrink-0">
+                    <Stamp className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
+                    已收入藏书票印册 · {formatDate(currentExLibris.stampedAt)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => navigate("/report#exlibris")}
+                    className="text-xs font-medium text-[var(--accent)] hover:underline"
+                  >
+                    查看印册
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      removeExLibris(sourceId);
+                      setReflectionCardOpen(false);
+                      pushToast({ kind: "info", title: "已撤销该资料的落印状态" });
+                    }}
+                    className="text-xs text-[var(--ink-muted)] hover:text-[var(--danger)] px-1"
+                  >
+                    撤销
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="关闭藏书票栏"
+                    onClick={() => setReflectionCardOpen(false)}
+                    className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  updateExLibrisReflection(sourceId, reflectionDraft);
+                  setReflectionCardOpen(false);
+                  pushToast({
+                    kind: "success",
+                    title: "已保存藏书票一句话读后感",
+                    action: { label: "前往印册", onClick: () => navigate("/report#exlibris") },
+                  });
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  value={reflectionDraft}
+                  onFocus={() => setReflectionInteracting(true)}
+                  onChange={(e) => {
+                    setReflectionInteracting(true);
+                    setReflectionDraft(e.target.value);
+                  }}
+                  maxLength={140}
+                  placeholder="顺手写一句核心收获或读后感（将印在你的藏书票卡片上，可留空）…"
+                  className="flex-1 min-w-0 h-8 px-3 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent)]"
+                />
+                <Button size="sm" variant="primary" type="submit" className="h-8 px-3 text-xs shrink-0">
+                  保存感言
+                </Button>
+              </form>
             </div>
           ) : null}
           <InPageFindBar

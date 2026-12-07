@@ -5,6 +5,7 @@ Web /ask 端点与 ReAct tool_ask_knowledge 共用。
 
 import json
 import re
+import time
 from collections.abc import Callable
 from threading import RLock
 
@@ -23,7 +24,13 @@ from app.memory.repos.source_scope_repo import (
     validate_source_version_ids,
 )
 from app.services import source_index
-from app.services.llm import estimate_tokens, get_llm, invoke_cancellable, invoke_safe
+from app.services.llm import (
+    estimate_tokens,
+    get_llm,
+    infer_model_context_window,
+    invoke_cancellable,
+    invoke_safe,
+)
 
 logger = get_logger("services.knowledge")
 
@@ -64,10 +71,10 @@ def _normalize_thread_id(thread_id: str | None) -> str | None:
     return thread_id
 
 
-def _conversation_context(thread_id: str | None) -> str:
+def _conversation_context_with_count(thread_id: str | None) -> tuple[str, int]:
     key = _normalize_thread_id(thread_id)
     if not key:
-        return ""
+        return "", 0
     turns: list[dict[str, str]] = []
     with _ask_threads_lock:
         conn = get_connection()
@@ -96,12 +103,17 @@ def _conversation_context(thread_id: str | None) -> str:
         finally:
             conn.close()
     if not turns:
-        return ""
+        return "", 0
     sections = [
         f"第 {index} 轮问题：{turn['question']}\n第 {index} 轮回答：{turn['answer']}"
         for index, turn in enumerate(turns, start=1)
     ]
-    return "\n\n".join(sections)[-_ASK_HISTORY_CHARS:]
+    return "\n\n".join(sections)[-_ASK_HISTORY_CHARS:], len(turns)
+
+
+def _conversation_context(thread_id: str | None) -> str:
+    text, _count = _conversation_context_with_count(thread_id)
+    return text
 
 
 def _remember_ask_turn(thread_id: str | None, question: str, answer: str) -> int:
@@ -824,6 +836,69 @@ def _web_retrieval(query: str, fetch_top: int = 1) -> tuple[list[str], list[dict
     return parts, [source for source in sources if source.get("context_excerpt")]
 
 
+_EFFORT_LABELS = {
+    "off": "关闭思考",
+    "low": "轻度思考",
+    "medium": "标准思考",
+    "high": "深度思考",
+}
+
+
+def _effort_retrieval_profile(reasoning_effort: str | None) -> tuple[int, int]:
+    """根据思考强度微调检索上下文预算与子查询上限。"""
+    key = (reasoning_effort or "").strip().lower()
+    if key == "off":
+        return 6000, 3
+    if key == "low":
+        return 7200, 4
+    if key == "high":
+        return 12000, 6
+    return _ASK_CONTEXT_CHARS, 5
+
+
+def _format_source_trace_label(source: dict) -> str:
+    title = str(
+        source.get("title") or source.get("label") or source.get("summary") or source.get("id") or "资料"
+    ).strip()
+    locator = source.get("locator") or {}
+    kind = locator.get("kind")
+    if kind in ("source_version_chunk", "content_chunk") and locator.get("chunk_index") is not None:
+        return f"{title} · 片段 {int(locator['chunk_index']) + 1}"
+    if kind == "graph_node":
+        return f"概念 · {source.get('label') or title}"
+    if kind == "graph":
+        return f"脉络 · {title}"
+    if kind == "memory":
+        return f"记忆 · {title[:32]}"
+    if kind == "web":
+        return title or str(source.get("url") or "网页")
+    return title
+
+
+def _dedupe_labels(items: list[str], limit: int = 8) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        clean = " ".join(str(raw or "").split())[:64]
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        out.append(clean)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _active_model_descriptor() -> tuple[str, str]:
+    try:
+        from app.services.model_profiles import active_model_configuration
+
+        provider, selected_model, _key, _url = active_model_configuration()
+        return str(provider or "unknown"), str(selected_model or "local")
+    except Exception:
+        return "local", "offline-fallback"
+
+
 def answer_question(
     question: str,
     use_database: bool = True,
@@ -836,15 +911,19 @@ def answer_question(
     source_scope_id: str | None = None,
     scope_fingerprint: str | None = None,
     on_token: Callable[[str], None] | None = None,
+    reasoning_effort: str | None = None,
+    on_reasoning: Callable[[str], None] | None = None,
+    on_context: Callable[[dict], None] | None = None,
 ) -> dict:
     """混合 RAG 问答：知识库检索 → 覆盖率不足时联网兜底 → LLM 综合回答。
 
-    on_event：可选回调，接收 {"type","text","detail","tokens"} 轨迹事件，
-    供前端实时展示 Agent 思考链（与图谱生成轨迹同构）。
+    on_event：可选回调，接收 {"type","text","detail","tokens",...} 轨迹事件，
+    供前端实时展示 Agent 工具链与思考链（与图谱生成轨迹同构）。
 
     Returns:
         {"answer": str, "sources": list[dict], "has_sources": bool,
-         "web_fallback_used": bool, "coverage": int}
+         "web_fallback_used": bool, "coverage": int, "reasoning": str,
+         "reasoning_effort": str | None, "context_usage": dict}
     """
     def emit(event: dict) -> None:
         if on_event:
@@ -855,6 +934,14 @@ def answer_question(
             check_active()
 
     checkpoint()
+    effective_effort = (
+        reasoning_effort.strip().lower()
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() in _EFFORT_LABELS
+        else None
+    )
+    effort_label = _EFFORT_LABELS.get(effective_effort or "", "默认")
+    context_budget_limit, max_subqueries = _effort_retrieval_profile(effective_effort)
+
     source_version_ids, source_scope_id, resolved_scope_fingerprint = _resolve_ask_scope(
         use_database=use_database,
         source_version_ids=source_version_ids,
@@ -867,7 +954,7 @@ def answer_question(
         if thread_key is not None
         else None
     )
-    conversation = _conversation_context(history_key)
+    conversation, history_turns = _conversation_context_with_count(history_key)
     sources: list[dict] = []
     parts: list[str] = []
     kb_context = ""
@@ -892,12 +979,34 @@ def answer_question(
                             "indexed_versions": 0, "semantic_versions": 0},
         "legacy_candidate_counts": {},
     }
-    emit({"type": "thought", "text": "正在检索知识库（脉络/节点/记忆/原文分块）…", "detail": "", "tokens": 0})
+    planned_queries = retrieval_queries(question)[:max_subqueries] if use_database else [question]
+    plan_parts = [f"思考强度：{effort_label}"]
+    if use_database:
+        plan_parts.append(f"拆解 {len(planned_queries)} 个检索子句")
+    if history_turns > 0:
+        plan_parts.append(f"承接 {history_turns} 轮历史上下文")
+    if web_fallback:
+        plan_parts.append("允许联网补充")
+    emit({
+        "type": "plan",
+        "tool_name": "plan_retrieval",
+        "text": "规划检索策略与上下文范围",
+        "detail": " · ".join(plan_parts),
+        "tool_args": {
+            "queries": planned_queries,
+            "reasoning_effort": effective_effort or "default",
+            "history_turns": history_turns,
+            "web_fallback": bool(web_fallback),
+        },
+        "tokens": 0,
+    })
+
+    kb_started = time.perf_counter()
     if use_database:
         context_blocks: list[str] = []
         seen_evidence: set[tuple] = set()
         context_chars = 0
-        queries = retrieval_queries(question)
+        queries = planned_queries
         for index, query in enumerate(queries):
             section_heading = "" if index == 0 else f"## 子问题检索：{query}\n"
             separator = "\n\n" if context_blocks else ""
@@ -908,7 +1017,7 @@ def answer_question(
             # Preserve a small evidence lane for each object/sub-question so a
             # broad top-level hit cannot consume the whole context allowance.
             context_budget = (
-                _ASK_CONTEXT_CHARS
+                context_budget_limit
                 - context_chars
                 - len(separator)
                 - len(section_heading)
@@ -1026,29 +1135,68 @@ def answer_question(
         legacy_diagnostics["degraded_reasons"] = list(dict.fromkeys(legacy_diagnostics["degraded_reasons"]))
         if kb_context.strip():
             parts.append(f"## 已收录知识\n{kb_context}")
-    source_labels = [
-        s.get("title") or s.get("label") or s.get("summary") or s.get("id")
-        for s in sources[:8]
-    ]
-    emit({
-        "type": "tool",
-        "text": f"知识库检索完成：{len(sources)} 个来源命中",
-        "detail": "\n".join(f"- {label}" for label in source_labels) or "（未命中）",
-        "tokens": estimate_tokens(kb_context),
-    })
+
+    kb_duration_ms = max(1, int((time.perf_counter() - kb_started) * 1000))
+    chunk_sources = [s for s in sources if s.get("type") in ("source_index_chunk", "chunk")]
+    ann_sources = [s for s in sources if s.get("type") == "source_annotation"]
+    graph_sources = [s for s in sources if s.get("type") in ("graph", "node", "memory")]
+    mode_label = "向量+词法混合" if retrieval_diagnostics.get("semantic_available") else "FTS5 词法索引"
+
+    if use_database:
+        chunk_items = _dedupe_labels([_format_source_trace_label(s) for s in chunk_sources], limit=6)
+        emit({
+            "type": "tool",
+            "tool_name": "search_source_chunks",
+            "text": f"检索原文分块（{mode_label}）：命中 {len(chunk_sources)} 处片段",
+            "detail": "、".join(chunk_items) if chunk_items else "未命中原文片段",
+            "items": chunk_items,
+            "hits": len(chunk_sources),
+            "duration_ms": kb_duration_ms,
+            "tool_args": {
+                "queries": planned_queries[:3],
+                "mode": retrieval_diagnostics.get("retrieval_mode"),
+            },
+            "tokens": estimate_tokens(kb_context) if kb_context else 0,
+        })
+        if ann_sources:
+            ann_items = _dedupe_labels([_format_source_trace_label(s) for s in ann_sources], limit=5)
+            emit({
+                "type": "tool",
+                "tool_name": "search_annotations",
+                "text": f"检索个人划线与批注：命中 {len(ann_sources)} 条",
+                "detail": "、".join(ann_items),
+                "items": ann_items,
+                "hits": len(ann_sources),
+                "tokens": 0,
+            })
+        if graph_sources:
+            graph_items = _dedupe_labels([_format_source_trace_label(s) for s in graph_sources], limit=5)
+            emit({
+                "type": "tool",
+                "tool_name": "search_knowledge_graph",
+                "text": f"关联脉络节点与记忆：命中 {len(graph_sources)} 项",
+                "detail": "、".join(graph_items),
+                "items": graph_items,
+                "hits": len(graph_sources),
+                "tokens": 0,
+            })
 
     coverage = sum(len(p) for p in parts)
     web_used = False
     if web_fallback and coverage < _KB_COVERAGE_THRESHOLD and config.TAVILY_API_KEY:
         checkpoint()
         query = knowledge_query(question)
+        web_started = time.perf_counter()
         emit({
             "type": "action",
-            "text": "知识库覆盖不足，自动联网搜索补充",
-            "detail": f"搜索关键词：{query}",
+            "tool_name": "web_search",
+            "text": "知识库覆盖不足，调用联网搜索补充",
+            "detail": f"关键词：{query}",
+            "tool_args": {"query": query},
             "tokens": 0,
         })
         web_parts, web_sources = _web_retrieval(query)
+        web_duration_ms = max(1, int((time.perf_counter() - web_started) * 1000))
         checkpoint()
         web_section = "## 联网搜索结果\n"
         base_context_chars = len("\n\n".join(parts))
@@ -1070,44 +1218,156 @@ def answer_question(
                 web_used = True
                 sources.extend(delivered_web_sources)
                 parts.append(web_section + delivered_web_context)
+            web_items = _dedupe_labels(
+                [str(source.get("title") or source.get("url") or "") for source in delivered_web_sources],
+                limit=5,
+            )
             emit({
                 "type": "tool",
+                "tool_name": "web_search",
                 "text": f"联网搜索返回 {len(delivered_web_sources)} 条来源",
-                "detail": (
-                    "\n".join(
-                        f"- {source.get('title') or source.get('url')}"
-                        for source in delivered_web_sources[:5]
-                    )
-                    or "（没有完整来源片段进入回答上下文）"
-                ),
+                "detail": "、".join(web_items) or "（没有完整来源片段进入回答上下文）",
+                "items": web_items,
+                "hits": len(delivered_web_sources),
+                "duration_ms": web_duration_ms,
                 "tokens": estimate_tokens(delivered_web_context),
             })
             if web_used:
                 logger.info("知识问答联网兜底触发，覆盖率 %d chars", coverage)
 
-    emit({"type": "thought", "text": "综合已有知识与检索结果，组织回答…", "detail": "", "tokens": 0})
     context = "\n\n".join(parts)
+    active_provider, active_model = _active_model_descriptor()
+    context_window = infer_model_context_window(active_provider, active_model)
+    system_tokens = estimate_tokens(_ASK_SYSTEM)
+    history_tokens = estimate_tokens(conversation) if conversation else 0
+    evidence_tokens = estimate_tokens(context) if context else 0
+    question_tokens = estimate_tokens(question)
+    est_prompt_tokens = system_tokens + history_tokens + evidence_tokens + question_tokens
+
+    context_usage: dict = {
+        "model": active_model,
+        "provider": active_provider,
+        "reasoning_effort": effective_effort or "medium",
+        "context_window": context_window,
+        "prompt_tokens": est_prompt_tokens,
+        "completion_tokens": 0,
+        "reasoning_tokens": 0,
+        "total_tokens": est_prompt_tokens,
+        "usage_ratio": round(min(1.0, est_prompt_tokens / max(1, context_window)), 4),
+        "estimated": True,
+        "breakdown": {
+            "system_tokens": system_tokens,
+            "history_tokens": history_tokens,
+            "evidence_tokens": evidence_tokens,
+            "question_tokens": question_tokens,
+            "history_turns": history_turns,
+            "retrieved_sources": len(sources),
+            "context_chars": len(context),
+        },
+    }
+    if on_context is not None:
+        on_context(dict(context_usage))
+
+    emit({
+        "type": "thought",
+        "tool_name": "synthesize_answer",
+        "text": f"调用模型综合推理（{active_model} · {effort_label}）…",
+        "detail": f"上下文约 {est_prompt_tokens:,} / {context_window:,} tok · {len(sources)} 份依据",
+        "tokens": est_prompt_tokens,
+    })
+
     checkpoint()
-    ask_options = {"conversation_context": conversation}
+    llm_meta: dict = {}
+    ask_options: dict = {
+        "conversation_context": conversation,
+        "reasoning_effort": effective_effort,
+        "meta_out": llm_meta,
+    }
     if check_active is not None:
         ask_options["check_active"] = check_active
     if on_token is not None:
         ask_options["on_token"] = on_token
+    if on_reasoning is not None:
+        ask_options["on_reasoning"] = on_reasoning
+    llm_started = time.perf_counter()
     answer = ask_llm(question, context, **ask_options)
+    llm_duration_ms = max(1, int((time.perf_counter() - llm_started) * 1000))
     # Do not write cancelled or timed-out turns into conversation memory after
     # an in-flight model request returns.
     checkpoint()
+
+    reasoning_text = str(llm_meta.get("reasoning") or "").strip()
+    usage_info = llm_meta.get("usage") if isinstance(llm_meta.get("usage"), dict) else {}
+    final_prompt_tokens = int(usage_info.get("prompt_tokens") or est_prompt_tokens)
+    final_reasoning_tokens = int(
+        usage_info.get("reasoning_tokens")
+        or (estimate_tokens(reasoning_text) if reasoning_text else 0)
+    )
+    final_completion_tokens = int(
+        usage_info.get("completion_tokens")
+        or (estimate_tokens(answer) + final_reasoning_tokens)
+    )
+    final_total_tokens = int(
+        usage_info.get("total_tokens")
+        or (final_prompt_tokens + final_completion_tokens)
+    )
+    context_usage = {
+        "model": str(llm_meta.get("model") or active_model),
+        "provider": str(llm_meta.get("provider") or active_provider),
+        "reasoning_effort": effective_effort or "medium",
+        "context_window": context_window,
+        "prompt_tokens": final_prompt_tokens,
+        "completion_tokens": final_completion_tokens,
+        "reasoning_tokens": final_reasoning_tokens,
+        "total_tokens": final_total_tokens,
+        "usage_ratio": round(min(1.0, final_total_tokens / max(1, context_window)), 4),
+        "estimated": bool(usage_info.get("estimated", True)),
+        "breakdown": {
+            "system_tokens": system_tokens,
+            "history_tokens": history_tokens,
+            "evidence_tokens": evidence_tokens,
+            "question_tokens": question_tokens,
+            "history_turns": history_turns,
+            "retrieved_sources": len(sources),
+            "context_chars": len(context),
+        },
+    }
+    if on_context is not None:
+        on_context(dict(context_usage))
+
+    if reasoning_text:
+        emit({
+            "type": "reasoning",
+            "tool_name": "model_reasoning",
+            "text": f"模型深度思考完成（{len(reasoning_text)} 字）",
+            "detail": f"思考约 {final_reasoning_tokens:,} tok · 耗时 {(llm_duration_ms / 1000):.1f}s",
+            "duration_ms": llm_duration_ms,
+            "tokens": final_reasoning_tokens,
+        })
+    elif llm_meta.get("reasoning_fallback"):
+        emit({
+            "type": "thought",
+            "tool_name": "model_reasoning",
+            "text": "当前模型端点不支持原生思考参数，已自动以标准模式完成回答",
+            "detail": f"耗时 {(llm_duration_ms / 1000):.1f}s",
+            "duration_ms": llm_duration_ms,
+            "tokens": final_completion_tokens,
+        })
+
     turn_count = _remember_ask_turn(history_key, question, answer)
     return {
         "question": question,
         "answer": answer,
+        "reasoning": reasoning_text,
+        "reasoning_effort": effective_effort or "medium",
+        "context_usage": context_usage,
         "sources": sources,
         "has_sources": bool(sources),
         "web_fallback_used": web_used,
         "coverage": coverage,
         "thread_id": thread_key,
         "turn_count": turn_count,
-        "retrieval_queries": retrieval_queries(question) if use_database else [question],
+        "retrieval_queries": planned_queries if use_database else [question],
         "source_version_ids": list(source_version_ids) if source_version_ids is not None else None,
         "source_scope_id": source_scope_id,
         "retrieval_diagnostics": retrieval_diagnostics,
@@ -1148,10 +1408,139 @@ def _chunk_text(chunk) -> str:
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                parts.append(item["text"])
+            elif isinstance(item, dict) and item.get("type") not in ("thinking", "reasoning"):
+                if isinstance(item.get("text"), str):
+                    parts.append(item["text"])
         return "".join(parts)
     return ""
+
+
+def _chunk_reasoning(chunk) -> str:
+    parts: list[str] = []
+    additional = getattr(chunk, "additional_kwargs", None)
+    if isinstance(additional, dict):
+        for key in ("reasoning_content", "reasoning"):
+            val = additional.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+    content = getattr(chunk, "content", None)
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("thinking", "reasoning"):
+                val = item.get("thinking") or item.get("text")
+                if isinstance(val, str) and val:
+                    parts.append(val)
+    return "".join(parts)
+
+
+def _extract_usage_dict(message) -> dict[str, int] | None:
+    if message is None:
+        return None
+    usage = getattr(message, "usage_metadata", None)
+    if isinstance(usage, dict):
+        in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        total_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+        out_details = usage.get("output_token_details") if isinstance(usage.get("output_token_details"), dict) else {}
+        reason_tok = int(out_details.get("reasoning") or usage.get("reasoning_tokens") or 0)
+        if in_tok or out_tok or total_tok:
+            return {
+                "prompt_tokens": in_tok,
+                "completion_tokens": out_tok,
+                "reasoning_tokens": reason_tok,
+                "total_tokens": total_tok,
+            }
+    meta = getattr(message, "response_metadata", None)
+    if isinstance(meta, dict):
+        raw_usage = meta.get("token_usage") or meta.get("usage")
+        if isinstance(raw_usage, dict):
+            in_tok = int(raw_usage.get("prompt_tokens") or raw_usage.get("input_tokens") or 0)
+            out_tok = int(raw_usage.get("completion_tokens") or raw_usage.get("output_tokens") or 0)
+            total_tok = int(raw_usage.get("total_tokens") or (in_tok + out_tok))
+            details = raw_usage.get("completion_tokens_details") if isinstance(raw_usage.get("completion_tokens_details"), dict) else {}
+            reason_tok = int(details.get("reasoning_tokens") or raw_usage.get("reasoning_tokens") or 0)
+            if in_tok or out_tok or total_tok:
+                return {
+                    "prompt_tokens": in_tok,
+                    "completion_tokens": out_tok,
+                    "reasoning_tokens": reason_tok,
+                    "total_tokens": total_tok,
+                }
+    return None
+
+
+class ThinkTagStreamParser:
+    """将模型输出中的 <think>...</think> 标签实时分离为思考链与正文回答。"""
+
+    _OPEN_TAG = "<think>"
+    _CLOSE_TAG = "</think>"
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, text: str) -> tuple[str, str]:
+        if not text:
+            return "", ""
+        self._buf += text
+        answer_out: list[str] = []
+        reason_out: list[str] = []
+        while self._buf:
+            tag = self._CLOSE_TAG if self._in_think else self._OPEN_TAG
+            idx = self._buf.find(tag)
+            if idx != -1:
+                segment = self._buf[:idx]
+                if segment:
+                    (reason_out if self._in_think else answer_out).append(segment)
+                self._buf = self._buf[idx + len(tag):]
+                self._in_think = not self._in_think
+                continue
+            # Preserve a trailing partial prefix of the target tag across chunks.
+            keep = 0
+            max_check = min(len(self._buf), len(tag) - 1)
+            for k in range(max_check, 0, -1):
+                if self._buf.endswith(tag[:k]):
+                    keep = k
+                    break
+            flush_len = len(self._buf) - keep
+            if flush_len > 0:
+                segment = self._buf[:flush_len]
+                (reason_out if self._in_think else answer_out).append(segment)
+                self._buf = self._buf[flush_len:]
+            break
+        return "".join(answer_out), "".join(reason_out)
+
+    def flush(self) -> tuple[str, str]:
+        if not self._buf:
+            return "", ""
+        leftover = self._buf
+        self._buf = ""
+        return ("", leftover) if self._in_think else (leftover, "")
+
+
+def split_think_blocks(raw_text: str) -> tuple[str, str]:
+    """从完整回复文本中分离 <think>...</think> 思考段与可见回答。"""
+    parser = ThinkTagStreamParser()
+    a1, r1 = parser.feed(raw_text or "")
+    a2, r2 = parser.flush()
+    answer = (a1 + a2).lstrip("\n")
+    reasoning = (r1 + r2).strip()
+    return answer, reasoning
+
+
+def _is_reasoning_param_rejection(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "reasoning_effort",
+            "thinking",
+            "unknown parameter",
+            "unrecognized request argument",
+            "extra_body",
+            "budget_tokens",
+        )
+    )
 
 
 def ask_llm(
@@ -1160,8 +1549,12 @@ def ask_llm(
     conversation_context: str = "",
     check_active: Callable[[], None] | None = None,
     on_token: Callable[[str], None] | None = None,
+    *,
+    reasoning_effort: str | None = None,
+    on_reasoning: Callable[[str], None] | None = None,
+    meta_out: dict | None = None,
 ) -> str:
-    """基于检索上下文（知识库 + 联网）回答问题。"""
+    """基于检索上下文（知识库 + 联网）回答问题，支持实时流式分离思考链与 Token 统计。"""
     from langchain_core.messages import HumanMessage, SystemMessage
 
     from app.services.model_profiles import model_available
@@ -1172,27 +1565,58 @@ def ask_llm(
         if conversation_context else ""
     )
     user = f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}"
-    try:
-        llm = get_llm()
-        messages = [SystemMessage(content=_ASK_SYSTEM), HumanMessage(content=user)]
-        if on_token is not None and hasattr(llm, "stream"):
-            collected: list[str] = []
+    messages = [SystemMessage(content=_ASK_SYSTEM), HumanMessage(content=user)]
+
+    def _run_with_llm(llm) -> tuple[str, str, dict[str, int] | None]:
+        answer_parts: list[str] = []
+        reason_parts: list[str] = []
+        usage_acc: dict[str, int] | None = None
+
+        if (on_token is not None or on_reasoning is not None) and hasattr(llm, "stream"):
+            parser = ThinkTagStreamParser()
             try:
                 for chunk in llm.stream(messages):
                     if check_active is not None:
                         check_active()
-                    delta = _chunk_text(chunk)
-                    if delta:
-                        collected.append(delta)
-                        on_token(delta)
-                if collected:
-                    return "".join(collected)
+                    native_reason = _chunk_reasoning(chunk)
+                    if native_reason:
+                        reason_parts.append(native_reason)
+                        if on_reasoning is not None:
+                            on_reasoning(native_reason)
+                    raw_delta = _chunk_text(chunk)
+                    if raw_delta:
+                        ans_delta, tag_reason = parser.feed(raw_delta)
+                        if tag_reason:
+                            reason_parts.append(tag_reason)
+                            if on_reasoning is not None:
+                                on_reasoning(tag_reason)
+                        if ans_delta:
+                            answer_parts.append(ans_delta)
+                            if on_token is not None:
+                                on_token(ans_delta)
+                    chunk_usage = _extract_usage_dict(chunk)
+                    if chunk_usage:
+                        usage_acc = chunk_usage
+                ans_tail, tag_reason_tail = parser.flush()
+                if tag_reason_tail:
+                    reason_parts.append(tag_reason_tail)
+                    if on_reasoning is not None:
+                        on_reasoning(tag_reason_tail)
+                if ans_tail:
+                    answer_parts.append(ans_tail)
+                    if on_token is not None:
+                        on_token(ans_tail)
+                if answer_parts or reason_parts:
+                    return "".join(answer_parts).lstrip("\n"), "".join(reason_parts).strip(), usage_acc
             except Exception as stream_exc:
                 if check_active is not None:
                     check_active()
-                if collected:
+                if answer_parts or reason_parts:
+                    raise
+                if reasoning_effort and _is_reasoning_param_rejection(stream_exc):
                     raise
                 logger.warning("流式问答回退至标准调用: %s", stream_exc)
+
         response = (
             invoke_safe(llm, messages, context="ask")
             if check_active is None
@@ -1203,7 +1627,38 @@ def ask_llm(
                 context="ask",
             )
         )
-        return response.content if hasattr(response, "content") else str(response)
+        raw_content = _chunk_text(response) if hasattr(response, "content") else str(response)
+        native_reason = _chunk_reasoning(response)
+        clean_answer, tag_reason = split_think_blocks(raw_content)
+        combined_reason = "\n".join(p for p in (native_reason.strip(), tag_reason) if p).strip()
+        if combined_reason and on_reasoning is not None:
+            on_reasoning(combined_reason)
+        return clean_answer, combined_reason, _extract_usage_dict(response)
+
+    try:
+        provider, selected_model = _active_model_descriptor()
+        try:
+            llm = get_llm(reasoning_effort=reasoning_effort) if reasoning_effort else get_llm()
+            answer, reasoning_text, usage = _run_with_llm(llm)
+        except Exception as exc:
+            if check_active is not None:
+                check_active()
+            if reasoning_effort and _is_reasoning_param_rejection(exc):
+                logger.warning("模型端点拒绝思考参数 (%s)，自动回退默认调用: %s", reasoning_effort, exc)
+                if meta_out is not None:
+                    meta_out["reasoning_fallback"] = True
+                llm = get_llm()
+                answer, reasoning_text, usage = _run_with_llm(llm)
+            else:
+                raise
+        if meta_out is not None:
+            meta_out["provider"] = provider
+            meta_out["model"] = selected_model
+            meta_out["reasoning"] = reasoning_text
+            meta_out["reasoning_effort"] = reasoning_effort
+            if usage:
+                meta_out["usage"] = {**usage, "estimated": False}
+        return answer
     except Exception as exc:
         if check_active is not None:
             check_active()

@@ -1,7 +1,16 @@
 import { create } from "zustand";
-import { api } from "../../api";
-import type { AskResult, SourceSummary } from "../../types";
+import { api, createAskRequestId } from "../../api";
+import type {
+  AskContextUsage,
+  AskReasoningEffort,
+  AskResult,
+  AskTraceStep,
+  JobSnapshot,
+  SourceSummary,
+} from "../../types";
 import { desktopBridge } from "../lib/desktopBridge";
+import { resolveAskSessionTitle, sanitizeAskTurnRecord } from "../lib/askTelemetry";
+import { errorMessage } from "../lib/format";
 
 export type V2AskScope = {
   kind: "all" | "source" | "selected";
@@ -28,12 +37,7 @@ export type V2Citation = {
   external?: boolean;
 };
 
-export type V2AskTraceStep = {
-  type?: string;
-  text?: string;
-  detail?: string;
-  ms?: number;
-};
+export type V2AskTraceStep = AskTraceStep;
 
 export type V2AskTurn = {
   id: string;
@@ -44,6 +48,9 @@ export type V2AskTurn = {
   webUsed?: boolean;
   hasSources?: boolean;
   trace?: V2AskTraceStep[];
+  reasoning?: string;
+  reasoningEffort?: AskReasoningEffort;
+  contextUsage?: AskContextUsage | null;
   elapsedMs?: number;
 };
 
@@ -53,11 +60,45 @@ export type V2AskSession = {
   turns: V2AskTurn[];
   draft: string;
   webEnabled: boolean;
+  reasoningEffort: AskReasoningEffort;
   updatedAt: string;
+};
+
+export type V2AskRunStatus = "idle" | "running" | "cancelling" | "error" | "cancelled";
+
+export type V2AskRuntime = {
+  status: V2AskRunStatus;
+  stageText: string;
+  liveTrace: V2AskTraceStep[];
+  liveReasoning: string;
+  liveAnswer: string;
+  liveContextUsage: AskContextUsage | null;
+  error: string;
+  lastQuestion: string;
+  startedAt: number | null;
+};
+
+export const IDLE_ASK_RUNTIME: V2AskRuntime = {
+  status: "idle",
+  stageText: "",
+  liveTrace: [],
+  liveReasoning: "",
+  liveAnswer: "",
+  liveContextUsage: null,
+  error: "",
+  lastQuestion: "",
+  startedAt: null,
 };
 
 const STORE_KEY = "nexus-v2-ask-sessions";
 const LEGACY_KEY = "nexus-ask-sessions-v1";
+const ASK_TIMEOUT_MS = 125_000;
+const ASK_POLL_MS = 180;
+
+export function normalizeReasoningEffort(raw: unknown): AskReasoningEffort {
+  if (raw === "off" || raw === "low" || raw === "medium" || raw === "high") return raw;
+  return "medium";
+}
 
 function makeId(prefix: string): string {
   const rand =
@@ -65,6 +106,34 @@ function makeId(prefix: string): string {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   return `${prefix}-${rand}`;
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException("已取消", "AbortError"));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException("已取消", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export function sanitizeAskTurns(rawTurns: unknown): V2AskTurn[] {
+  if (!Array.isArray(rawTurns)) return [];
+  const out: V2AskTurn[] = [];
+  for (let i = 0; i < rawTurns.length; i += 1) {
+    const clean = sanitizeAskTurnRecord<V2AskTurn>(rawTurns[i], i);
+    if (clean) out.push(clean);
+  }
+  return out;
 }
 
 function readStoredSessions(): Record<string, V2AskSession> {
@@ -87,9 +156,10 @@ function readStoredSessions(): Record<string, V2AskSession> {
           sourceVersionIds: Array.isArray(s.scope.sourceVersionIds) ? s.scope.sourceVersionIds : [],
           sourceScopeId: typeof s.scope.sourceScopeId === "string" ? s.scope.sourceScopeId : null,
         },
-        turns: s.turns,
+        turns: sanitizeAskTurns(s.turns),
         draft: typeof s.draft === "string" ? s.draft : "",
         webEnabled: Boolean(s.webEnabled),
+        reasoningEffort: normalizeReasoningEffort(s.reasoningEffort),
         updatedAt: typeof s.updatedAt === "string" ? s.updatedAt : new Date().toISOString(),
       };
     }
@@ -108,32 +178,42 @@ function persistSessions(sessions: Record<string, V2AskSession>): void {
 }
 
 const sessionSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const inFlightSyncThreads = new Set<string>();
+const activeRunControllers = new Map<
+  string,
+  { controller: AbortController; requestId: string; userCancelled: boolean }
+>();
 
 function scheduleAskSessionSync(session: V2AskSession): void {
   const prev = sessionSyncTimers.get(session.threadId);
   if (prev) clearTimeout(prev);
+  const threadId = session.threadId;
   const timer = setTimeout(() => {
-    sessionSyncTimers.delete(session.threadId);
+    sessionSyncTimers.delete(threadId);
+    const latest = useAskSessionStore.getState().sessions[threadId] ?? session;
+    inFlightSyncThreads.add(threadId);
     void api
-      .workspaceUpsertAskSession(session.threadId, {
-        title: sessionDisplayTitle(session),
+      .workspaceUpsertAskSession(latest.threadId, {
+        title: sessionDisplayTitle(latest).slice(0, 180),
         scope: {
-          ...session.scope,
-          draft: session.draft,
-          webEnabled: session.webEnabled,
+          ...latest.scope,
+          draft: latest.draft,
+          webEnabled: latest.webEnabled,
+          reasoningEffort: latest.reasoningEffort,
         },
-        messages: session.turns as unknown as Array<Record<string, unknown>>,
+        messages: latest.turns as unknown as Array<Record<string, unknown>>,
       })
-      .then(() => desktopBridge.window.emitStateSync("ask", session.threadId))
-      .catch(() => {});
+      .then(() => desktopBridge.window.emitStateSync("ask", latest.threadId))
+      .catch(() => {})
+      .finally(() => {
+        inFlightSyncThreads.delete(threadId);
+      });
   }, 350);
-  sessionSyncTimers.set(session.threadId, timer);
+  sessionSyncTimers.set(threadId, timer);
 }
 
 export function sessionDisplayTitle(session: V2AskSession): string {
-  const firstUser = session.turns.find((t) => t.role === "user" && t.text.trim());
-  if (firstUser) return firstUser.text.trim().slice(0, 48);
-  return `${session.scope.label} · 新会话`;
+  return resolveAskSessionTitle(session);
 }
 
 export function buildSourceScope(source: SourceSummary, overrideVersionId?: string): V2AskScope {
@@ -204,8 +284,23 @@ export function makeUserTurn(text: string): V2AskTurn {
 export function makeAssistantTurn(
   result: AskResult,
   threadId: string,
-  extras?: { trace?: V2AskTraceStep[]; elapsedMs?: number },
+  extras?: {
+    trace?: V2AskTraceStep[];
+    reasoning?: string;
+    reasoningEffort?: AskReasoningEffort;
+    contextUsage?: AskContextUsage | null;
+    elapsedMs?: number;
+  },
 ): V2AskTurn {
+  const trace =
+    extras?.trace && extras.trace.length > 0
+      ? extras.trace
+      : Array.isArray(result.trace) && result.trace.length > 0
+        ? result.trace
+        : undefined;
+  const reasoning = (result.reasoning || extras?.reasoning || "").trim() || undefined;
+  const contextUsage = result.context_usage ?? extras?.contextUsage ?? undefined;
+  const reasoningEffort = result.reasoning_effort ?? extras?.reasoningEffort;
   return {
     id: makeId("a"),
     role: "assistant",
@@ -214,87 +309,361 @@ export function makeAssistantTurn(
     citations: citationsFromAskResult(result, threadId),
     webUsed: Boolean(result.web_fallback_used),
     hasSources: result.has_sources,
-    trace: extras?.trace && extras.trace.length > 0 ? extras.trace : undefined,
+    trace,
+    reasoning,
+    reasoningEffort,
+    contextUsage,
     elapsedMs: extras?.elapsedMs,
   };
 }
 
 type AskStoreState = {
   sessions: Record<string, V2AskSession>;
+  runtimeByThread: Record<string, V2AskRuntime>;
   createSession: (scope: V2AskScope, initialDraft?: string) => V2AskSession;
   ensureSourceSession: (scope: V2AskScope) => V2AskSession;
   updateSession: (threadId: string, updater: (session: V2AskSession) => V2AskSession) => void;
   deleteSession: (threadId: string) => void;
   hydrateFromWorkspace: (sessions: Record<string, V2AskSession>) => void;
+  submitQuestion: (
+    threadId: string,
+    rawQuestion: string,
+    options?: { isRetry?: boolean; replaceFromIndex?: number },
+  ) => Promise<void>;
+  cancelQuestion: (threadId: string) => void;
+  clearRuntimeError: (threadId: string) => void;
 };
 
-export const useAskSessionStore = create<AskStoreState>((set, get) => ({
-  sessions: readStoredSessions(),
+export const useAskSessionStore = create<AskStoreState>((set, get) => {
+  const setThreadRuntime = (
+    threadId: string,
+    updater: (cur: V2AskRuntime) => V2AskRuntime,
+  ) => {
+    set((state) => {
+      const cur = state.runtimeByThread[threadId] ?? IDLE_ASK_RUNTIME;
+      return {
+        runtimeByThread: {
+          ...state.runtimeByThread,
+          [threadId]: updater(cur),
+        },
+      };
+    });
+  };
 
-  createSession: (scope, initialDraft = "") => {
-    const session: V2AskSession = {
-      threadId: makeId("ask"),
-      scope,
-      turns: [],
-      draft: initialDraft,
-      webEnabled: false,
-      updatedAt: new Date().toISOString(),
-    };
-    const next = { ...get().sessions, [session.threadId]: session };
-    persistSessions(next);
-    set({ sessions: next });
-    scheduleAskSessionSync(session);
-    return session;
-  },
+  return {
+    sessions: readStoredSessions(),
+    runtimeByThread: {},
 
-  ensureSourceSession: (scope) => {
-    const existing = Object.values(get().sessions)
-      .filter(
-        (s) =>
-          s.scope.kind === "source" &&
-          s.scope.sourceIds[0] === scope.sourceIds[0] &&
-          (!scope.sourceVersionIds[0] || s.scope.sourceVersionIds[0] === scope.sourceVersionIds[0]),
-      )
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-    if (existing) return existing;
-    return get().createSession(scope);
-  },
+    createSession: (scope, initialDraft = "") => {
+      const session: V2AskSession = {
+        threadId: makeId("ask"),
+        scope,
+        turns: [],
+        draft: initialDraft,
+        webEnabled: false,
+        reasoningEffort: "medium",
+        updatedAt: new Date().toISOString(),
+      };
+      const next = { ...get().sessions, [session.threadId]: session };
+      persistSessions(next);
+      set({ sessions: next });
+      scheduleAskSessionSync(session);
+      return session;
+    },
 
-  updateSession: (threadId, updater) => {
-    const current = get().sessions[threadId];
-    if (!current) return;
-    const updated = updater(current);
-    const next = { ...get().sessions, [threadId]: updated };
-    persistSessions(next);
-    set({ sessions: next });
-    scheduleAskSessionSync(updated);
-  },
+    ensureSourceSession: (scope) => {
+      const existing = Object.values(get().sessions)
+        .filter(
+          (s) =>
+            s.scope.kind === "source" &&
+            s.scope.sourceIds[0] === scope.sourceIds[0] &&
+            (!scope.sourceVersionIds[0] || s.scope.sourceVersionIds[0] === scope.sourceVersionIds[0]),
+        )
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      if (existing) return existing;
+      return get().createSession(scope);
+    },
 
-  deleteSession: (threadId) => {
-    const next = { ...get().sessions };
-    delete next[threadId];
-    persistSessions(next);
-    set({ sessions: next });
-    const pending = sessionSyncTimers.get(threadId);
-    if (pending) {
-      clearTimeout(pending);
-      sessionSyncTimers.delete(threadId);
-    }
-    void api
-      .workspaceDeleteAskSession(threadId)
-      .then(() => desktopBridge.window.emitStateSync("ask", threadId))
-      .catch(() => {});
-  },
+    updateSession: (threadId, updater) => {
+      const current = get().sessions[threadId];
+      if (!current) return;
+      const updated = updater(current);
+      const next = { ...get().sessions, [threadId]: updated };
+      persistSessions(next);
+      set({ sessions: next });
+      scheduleAskSessionSync(updated);
+    },
 
-  hydrateFromWorkspace: (sessions) => {
-    const current = get().sessions;
-    const merged: Record<string, V2AskSession> = { ...sessions };
-    for (const threadId of sessionSyncTimers.keys()) {
-      if (current[threadId]) {
-        merged[threadId] = current[threadId];
+    deleteSession: (threadId) => {
+      const active = activeRunControllers.get(threadId);
+      if (active) {
+        active.userCancelled = true;
+        active.controller.abort();
+        activeRunControllers.delete(threadId);
+        void api.cancelAskRequest(active.requestId).catch(() => undefined);
       }
-    }
-    persistSessions(merged);
-    set({ sessions: merged });
-  },
-}));
+      const next = { ...get().sessions };
+      delete next[threadId];
+      const nextRuntime = { ...get().runtimeByThread };
+      delete nextRuntime[threadId];
+      persistSessions(next);
+      set({ sessions: next, runtimeByThread: nextRuntime });
+      const pending = sessionSyncTimers.get(threadId);
+      if (pending) {
+        clearTimeout(pending);
+        sessionSyncTimers.delete(threadId);
+      }
+      void api
+        .workspaceDeleteAskSession(threadId)
+        .then(() => desktopBridge.window.emitStateSync("ask", threadId))
+        .catch(() => {});
+    },
+
+    hydrateFromWorkspace: (serverSessions) => {
+      const current = get().sessions;
+      const runtimeByThread = get().runtimeByThread;
+      const merged: Record<string, V2AskSession> = {};
+      for (const [threadId, srv] of Object.entries(serverSessions)) {
+        merged[threadId] = {
+          ...srv,
+          turns: sanitizeAskTurns(srv.turns),
+          draft: typeof srv.draft === "string" ? srv.draft : "",
+        };
+      }
+
+      for (const [threadId, localSession] of Object.entries(current)) {
+        const cleanLocal: V2AskSession = {
+          ...localSession,
+          turns: sanitizeAskTurns(localSession.turns),
+          draft: typeof localSession.draft === "string" ? localSession.draft : "",
+        };
+        const remoteSession = merged[threadId];
+        const hasPendingSync =
+          sessionSyncTimers.has(threadId) || inFlightSyncThreads.has(threadId);
+        const isRunning =
+          runtimeByThread[threadId]?.status === "running" ||
+          runtimeByThread[threadId]?.status === "cancelling";
+        const localHasMoreTurns =
+          !remoteSession || cleanLocal.turns.length > remoteSession.turns.length;
+        const localIsNewer =
+          !remoteSession || cleanLocal.updatedAt > remoteSession.updatedAt;
+
+        if (hasPendingSync || isRunning || localHasMoreTurns || localIsNewer) {
+          merged[threadId] = cleanLocal;
+        }
+      }
+
+      persistSessions(merged);
+      set({ sessions: merged });
+    },
+
+    clearRuntimeError: (threadId) => {
+      setThreadRuntime(threadId, (cur) =>
+        cur.status === "error" || cur.status === "cancelled"
+          ? { ...cur, status: "idle", error: "" }
+          : cur,
+      );
+    },
+
+    cancelQuestion: (threadId) => {
+      const active = activeRunControllers.get(threadId);
+      if (!active) return;
+      active.userCancelled = true;
+      setThreadRuntime(threadId, (cur) => ({
+        ...cur,
+        status: "cancelling",
+        stageText: "正在取消…",
+      }));
+      active.controller.abort();
+      if (active.requestId) {
+        void api.cancelAskRequest(active.requestId).catch(() => undefined);
+      }
+    },
+
+    submitQuestion: async (threadId, rawQuestion, options) => {
+      const question = (rawQuestion ?? "").trim();
+      const session = get().sessions[threadId];
+      if (!question || !session) return;
+      const existingRuntime = get().runtimeByThread[threadId];
+      if (existingRuntime?.status === "running" || existingRuntime?.status === "cancelling") {
+        return;
+      }
+
+      const isRetry = options?.isRetry === true;
+      const replaceFromIndex = options?.replaceFromIndex;
+
+      setThreadRuntime(threadId, () => ({
+        status: "running",
+        stageText: "正在准备检索范围…",
+        liveTrace: [],
+        liveReasoning: "",
+        liveAnswer: "",
+        liveContextUsage: null,
+        error: "",
+        lastQuestion: question,
+        startedAt: Date.now(),
+      }));
+
+      if (typeof replaceFromIndex === "number" && replaceFromIndex >= 0) {
+        get().updateSession(threadId, (cur) => ({
+          ...cur,
+          turns: [...cur.turns.slice(0, replaceFromIndex), makeUserTurn(question)],
+          updatedAt: new Date().toISOString(),
+        }));
+      } else if (!isRetry) {
+        get().updateSession(threadId, (cur) => ({
+          ...cur,
+          turns: [...cur.turns, makeUserTurn(question)],
+          draft: "",
+          updatedAt: new Date().toISOString(),
+        }));
+      }
+
+      const controller = new AbortController();
+      const requestId = createAskRequestId();
+      const runRecord = { controller, requestId, userCancelled: false };
+      activeRunControllers.set(threadId, runRecord);
+      const deadline = window.setTimeout(() => controller.abort(), ASK_TIMEOUT_MS);
+
+      try {
+        const latestSession = get().sessions[threadId] ?? session;
+        let sourceScopeId = latestSession.scope.sourceScopeId ?? undefined;
+        const sourceVersionIds =
+          latestSession.scope.sourceVersionIds.length > 0
+            ? latestSession.scope.sourceVersionIds
+            : undefined;
+
+        if (latestSession.scope.kind === "all" && !sourceScopeId) {
+          try {
+            const createdScope = await api.createAskScope("all_latest");
+            sourceScopeId = createdScope.id;
+            get().updateSession(threadId, (cur) => ({
+              ...cur,
+              scope: { ...cur.scope, sourceScopeId: createdScope.id },
+            }));
+          } catch {
+            // Fallback to default all-database query if scope creation fails.
+          }
+        }
+
+        const reasoningEffort = latestSession.reasoningEffort;
+        setThreadRuntime(threadId, (cur) => ({
+          ...cur,
+          stageText: "正在检索资料并推理回答…",
+        }));
+
+        const started = await api.askAsync(
+          question,
+          true,
+          controller.signal,
+          threadId,
+          latestSession.webEnabled,
+          sourceScopeId ? undefined : sourceVersionIds,
+          requestId,
+          sourceScopeId,
+          reasoningEffort,
+        );
+
+        let finalResult: AskResult | null = null;
+        let latestTrace: V2AskTraceStep[] = [];
+        let latestReasoning = "";
+        let latestContextUsage: AskContextUsage | null = null;
+        let latestElapsedMs: number | undefined;
+
+        while (!controller.signal.aborted) {
+          await sleep(ASK_POLL_MS, controller.signal);
+          const snap: JobSnapshot = await api.job(started.id, controller.signal);
+          let traceUpdated = false;
+          if (Array.isArray(snap.trace) && snap.trace.length > 0) {
+            latestTrace = snap.trace;
+            traceUpdated = true;
+          }
+          if (typeof snap.partial_reasoning === "string" && snap.partial_reasoning.length > 0) {
+            latestReasoning = snap.partial_reasoning;
+          }
+          if (snap.context_usage) {
+            latestContextUsage = snap.context_usage;
+          }
+          if (typeof snap.elapsed_ms === "number" && snap.elapsed_ms > 0) {
+            latestElapsedMs = snap.elapsed_ms;
+          }
+
+          const st = (snap.status || "").toLowerCase();
+          if (st === "completed" || st === "done" || st === "succeeded") {
+            finalResult = (snap.result as AskResult | null) ?? null;
+            break;
+          }
+          if (st === "cancelled" || st === "canceled") {
+            setThreadRuntime(threadId, (cur) => ({
+              ...IDLE_ASK_RUNTIME,
+              status: "cancelled",
+              lastQuestion: cur.lastQuestion,
+            }));
+            return;
+          }
+          if (st === "failed" || st === "error") {
+            throw new Error(snap.error || "问答任务执行失败");
+          }
+
+          setThreadRuntime(threadId, (cur) => ({
+            ...cur,
+            stageText: snap.stage || cur.stageText,
+            liveTrace: traceUpdated ? latestTrace : cur.liveTrace,
+            liveReasoning: latestReasoning || cur.liveReasoning,
+            liveAnswer:
+              typeof snap.partial_answer === "string" && snap.partial_answer.length > 0
+                ? snap.partial_answer
+                : cur.liveAnswer,
+            liveContextUsage: latestContextUsage ?? cur.liveContextUsage,
+          }));
+        }
+
+        if (controller.signal.aborted) return;
+        if (!finalResult) throw new Error("未收到有效回答结果");
+
+        const assistantTurn = makeAssistantTurn(finalResult, threadId, {
+          trace: latestTrace,
+          reasoning: latestReasoning,
+          reasoningEffort,
+          contextUsage: latestContextUsage,
+          elapsedMs: latestElapsedMs,
+        });
+        get().updateSession(threadId, (cur) => ({
+          ...cur,
+          turns: [...cur.turns, assistantTurn],
+          updatedAt: new Date().toISOString(),
+        }));
+        setThreadRuntime(threadId, () => IDLE_ASK_RUNTIME);
+      } catch (err) {
+        if (controller.signal.aborted) {
+          if (runRecord.userCancelled) {
+            setThreadRuntime(threadId, (cur) => ({
+              ...IDLE_ASK_RUNTIME,
+              status: "cancelled",
+              lastQuestion: cur.lastQuestion,
+            }));
+          } else {
+            setThreadRuntime(threadId, (cur) => ({
+              ...IDLE_ASK_RUNTIME,
+              status: "error",
+              error: "请求超时或已中止，请重试。",
+              lastQuestion: cur.lastQuestion,
+            }));
+          }
+        } else {
+          setThreadRuntime(threadId, (cur) => ({
+            ...IDLE_ASK_RUNTIME,
+            status: "error",
+            error: errorMessage(err, "问答请求失败，请检查模型配置或后端连接"),
+            lastQuestion: cur.lastQuestion,
+          }));
+        }
+      } finally {
+        window.clearTimeout(deadline);
+        if (activeRunControllers.get(threadId) === runRecord) {
+          activeRunControllers.delete(threadId);
+        }
+      }
+    },
+  };
+});

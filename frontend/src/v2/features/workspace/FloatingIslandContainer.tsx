@@ -39,11 +39,11 @@ export function FloatingIslandContainer({
   const activeCleanupRef = useRef<(() => void) | null>(null);
 
   const [isMobile, setIsMobile] = useState(
-    () => typeof window !== "undefined" && window.innerWidth < 1024,
+    () => typeof window !== "undefined" && window.innerWidth < 768,
   );
 
   useEffect(() => {
-    const onResize = () => setIsMobile(window.innerWidth < 1024);
+    const onResize = () => setIsMobile(window.innerWidth < 768);
     window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("resize", onResize);
@@ -164,7 +164,7 @@ export function FloatingIslandContainer({
             </SimpleTooltip>
           </div>
         </div>
-        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden v2-docked-island-body">{children}</div>
       </section>
     );
   }

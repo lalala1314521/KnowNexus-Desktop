@@ -13,8 +13,11 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   BookOpen,
+  ChevronDown,
+  ChevronRight,
   Columns2,
   ExternalLink,
+  Folder,
   List,
   Loader2,
   MessageSquare,
@@ -26,12 +29,16 @@ import {
   Type,
   X,
 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../../../api";
+import type { GraphNode } from "../../../types";
 import {
   useGraphDetailQuery,
   useGraphsQuery,
   useRelatedSourcesQuery,
   useSourcesQuery,
 } from "../../api/queries";
+import { ErrorBoundary } from "../../components/desktop/ErrorBoundary";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { RelatedRadarPanel } from "./RelatedRadarPanel";
 import type { BoardSourceAnchor } from "../../stores/boardStore";
@@ -40,7 +47,13 @@ import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
 import { desktopBridge, openExternalUrl } from "../../lib/desktopBridge";
-import { cleanDisplayTitle } from "../../lib/format";
+import {
+  cleanDisplayTitle,
+  extractSourceDisplayMeta,
+  formatCompactSourcePath,
+  groupSourcesByFolder,
+  matchesFuzzySourceQuery,
+} from "../../lib/format";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import { deleteAnnotationWithUndo } from "../../lib/trashActions";
 import { sourceLocatorHref } from "../search/searchUtils";
@@ -76,6 +89,9 @@ const LazyRelationGraphCanvas = lazy(() =>
   import("../knowledge/RelationGraphCanvas").then((mod) => ({ default: mod.RelationGraphCanvas })),
 );
 
+const EMPTY_GRAPH_NODES: GraphNode[] = [];
+const NOOP_SELECT = () => {};
+
 type WorkspaceNavState = {
   createSelectedScope?: {
     sourceIds: string[];
@@ -90,7 +106,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const location = useLocation();
   const navigate = useNavigate();
 
-  const { data: sources = [] } = useSourcesQuery(false);
+  const { data: sources = [] } = useSourcesQuery(false, 500);
   const sessions = useAskSessionStore((s) => s.sessions);
   const createSession = useAskSessionStore((s) => s.createSession);
   const ensureSourceSession = useAskSessionStore((s) => s.ensureSourceSession);
@@ -105,6 +121,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const islands = useIslandStore((s) => s.islands);
   const openIsland = useIslandStore((s) => s.openIsland);
+  const closeIsland = useIslandStore((s) => s.closeIsland);
   const toggleIsland = useIslandStore((s) => s.toggleIsland);
 
   const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
@@ -162,6 +179,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const [compareSourceId, setCompareSourceId] = useState<string | null>(compareParam);
   const [comparePickerOpen, setComparePickerOpen] = useState(false);
   const [compareFilter, setCompareFilter] = useState("");
+  const [collapsedCompareFolders, setCollapsedCompareFolders] = useState<Record<string, boolean>>({});
   const [pendingBoardExcerpt, setPendingBoardExcerpt] = useState<PendingBoardExcerpt | null>(null);
   const [draggingExcerpt, setDraggingExcerpt] = useState(false);
   const [edgeWakeHovering, setEdgeWakeHovering] = useState(false);
@@ -212,21 +230,36 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     });
   }, [compareSourceId, docTarget?.sourceId, navigate]);
 
+  const compareTrimmedFilter = compareFilter.trim();
+  const { data: remoteCompareSources = [] } = useQuery({
+    queryKey: ["compareSourcesSearch", compareTrimmedFilter],
+    queryFn: ({ signal }) => api.sources(compareTrimmedFilter, 200, false, signal),
+    enabled: comparePickerOpen && compareTrimmedFilter.length > 0 && sources.length >= 500,
+    staleTime: 15_000,
+  });
+
+  const comparePool = useMemo(() => {
+    if (remoteCompareSources.length === 0) return sources;
+    const merged = new Map(sources.map((s) => [s.id, s]));
+    for (const s of remoteCompareSources) merged.set(s.id, s);
+    return Array.from(merged.values());
+  }, [sources, remoteCompareSources]);
+
   const compareSourceObj = useMemo(
-    () => (compareSourceId ? sources.find((s) => s.id === compareSourceId) ?? null : null),
-    [compareSourceId, sources],
+    () => (compareSourceId ? comparePool.find((s) => s.id === compareSourceId) ?? null : null),
+    [compareSourceId, comparePool],
   );
 
   const compareCandidates = useMemo(() => {
-    const q = compareFilter.trim().toLowerCase();
-    return sources
+    return comparePool
       .filter((s) => s.id !== docTarget?.sourceId)
-      .filter((s) => {
-        if (!q) return true;
-        return `${s.title} ${s.source_name}`.toLowerCase().includes(q);
-      })
-      .slice(0, 14);
-  }, [sources, docTarget?.sourceId, compareFilter]);
+      .filter((s) => matchesFuzzySourceQuery(s, compareFilter));
+  }, [comparePool, docTarget?.sourceId, compareFilter]);
+
+  const compareFolderGroups = useMemo(
+    () => groupSourcesByFolder(compareCandidates),
+    [compareCandidates],
+  );
 
   const clearEdgeWakeTimer = useCallback(() => {
     if (edgeWakeTimerRef.current !== null) {
@@ -300,11 +333,22 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     return out;
   }, [matchedGraphDetail]);
 
-  const handleSendExcerptToParallelBoard = useCallback((anchor: BoardSourceAnchor) => {
-    setCompareSourceId(null);
-    setParallelBoardOpen(true);
-    setPendingBoardExcerpt({ nonce: Date.now() + Math.random(), anchor });
-  }, []);
+  const handleSendExcerptToParallelBoard = useCallback(
+    (anchor: BoardSourceAnchor) => {
+      setCompareSourceId(null);
+      if (params.has("compare")) {
+        const next = new URLSearchParams(params);
+        next.delete("compare");
+        setParams(next, { replace: true });
+      }
+      if (useIslandStore.getState().islands.radar.mode === "floating") {
+        closeIsland("radar");
+      }
+      setParallelBoardOpen(true);
+      setPendingBoardExcerpt({ nonce: Date.now() + Math.random(), anchor });
+    },
+    [params, setParams, closeIsland],
+  );
 
   const handleHoverBoardSourceAnchor = useCallback(
     (info: { anchor: BoardSourceAnchor; x: number; y: number } | null) => {
@@ -944,7 +988,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               }
               className={cn(
                 "h-full min-h-0 overflow-hidden flex flex-col",
-                dockedPluginId || parallelBoardOpen || compareSourceId ? "v2-split-left lg:shrink-0 w-full" : "w-full",
+                dockedPluginId || parallelBoardOpen || compareSourceId ? "v2-split-left md:shrink-0 w-full" : "w-full",
               )}
             >
               <DocumentPane
@@ -996,13 +1040,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               data-dragging={draggingSplit ? "true" : "false"}
               onPointerDown={handleSplitPointerDown}
               onDoubleClick={resetSplitRatio}
-              className="hidden lg:block v2-split-handle"
+              className="hidden md:block v2-split-handle"
             />
           ) : null}
 
           {/* Dual-Document Side-by-Side Compare Reader */}
           {compareSourceId && !parallelBoardOpen ? (
-            <div className="hidden lg:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-surface)] border-l border-[var(--border-default)] v2-board-panel-enter">
+            <div className="hidden md:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-surface)] border-l border-[var(--border-default)] v2-board-panel-enter">
               <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <Columns2 className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
@@ -1054,7 +1098,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
           {/* Parallel Spatial Whiteboard Docked Right */}
           {parallelBoardOpen && parallelBoardId ? (
-            <div className="hidden lg:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-app)] border-l border-[var(--border-default)] v2-board-panel-enter">
+            <div className="hidden md:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-app)] border-l border-[var(--border-default)] v2-board-panel-enter">
               <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <Network className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
@@ -1086,27 +1130,34 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 </div>
               </div>
               <div className="flex-1 min-h-0">
-                <Suspense
-                  fallback={
-                    <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      正在加载空间白板…
-                    </div>
-                  }
+                <ErrorBoundary
+                  variant="panel"
+                  title="空间阅读白板暂时遇到异常"
+                  resetKey={parallelBoardId}
+                  onClosePanel={() => setParallelBoardOpen(false)}
                 >
-                  <LazyRelationGraphCanvas
-                    graphId={parallelBoardId}
-                    nodes={matchedGraphDetail?.nodes ?? []}
-                    edges={parallelBoardEdges}
-                    selectedNodeId={null}
-                    selectedEdgeId={null}
-                    pendingExcerpt={pendingBoardExcerpt}
-                    onSelectNode={() => {}}
-                    onSelectEdge={() => {}}
-                    onJumpToSourceAnchor={handleJumpFromParallelBoard}
-                    onHoverSourceAnchor={handleHoverBoardSourceAnchor}
-                  />
-                </Suspense>
+                  <Suspense
+                    fallback={
+                      <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        正在加载空间白板…
+                      </div>
+                    }
+                  >
+                    <LazyRelationGraphCanvas
+                      graphId={parallelBoardId}
+                      nodes={matchedGraphDetail?.nodes ?? EMPTY_GRAPH_NODES}
+                      edges={parallelBoardEdges}
+                      selectedNodeId={null}
+                      selectedEdgeId={null}
+                      pendingExcerpt={pendingBoardExcerpt}
+                      onSelectNode={NOOP_SELECT}
+                      onSelectEdge={NOOP_SELECT}
+                      onJumpToSourceAnchor={handleJumpFromParallelBoard}
+                      onHoverSourceAnchor={handleHoverBoardSourceAnchor}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
               </div>
             </div>
           ) : null}
@@ -1272,9 +1323,19 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   </button>
                 </PopoverTrigger>
               </SimpleTooltip>
-              <PopoverContent side="left" align="center" className="w-72 p-2.5 space-y-2">
-                <div className="flex items-center justify-between gap-2 px-1">
-                  <span className="text-xs font-semibold text-[var(--ink-primary)]">选择对照文档</span>
+              <PopoverContent
+                side="left"
+                align="center"
+                style={{ width: 384, maxWidth: "calc(100vw - 3rem)" }}
+                className="p-3 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-xs font-semibold text-[var(--ink-primary)]">选择对照文档</span>
+                    <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                      共 {compareCandidates.length} 份
+                    </span>
+                  </div>
                   {compareSourceId ? (
                     <button
                       type="button"
@@ -1282,7 +1343,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                         closeCompareSource();
                         setComparePickerOpen(false);
                       }}
-                      className="text-xs text-[var(--danger)] hover:underline"
+                      className="text-xs text-[var(--danger)] hover:underline shrink-0"
                     >
                       关闭对照
                     </button>
@@ -1291,29 +1352,141 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 <input
                   value={compareFilter}
                   onChange={(e) => setCompareFilter(e.target.value)}
-                  placeholder="输入文件名或标题筛选…"
-                  className="w-full h-7 px-2.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent)]"
+                  placeholder="输入文件名、目录名或标题模糊筛选…"
+                  className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent)]"
                 />
-                <div className="max-h-56 overflow-y-auto space-y-0.5">
-                  {compareCandidates.length > 0 ? (
-                    compareCandidates.map((src) => (
-                      <button
-                        key={src.id}
-                        type="button"
-                        onClick={() => openCompareSource(src.id)}
-                        className={cn(
-                          "w-full text-left px-2 py-1.5 rounded-lg text-xs transition-colors flex items-center justify-between gap-2",
-                          compareSourceId === src.id
-                            ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                            : "text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                        )}
-                      >
-                        <span className="truncate">{cleanDisplayTitle(src.title || src.source_name)}</span>
-                        {compareSourceId === src.id ? <span className="shrink-0 text-[11px]">当前</span> : null}
-                      </button>
-                    ))
+                <div style={{ maxHeight: 420 }} className="overflow-y-auto pr-0.5 space-y-2">
+                  {!compareTrimmedFilter && relatedSources.length > 0 ? (
+                    <div className="space-y-1">
+                      <p className="px-1.5 text-[11px] font-medium text-[var(--accent)] flex items-center gap-1">
+                        <Radar className="h-3 w-3" />
+                        库内关联推荐 ({relatedSources.length})
+                      </p>
+                      <div className="space-y-0.5">
+                        {relatedSources.map((rel) => {
+                          const compact = formatCompactSourcePath(rel.subtitle);
+                          return (
+                            <button
+                              key={`rel:${rel.id}`}
+                              type="button"
+                              onClick={() => openCompareSource(rel.id)}
+                              className={cn(
+                                "w-full text-left px-2 py-1.5 rounded-lg text-xs transition-colors flex items-center justify-between gap-2",
+                                compareSourceId === rel.id
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                                  : "text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                              )}
+                            >
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate font-medium">
+                                  {cleanDisplayTitle(rel.title)}
+                                </span>
+                                {compact ? (
+                                  <span className="block truncate text-[11px] font-mono text-[var(--ink-muted)]">
+                                    {compact}
+                                  </span>
+                                ) : null}
+                              </span>
+                              {compareSourceId === rel.id ? (
+                                <span className="shrink-0 text-[11px]">当前</span>
+                              ) : rel.shared_terms[0] ? (
+                                <span className="shrink-0 px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px]">
+                                  {rel.shared_terms[0]}
+                                </span>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {compareFolderGroups.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {!compareTrimmedFilter && relatedSources.length > 0 ? (
+                        <p className="px-1.5 pt-1 text-[11px] font-medium text-[var(--ink-muted)] border-t border-[var(--border-default)]">
+                          全部资料 ({compareCandidates.length})
+                        </p>
+                      ) : null}
+                      {compareFolderGroups.map((group) => {
+                        const isCollapsed =
+                          !compareTrimmedFilter &&
+                          compareFolderGroups.length > 3 &&
+                          collapsedCompareFolders[group.key] !== false
+                            ? true
+                            : collapsedCompareFolders[group.key] === true;
+                        return (
+                          <div key={group.key} className="space-y-0.5">
+                            {compareFolderGroups.length > 1 ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCollapsedCompareFolders((prev) => ({
+                                    ...prev,
+                                    [group.key]: !isCollapsed,
+                                  }))
+                                }
+                                className="w-full px-1.5 py-1 rounded-md text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
+                              >
+                                <span className="inline-flex items-center gap-1.5 min-w-0">
+                                  {isCollapsed ? (
+                                    <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                                  ) : (
+                                    <ChevronDown className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                                  )}
+                                  <Folder className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                                  <span className="truncate">{group.label}</span>
+                                </span>
+                                <span className="text-[10px] text-[var(--ink-muted)] tabular-nums shrink-0">
+                                  {group.items.length}
+                                </span>
+                              </button>
+                            ) : null}
+                            {!isCollapsed
+                              ? group.items.map((src) => {
+                                  const meta = extractSourceDisplayMeta(src);
+                                  const compact = formatCompactSourcePath(src.source_name);
+                                  return (
+                                    <button
+                                      key={src.id}
+                                      type="button"
+                                      onClick={() => openCompareSource(src.id)}
+                                      className={cn(
+                                        "w-full text-left px-2 py-1.5 rounded-lg text-xs transition-colors flex items-center justify-between gap-2",
+                                        compareSourceId === src.id
+                                          ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                                          : "text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                                      )}
+                                    >
+                                      <span className="min-w-0 flex-1">
+                                        <span className="block truncate">{meta.displayTitle}</span>
+                                        {compact ? (
+                                          <span className="block truncate text-[11px] font-mono text-[var(--ink-muted)]">
+                                            {compact}
+                                          </span>
+                                        ) : null}
+                                      </span>
+                                      <span className="shrink-0 inline-flex items-center gap-1">
+                                        {compareSourceId === src.id ? (
+                                          <span className="text-[11px]">当前</span>
+                                        ) : (
+                                          <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] font-mono text-[var(--ink-muted)]">
+                                            {meta.format}
+                                          </span>
+                                        )}
+                                      </span>
+                                    </button>
+                                  );
+                                })
+                              : null}
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
-                    <p className="px-2 py-3 text-xs text-[var(--ink-muted)] text-center">暂无可对照的其他资料</p>
+                    <p className="px-2 py-4 text-xs text-[var(--ink-muted)] text-center">
+                      {compareTrimmedFilter ? `未找到匹配「${compareTrimmedFilter}」的资料` : "暂无可对照的其他资料"}
+                    </p>
                   )}
                 </div>
               </PopoverContent>

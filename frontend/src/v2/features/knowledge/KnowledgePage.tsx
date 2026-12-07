@@ -51,6 +51,7 @@ import {
   useSourcesQuery,
 } from "../../api/queries";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { ErrorBoundary } from "../../components/desktop/ErrorBoundary";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
@@ -469,6 +470,22 @@ export default function KnowledgePage() {
       })),
     [allSources],
   );
+
+  const handleSelectCanvasNode = useCallback(
+    (id: string | null) => {
+      syncFocusParam(id);
+      if (!id) setSourceSplitOpen(false);
+    },
+    [syncFocusParam],
+  );
+
+  const handleSelectCanvasEdge = useCallback((id: string | null) => {
+    setSelectedEdgeId(id);
+  }, []);
+
+  const handleRequestAddCanvasNode = useCallback(() => {
+    setAddCardOpen(true);
+  }, []);
 
   const handleSendExcerptToBoard = useCallback((anchor: BoardSourceAnchor) => {
     setPendingExcerpt({ nonce: Date.now() + Math.random(), anchor });
@@ -1241,33 +1258,30 @@ export default function KnowledgePage() {
               />
             </div>
           ) : detail && view === "graph" ? (
-            <Suspense
-              fallback={
-                <div className="h-full flex items-center justify-center gap-2 text-sm text-[var(--ink-muted)] bg-[var(--bg-app)]">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  正在加载线索白板引擎…
-                </div>
-              }
-            >
-              <LazyRelationGraphCanvas
-                graphId={detail.graph.id}
-                nodes={detail.nodes}
-                edges={visibleEdges}
-                selectedNodeId={selectedNodeId}
-                selectedEdgeId={selectedEdgeId}
-                focusNodeId={focusParam}
-                pendingExcerpt={pendingExcerpt}
-                onSelectNode={(id) => {
-                  syncFocusParam(id);
-                  if (!id) setSourceSplitOpen(false);
-                }}
-                onSelectEdge={(id) => {
-                  setSelectedEdgeId(id);
-                }}
-                onRequestAddNode={() => setAddCardOpen(true)}
-                onJumpToSourceAnchor={handleJumpToSourceAnchor}
-              />
-            </Suspense>
+            <ErrorBoundary variant="panel" title="线索白板画布暂时遇到异常" resetKey={detail.graph.id}>
+              <Suspense
+                fallback={
+                  <div className="h-full flex items-center justify-center gap-2 text-sm text-[var(--ink-muted)] bg-[var(--bg-app)]">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    正在加载线索白板引擎…
+                  </div>
+                }
+              >
+                <LazyRelationGraphCanvas
+                  graphId={detail.graph.id}
+                  nodes={detail.nodes}
+                  edges={visibleEdges}
+                  selectedNodeId={selectedNodeId}
+                  selectedEdgeId={selectedEdgeId}
+                  focusNodeId={focusParam}
+                  pendingExcerpt={pendingExcerpt}
+                  onSelectNode={handleSelectCanvasNode}
+                  onSelectEdge={handleSelectCanvasEdge}
+                  onRequestAddNode={handleRequestAddCanvasNode}
+                  onJumpToSourceAnchor={handleJumpToSourceAnchor}
+                />
+              </Suspense>
+            </ErrorBoundary>
           ) : detail ? (
             <div
               className="h-full overflow-y-auto bg-[var(--bg-app)]"

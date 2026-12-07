@@ -29,6 +29,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Stamp,
   Trash2,
   X,
 } from "lucide-react";
@@ -98,14 +99,17 @@ type LibrarySpaceTab = "all" | "collections" | "serendipity";
 
 const BASE_TYPES = ["全部", "PDF", "MD", "DOCX", "URL", "TXT"];
 
+type LibraryReadingFilter = ReadingFlowKey | "stamped";
+
 const READING_FLOW_TABS: ReadonlyArray<{
-  key: ReadingFlowKey;
+  key: LibraryReadingFilter;
   label: string;
 }> = [
   { key: "all", label: "全部" },
-  { key: "inbox", label: "新收入" },
-  { key: "reading", label: "精读中" },
+  { key: "inbox", label: "未读" },
+  { key: "reading", label: "在读" },
   { key: "settled", label: "已沉淀" },
+  { key: "stamped", label: "已落印" },
 ];
 
 function indexBadgeVariant(status?: string | null): "success" | "warning" | "danger" | "neutral" {
@@ -164,7 +168,7 @@ export default function LibraryPage() {
 
   const [query, setQuery] = useState(queryParam);
   const lastUrlQueryRef = useRef(queryParam);
-  const [readingFlow, setReadingFlow] = useState<ReadingFlowKey>("all");
+  const [readingFlow, setReadingFlow] = useState<LibraryReadingFilter>("all");
   const debouncedQuery = useDebouncedValue(query.trim(), 220);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -288,6 +292,7 @@ export default function LibraryPage() {
   const libraryView = useUiStore((s) => s.libraryView);
   const setLibraryView = useUiStore((s) => s.setLibraryView);
   const readingProgress = useUiStore((s) => s.readingProgressBySource);
+  const exLibrisBySource = useUiStore((s) => s.exLibrisBySource);
   const sourceCoversById = useUiStore((s) => s.sourceCoversById);
   const setSourceCover = useUiStore((s) => s.setSourceCover);
   const collections = useUiStore((s) => s.collections);
@@ -477,12 +482,13 @@ export default function LibraryPage() {
     });
   }, [sources, query, activeType]);
 
-  const flowCounts = useMemo<Record<ReadingFlowKey, number>>(() => {
-    const counts: Record<ReadingFlowKey, number> = {
+  const flowCounts = useMemo<Record<LibraryReadingFilter, number>>(() => {
+    const counts: Record<LibraryReadingFilter, number> = {
       all: scopedSources.length,
       inbox: 0,
       reading: 0,
       settled: 0,
+      stamped: 0,
     };
     for (const source of scopedSources) {
       const readPct = readingProgress[source.id] ?? 0;
@@ -491,13 +497,17 @@ export default function LibraryPage() {
       if (matchesReadingFlow("inbox", readPct, gCount, aCount)) counts.inbox += 1;
       if (matchesReadingFlow("reading", readPct, gCount, aCount)) counts.reading += 1;
       if (matchesReadingFlow("settled", readPct, gCount, aCount)) counts.settled += 1;
+      if (exLibrisBySource[source.id]) counts.stamped += 1;
     }
     return counts;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopedSources, readingProgress, graphCountBySource, annotationCountBySource]);
+  }, [scopedSources, readingProgress, exLibrisBySource, graphCountBySource, annotationCountBySource]);
 
   const filtered = useMemo(() => {
     if (readingFlow === "all") return scopedSources;
+    if (readingFlow === "stamped") {
+      return scopedSources.filter((source) => Boolean(exLibrisBySource[source.id]));
+    }
     return scopedSources.filter((source) =>
       matchesReadingFlow(
         readingFlow,
@@ -507,7 +517,7 @@ export default function LibraryPage() {
       ),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopedSources, readingFlow, readingProgress, graphCountBySource, annotationCountBySource]);
+  }, [scopedSources, readingFlow, readingProgress, exLibrisBySource, graphCountBySource, annotationCountBySource]);
 
   const groupedFiltered = useMemo(() => groupSourcesByRecency(filtered), [filtered]);
   const folderGroups = useMemo(() => groupSourcesByFolder(filtered), [filtered]);
@@ -1644,6 +1654,7 @@ export default function LibraryPage() {
                                       source={source}
                                       title={title}
                                       coverOverride={sourceCoversById[source.id]}
+                                      exLibris={exLibrisBySource[source.id]}
                                       readPct={readingProgress[source.id] ?? 0}
                                       graphCount={getGraphCount(source)}
                                       annotationCount={getAnnotationCount(source.id)}
@@ -1688,6 +1699,7 @@ export default function LibraryPage() {
                           source={source}
                           title={title}
                           coverOverride={sourceCoversById[source.id]}
+                          exLibris={exLibrisBySource[source.id]}
                           readPct={readingProgress[source.id] ?? 0}
                           graphCount={getGraphCount(source)}
                           annotationCount={getAnnotationCount(source.id)}
@@ -1857,6 +1869,18 @@ export default function LibraryPage() {
                                       className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--ink-muted)] shrink-0 truncate"
                                     >
                                       {meta.folderName ? `${meta.folderName}/${meta.fileName}` : meta.fileName}
+                                    </span>
+                                  ) : null}
+                                  {exLibrisBySource[source.id] ? (
+                                    <span
+                                      title={
+                                        exLibrisBySource[source.id].reflection ||
+                                        "已落印收藏"
+                                      }
+                                      className="inline-flex items-center gap-1 h-5 px-1.5 rounded-full bg-[var(--warm-soft)] text-[var(--warm)] text-[11px] font-medium shrink-0"
+                                    >
+                                      <Stamp className="h-2.5 w-2.5" />
+                                      已落印
                                     </span>
                                   ) : null}
                                   {isArchived ? <Badge variant="neutral">已归档</Badge> : null}

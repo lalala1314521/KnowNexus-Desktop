@@ -3,10 +3,14 @@ import {
   AlertCircle,
   BookOpen,
   BookmarkPlus,
+  Brain,
   Check,
+  CheckCircle2,
   ChevronDown,
+  Compass,
   Copy,
   Cpu,
+  Database,
   ExternalLink,
   GitBranch,
   Globe,
@@ -25,22 +29,28 @@ import {
   X,
 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
-import { api, createAskRequestId } from "../../../api";
-import type { AskResult, JobSnapshot, SourceSummary } from "../../../types";
-import { useGraphDetailQuery, useGraphsQuery } from "../../api/queries";
+import type { AskReasoningEffort, SourceSummary } from "../../../types";
+import { useGraphDetailQuery, useGraphsQuery, useModelsQuery } from "../../api/queries";
 import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
+import {
+  computeSessionContextSummary,
+  describeTraceStep,
+  formatCompactTokens,
+  getReasoningEffortMeta,
+  REASONING_EFFORT_OPTIONS,
+} from "../../lib/askTelemetry";
 import { cn } from "../../lib/cn";
 import {
   computeAutoTextareaHeight,
   resolveComposerMaxHeight,
 } from "../../lib/contentWidthUtils";
 import { copyPlainText } from "../../lib/desktopBridge";
-import { cleanDisplayTitle, errorMessage, sourceTypeTint } from "../../lib/format";
+import { cleanDisplayTitle, sourceTypeTint } from "../../lib/format";
 import { scrollIntoViewSafe } from "../../lib/motion";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
@@ -49,8 +59,7 @@ import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import {
   buildAllScope,
   buildSourceScope,
-  makeAssistantTurn,
-  makeUserTurn,
+  IDLE_ASK_RUNTIME,
   sessionDisplayTitle,
   useAskSessionStore,
   type V2AskScope,
@@ -61,76 +70,174 @@ import {
 } from "../../stores/askSessionStore";
 import { useUiStore } from "../../stores/uiStore";
 
-const ASK_TIMEOUT_MS = 125_000;
-const ASK_POLL_MS = 180;
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new DOMException("已取消", "AbortError"));
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      window.clearTimeout(timer);
-      reject(new DOMException("已取消", "AbortError"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-type RunStatus = "idle" | "running" | "cancelling" | "error" | "cancelled";
-
-/** Antigravity / Claude style collapsible Agent retrieval & thinking trace block */
+/** Structured Tool-Call Chain & Model Reasoning Chain Accordion */
 function AgentTraceAccordion({
   trace,
+  reasoning,
+  reasoningEffort,
   elapsedMs,
   live = false,
 }: {
   trace: V2AskTraceStep[];
+  reasoning?: string;
+  reasoningEffort?: AskReasoningEffort;
   elapsedMs?: number;
   live?: boolean;
 }) {
-  if (trace.length === 0) return null;
+  const cleanReasoning = (reasoning || "").trim();
+  if (trace.length === 0 && !cleanReasoning) return null;
+
   const secLabel =
     typeof elapsedMs === "number" && elapsedMs > 0
       ? ` · ${(elapsedMs / 1000).toFixed(1)}s`
       : "";
+  const effortMeta = reasoningEffort ? getReasoningEffortMeta(reasoningEffort) : null;
+  const toolStepsCount = trace.filter((s) => s.type !== "done").length;
+
+  const renderStepIcon = (kind: ReturnType<typeof describeTraceStep>["kind"]) => {
+    switch (kind) {
+      case "plan":
+        return <Compass className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
+      case "tool":
+        return <Database className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
+      case "web":
+        return <Globe className="h-3 w-3 text-[var(--warm)] shrink-0 mt-0.5" />;
+      case "reasoning":
+        return <Brain className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
+      case "done":
+        return <CheckCircle2 className="h-3 w-3 text-[var(--ok)] shrink-0 mt-0.5" />;
+      case "thought":
+      default:
+        return <Sparkles className="h-3 w-3 text-[var(--ink-muted)] shrink-0 mt-0.5" />;
+    }
+  };
 
   return (
-    <details
-      open={live}
-      className="rounded-xl bg-[var(--bg-subtle)]/75 px-3 py-2 text-xs text-[var(--ink-secondary)]"
-    >
-      <summary className="cursor-pointer select-none flex items-center gap-1.5 font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]">
-        <Cpu className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-        <span>
-          {live ? "正在检索与推理" : "思考与检索过程"}（{trace.length} 步{secLabel}）
-        </span>
-      </summary>
-      <ol className="mt-2 space-y-1.5 pl-4 border-l border-[var(--border-default)]">
-        {trace.map((step, idx) => (
-          <li key={idx} className="flex items-baseline justify-between gap-2">
-            <span className="min-w-0 truncate">
-              <span className="font-medium text-[var(--ink-primary)]">
-                {step.text || step.type || `步骤 ${idx + 1}`}
+    <div className="space-y-2">
+      {trace.length > 0 ? (
+        <details
+          open={live}
+          className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-default)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
+        >
+          <summary className="cursor-pointer select-none flex items-center justify-between gap-2 font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]">
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <Cpu className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+              <span className="truncate">
+                {live ? "正在执行工具链与推理" : "工具链与检索轨迹"}（{toolStepsCount} 步{secLabel}）
               </span>
-              {step.detail ? (
-                <span className="text-[var(--ink-muted)]"> · {step.detail}</span>
-              ) : null}
             </span>
-            {typeof step.ms === "number" && step.ms > 0 ? (
-              <span className="text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
-                {(step.ms / 1000).toFixed(1)}s
+            {effortMeta ? (
+              <span className="px-1.5 py-0.5 rounded-full bg-[var(--bg-surface)] text-[10px] text-[var(--ink-muted)] shrink-0">
+                {effortMeta.label}
               </span>
             ) : null}
-          </li>
-        ))}
-      </ol>
-    </details>
+          </summary>
+
+          <ol className="mt-2.5 space-y-2 pl-2.5 border-l border-[var(--border-default)]">
+            {trace.map((step, idx) => {
+              const meta = describeTraceStep(step);
+              const items = Array.isArray(step.items) ? step.items.filter(Boolean) : [];
+              const queries = Array.isArray(step.tool_args?.queries)
+                ? (step.tool_args.queries as unknown[]).filter((q): q is string => typeof q === "string" && q.trim().length > 0)
+                : typeof step.tool_args?.query === "string" && step.tool_args.query.trim()
+                  ? [step.tool_args.query.trim()]
+                  : [];
+              const timingMs = typeof step.duration_ms === "number" && step.duration_ms > 0
+                ? step.duration_ms
+                : typeof step.ms === "number" && step.ms > 0
+                  ? step.ms
+                  : null;
+
+              return (
+                <li key={idx} className="space-y-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-1.5 min-w-0">
+                      {renderStepIcon(meta.kind)}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[10px] font-medium text-[var(--ink-muted)] shrink-0">
+                            {meta.badge}
+                          </span>
+                          <span className="font-medium text-[var(--ink-primary)] break-words">
+                            {step.text || step.type || `步骤 ${idx + 1}`}
+                          </span>
+                        </div>
+                        {step.detail && items.length === 0 ? (
+                          <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] break-words">
+                            {step.detail}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-[10px] text-[var(--ink-muted)]">
+                      {typeof step.tokens === "number" && step.tokens > 0 ? (
+                        <span>{formatCompactTokens(step.tokens)} tok</span>
+                      ) : null}
+                      {timingMs !== null ? <span>{(timingMs / 1000).toFixed(1)}s</span> : null}
+                    </div>
+                  </div>
+
+                  {queries.length > 0 && meta.kind !== "plan" ? (
+                    <div className="pl-4 flex flex-wrap items-center gap-1">
+                      <span className="text-[10px] text-[var(--ink-muted)]">检索词：</span>
+                      {queries.slice(0, 3).map((q, qIdx) => (
+                        <span
+                          key={qIdx}
+                          className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[10px] text-[var(--ink-secondary)] max-w-44 truncate"
+                          title={q}
+                        >
+                          {q}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {items.length > 0 ? (
+                    <div className="pl-4 flex flex-wrap gap-1">
+                      {items.slice(0, 6).map((item, iIdx) => (
+                        <span
+                          key={iIdx}
+                          className="px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-default)] text-[10px] text-[var(--ink-secondary)] max-w-44 truncate"
+                          title={item}
+                        >
+                          {item}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ol>
+
+          {!live && !cleanReasoning && reasoningEffort && reasoningEffort !== "off" ? (
+            <p className="mt-2 pt-1.5 border-t border-[var(--border-default)] text-[11px] text-[var(--ink-muted)]">
+              当前模型未输出原生思维链文本，已按「{effortMeta?.label}」策略完成检索与推理。
+            </p>
+          ) : null}
+        </details>
+      ) : null}
+
+      {cleanReasoning ? (
+        <details
+          open={live}
+          className="rounded-xl bg-[var(--accent-soft)] border border-[var(--border-default)] px-3 py-2 text-xs"
+        >
+          <summary className="cursor-pointer select-none flex items-center justify-between gap-2 font-medium text-[var(--ink-primary)]">
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <Brain className={cn("h-3.5 w-3.5 text-[var(--accent)] shrink-0", live && "animate-pulse")} />
+              <span>{live ? "模型正在深度思考…" : "模型思考链"}</span>
+            </span>
+            <span className="text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
+              {cleanReasoning.length} 字
+            </span>
+          </summary>
+          <div className="mt-2 pl-2.5 border-l-2 border-[var(--accent)] text-xs leading-relaxed text-[var(--ink-secondary)] whitespace-pre-wrap max-h-64 overflow-y-auto">
+            {cleanReasoning}
+          </div>
+        </details>
+      ) : null}
+    </div>
   );
 }
 
@@ -163,33 +270,44 @@ export function AskPane({
 }) {
   const navigate = useNavigate();
   const sessions = useAskSessionStore((s) => s.sessions);
+  const runtime = useAskSessionStore(
+    (s) => s.runtimeByThread[session.threadId] ?? IDLE_ASK_RUNTIME,
+  );
   const updateSession = useAskSessionStore((s) => s.updateSession);
   const deleteSession = useAskSessionStore((s) => s.deleteSession);
+  const storeSubmitQuestion = useAskSessionStore((s) => s.submitQuestion);
+  const storeCancelQuestion = useAskSessionStore((s) => s.cancelQuestion);
   const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
   const addStandaloneNote = useNotesExtensionStore((s) => s.addStandaloneNote);
   const pushToast = useUiStore((s) => s.pushToast);
+
+  const { data: modelState } = useModelsQuery();
+  const activeModel = useMemo(() => {
+    const profiles = modelState?.profiles ?? [];
+    return profiles.find((p) => p.id === modelState?.active_id) ?? profiles[0] ?? null;
+  }, [modelState]);
 
   const [historyOpen, setHistoryOpen] = useState(!compactIsland && !sourcePaneOpen);
   const [historyQuery, setHistoryQuery] = useState("");
   const [scopeOpen, setScopeOpen] = useState(false);
   const [scopeSearch, setScopeSearch] = useState("");
   const [draftScopeIds, setDraftScopeIds] = useState<string[]>([]);
+  const [effortOpen, setEffortOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
 
-  const [runStatus, setRunStatus] = useState<RunStatus>("idle");
-  const [stageText, setStageText] = useState("");
-  const [liveTrace, setLiveTrace] = useState<V2AskTraceStep[]>([]);
-  const [liveAnswer, setLiveAnswer] = useState("");
-  const [runError, setRunError] = useState("");
+  const runStatus = runtime.status;
+  const stageText = runtime.stageText;
+  const liveTrace = runtime.liveTrace;
+  const liveReasoning = runtime.liveReasoning;
+  const liveAnswer = runtime.liveAnswer;
+  const runError = runtime.error;
+
   const [elapsedSec, setElapsedSec] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedNoteIds, setSavedNoteIds] = useState<Record<string, boolean>>({});
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [editingTurnDraft, setEditingTurnDraft] = useState("");
 
-  const abortRef = useRef<AbortController | null>(null);
-  const requestIdRef = useRef("");
-  const lastQuestionRef = useRef("");
-  const userCancelledRef = useRef(false);
   const consumedPromptIdRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -283,26 +401,21 @@ export function AskPane({
   }, [linkedGraphDetail, linkedGraph]);
 
   useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  useEffect(() => {
     scrollIntoViewSafe(scrollEndRef.current, { block: "end" });
-  }, [session.turns.length, runStatus, liveTrace.length, liveAnswer]);
+  }, [session.turns.length, runStatus, liveTrace.length, liveReasoning.length, liveAnswer]);
 
   useEffect(() => {
     if (runStatus !== "running" && runStatus !== "cancelling") {
       setElapsedSec(0);
       return;
     }
-    const start = Date.now();
+    const start = runtime.startedAt ?? Date.now();
+    setElapsedSec(Math.max(0, Math.floor((Date.now() - start) / 1000)));
     const timer = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - start) / 1000)));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [runStatus]);
+  }, [runStatus, runtime.startedAt]);
 
   useEffect(() => {
     if (!incomingPrompt || consumedPromptIdRef.current === incomingPrompt.id) return;
@@ -373,152 +486,28 @@ export function AskPane({
     isRetry = false,
     replaceFromIndex?: number,
   ) => {
-    const question = rawQuestion.trim();
+    const question = (rawQuestion ?? "").trim();
     if (!question || runStatus === "running" || runStatus === "cancelling") return;
-
-    const threadId = session.threadId;
-    lastQuestionRef.current = question;
-    userCancelledRef.current = false;
     setEditingTurnId(null);
     setEditingTurnDraft("");
-    setRunError("");
-    setLiveTrace([]);
-    setLiveAnswer("");
-    setRunStatus("running");
-    setStageText("正在准备检索范围…");
-
-    if (typeof replaceFromIndex === "number" && replaceFromIndex >= 0) {
-      updateSession(threadId, (cur) => ({
-        ...cur,
-        turns: [...cur.turns.slice(0, replaceFromIndex), makeUserTurn(question)],
-        updatedAt: new Date().toISOString(),
-      }));
-    } else if (!isRetry) {
-      updateSession(threadId, (cur) => ({
-        ...cur,
-        turns: [...cur.turns, makeUserTurn(question)],
-        draft: "",
-        updatedAt: new Date().toISOString(),
-      }));
-    }
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const reqId = createAskRequestId();
-    requestIdRef.current = reqId;
-    const deadline = window.setTimeout(() => controller.abort(), ASK_TIMEOUT_MS);
-
-    try {
-      let sourceScopeId = session.scope.sourceScopeId ?? undefined;
-      const sourceVersionIds =
-        session.scope.sourceVersionIds.length > 0 ? session.scope.sourceVersionIds : undefined;
-
-      if (session.scope.kind === "all" && !sourceScopeId) {
-        try {
-          const createdScope = await api.createAskScope("all_latest");
-          sourceScopeId = createdScope.id;
-          updateSession(threadId, (cur) => ({
-            ...cur,
-            scope: { ...cur.scope, sourceScopeId: createdScope.id },
-          }));
-        } catch {
-          // Fallback to default all-database query if scope creation fails.
-        }
-      }
-
-      setStageText("正在检索资料并推理回答…");
-      const started = await api.askAsync(
-        question,
-        true,
-        controller.signal,
-        threadId,
-        session.webEnabled,
-        sourceScopeId ? undefined : sourceVersionIds,
-        reqId,
-        sourceScopeId,
-      );
-
-      let finalResult: AskResult | null = null;
-      let latestTrace: V2AskTraceStep[] = [];
-      let latestElapsedMs: number | undefined;
-
-      while (!controller.signal.aborted) {
-        await sleep(ASK_POLL_MS, controller.signal);
-        const snap: JobSnapshot = await api.job(started.id, controller.signal);
-        if (Array.isArray(snap.trace) && snap.trace.length > 0) {
-          latestTrace = snap.trace;
-          setLiveTrace(snap.trace);
-        }
-        if (typeof snap.partial_answer === "string" && snap.partial_answer.length > 0) {
-          setLiveAnswer(snap.partial_answer);
-        }
-        if (typeof snap.elapsed_ms === "number" && snap.elapsed_ms > 0) {
-          latestElapsedMs = snap.elapsed_ms;
-        }
-        const st = (snap.status || "").toLowerCase();
-        if (st === "completed" || st === "done" || st === "succeeded") {
-          finalResult = (snap.result as AskResult | null) ?? null;
-          break;
-        }
-        if (st === "cancelled" || st === "canceled") {
-          setRunStatus("cancelled");
-          setStageText("");
-          setLiveTrace([]);
-          setLiveAnswer("");
-          return;
-        }
-        if (st === "failed" || st === "error") {
-          throw new Error(snap.error || "问答任务执行失败");
-        }
-        if (snap.stage) setStageText(snap.stage);
-      }
-
-      if (controller.signal.aborted) return;
-      if (!finalResult) throw new Error("未收到有效回答结果");
-
-      const assistantTurn = makeAssistantTurn(finalResult, threadId, {
-        trace: latestTrace,
-        elapsedMs: latestElapsedMs,
-      });
-      updateSession(threadId, (cur) => ({
-        ...cur,
-        turns: [...cur.turns, assistantTurn],
-        updatedAt: new Date().toISOString(),
-      }));
-      setRunStatus("idle");
-      setStageText("");
-      setLiveTrace([]);
-      setLiveAnswer("");
-    } catch (err) {
-      if (controller.signal.aborted) {
-        if (userCancelledRef.current) {
-          setRunStatus("cancelled");
-        } else {
-          setRunStatus("error");
-          setRunError("请求超时或已中止，请重试。");
-        }
-      } else {
-        setRunStatus("error");
-        setRunError(errorMessage(err, "问答请求失败，请检查模型配置或后端连接"));
-      }
-      setStageText("");
-      setLiveTrace([]);
-      setLiveAnswer("");
-    } finally {
-      window.clearTimeout(deadline);
-      abortRef.current = null;
-    }
+    await storeSubmitQuestion(session.threadId, question, { isRetry, replaceFromIndex });
   };
 
-  const handleCancel = async () => {
-    userCancelledRef.current = true;
-    setRunStatus("cancelling");
-    setStageText("正在取消…");
-    abortRef.current?.abort();
-    if (requestIdRef.current) {
-      void api.cancelAskRequest(requestIdRef.current).catch(() => undefined);
-    }
+  const handleCancel = () => {
+    storeCancelQuestion(session.threadId);
   };
+
+  const contextSummary = useMemo(
+    () =>
+      computeSessionContextSummary({
+        turns: session.turns,
+        draft: session.draft,
+        liveContextUsage: runtime.liveContextUsage,
+        activeModel,
+      }),
+    [session.turns, session.draft, runtime.liveContextUsage, activeModel],
+  );
+  const currentEffortMeta = getReasoningEffortMeta(session.reasoningEffort);
 
   const noteTarget = useMemo(() => {
     if (session.scope.kind === "source" && session.scope.sourceIds[0]) {
@@ -543,8 +532,8 @@ export function AskPane({
   const handleSaveAsNote = (turn: V2AskTurn, turnIdx: number) => {
     if (!noteTarget) return;
     const prevTurn = turnIdx > 0 ? session.turns[turnIdx - 1] : null;
-    const prevQuestion = prevTurn?.role === "user" ? prevTurn.text.trim() : "";
-    const cleanAnswer = turn.text
+    const prevQuestion = prevTurn?.role === "user" ? (prevTurn.text ?? "").trim() : "";
+    const cleanAnswer = (turn.text ?? "")
       .replace(/\[(\d+(?:\s*[,，、]\s*\d+)*)\]/g, "")
       .replace(/[#*`>]+/g, "")
       .replace(/\s+/g, " ")
@@ -552,9 +541,9 @@ export function AskPane({
     if (!cleanAnswer) return;
 
     const matchingCite = turn.citations?.find(
-      (c) => c.sourceId === noteTarget.sourceId && c.snippet.trim().length >= 8,
+      (c) => c.sourceId === noteTarget.sourceId && (c.snippet ?? "").trim().length >= 8,
     );
-    const quote = matchingCite ? matchingCite.snippet.trim().slice(0, 260) : cleanAnswer.slice(0, 260);
+    const quote = matchingCite ? (matchingCite.snippet ?? "").trim().slice(0, 260) : cleanAnswer.slice(0, 260);
     const note = matchingCite
       ? `AI 伴读要点：${cleanAnswer.slice(0, 500)}`
       : prevQuestion
@@ -600,9 +589,9 @@ export function AskPane({
     for (const turn of session.turns) {
       if (turn.role === "user") {
         qIndex += 1;
-        lines.push(`## 问 ${qIndex}：${turn.text.trim().replace(/\s+/g, " ")}`, "");
+        lines.push(`## 问 ${qIndex}：${(turn.text ?? "").trim().replace(/\s+/g, " ")}`, "");
       } else {
-        lines.push(turn.text.trim(), "");
+        lines.push((turn.text ?? "").trim(), "");
         if (turn.citations && turn.citations.length > 0) {
           lines.push("**参考出处**");
           turn.citations.forEach((cite, idx) => {
@@ -633,8 +622,8 @@ export function AskPane({
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      if (session.draft.trim() && runStatus !== "running" && runStatus !== "cancelling") {
-        void submitQuestion(session.draft);
+      if ((session.draft ?? "").trim() && runStatus !== "running" && runStatus !== "cancelling") {
+        void submitQuestion(session.draft ?? "");
       }
     }
   };
@@ -1035,9 +1024,14 @@ export function AskPane({
                         </div>
                       </div>
 
-                      {/* Collapsible Agent Retrieval & Thinking Steps */}
-                      {turn.trace && turn.trace.length > 0 ? (
-                        <AgentTraceAccordion trace={turn.trace} elapsedMs={turn.elapsedMs} />
+                      {/* Collapsible Agent Tool-Call Chain & Model Reasoning Chain */}
+                      {(turn.trace && turn.trace.length > 0) || turn.reasoning ? (
+                        <AgentTraceAccordion
+                          trace={turn.trace ?? []}
+                          reasoning={turn.reasoning}
+                          reasoningEffort={turn.reasoningEffort}
+                          elapsedMs={turn.elapsedMs}
+                        />
                       ) : null}
 
                       <MarkdownView
@@ -1114,7 +1108,14 @@ export function AskPane({
                     停止
                   </Button>
                 </div>
-                {liveTrace.length > 0 ? <AgentTraceAccordion trace={liveTrace} live /> : null}
+                {liveTrace.length > 0 || liveReasoning ? (
+                  <AgentTraceAccordion
+                    trace={liveTrace}
+                    reasoning={liveReasoning}
+                    reasoningEffort={session.reasoningEffort}
+                    live
+                  />
+                ) : null}
                 {liveAnswer ? (
                   <div className="space-y-2 pt-1">
                     <div className="flex items-center gap-2">
@@ -1138,11 +1139,11 @@ export function AskPane({
                   <AlertCircle className="h-4 w-4 shrink-0" />
                   <span>{runStatus === "cancelled" ? "已取消本次提问。" : runError}</span>
                 </div>
-                {lastQuestionRef.current ? (
+                {runtime.lastQuestion ? (
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => void submitQuestion(lastQuestionRef.current, true)}
+                    onClick={() => void submitQuestion(runtime.lastQuestion, true)}
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     重试
@@ -1169,7 +1170,7 @@ export function AskPane({
             <textarea
               ref={textareaRef}
               rows={1}
-              value={session.draft}
+              value={session.draft ?? ""}
               onChange={(e) =>
                 updateSession(session.threadId, (cur) => ({
                   ...cur,
@@ -1278,6 +1279,68 @@ export function AskPane({
                   </PopoverContent>
                 </Popover>
 
+                <Popover open={effortOpen} onOpenChange={setEffortOpen}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      title={`思考强度：${currentEffortMeta.label} — ${currentEffortMeta.description}`}
+                      aria-label={`切换思考强度，当前${currentEffortMeta.label}`}
+                      className={cn(
+                        "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition-colors",
+                        session.reasoningEffort === "high"
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : session.reasoningEffort === "off"
+                            ? "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                            : "bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      <Brain className="h-3.5 w-3.5 shrink-0" />
+                      <span>{currentEffortMeta.shortLabel}</span>
+                      <ChevronDown className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" side="top" sideOffset={8} className="w-64 rounded-2xl p-2 space-y-1">
+                    <div className="px-2 py-1 text-[11px] font-semibold text-[var(--ink-muted)]">
+                      思考强度与检索深度
+                    </div>
+                    {REASONING_EFFORT_OPTIONS.map((opt) => {
+                      const active = session.reasoningEffort === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            updateSession(session.threadId, (cur) => ({
+                              ...cur,
+                              reasoningEffort: opt.value,
+                            }));
+                            setEffortOpen(false);
+                          }}
+                          className={cn(
+                            "w-full text-left px-2.5 py-2 rounded-xl transition-colors flex items-start justify-between gap-2",
+                            active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]",
+                          )}
+                        >
+                          <div className="min-w-0">
+                            <p
+                              className={cn(
+                                "text-xs font-medium",
+                                active ? "text-[var(--accent)]" : "text-[var(--ink-primary)]",
+                              )}
+                            >
+                              {opt.label}
+                            </p>
+                            <p className="text-[11px] text-[var(--ink-muted)] mt-0.5 leading-snug">
+                              {opt.description}
+                            </p>
+                          </div>
+                          {active ? <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0 mt-0.5" /> : null}
+                        </button>
+                      );
+                    })}
+                  </PopoverContent>
+                </Popover>
+
                 <button
                   type="button"
                   aria-pressed={session.webEnabled}
@@ -1300,8 +1363,135 @@ export function AskPane({
               </div>
 
               <div className="flex items-center gap-1.5">
+                <Popover open={contextOpen} onOpenChange={setContextOpen}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      title={`上下文使用：${formatCompactTokens(contextSummary.usedTokens)} / ${formatCompactTokens(contextSummary.contextWindow)} tok（点击查看明细）`}
+                      aria-label="查看上下文窗口使用情况"
+                      className={cn(
+                        "v2-pressable inline-flex items-center gap-1.5 h-7 px-2 rounded-full text-[11px] tabular-nums transition-colors",
+                        contextSummary.level === "high"
+                          ? "bg-[var(--danger-soft)] text-[var(--danger)] font-medium"
+                          : contextSummary.level === "warn"
+                            ? "bg-[var(--warn-soft)] text-[var(--warn)] font-medium"
+                            : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      <svg viewBox="0 0 18 18" className="h-3.5 w-3.5 shrink-0 -rotate-90" aria-hidden="true">
+                        <circle
+                          cx="9"
+                          cy="9"
+                          r="6.5"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeOpacity="0.22"
+                          strokeWidth="2.2"
+                        />
+                        <circle
+                          cx="9"
+                          cy="9"
+                          r="6.5"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeDasharray={40.84}
+                          strokeDashoffset={40.84 * (1 - Math.min(1, Math.max(0.03, contextSummary.usagePct / 100)))}
+                        />
+                      </svg>
+                      <span>
+                        {contextSummary.usedTokens > 0
+                          ? `${contextSummary.usagePct < 1 ? contextSummary.usagePct.toFixed(1) : Math.round(contextSummary.usagePct)}%`
+                          : "上下文"}
+                      </span>
+                      {!compactIsland && contextSummary.usedTokens > 0 ? (
+                        <span className="hidden sm:inline opacity-75">
+                          · {formatCompactTokens(contextSummary.usedTokens)}/{formatCompactTokens(contextSummary.contextWindow)}
+                        </span>
+                      ) : null}
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" side="top" sideOffset={8} className="w-72 rounded-2xl p-3 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--ink-primary)]">上下文窗口使用</span>
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-muted)] truncate max-w-32" title={contextSummary.modelLabel}>
+                        {contextSummary.modelLabel}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-baseline justify-between tabular-nums">
+                        <span className="font-medium text-[var(--ink-primary)]">
+                          {formatCompactTokens(contextSummary.usedTokens)} / {formatCompactTokens(contextSummary.contextWindow)} tok
+                        </span>
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {contextSummary.usagePct.toFixed(1)}% · {contextSummary.estimated ? "估算" : "实测"}
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{
+                            width: `${Math.min(100, Math.max(contextSummary.usedTokens > 0 ? 3 : 0, contextSummary.usagePct))}%`,
+                            backgroundColor:
+                              contextSummary.level === "high"
+                                ? "var(--danger)"
+                                : contextSummary.level === "warn"
+                                  ? "var(--warn)"
+                                  : "var(--accent)",
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <dl className="grid grid-cols-2 gap-2 pt-1 border-t border-[var(--border-default)] text-[11px]">
+                      <div className="flex items-center justify-between">
+                        <dt className="text-[var(--ink-muted)]">历史对话</dt>
+                        <dd className="tabular-nums text-[var(--ink-primary)]">
+                          {contextSummary.historyTurns} 轮 · {formatCompactTokens(contextSummary.historyTokens)}
+                        </dd>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <dt className="text-[var(--ink-muted)]">检索依据</dt>
+                        <dd className="tabular-nums text-[var(--ink-primary)]">
+                          {contextSummary.retrievedSources} 份 · {formatCompactTokens(contextSummary.evidenceTokens)}
+                        </dd>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <dt className="text-[var(--ink-muted)]">思考强度</dt>
+                        <dd className="text-[var(--ink-primary)]">{currentEffortMeta.label}</dd>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <dt className="text-[var(--ink-muted)]">思考 / 输出</dt>
+                        <dd className="tabular-nums text-[var(--ink-primary)]">
+                          {formatCompactTokens(contextSummary.reasoningTokens)} / {formatCompactTokens(contextSummary.completionTokens)}
+                        </dd>
+                      </div>
+                    </dl>
+
+                    {session.turns.length > 0 ? (
+                      <div className="pt-2 border-t border-[var(--border-default)] flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {contextSummary.level === "high" ? "上下文接近上限，建议新开会话" : "可随时重置上下文"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setContextOpen(false);
+                            onNewSession(session.scope);
+                          }}
+                          className="text-[11px] font-medium text-[var(--accent)] hover:underline shrink-0"
+                        >
+                          新对话
+                        </button>
+                      </div>
+                    ) : null}
+                  </PopoverContent>
+                </Popover>
+
                 {isRunning ? (
-                  <Button size="sm" variant="danger" onClick={() => void handleCancel()} className="h-7">
+                  <Button size="sm" variant="danger" onClick={handleCancel} className="h-7">
                     <Square className="h-3 w-3" />
                     停止
                   </Button>
@@ -1309,8 +1499,8 @@ export function AskPane({
                   <Button
                     size="sm"
                     variant="primary"
-                    disabled={!session.draft.trim()}
-                    onClick={() => void submitQuestion(session.draft)}
+                    disabled={!(session.draft ?? "").trim()}
+                    onClick={() => void submitQuestion(session.draft ?? "")}
                     className="h-7"
                   >
                     <SendHorizontal className="h-3.5 w-3.5" />

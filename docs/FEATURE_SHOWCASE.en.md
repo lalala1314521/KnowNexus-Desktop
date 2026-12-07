@@ -2,7 +2,7 @@
 
 > [简体中文](FEATURE_SHOWCASE.md) | **English** · [Back to English README](../README.en.md)
 
-This visual guide walks through the seven core workspaces of **KnowNexus Desktop** with real application screenshots and workflow diagrams.
+This visual guide walks through the nine core workspaces of **KnowNexus Desktop** with real application screenshots and workflow diagrams.
 
 > Note: Every screenshot below was captured against a clean, 100% synthetic demonstration dataset containing zero personal data or real API keys.
 
@@ -12,57 +12,67 @@ This visual guide walks through the seven core workspaces of **KnowNexus Desktop
 
 ```mermaid
 flowchart LR
-    A["Multi-Format Import\nPDF / DOCX / MD / TXT / Web / Subtitles"] --> B["Deep Reading & Highlighting\nDual PDF View · Margin Notes · Ctrl+F"]
-    B --> C["Streaming AI Companion\nScoped Retrieval · Edit-Resend · Save to Note"]
+    A["Multi-Format Import\nPDF / DOCX / MD / TXT / Web / Subtitles"] --> B["Deep Reading & Compare\nDual PDF View · Side-by-Side · Radar · Ex-Libris"]
+    B --> C["AI Companion Workbench\nReasoning Effort · Tool Trace · Thinking · Context"]
     B --> D["Three-Pane Notes Studio\n/ Slash Commands · [[Wiki Links]] · Paste Images"]
     C --> D
-    D --> E["Spatial Clue Board\nFreeform Grouping · Semantic Edges · Evidence Drawer"]
-    E --> F["WebGL Concept Galaxy\nCross-Document Clusters · Path Discovery"]
+    D --> E["Spatial Clue Board\nFreeform Grouping · Tethers · Evidence · Poster Export"]
+    E --> F["Concept Galaxy & Ex-Libris Album\nClusters · Growth Timelapse · Milestone Seals"]
 ```
 
 ---
 
-## 1. Explore Home: Spaces & Inspiration Recall
+## 1. Explore Home: Day/Night Watercolor Atmosphere & Orbital Cards
 
-Launch straight into unified full-text search and your active knowledge spaces. The sidebar organizes documents and notes by thematic spaces and nested `#parent/child#` tags, while the hero stage surfaces recent reading items and highlights.
+Launch into a calm watercolor hero that shifts subtly with your local time of day (dawn, afternoon, dusk, night), surrounded by 3D tactile orbital reading cards and unified exact + fuzzy search across filenames, paths, content chunks, notes, and whiteboards.
 
 ![Explore Home](images/home-explore.png)
 
-- Press `Ctrl+K` anywhere to open the command palette and unified search across sources, notes, highlights, boards, and spaces.
-- Press `Ctrl+Shift+N` globally on desktop to open Quick Capture without switching windows.
+- Press `Ctrl+K` anywhere to open the command palette and unified search across all entity types.
+- Press `Alt+Space` or `Ctrl+Shift+N` globally on desktop to summon the frosted Quick Inspiration Capsule over any app and archive notes in one keypress.
 
 ---
 
-## 2. Library Bookshelf: Batch Management & Custom Covers
+## 2. Library Bookshelf: Batch Management, Custom Covers & Ex-Libris Seals
 
-Browse your entire library in Book Cover Gallery or compact list views. Import single or bulk files, scan local folders with deduplication, paste prose, extract web articles, or pull video subtitles.
+Browse your entire library in Book Cover Gallery or compact list views. Documents finished in the reader automatically earn a crimson **Stamped (已落印)** Ex-Libris badge and 1-line reflection right on their cover, with a dedicated **Stamped** filter tab.
 
 ![Library Bookshelf](images/library-bookshelf.png)
 
 - **Custom Titles & Covers**: Customize any document's display title, low-saturation cover palette, custom hex color, or local cover image.
 - **Batch Organization**: Select multiple sources to batch-assign/remove spaces (including inline space creation) or batch-archive.
-- **Persistent Import Preferences**: Remembers your auto-graph generation toggle, learning goal, and extraction depth.
+- **Ex-Libris Filter**: Filter by **Stamped** to revisit completed readings and reflections at a glance.
 
 ---
 
-## 3. Deep Reader & Margin Notes: DOCX & PDF Excellence
+## 3. Deep Reader, Side-by-Side Compare & Docked AI Companion
 
-The reader combines clean typography with margin-note linking and supports switching seamlessly between the native **PDF.js Original Viewer** and **Smart Typeset Markdown**.
+The reader pairs high-fidelity PDF/DOCX/Markdown rendering with a floating/docked plugin ecosystem — seamlessly switching between floating glass islands and right-docked split panes for AI Companion, Dual-Document Compare, In-Library Association Radar, and Parallel Spatial Whiteboard.
 
 ![Deep Reader](images/reader-workspace.png)
 
-- **Upgraded DOCX & PDF Parsers**:
-  - DOCX handles merged cells cleanly and expands long multi-paragraph layout/form tables into readable Markdown sections instead of cramped table boxes.
-  - PDF reconstructs visual top-to-bottom / two-column reading order and font-size headings via coordinate matrices; PDFs with originals open in crisp native PDF view by default.
-  - Click **Reparse** in the header to upgrade previously imported DOCX/PDF files using the latest parser and rebuild their lexical index.
-- **Edge-Drag Width Controller & `Ctrl+F` Find**: Drag either margin of the centered reading column to tune line length (double-click to reset), and use `Ctrl+F` for floating in-page search that preserves reading highlights.
-- **Double-Click Inline Rename**: Double-click the document title in the header to rename it in place.
+- **Dual-Document Compare**: Choose any document from a complete folder-grouped, fuzzy-searchable library picker (with Radar recommendations at the top) to compare side-by-side with independent scrolling and one-click swap.
+- **Association Radar & Bézier Gravitational Tether**: Local FTS5 silently surfaces cross-document overlap; send passages directly to the Spatial Whiteboard or drag a selection to the right edge to auto-wake the board with an animated Bézier tether.
+- **Seamless Float ↔ Dock Persistence**: Docking the AI Companion to the right split pane preserves live streaming output, reasoning traces, and citations without interruption.
+- **Auto Ex-Libris Stamp & Zen Mode**: Reaching the end of a document triggers a watercolor ink-bloom Ex-Libris stamp with a quick reflection bar; includes Zen Focus mode (`Esc`), edge-drag column width adjustment, and `Ctrl+F` find.
 
 ---
 
-## 4. Three-Pane Notes Studio: Structured Authoring
+## 4. AI Companion Workbench: Effort, Tool Chain, Reasoning Chain & Context Gauge
 
-Write and review notes with a nested tag sidebar, pinned note list, Markdown editor, and side-by-side preview featuring bundled KaTeX math and callouts.
+The standalone AI Companion workbench and docked reader island share the same transparent retrieval and reasoning engine.
+
+![AI Companion Workbench](images/ai-companion-workbench.png)
+
+- **4-Tier Reasoning Effort (`Off / Low / Medium / High`)**: Dynamically tunes retrieval depth and model reasoning budget across DeepSeek, Anthropic Claude, Moonshot, and `<think>`-enabled endpoints.
+- **Structured Tool-Call Trace & Collapsible Reasoning Chain**: Inspect every retrieval step (query planning, FTS5 chunks, annotations, graph nodes, web search) with hit badges, timings, and token counts alongside collapsible model thinking chains.
+- **Live Context Window Ring**: Monitor percentage used and prompt/evidence/reasoning/output token breakdowns directly in the composer.
+
+---
+
+## 5. Three-Pane Notes Studio: Structured Authoring
+
+Write and review notes with a nested tag sidebar, pinned note list, Markdown editor, and side-by-side preview featuring bundled KaTeX math, GitHub callouts, and interactive `[[source]]` pills.
 
 ![Notes Studio](images/notes-studio.png)
 
@@ -72,23 +82,31 @@ Write and review notes with a nested tag sidebar, pinned note list, Markdown edi
 
 ---
 
-## 5. Spatial Clue Board: Visual Reasoning & Evidence Drawer
+## 6. Spatial Clue Board: Visual Reasoning, Evidence Drawer & Poster Export
 
-Arrange concept cards freely on an infinite 2D canvas, organize clusters inside group frames, draw labeled semantic edges, and slide open the original document drawer to verify evidence side-by-side.
+Arrange concept cards freely on an infinite 2D canvas, organize clusters inside group frames, draw labeled semantic edges, and slide open the original document drawer to verify highlighted evidence side-by-side. Export any board as a print-ready watercolor PNG via the built-in preview dialog and native OS Save As picker.
 
 ![Spatial Clue Board](images/spatial-board.png)
 
 ---
 
-## 6. WebGL Concept Galaxy: Cross-Document Knowledge Network
+## 7. WebGL Concept Galaxy: Cross-Document Clusters & Growth Timelapse
 
-Explore every concept across your library in a Sigma WebGL force-directed galaxy colored by domain, sized by mention/link centrality, with zoom-adaptive labels and shortest-path discovery.
+Explore every concept across your library in a Sigma WebGL force-directed galaxy colored by domain, sized by mention/link centrality, with zoom-adaptive labels, shortest-path discovery, and chronological **Growth Timelapse** playback.
 
 ![Concept Galaxy](images/concept-galaxy.png)
 
 ---
 
-## 7. Multi-Protocol AI Model Hub & Custom Storage Directories
+## 8. Weekly Report Milestones & Ex-Libris Album
+
+Track reading activity, domain momentum, automatically stamped learning milestones, and your personal **Ex-Libris Album** — complete with editable 1-line reflections, individual Ex-Libris PNG exports, and watercolor weekly report posters with native Save As & Reveal in Folder.
+
+![Weekly Report Milestones & Ex-Libris Album](images/report-exlibris.png)
+
+---
+
+## 9. Multi-Protocol AI Model Hub & Custom Storage Directories
 
 Configure cloud or local LLMs and customize where your database, logs, and backups live — all from *Settings*.
 

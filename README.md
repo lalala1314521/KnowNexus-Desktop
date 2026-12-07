@@ -24,45 +24,52 @@
 
 ## 界面一览
 
-![探索首页](docs/images/home-explore.png)
+![探索首页（昼夜水彩氛围与星环浮空卡）](docs/images/home-explore.png)
 
-| 资料库书架与专题管理 | 深度阅读器与随记串联 |
+| 资料库书架与藏书票落印 | 深度阅读器与停靠式 AI 伴读 |
 | :---: | :---: |
 | ![资料库书架](docs/images/library-bookshelf.png) | ![深度阅读器](docs/images/reader-workspace.png) |
 
-| 三栏桌面笔记室（分栏预览与公式） | 空间线索白板（自由排布与分组连线） |
+| AI 伴读工作台（工具链 · 思考链 · 思考强度 · 上下文仪表） | 三栏桌面笔记室（分栏预览 · 双链 · 公式） |
 | :---: | :---: |
-| ![三栏桌面笔记室](docs/images/notes-studio.png) | ![空间线索白板](docs/images/spatial-board.png) |
+| ![AI 伴读工作台](docs/images/ai-companion-workbench.png) | ![三栏桌面笔记室](docs/images/notes-studio.png) |
 
-| 全库 WebGL 概念星图 | 15 组 AI 模型预设与双协议接入 |
+| 空间线索白板（自由排布与原文高亮抽屉） | 全库 WebGL 概念星图（领域聚类与生长回放） |
 | :---: | :---: |
-| ![全库概念星图](docs/images/concept-galaxy.png) | ![模型预设与测试](docs/images/settings-models.png) |
+| ![空间线索白板](docs/images/spatial-board.png) | ![全库概念星图](docs/images/concept-galaxy.png) |
+
+| 学习周报里程碑与我的藏书票印册 | 15 组 AI 模型预设与双协议接入 |
+| :---: | :---: |
+| ![藏书票印册与周报](docs/images/report-exlibris.png) | ![模型预设与测试](docs/images/settings-models.png) |
 
 ---
 
 ## 核心特性
 
-### 1. 原生桌面体验与本地数据主权
-- **Tauri v2 无边框桌面壳**：原生悬浮窗控、系统托盘常驻/退出切换、全局快捷捕记（`Ctrl+Shift+N`）、多文档拆出独立桌面窗口、文件关联双击打开与拖放导入。
+### 1. 原生桌面体验、昼夜水彩探索与本地数据主权
+- **Tauri v2 无边框桌面壳**：原生悬浮窗控、系统托盘常驻/退出切换、全局灵感胶囊（`Alt+Space` / `Ctrl+Shift+N` 任意软件前台秒记并自动归档）、多文档拆出独立桌面窗口、文件关联双击打开与拖放导入。
+- **昼夜水彩探索首页与全字段检索**：顶部随本地时间流动呈现清晨/午后/黄昏/深夜四套水彩氛围，搭配 3D 实体卡纸微倾星环浮空卡；支持文件名、路径、正文、随记与白板的精确及模糊联合检索。
 - **自定义存储目录与可校验备份**：在「设置 → 数据与备份」中可自定义**数据目录、日志目录、备份目录**（支持系统文件夹选择、切换数据目录时自动非破坏性迁移与恢复默认），内置 SHA-256 联合备份校验与离线安全恢复。
 - **全本地零外部 CDN**：SQLite 9 表持久化工作区、内容寻址原件存储、本地 KaTeX 字体，所有 API Key 经 Fernet 加密仅留存于本机。
 
-### 2. 多格式文档深度解析与沉浸阅读
-- **DOCX / PDF 专项排版适配**：DOCX 智能区分数据表与表单/任务书长正文格、去重合并单元格、提取文本框与软换行；PDF 基于坐标矩阵按真实视觉阅读顺序重建（支持双栏检测、字号标题与内联项符号拆分）。
-- **PDF 原件与智能排版双模切换**：PDF 默认以高清 PDF.js 原件视图打开（支持文本层划词、矩形框选标注与旋转缩放），随时一键切回智能排版或点击「重新解析」升级旧资料排版。
-- **通用居中栏边缘拖拽调宽 + 页内查找**：阅读器、笔记室与 AI 伴读区统一支持两侧边缘无感拖拽调整栏宽并记忆宽度；内置 `Ctrl+F` 悬浮页内查找，不干扰已有阅读高亮。
+### 2. 多格式文档深度解析、双文档对照与沉浸阅读
+- **DOCX / PDF 专项排版适配**：DOCX 智能区分数据表与表单/任务书长正文格、去重合并单元格、提取文本框与软换行；PDF 基于坐标矩阵按真实视觉阅读顺序重建（支持双栏检测、字号标题与内联项符号拆分），默认以高清 PDF.js 原件视图打开并支持一键切回智能排版或「重新解析」。
+- **双文档并排对照与库内关联雷达**：阅读时可按文件夹分组与模糊筛选选取库内任意资料并排对照精读；本地 FTS5「库内关联雷达」自动发现跨文档撞车知识点，支持一键并排对照或直接拉入空间白板并绘制原文 ↔ 白板贝塞尔引力连线（划词拖向右侧边缘亦可自动唤醒白板）。
+- **藏书票自动落印与专注模式**：读完文档自动触发水彩墨晕「已读落印」盖章并支持记录一句读后感，持久沉淀到资料库「已落印」筛选与「我的藏书票印册」；支持一键进入/退出沉浸专注模式（`Esc`）、居中栏边缘拖拽调宽与 `Ctrl+F` 悬浮页内查找。
 
 ### 3. 三栏桌面笔记室与知识双向链接
 - **结构化写作工具**：支持 `/` 斜杠命令面板、14 项快捷格式、4 套常用模板、纸面排版预设、`[[资料/概念/笔记]]` 双链实时补全、`#父/子标签#` 嵌套标签树与实时分栏 KaTeX 预览。
 - **剪贴板图片本地落盘**：在编辑器中直接 `Ctrl+V` 粘贴截图，自动哈希去重存入本地附件目录并在 Web 与 Tauri 鉴权模式下安全渲染。
 
-### 4. AI 深度伴读与多协议模型中心
-- **流式伴读与对话沉淀**：支持限定单篇/专题/全库范围的流式问答、引用片段一键定位原文、单轮提问原地编辑重发、输入框随字数自适应行高，以及将整段多轮问答一键沉淀为结构化笔记。
+### 4. AI 深度伴读工作台与多协议模型中心
+- **透明思考链、工具链与思考强度控制**：支持 **关闭 / 轻度 / 标准 / 深度** 四档思考强度动态调节检索预算与模型推理深度；实时展示结构化多步**工具调用轨迹**（策略规划、原文分块检索、批注检索、脉络检索、联网检索）与可折叠**模型思考链**，并在输入栏提供**上下文窗口使用环形仪表与 Token 构成明细**。
+- **浮窗 ↔ 右侧分屏无缝承接与对话沉淀**：阅读器中 AI 伴读浮空岛与右侧停靠分屏切换时，正在流式输出或已生成的回答、思考链与引用完整保留不中断；支持引用定位原文、单轮编辑重发及整段对话一键沉淀为笔记。
 - **通用模型适配与 15 组一键预设**：同时支持 **OpenAI 兼容（`/chat/completions`）**、**Anthropic 兼容（`/messages`）**、DeepSeek 原生与 Moonshot 原生协议；内置 **OpenCode Go / Zen**、DeepSeek、OpenAI、Anthropic Claude、Google Gemini、OpenRouter、硅基流动、阿里百炼、智谱 BigModel、火山方舟、Ollama / LM Studio 本机免密钥预设，支持**一键拉取模型列表**与**实测连通性（含协议自动纠偏建议）**。
 
-### 5. 空间线索白板与概念星图
+### 5. 空间线索白板、概念星图与水彩海报导出
 - **自由线索白板**：支持双击建卡、自由拖拽编组、彩色关系连线、摘录卡片与右侧滑出原文高亮抽屉对照研读。
-- **全库概念星图**：基于 Sigma WebGL 呈现跨文档概念网络、领域聚类、缩放自适应标签与概念路径探索。
+- **全库概念星图与时光回放**：基于 Sigma WebGL 呈现跨文档概念网络、领域聚类、缩放自适应标签、概念路径探索与按时间演进的「生长回放（Timelapse）」。
+- **水彩海报与藏书票导出预览**：支持将空间白板、学习周报或单枚实体藏书票渲染为高清 PNG，内置预览弹窗（支持一键复制图片、桌面端原生「另存为」路径选择、保存后显示完整路径并支持一键「打开所在文件夹」）。
 
 ---
 
@@ -187,12 +194,14 @@ KnowNexus-Desktop/
 
 ```powershell
 # 前端严格类型检查与双端构建
-npx --prefix frontend tsc -b --pretty false
-npm --prefix frontend run build
-npm --prefix frontend run build:desktop
+cd frontend
+npx tsc -b --pretty false
+npm run build
+npm run build:desktop
 
 # 前端 V2 契约、逻辑与首屏包体预算测试（入口 JS < 500 KiB，CSS < 60 KiB）
-npm --prefix frontend run test:v2
+npm run test:v2
+cd ..
 
 # Rust 桌面壳静态检查与单元测试
 cd src-tauri
@@ -200,15 +209,15 @@ cargo check --all-targets
 cargo test --lib
 cd ..
 
-# Python 后端单元测试（解析器、模型协议、配置、鉴权、工作区持久化）
-uv run python -m unittest tests.test_doc_parser_and_models tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
+# Python 后端单元测试（检索、推理遥测、文档解析、模型协议、配置、鉴权、工作区持久化）
+uv run python -m unittest tests.test_ask_reasoning_telemetry tests.test_search tests.test_model_profiles tests.test_doc_parser_and_models tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 ```
 
 ---
 
 ## 相关文档
 
-- **[项目图文功能导览（中文）](docs/FEATURE_SHOWCASE.md)** | **[Visual Feature Showcase (English)](docs/FEATURE_SHOWCASE.en.md)** — 7 大工作区实景截图与完整使用流程
+- **[项目图文功能导览（中文）](docs/FEATURE_SHOWCASE.md)** | **[Visual Feature Showcase (English)](docs/FEATURE_SHOWCASE.en.md)** — 9 大核心工作区实景截图与完整使用流程
 - **[用户使用指南（USER_GUIDE.md）](docs/USER_GUIDE.md)** — 详细功能说明与快捷键速查
 - **[English README](README.en.md)** — Complete English documentation
 

@@ -137,6 +137,7 @@ pub fn run() {
         .manage(sidecar_manager)
         .manage(ShortcutRegistryState::empty())
         .manage(PendingOpenQueue::empty())
+        .manage(commands::ExportedFilesAllowlist::new())
         .plugin(tauri_plugin_single_instance::init(|app_handle, args, _cwd| {
             window::focus_main_window(app_handle);
             let forwarded: Vec<String> = args.into_iter().skip(1).collect();
@@ -161,6 +162,7 @@ pub fn run() {
             commands::emit_state_sync,
             commands::hide_quick_capture,
             commands::set_quick_capture_shortcut,
+            commands::save_export_file_with_dialog,
             commands::reveal_path_in_file_manager,
             commands::get_app_preferences,
             commands::set_close_action,

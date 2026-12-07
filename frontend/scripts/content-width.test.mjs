@@ -153,7 +153,11 @@ test("findTextRanges finds case-insensitive literal matches safely including reg
 
 test("streaming ask, edit-resend, thread-to-note, batch library actions, and Ctrl+F find bar are wired", () => {
   const askSrc = fs.readFileSync(path.resolve("src/v2/features/workspace/AskPane.tsx"), "utf8");
-  assert.match(askSrc, /partial_answer/);
+  const askStoreSrc = fs.readFileSync(path.resolve("src/v2/stores/askSessionStore.ts"), "utf8");
+  assert.match(askStoreSrc, /partial_answer/);
+  assert.match(askStoreSrc, /partial_reasoning/);
+  assert.match(askSrc, /liveAnswer/);
+  assert.match(askSrc, /liveReasoning/);
   assert.match(askSrc, /handleSaveThreadAsNote/);
   assert.match(askSrc, /editingTurnId/);
 

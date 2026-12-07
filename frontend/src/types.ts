@@ -660,6 +660,43 @@ export type GenerationJobMetricsSnapshot = {
   }>;
 };
 
+export type AskReasoningEffort = "off" | "low" | "medium" | "high";
+
+export type AskTraceStep = {
+  type?: string;
+  tool_name?: string;
+  text?: string;
+  detail?: string;
+  items?: string[];
+  hits?: number;
+  duration_ms?: number;
+  tokens?: number;
+  ms?: number;
+  tool_args?: Record<string, unknown>;
+};
+
+export type AskContextUsage = {
+  model: string;
+  provider: string;
+  reasoning_effort?: AskReasoningEffort | string;
+  context_window: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  reasoning_tokens?: number;
+  total_tokens: number;
+  usage_ratio: number;
+  estimated?: boolean;
+  breakdown?: {
+    system_tokens?: number;
+    history_tokens?: number;
+    evidence_tokens?: number;
+    question_tokens?: number;
+    history_turns?: number;
+    retrieved_sources?: number;
+    context_chars?: number;
+  };
+};
+
 export type JobSnapshot = {
   id: string;
   status: string;
@@ -682,8 +719,10 @@ export type JobSnapshot = {
   elapsed_ms?: number | null;
   phases?: JobPhaseSnapshot[];
   metrics?: GenerationJobMetricsSnapshot | null;
-  trace?: Array<{ text?: string; type?: string; detail?: string; ms?: number }>;
+  trace?: AskTraceStep[];
   partial_answer?: string;
+  partial_reasoning?: string;
+  context_usage?: AskContextUsage | null;
   result?: {
     id?: string;
     complete?: boolean;
@@ -769,6 +808,10 @@ export type AskRetrievalDiagnostics = {
 export type AskResult = {
   question: string;
   answer: string;
+  reasoning?: string;
+  reasoning_effort?: AskReasoningEffort;
+  context_usage?: AskContextUsage | null;
+  trace?: AskTraceStep[];
   sources: Array<{ type?: string; id?: string; graph_id?: string; source_id?: string; source_version_id?: string; version_number?: number; title?: string; label?: string; snippet?: string; source_name?: string; summary?: string; url?: string; node_id?: string; generation_id?: string; locator?: { kind?: string; graph_id?: string; node_id?: string; memory_id?: string; url?: string; chunk_id?: string; generation_id?: string; locator_status?: string; chunk_index?: number; char_start?: number | null; char_end?: number | null } }>;
   has_sources: boolean;
   web_fallback_used?: boolean;

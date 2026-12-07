@@ -6,10 +6,12 @@ import type {
 } from "../../types";
 import { desktopBridge, type SyncDomain } from "./desktopBridge";
 import {
+  normalizeReasoningEffort,
+  sanitizeAskTurns,
+  sessionDisplayTitle,
   useAskSessionStore,
   type V2AskScope,
   type V2AskSession,
-  type V2AskTurn,
 } from "../stores/askSessionStore";
 import { normalizeBoardOverlay, useBoardStore, type GraphBoardOverlay } from "../stores/boardStore";
 import { ISLAND_LAYOUT_KEY, useIslandStore } from "../stores/islandStore";
@@ -105,11 +107,12 @@ export function buildLocalMigrationPayload(): WorkspaceMigrateLocalPayload {
 
   const ask_ui_sessions = Object.values(ask.sessions).map((s) => ({
     thread_id: s.threadId,
-    title: s.turns.find((t) => t.role === "user")?.text.slice(0, 48) || s.scope.label,
+    title: sessionDisplayTitle(s).slice(0, 180),
     scope: {
       ...s.scope,
-      draft: s.draft,
+      draft: typeof s.draft === "string" ? s.draft : "",
       webEnabled: s.webEnabled,
+      reasoningEffort: s.reasoningEffort,
     },
     messages: s.turns as unknown as Array<Record<string, unknown>>,
   }));
@@ -240,6 +243,7 @@ export function applyWorkspaceSnapshot(
       const rawScope = (rec.scope || {}) as Partial<V2AskScope> & {
         draft?: unknown;
         webEnabled?: unknown;
+        reasoningEffort?: unknown;
       };
       sessions[rec.thread_id] = {
         threadId: rec.thread_id,
@@ -254,9 +258,10 @@ export function applyWorkspaceSnapshot(
           sourceScopeId:
             typeof rawScope.sourceScopeId === "string" ? rawScope.sourceScopeId : null,
         },
-        turns: Array.isArray(rec.messages) ? (rec.messages as unknown as V2AskTurn[]) : [],
+        turns: sanitizeAskTurns(rec.messages),
         draft: typeof rawScope.draft === "string" ? rawScope.draft : "",
         webEnabled: Boolean(rawScope.webEnabled),
+        reasoningEffort: normalizeReasoningEffort(rawScope.reasoningEffort),
         updatedAt: rec.updated_at || new Date().toISOString(),
       };
     }
@@ -344,7 +349,17 @@ export async function initWorkspaceHydration(): Promise<WorkspaceSnapshot | null
           (space) => !serverSpaceIds.has(space.id),
         );
         if (missingLocalNotes || missingLocalSpaces) {
-          const migrated = await api.workspaceMigrateLocal(localPayload);
+          const existingLayoutKeys = new Set(Object.keys(snapshot.window_layouts || {}));
+          const recoveryLayouts: Record<string, Record<string, unknown>> = {};
+          for (const [k, v] of Object.entries(localPayload.window_layouts || {})) {
+            if (!existingLayoutKeys.has(k)) {
+              recoveryLayouts[k] = v;
+            }
+          }
+          const migrated = await api.workspaceMigrateLocal({
+            ...localPayload,
+            window_layouts: recoveryLayouts,
+          });
           snapshot = migrated.snapshot;
         }
       }

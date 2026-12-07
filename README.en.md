@@ -24,46 +24,52 @@
 
 ## Screenshots
 
-![Explore Home](docs/images/home-explore.png)
+![Explore Home (Day/Night Watercolor Hero & Orbital Cards)](docs/images/home-explore.png)
 
-| Library Bookshelf & Spaces | Deep Reader & Margin Notes |
+| Library Bookshelf & Ex-Libris Stamps | Deep Reader & Docked AI Companion |
 | :---: | :---: |
 | ![Library Bookshelf](docs/images/library-bookshelf.png) | ![Deep Reader](docs/images/reader-workspace.png) |
 
-| Three-Pane Notes Studio (Split Preview & Math) | Spatial Clue Board (Freeform Canvas) |
+| AI Companion Workbench (Tool Chain · Reasoning · Effort · Context) | Three-Pane Notes Studio (Split Preview & Math) |
 | :---: | :---: |
-| ![Notes Studio](docs/images/notes-studio.png) | ![Spatial Clue Board](docs/images/spatial-board.png) |
+| ![AI Companion Workbench](docs/images/ai-companion-workbench.png) | ![Notes Studio](docs/images/notes-studio.png) |
 
-| Full-Library WebGL Concept Galaxy | 15 AI Model Presets & Dual-Protocol Hub |
+| Spatial Clue Board (Freeform Canvas & Evidence Drawer) | Full-Library WebGL Concept Galaxy (Clusters & Timelapse) |
 | :---: | :---: |
-| ![Concept Galaxy](docs/images/concept-galaxy.png) | ![AI Model Presets](docs/images/settings-models.png) |
+| ![Spatial Clue Board](docs/images/spatial-board.png) | ![Concept Galaxy](docs/images/concept-galaxy.png) |
+
+| Weekly Report Milestones & Ex-Libris Album | 15 AI Model Presets & Dual-Protocol Hub |
+| :---: | :---: |
+| ![Weekly Report & Ex-Libris Album](docs/images/report-exlibris.png) | ![AI Model Presets](docs/images/settings-models.png) |
 
 ---
 
 ## Key Features
 
-### 1. Native Desktop Shell & Full Local Data Ownership
-- **Frameless Tauri v2 Desktop Experience**: Custom window controls, system tray mode (`Quit` or `Stay in Tray`), global Quick Capture (`Ctrl+Shift+N`), detached multi-window reading, OS file associations, and drag-and-drop import.
+### 1. Native Desktop Shell, Watercolor Explore Home & Local Data Ownership
+- **Frameless Tauri v2 Desktop Experience**: Custom window controls, system tray mode (`Quit` or `Stay in Tray`), global Quick Inspiration Capsule (`Alt+Space` / `Ctrl+Shift+N` over any window), detached multi-window reading, OS file associations, and drag-and-drop import.
+- **Day/Night Watercolor Home & Full-Field Search**: Dynamic dawn/afternoon/dusk/night watercolor atmosphere paired with 3D tactile orbital cards; unified exact + fuzzy search across filenames, paths, content chunks, notes, highlights, and whiteboards.
 - **Customizable Storage Locations & Verified Backups**: Customize your **Data Directory**, **Log Directory**, and **Backup Directory** directly in *Settings → Data & Backups* (with native folder picker, non-destructive data migration when moving the data directory, and one-click reset to defaults). Built-in SHA-256 joint backups support integrity verification and safe offline restoration.
 - **Zero External CDNs**: Everything runs locally with SQLite persistence, content-addressed original objects, bundled KaTeX fonts, and Fernet-encrypted API keys stored solely on your machine.
 
-### 2. High-Fidelity DOCX / PDF Parsing & Immersive Reading
-- **Enhanced DOCX & PDF Adaptation**:
-  - DOCX parser deduplicates merged cells, distinguishes compact data tables from multi-paragraph layout/form tables (preserving headings, numbered clauses, soft line breaks, and text boxes), and converts inline bullet glyphs into clean Markdown lists.
-  - PDF parser reconstructs visual top-to-bottom / two-column reading order and font-size headings using coordinate matrices; PDFs with saved originals open in the crisp native **PDF.js Original Viewer** by default (with text highlights & area box selection), and previously imported files can be upgraded in one click via **Reparse**.
-- **Edge-Drag Column Width Controller & In-Page Find**: Smoothly resize the reading, writing, and AI companion columns by dragging either edge (persisted automatically), and search inside documents or notes with `Ctrl+F` without disturbing existing highlights.
+### 2. High-Fidelity DOCX / PDF Parsing, Side-by-Side Compare & Deep Reading
+- **Enhanced DOCX & PDF Adaptation**: DOCX deduplicates merged cells and expands long multi-paragraph layout/form tables cleanly; PDF reconstructs visual reading order via coordinate matrices, opens in crisp **PDF.js Original Viewer** by default, and supports one-click **Reparse**.
+- **Dual-Document Compare & In-Library Association Radar**: Open any two documents side-by-side from a full folder-grouped, fuzzy-searchable picker; local FTS5 **Association Radar** surfaces cross-document overlap automatically so you can compare in split view or pull excerpts straight into the Spatial Whiteboard with animated Bézier gravitational tethers (and right-edge drag auto-wake).
+- **Ex-Libris Auto-Stamping & Zen Focus Mode**: Finishing a document triggers a watercolor ink-bloom Ex-Libris stamp with an optional 1-line reflection, persisted into the Library **Stamped** filter and **Ex-Libris Album**; includes one-click Zen Focus mode (`Esc`), edge-drag column width adjustment, and `Ctrl+F` floating find.
 
 ### 3. Three-Pane Notes Studio & Bi-Directional Linking
 - **Structured Authoring**: Supports `/` slash command palette, 14 formatting actions, 4 structured templates, paper presets, `[[source/concept/note]]` live wiki-links, nested `#parent/child#` tags, and side-by-side KaTeX preview.
 - **Local Clipboard Image Paste**: Paste screenshots (`Ctrl+V`) directly into notes; images are content-hashed, saved locally, and rendered securely in both Web and authenticated Tauri Sidecar modes.
 
-### 4. Streaming AI Companion & Universal Multi-Protocol Model Hub
-- **Scoped AI Deep Reading**: Live token streaming with citation jump-to-source, inline edit-and-resend for any user turn, auto-growing composer height, and one-click saving of an entire multi-turn conversation as a structured note.
-- **Universal Compatibility & 15 Built-In Presets**: Supports **OpenAI-compatible (`/chat/completions`)**, **Anthropic-compatible (`/messages`)**, DeepSeek native, and Moonshot native protocols. Includes presets for **OpenCode Go / Zen**, DeepSeek, OpenAI, Anthropic Claude, Google Gemini, OpenRouter, SiliconFlow, DashScope (Qwen), Zhipu GLM, Volcano Ark, and keyless local **Ollama / LM Studio** — complete with automatic endpoint normalization, one-click **Fetch Models (`/models`)**, and **Connection Testing** with protocol auto-suggestion.
+### 4. Streaming AI Companion Workbench & Universal Multi-Protocol Model Hub
+- **Reasoning Effort, Tool-Call Trace, Reasoning Chain & Context Gauge**: Choose from four reasoning effort tiers (**Off / Low / Medium / High**) to scale retrieval budget and reasoning depth; inspect real-time structured **tool-call steps** (planning, FTS5 chunks, annotations, graph, web search), collapsible **model reasoning chains**, and a live **context window ring gauge** with token breakdown.
+- **Seamless Float ↔ Dock-Right Persistence**: Docking or undocking the reader AI island preserves in-flight streaming responses, reasoning traces, and citations without interruption; supports citation jump-to-source, inline edit-and-resend, and one-click saving of an entire thread as a structured note.
+- **Universal Compatibility & 15 Built-In Presets**: Supports **OpenAI-compatible (`/chat/completions`)**, **Anthropic-compatible (`/messages`)**, DeepSeek native, and Moonshot native protocols across 15 presets (**OpenCode Go / Zen**, DeepSeek, OpenAI, Anthropic Claude, Google Gemini, OpenRouter, SiliconFlow, DashScope, Zhipu GLM, Volcano Ark, local **Ollama / LM Studio**) with one-click **Fetch Models** and **Connection Testing**.
 
-### 5. Spatial Clue Board & WebGL Concept Galaxy
+### 5. Spatial Clue Board, Concept Galaxy Timelapse & Watercolor Poster Export
 - **Spatial Clue Board**: Infinite 2D canvas with double-click card creation, grouping frames, semantic relation edges, and a slide-out source reader drawer for side-by-side evidence verification.
-- **Concept Galaxy**: Sigma WebGL graph visualizing cross-document concept clusters, zoom-adaptive labels, and shortest-path concept exploration.
+- **Concept Galaxy & Timelapse**: Sigma WebGL graph visualizing cross-document concept clusters, zoom-adaptive labels, shortest-path discovery, and chronological **Growth Timelapse** playback.
+- **HD PNG Poster & Ex-Libris Export**: Render Spatial Boards, Weekly Reports, or individual Ex-Libris cards as print-ready watercolor PNGs with a built-in preview dialog, clipboard image copy, native OS **Save As** path picker, exact saved-path confirmation, and one-click **Open Folder**.
 
 ---
 
@@ -180,12 +186,14 @@ KnowNexus-Desktop/
 
 ```powershell
 # Frontend strict typecheck & dual builds
-npx --prefix frontend tsc -b --pretty false
-npm --prefix frontend run build
-npm --prefix frontend run build:desktop
+cd frontend
+npx tsc -b --pretty false
+npm run build
+npm run build:desktop
 
 # Frontend V2 contract, logic & bundle budget tests (Entry JS < 500 KiB, CSS < 60 KiB)
-npm --prefix frontend run test:v2
+npm run test:v2
+cd ..
 
 # Rust desktop shell check & unit tests
 cd src-tauri
@@ -194,7 +202,7 @@ cargo test --lib
 cd ..
 
 # Python backend unit tests
-uv run python -m unittest tests.test_doc_parser_and_models tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
+uv run python -m unittest tests.test_ask_reasoning_telemetry tests.test_search tests.test_model_profiles tests.test_doc_parser_and_models tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 ```
 
 ---
