@@ -1,8 +1,17 @@
 import type { CSSProperties, ReactNode } from "react";
-import { Check, Loader2 } from "lucide-react";
+import { Check, FileCode2, FileText, Globe, Highlighter, GitBranch, Loader2 } from "lucide-react";
 import type { SourceSummary } from "../../../types";
 import { cn } from "../../lib/cn";
-import { formatShortDate, sourceTypeLabel } from "../../lib/format";
+import {
+  extractSourceDisplayMeta,
+  formatShortDate,
+  sourceTypeLabel,
+} from "../../lib/format";
+import {
+  pickWatercolorPalette,
+  WatercolorWashStrip,
+  type WatercolorPalette,
+} from "../../components/ui/WatercolorArt";
 import type { BackgroundTask } from "../../stores/taskStore";
 import type { SourceCollection, SourceCoverOverride } from "../../stores/uiStore";
 
@@ -15,109 +24,120 @@ export type BookCoverPalette = {
   muted: string;
   wash: string;
   motif: string;
+  watercolorId: string;
 };
 
-/* Publishing-grade low-saturation paper-ink / linen / deep-navy / sage-grey covers */
+/* Craft-inspired airy watercolor stationery presets (backwards-compatible preset IDs) */
 export const BOOK_COVER_PRESETS: readonly BookCoverPalette[] = [
   {
     id: "navy",
-    label: "深海藏蓝",
-    spine: "#2b4570",
-    bg: "#1b283c",
-    fg: "#f3f5f8",
-    muted: "rgba(243, 245, 248, 0.68)",
-    wash: "rgba(43, 69, 112, 0.08)",
-    motif: "#2b4570",
-  },
-  {
-    id: "parchment",
-    label: "米白宣纸",
-    spine: "#6b665c",
-    bg: "#f2efe8",
-    fg: "#1f2023",
-    muted: "rgba(31, 32, 35, 0.6)",
-    wash: "rgba(107, 102, 92, 0.08)",
-    motif: "#6b665c",
-  },
-  {
-    id: "forest",
-    label: "松林墨绿",
-    spine: "#3b594e",
-    bg: "#263631",
-    fg: "#eef3f0",
-    muted: "rgba(238, 243, 240, 0.68)",
-    wash: "rgba(59, 89, 78, 0.08)",
-    motif: "#3b594e",
-  },
-  {
-    id: "slate",
-    label: "雾霭石板",
-    spine: "#475569",
-    bg: "#e6e9ee",
-    fg: "#1d232c",
-    muted: "rgba(29, 35, 44, 0.6)",
-    wash: "rgba(71, 85, 105, 0.08)",
-    motif: "#475569",
+    label: "晨雾青蓝",
+    spine: "#2563eb",
+    bg: "#edf4ff",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.62)",
+    wash: "rgba(37, 99, 235, 0.1)",
+    motif: "#2563eb",
+    watercolorId: "mist-azure",
   },
   {
     id: "sage",
-    label: "青苔淡绿",
-    spine: "#52695b",
-    bg: "#dfe5df",
-    fg: "#1c2620",
-    muted: "rgba(28, 38, 32, 0.6)",
-    wash: "rgba(82, 105, 91, 0.08)",
-    motif: "#52695b",
-  },
-  {
-    id: "obsidian",
-    label: "石墨炭黑",
-    spine: "#525866",
-    bg: "#26282e",
-    fg: "#f0efe9",
-    muted: "rgba(240, 239, 233, 0.66)",
-    wash: "rgba(82, 88, 102, 0.08)",
-    motif: "#525866",
-  },
-  {
-    id: "terracotta",
-    label: "陶土赤褐",
-    spine: "#8c4d3e",
-    bg: "#57322a",
-    fg: "#f8f3f0",
-    muted: "rgba(248, 243, 240, 0.7)",
-    wash: "rgba(140, 77, 62, 0.08)",
-    motif: "#8c4d3e",
-  },
-  {
-    id: "indigo-mist",
-    label: "靛青薄雾",
-    spine: "#4e5d84",
-    bg: "#e4e8f1",
-    fg: "#1d2436",
-    muted: "rgba(29, 36, 54, 0.6)",
-    wash: "rgba(78, 93, 132, 0.08)",
-    motif: "#4e5d84",
+    label: "松烟竹绿",
+    spine: "#0d9488",
+    bg: "#ebf8f5",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.62)",
+    wash: "rgba(13, 148, 136, 0.1)",
+    motif: "#0d9488",
+    watercolorId: "botanical-sage",
   },
   {
     id: "linen-warm",
-    label: "亚麻暖砂",
-    spine: "#8c7456",
-    bg: "#ece4d8",
-    fg: "#292219",
-    muted: "rgba(41, 34, 25, 0.6)",
-    wash: "rgba(140, 116, 86, 0.08)",
-    motif: "#8c7456",
+    label: "暖杏朝霞",
+    spine: "#d97706",
+    bg: "#fff4e8",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.62)",
+    wash: "rgba(217, 119, 6, 0.1)",
+    motif: "#d97706",
+    watercolorId: "apricot-dawn",
   },
   {
     id: "plum",
-    label: "暗梅绛紫",
-    spine: "#6e4e66",
-    bg: "#382834",
-    fg: "#f5f0f3",
-    muted: "rgba(245, 240, 243, 0.68)",
-    wash: "rgba(110, 78, 102, 0.08)",
-    motif: "#6e4e66",
+    label: "丁香暮云",
+    spine: "#7c3aed",
+    bg: "#f3efff",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.62)",
+    wash: "rgba(124, 58, 237, 0.1)",
+    motif: "#7c3aed",
+    watercolorId: "lavender-cloud",
+  },
+  {
+    id: "indigo-mist",
+    label: "海岸靛蓝",
+    spine: "#4f46e5",
+    bg: "#eef0ff",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.62)",
+    wash: "rgba(79, 70, 229, 0.1)",
+    motif: "#4f46e5",
+    watercolorId: "coastal-indigo",
+  },
+  {
+    id: "terracotta",
+    label: "山樱淡墨",
+    spine: "#e11d48",
+    bg: "#fff0f3",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.62)",
+    wash: "rgba(225, 29, 72, 0.1)",
+    motif: "#e11d48",
+    watercolorId: "rose-ink",
+  },
+  {
+    id: "parchment",
+    label: "云白素笺",
+    spine: "#64748b",
+    bg: "#f4f6fa",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.6)",
+    wash: "rgba(100, 116, 139, 0.08)",
+    motif: "#64748b",
+    watercolorId: "mist-azure",
+  },
+  {
+    id: "forest",
+    label: "深林松墨",
+    spine: "#0f766e",
+    bg: "#e9f5f2",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.6)",
+    wash: "rgba(15, 118, 110, 0.09)",
+    motif: "#0f766e",
+    watercolorId: "botanical-sage",
+  },
+  {
+    id: "slate",
+    label: "晴空灰蓝",
+    spine: "#475569",
+    bg: "#eff3f8",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.6)",
+    wash: "rgba(71, 85, 105, 0.09)",
+    motif: "#475569",
+    watercolorId: "coastal-indigo",
+  },
+  {
+    id: "obsidian",
+    label: "极简炭灰",
+    spine: "#334155",
+    bg: "#eef1f5",
+    fg: "#14171f",
+    muted: "rgba(20, 23, 31, 0.6)",
+    wash: "rgba(51, 65, 85, 0.09)",
+    motif: "#334155",
+    watercolorId: "lavender-cloud",
   },
 ];
 
@@ -148,11 +168,16 @@ export function getBookCoverStyle(
   sourceId: string,
   sourceType?: string | null,
   override?: SourceCoverOverride,
-): { palette: BookCoverPalette; motifIndex: number; coverStyle: CSSProperties } {
+): {
+  palette: BookCoverPalette;
+  watercolor: WatercolorPalette;
+  motifIndex: number;
+  coverStyle: CSSProperties;
+} {
   const normalizedType = sourceTypeLabel(sourceType);
   const hash = fnv1aHash(`${sourceId}::${normalizedType}`);
   const fallbackPalette = BOOK_COVER_PRESETS[hash % 6];
-  const motifIndex = (hash >>> 5) % 6;
+  const motifIndex = (hash >>> 5) % 4;
 
   if (override?.customImage) {
     const palette: BookCoverPalette = {
@@ -161,19 +186,20 @@ export function getBookCoverStyle(
       spine: fallbackPalette.spine,
       bg: "#1f2430",
       fg: "#ffffff",
-      muted: "rgba(255, 255, 255, 0.8)",
+      muted: "rgba(255, 255, 255, 0.84)",
       wash: "rgba(15, 23, 42, 0.16)",
       motif: fallbackPalette.motif,
+      watercolorId: fallbackPalette.watercolorId,
     };
     return {
       palette,
+      watercolor: pickWatercolorPalette(sourceId, palette.watercolorId),
       motifIndex,
       coverStyle: {
         backgroundColor: palette.bg,
-        backgroundImage: `linear-gradient(180deg, rgba(15, 23, 42, 0.34) 0%, rgba(15, 23, 42, 0.44) 48%, rgba(15, 23, 42, 0.78) 100%), url("${override.customImage}")`,
+        backgroundImage: `linear-gradient(180deg, rgba(15, 23, 42, 0.18) 0%, rgba(15, 23, 42, 0.56) 100%), url("${override.customImage}")`,
         backgroundSize: "cover",
         backgroundPosition: "center",
-        color: palette.fg,
       },
     };
   }
@@ -185,15 +211,17 @@ export function getBookCoverStyle(
       label: "自定义颜色",
       spine: override.customBg,
       bg: override.customBg,
-      fg: light ? "#1c1f24" : "#f6f7f9",
-      muted: light ? "rgba(28, 31, 36, 0.62)" : "rgba(246, 247, 249, 0.72)",
+      fg: light ? "#14171f" : "#f6f7f9",
+      muted: light ? "rgba(20, 23, 31, 0.62)" : "rgba(246, 247, 249, 0.74)",
       wash: "rgba(15, 23, 42, 0.08)",
       motif: override.customBg,
+      watercolorId: fallbackPalette.watercolorId,
     };
     return {
       palette,
+      watercolor: pickWatercolorPalette(sourceId, palette.watercolorId),
       motifIndex,
-      coverStyle: { backgroundColor: palette.bg, color: palette.fg },
+      coverStyle: { backgroundColor: palette.bg },
     };
   }
 
@@ -203,9 +231,18 @@ export function getBookCoverStyle(
 
   return {
     palette: preset,
+    watercolor: pickWatercolorPalette(sourceId, preset.watercolorId),
     motifIndex,
-    coverStyle: { backgroundColor: preset.bg, color: preset.fg },
+    coverStyle: { backgroundColor: preset.bg },
   };
+}
+
+export function FormatGlyph({ format, className }: { format: string; className?: string }) {
+  if (format === "URL") return <Globe className={className} />;
+  if (format === "PY" || format === "TS" || format === "JS" || format === "JSON") {
+    return <FileCode2 className={className} />;
+  }
+  return <FileText className={className} />;
 }
 
 export type BookCoverCardProps = {
@@ -226,9 +263,10 @@ export type BookCoverCardProps = {
 };
 
 /**
- * Restrained editorial book cover object:
- * - Low-saturation paper/ink/linen cover or user-customized palette/image with crisp border & contrast.
- * - Zero hover bounce; clean reading hairline and tabular metadata beneath.
+ * Craft-inspired airy paper document card:
+ * - Translucent organic watercolor wash header (or user custom photo/color)
+ * - Clean paper body with promoted heading, stripped plain-text excerpt, real file format pill & filename context
+ * - Subtle hover elevation without harsh opaque color blocks
  */
 export function BookCoverCard({
   source,
@@ -246,111 +284,206 @@ export function BookCoverCard({
   onFocusTask,
   actionsSlot,
 }: BookCoverCardProps) {
-  const type = sourceTypeLabel(source.type);
   const isArchived = Boolean(source.archived_at);
-  const { palette, coverStyle } = getBookCoverStyle(source.id, source.type, coverOverride);
+  const { watercolor, motifIndex, coverStyle } = getBookCoverStyle(
+    source.id,
+    source.type,
+    coverOverride,
+  );
+  const meta = extractSourceDisplayMeta(source);
+  const hasCustomTitle = title && title !== source.source_name && !/^[a-z0-9_.-]{1,36}$/i.test(title);
+  const headline = hasCustomTitle ? title : meta.displayTitle;
+  const excerpt = coverOverride?.subtitle?.trim() || meta.excerpt || collections[0]?.name || "点击展开研读";
   const isCompleted = readPct >= 95;
   const isReading = readPct > 0 && readPct < 95;
-
-  const subtitleParts: string[] = [];
-  if (isCompleted) subtitleParts.push("已读完");
-  else if (isReading) subtitleParts.push(`已读 ${readPct}%`);
-  else if (source.captured_at) subtitleParts.push(formatShortDate(source.captured_at));
-  if (annotationCount > 0) subtitleParts.push(`${annotationCount} 条划线`);
-  if (graphCount > 0) subtitleParts.push(`${graphCount} 张线索网`);
-
-  const coverCaption =
-    coverOverride?.subtitle?.trim() || source.summary || collections[0]?.name || "个人资料库";
+  const hasCustomSurface = Boolean(coverOverride?.customImage || coverOverride?.customBg);
 
   return (
-    <article className="group flex flex-col gap-2.5">
-      <div className="relative">
-        {/* Editorial Book Cover */}
-        <button
-          type="button"
-          onClick={selectionMode ? onToggleSelect : onOpen}
-          aria-label={selectionMode ? `切换选择：${title}` : `打开《${title}》`}
-          className={cn(
-            "v2-literal-cover w-full overflow-hidden",
-            selected && "ring-2 ring-[var(--accent)] ring-offset-2",
-          )}
-          style={coverStyle}
+    <article className="group relative flex flex-col">
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={selectionMode ? onToggleSelect : onOpen}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            if (selectionMode) onToggleSelect();
+            else onOpen();
+          }
+        }}
+        aria-label={selectionMode ? `切换选择：${headline}` : `打开《${headline}》`}
+        className={cn(
+          "v2-craft-doc-card flex flex-col w-full text-left overflow-hidden cursor-pointer",
+          selected && "ring-2 ring-[var(--accent)] ring-offset-2",
+        )}
+      >
+        {/* Top Watercolor / Custom Cover Header Band */}
+        <div
+          className="v2-craft-doc-header"
+          style={hasCustomSurface ? coverStyle : undefined}
         >
-          <div className="flex items-center justify-between gap-2 w-full">
-            <span className="v2-cover-kicker" style={{ color: palette.muted }}>
-              {type}
-              {isArchived ? " · 已归档" : ""}
+          {!hasCustomSurface ? (
+            <WatercolorWashStrip
+              palette={watercolor}
+              variant={motifIndex}
+              className="v2-wc-strip v2-craft-doc-wash"
+            />
+          ) : null}
+
+          {/* Format Pill & Reading Status */}
+          <div className="absolute inset-x-3 top-2.5 flex items-center justify-between gap-2">
+            <span
+              className={cn(
+                "inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-semibold tracking-wider uppercase v2-backdrop-blur",
+                coverOverride?.customImage
+                  ? "v2-craft-pill-photo"
+                  : "v2-craft-pill shadow-xs",
+              )}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full shrink-0"
+                style={{ backgroundColor: meta.formatTint }}
+              />
+              {meta.format}
+              {isArchived ? " · 归档" : ""}
             </span>
+
+            {isReading || isCompleted ? (
+              <span
+                className={cn(
+                  "h-5 px-1.5 rounded-full text-[11px] font-medium tabular-nums inline-flex items-center v2-backdrop-blur",
+                  isCompleted
+                    ? "bg-[var(--ok-soft)] text-[var(--ok)]"
+                    : "v2-craft-pill",
+                )}
+              >
+                {isCompleted ? "已读完" : `${readPct}%`}
+              </span>
+            ) : null}
           </div>
 
-          <h2 className="text-base font-semibold leading-snug line-clamp-4 tracking-tight pr-2">
-            {title}
-          </h2>
+          {/* Subtle filename tag at bottom-left of header when headline differs from filename */}
+          {meta.fileName && meta.fileName.replace(/\.[^.]+$/, "") !== headline ? (
+            <span
+              style={{ maxWidth: "78%" }}
+              className={cn(
+                "absolute left-3 bottom-2 truncate px-1.5 py-0.5 rounded-md text-[11px] font-mono",
+                coverOverride?.customImage
+                  ? "v2-craft-pill-photo"
+                  : "v2-craft-pill",
+              )}
+            >
+              {meta.fileName}
+            </span>
+          ) : null}
+        </div>
 
-          <div className="space-y-1 w-full">
-            <p className="text-xs line-clamp-2 leading-relaxed" style={{ color: palette.muted }}>
-              {coverCaption}
+        {/* Clean Crisp Paper Body */}
+        <div className="flex-1 min-h-0 px-3.5 pt-3 pb-3 flex flex-col justify-between gap-2 bg-[var(--bg-surface)]">
+          <div className="space-y-1.5 min-h-0">
+            <h2 className="text-sm font-semibold text-[var(--ink-primary)] leading-snug line-clamp-2 tracking-tight group-hover:text-[var(--accent)] transition-colors">
+              {headline}
+            </h2>
+            <p className="text-xs text-[var(--ink-secondary)] leading-relaxed line-clamp-3">
+              {excerpt}
             </p>
           </div>
-        </button>
 
-        {/* Discreet Hover Action Menu & Multi-Select Checkbox */}
-        {selectionMode ? (
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={selected}
-            aria-label={`选择 ${title}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSelect();
-            }}
-            className={cn(
-              "absolute top-2.5 left-2.5 h-5 w-5 rounded-full border inline-flex items-center justify-center transition-colors shadow-xs",
-              selected
-                ? "bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-ink)]"
-                : "bg-[var(--bg-surface)] border-[var(--border-strong)] text-transparent",
-            )}
-          >
-            <Check className="h-3 w-3" strokeWidth={2.5} />
-          </button>
-        ) : null}
+          <div className="space-y-1.5 pt-1">
+            {readPct > 0 ? (
+              <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-300"
+                  style={{
+                    width: `${Math.min(100, Math.max(8, readPct))}%`,
+                    backgroundColor: isCompleted ? "var(--ok)" : watercolor.accent,
+                  }}
+                />
+              </div>
+            ) : null}
 
-        <div className="absolute top-2 right-2 flex items-center gap-1">
-          {runningTask ? (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onFocusTask(runningTask.id);
-              }}
-              className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-black/55 text-white text-xs font-medium v2-backdrop-blur tabular-nums"
-            >
-              <Loader2 className="h-3 w-3 animate-spin" />
-              <span>{Math.round(runningTask.progress ?? 0)}%</span>
-            </button>
-          ) : null}
-          <div className="v2-book-actions v2-cover-actions-pill opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity rounded-full shadow-xs">
-            {actionsSlot}
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)] tabular-nums">
+              <div className="flex items-center gap-1.5 min-w-0 truncate">
+                {collections[0] ? (
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <span
+                      className="h-1.5 w-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: collections[0].color }}
+                    />
+                    <span className="truncate">{collections[0].name}</span>
+                  </span>
+                ) : meta.folderName ? (
+                  <span className="truncate">{meta.folderName}</span>
+                ) : (
+                  <span>{formatShortDate(source.captured_at)}</span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {annotationCount > 0 ? (
+                  <span className="inline-flex items-center gap-0.5">
+                    <Highlighter className="h-2.5 w-2.5" />
+                    {annotationCount}
+                  </span>
+                ) : null}
+                {graphCount > 0 ? (
+                  <span className="inline-flex items-center gap-0.5 text-[var(--accent)]">
+                    <GitBranch className="h-2.5 w-2.5" />
+                    {graphCount}
+                  </span>
+                ) : null}
+                {collections[0] || meta.folderName ? (
+                  <span>{formatShortDate(source.captured_at)}</span>
+                ) : null}
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Whisper-Thin Reading Hairline + Clean Editorial Caption */}
-      <div className="px-0.5 space-y-1">
-        <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-          <div
-            className="h-full rounded-full transition-all duration-300"
-            style={{
-              width: readPct > 0 ? `${Math.min(100, Math.max(8, readPct))}%` : "0%",
-              backgroundColor: isCompleted ? "var(--ok)" : "var(--accent)",
+      {/* Multi-Select Checkbox */}
+      {selectionMode ? (
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={selected}
+          aria-label={`选择 ${headline}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleSelect();
+          }}
+          className={cn(
+            "absolute top-2.5 left-2.5 h-5 w-5 rounded-full border inline-flex items-center justify-center transition-colors shadow-xs z-10",
+            selected
+              ? "bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-ink)]"
+              : "bg-[var(--bg-surface)] border-[var(--border-strong)] text-transparent",
+          )}
+        >
+          <Check className="h-3 w-3" strokeWidth={2.5} />
+        </button>
+      ) : null}
+
+      {/* Running Task Badge & Discreet Hover Actions */}
+      <div className="absolute top-2 right-2 flex items-center gap-1 z-10">
+        {runningTask ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onFocusTask(runningTask.id);
             }}
-          />
+            className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-black/60 text-white text-xs font-medium v2-backdrop-blur tabular-nums"
+          >
+            <Loader2 className="h-3 w-3 animate-spin" />
+            <span>{Math.round(runningTask.progress ?? 0)}%</span>
+          </button>
+        ) : null}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="v2-book-actions v2-cover-actions-pill opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity rounded-full shadow-xs"
+        >
+          {actionsSlot}
         </div>
-        <p className="text-xs font-medium text-[var(--ink-primary)] truncate">{title}</p>
-        <p className="text-xs text-[var(--ink-muted)] truncate tabular-nums">
-          {subtitleParts.join(" · ") || "未读"}
-        </p>
       </div>
     </article>
   );

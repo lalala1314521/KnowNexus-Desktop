@@ -66,6 +66,7 @@ import { copyPlainText, desktopBridge, isTauriDesktop } from "../../lib/desktopB
 import {
   cleanDisplayTitle,
   errorMessage,
+  extractSourceDisplayMeta,
   formatShortDate,
   indexStatusLabel,
   sourceChunkCount,
@@ -79,7 +80,7 @@ import { useContextMenuStore } from "../../stores/contextMenuStore";
 import { useTaskStore } from "../../stores/taskStore";
 import { useUiStore, type SourceCoverOverride } from "../../stores/uiStore";
 import "../../styles/library.css";
-import { BookCoverCard, getBookCoverStyle } from "./BookCoverCard";
+import { BookCoverCard, FormatGlyph, getBookCoverStyle } from "./BookCoverCard";
 import { SourceCustomizeDialog } from "./SourceCustomizeDialog";
 
 const LazyNotesWallView = lazy(() =>
@@ -1540,7 +1541,10 @@ export default function LibraryPage() {
                   }
                 />
               ) : libraryView === "grid" ? (
-                <div className="px-6 sm:px-8 py-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-6">
+                <div
+                  style={{ maxWidth: 1680 }}
+                  className="mx-auto px-5 sm:px-8 py-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5"
+                >
                   {filtered.map((source) => {
                     const title = cleanDisplayTitle(source.title || source.source_name);
                     const isSelected = selectedIds.includes(source.id);
@@ -1576,22 +1580,23 @@ export default function LibraryPage() {
                   })}
                 </div>
               ) : (
-                <div className="py-3 px-4 sm:px-6 max-w-5xl mx-auto">
+                <div style={{ maxWidth: 1480 }} className="py-4 px-5 sm:px-8 mx-auto">
                   {groupedFiltered.map((group) => (
-                    <section key={group.label} className="mb-5">
-                      <div className="px-2.5 py-1.5 flex items-center justify-between text-xs font-medium text-[var(--ink-muted)]">
+                    <section key={group.label} className="mb-6">
+                      <div className="px-3 py-2 flex items-center justify-between text-xs font-semibold text-[var(--ink-muted)] border-b border-[var(--border-default)] mb-1.5">
                         <span>{group.label}</span>
-                        <span className="tabular-nums">{group.items.length}</span>
+                        <span className="tabular-nums">{group.items.length} 份资料</span>
                       </div>
                       <div className="space-y-1">
                         {group.items.map((source) => {
-                          const title = cleanDisplayTitle(source.title || source.source_name);
-                          const type = sourceTypeLabel(source.type);
-                          const { palette } = getBookCoverStyle(
-                            source.id,
-                            source.type,
-                            sourceCoversById[source.id],
-                          );
+                          const rawTitle = cleanDisplayTitle(source.title || source.source_name);
+                          const meta = extractSourceDisplayMeta(source);
+                          const hasCustomTitle =
+                            rawTitle &&
+                            rawTitle !== source.source_name &&
+                            !/^[a-z0-9_.-]{1,36}$/i.test(rawTitle);
+                          const title = hasCustomTitle ? rawTitle : meta.displayTitle;
+                          const itemSpaces = collections.filter((c) => c.sourceIds.includes(source.id));
                           const isSelected = selectedIds.includes(source.id);
                           const isPeeked = peekId === source.id;
                           const isHighlighted = flashHighlightId === source.id;
@@ -1618,13 +1623,13 @@ export default function LibraryPage() {
                                 openSourceContextMenu(e, source, title, isArchived)
                               }
                               className={cn(
-                                "group px-3 py-2.5 rounded-xl flex items-center gap-3 transition-colors cursor-pointer",
+                                "group px-3.5 py-3 rounded-xl flex items-center gap-3.5 transition-colors cursor-pointer",
                                 isHighlighted && "v2-source-highlighted",
                                 isSelected
                                   ? "bg-[var(--accent-soft)]"
                                   : isPeeked
                                     ? "bg-[var(--bg-subtle)]"
-                                    : "hover:bg-[var(--bg-app)]",
+                                    : "hover:bg-[var(--bg-subtle)]",
                               )}
                             >
                               {studySelectMode ? (
@@ -1648,13 +1653,20 @@ export default function LibraryPage() {
                                 </button>
                               ) : null}
 
+                              {/* Color-coded File Format Icon Tile */}
                               <span
-                                className="h-2.5 w-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: palette.spine }}
-                              />
+                                className="h-9 w-9 rounded-xl inline-flex items-center justify-center shrink-0"
+                                style={{
+                                  backgroundColor: `${meta.formatTint}14`,
+                                  color: meta.formatTint,
+                                }}
+                              >
+                                <FormatGlyph format={meta.format} className="h-4 w-4" />
+                              </span>
 
+                              {/* Rich Title + Filename Pill + 1-Line Clean Excerpt */}
                               <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -1662,27 +1674,85 @@ export default function LibraryPage() {
                                       if (studySelectMode) toggleSelect(source.id);
                                       else openWorkspace(source);
                                     }}
-                                    className="text-sm font-medium text-[var(--ink-primary)] truncate hover:text-[var(--accent)] transition-colors text-left"
+                                    className="text-sm font-semibold text-[var(--ink-primary)] truncate hover:text-[var(--accent)] transition-colors text-left"
                                   >
                                     {title}
                                   </button>
+                                  {meta.fileName ? (
+                                    <span
+                                      style={{ maxWidth: 180 }}
+                                      className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--ink-muted)] shrink-0 truncate"
+                                    >
+                                      {meta.folderName ? `${meta.folderName}/${meta.fileName}` : meta.fileName}
+                                    </span>
+                                  ) : null}
                                   {isArchived ? <Badge variant="neutral">已归档</Badge> : null}
                                 </div>
-                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 text-xs text-[var(--ink-muted)] tabular-nums">
-                                  <span>{type}</span>
-                                  {readPct > 0 ? <span>· {readPct}%</span> : null}
-                                  {graphCount > 0 ? (
-                                    <span className="inline-flex items-center gap-1">
-                                      · <GitBranch className="h-3 w-3 text-[var(--accent)]" /> {graphCount}
-                                    </span>
-                                  ) : null}
-                                  {annotationCount > 0 ? (
-                                    <span className="inline-flex items-center gap-1">
-                                      · <Highlighter className="h-3 w-3 text-[var(--ink-muted)]" /> {annotationCount}
-                                    </span>
-                                  ) : null}
-                                  {source.captured_at ? <span>· {formatShortDate(source.captured_at)}</span> : null}
+                                {meta.excerpt ? (
+                                  <p className="mt-0.5 text-xs text-[var(--ink-secondary)] truncate">
+                                    {meta.excerpt}
+                                  </p>
+                                ) : null}
+                              </div>
+
+                              {/* Structured Right Metadata Columns */}
+                              <div className="hidden md:flex items-center gap-4 shrink-0 text-xs text-[var(--ink-muted)] tabular-nums">
+                                {itemSpaces.length > 0 ? (
+                                  <span
+                                    style={{ maxWidth: 140 }}
+                                    className="hidden xl:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--ink-secondary)] truncate"
+                                  >
+                                    <span
+                                      className="h-1.5 w-1.5 rounded-full shrink-0"
+                                      style={{ backgroundColor: itemSpaces[0].color }}
+                                    />
+                                    <span className="truncate">{itemSpaces[0].name}</span>
+                                  </span>
+                                ) : null}
+
+                                <span
+                                  className="v2-lib-fmt-badge inline-flex items-center justify-center h-5 px-2 rounded-md text-[11px] font-semibold"
+                                  style={{
+                                    backgroundColor: `${meta.formatTint}14`,
+                                    color: meta.formatTint,
+                                  }}
+                                >
+                                  {meta.format}
+                                </span>
+
+                                <div className="w-20 flex items-center gap-1.5">
+                                  <div className="flex-1 h-1.5 rounded-full bg-[var(--bg-app)] overflow-hidden">
+                                    <div
+                                      className="h-full rounded-full"
+                                      style={{
+                                        width: `${Math.min(100, readPct)}%`,
+                                        backgroundColor: readPct >= 95 ? "var(--ok)" : "var(--accent)",
+                                      }}
+                                    />
+                                  </div>
+                                  <span className="w-8 text-right text-[11px]">
+                                    {readPct > 0 ? `${readPct}%` : "未读"}
+                                  </span>
                                 </div>
+
+                                <div className="hidden lg:flex items-center gap-2.5 w-20 justify-end">
+                                  {annotationCount > 0 ? (
+                                    <span className="inline-flex items-center gap-0.5" title="划线标注数">
+                                      <Highlighter className="h-3 w-3" />
+                                      {annotationCount}
+                                    </span>
+                                  ) : null}
+                                  {graphCount > 0 ? (
+                                    <span className="inline-flex items-center gap-0.5 text-[var(--accent)]" title="关联脉络数">
+                                      <GitBranch className="h-3 w-3" />
+                                      {graphCount}
+                                    </span>
+                                  ) : null}
+                                </div>
+
+                                <span className="w-12 text-right">
+                                  {source.captured_at ? formatShortDate(source.captured_at) : "—"}
+                                </span>
                               </div>
 
                               <div className="hidden sm:flex items-center gap-2 shrink-0">

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
   Archive,
@@ -163,6 +164,17 @@ export function DesktopSidebar() {
       : null;
 
   const { data: overview } = useLibraryOverviewQuery();
+  const { data: updateCheck } = useQuery({
+    queryKey: ["appUpdateCheck"] as const,
+    queryFn: async () => {
+      const info = await desktopBridge.app.getAppInfo().catch(() => null);
+      return api.checkAppUpdate(info?.appVersion || undefined);
+    },
+    staleTime: 6 * 3600_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const hasAppUpdate = Boolean(updateCheck?.has_update && updateCheck?.latest_version);
   const byDoc = useAnnotationStore((s) => s.byDoc);
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const extensionsById = useNotesExtensionStore((s) => s.extensionsById);
@@ -390,7 +402,7 @@ export function DesktopSidebar() {
       aria-label="桌面工作区边栏"
       className={cn(
         "hidden md:flex flex-col h-full shrink-0 border-r border-[var(--border-default)] bg-[var(--bg-app)] select-none transition-[width] duration-200 ease-out",
-        collapsed ? (isMac ? "w-[74px]" : "w-[58px]") : "w-[224px]",
+        collapsed ? (isMac ? "w-18" : "w-15") : "w-60 xl:w-64",
       )}
     >
       {/* Seamless Full-Height Top Window Drag Area */}
@@ -409,7 +421,7 @@ export function DesktopSidebar() {
             className="flex items-center gap-2 min-w-0 py-0.5 rounded-lg hover:opacity-80 transition-opacity"
           >
             <BrandMark className="h-5 w-5 shrink-0" />
-            <span className="text-xs font-semibold tracking-tight text-[var(--ink-secondary)] truncate">
+            <span className="text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate">
               脉络 KnowNexus
             </span>
           </button>
@@ -540,10 +552,10 @@ export function DesktopSidebar() {
                 to={item.to}
                 title={collapsed ? item.label : undefined}
                 className={cn(
-                  "group flex items-center gap-2.5 h-8 rounded-lg px-2.5 text-xs transition-colors",
+                  "group relative flex items-center gap-2.5 h-9 rounded-xl px-3 text-sm transition-colors",
                   collapsed && "justify-center px-0",
                   active
-                    ? "bg-[var(--accent-soft)] text-[var(--accent)] font-semibold"
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-semibold shadow-xs border border-[var(--border-default)]"
                     : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                 )}
               >
@@ -1094,12 +1106,16 @@ export function DesktopSidebar() {
               <BarChart3 className="h-3.5 w-3.5" />
             </NavLink>
             <NavLink
-              to="/settings"
-              title="工作台设置"
+              to={hasAppUpdate ? "/settings?tab=about" : "/settings"}
+              title={
+                hasAppUpdate && updateCheck?.latest_version
+                  ? `发现新版本 v${updateCheck.latest_version} · 点击查看更新`
+                  : "工作台设置"
+              }
               aria-label="工作台设置"
               className={({ isActive }) =>
                 cn(
-                  "h-7 w-7 inline-flex items-center justify-center rounded-lg transition-colors",
+                  "relative h-7 w-7 inline-flex items-center justify-center rounded-lg transition-colors",
                   isActive
                     ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
                     : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
@@ -1107,6 +1123,12 @@ export function DesktopSidebar() {
               }
             >
               <Settings className="h-3.5 w-3.5" />
+              {hasAppUpdate ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1 right-1 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-app)]"
+                />
+              ) : null}
             </NavLink>
           </div>
 

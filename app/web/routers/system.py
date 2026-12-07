@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter
 from pydantic import BaseModel
 
@@ -34,6 +35,11 @@ from app.web.sidecar import trigger_shutdown_callback
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+APP_VERSION = "0.2.0"
+GITHUB_REPO = "lalala1314521/KnowNexus-Desktop"
+GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
+GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 _STARTED_AT = time.time()
 _SENSITIVE_LINE_RE = re.compile(
@@ -96,7 +102,7 @@ def system_info():
     return ok({
         "runtime": "sidecar" if is_sidecar_mode() else "web",
         "protocol": "v1",
-        "app_version": "0.1.0",
+        "app_version": APP_VERSION,
         "python_version": platform.python_version(),
         "platform": f"{platform.system()} {platform.release()}",
         "sidecar_pid": os.getpid(),
@@ -122,7 +128,7 @@ def system_diagnostics():
     log_dir = resolve_log_dir()
     backup_dir = resolve_backup_dir()
     return ok({
-        "app_version": "0.1.0",
+        "app_version": APP_VERSION,
         "runtime": "sidecar" if is_sidecar_mode() else "web",
         "python_version": platform.python_version(),
         "python_executable": Path(sys.executable).name,
@@ -418,3 +424,94 @@ def system_shutdown():
         "domain_stopped": domain_stopped,
         "wal_checkpointed": wal_checkpointed,
     })
+
+
+def _parse_semver_tuple(raw: str | None) -> tuple[int, int, int, int]:
+    """Parse semver tag like `v0.2.0` or `0.2.1-beta.1` into comparable 4-tuple (stable > prerelease)."""
+    cleaned = (raw or "").strip().lstrip("vV")
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(.+))?$", cleaned)
+    if not m:
+        return (0, 0, 0, 0)
+    major = int(m.group(1) or 0)
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    is_stable = 0 if m.group(4) else 1
+    return (major, minor, patch, is_stable)
+
+
+@router.get("/system/update-check")
+def check_app_update(current_version: str = ""):
+    """检查 GitHub Releases 最新正式版本并与当前应用版本对比。"""
+    current = (current_version or "").strip().lstrip("vV") or APP_VERSION
+    try:
+        with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+            resp = client.get(
+                GITHUB_LATEST_RELEASE_API,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"KnowNexus-Desktop/{current}",
+                },
+            )
+        if resp.status_code == 404:
+            return ok({
+                "current_version": current,
+                "latest_version": current,
+                "has_update": False,
+                "release_url": GITHUB_RELEASES_PAGE,
+                "download_url": None,
+                "release_notes": "",
+                "published_at": None,
+                "error": None,
+            })
+        if resp.status_code >= 400:
+            return ok({
+                "current_version": current,
+                "latest_version": None,
+                "has_update": False,
+                "release_url": GITHUB_RELEASES_PAGE,
+                "download_url": None,
+                "release_notes": "",
+                "published_at": None,
+                "error": f"检查更新失败（GitHub HTTP {resp.status_code}）",
+            })
+        payload = resp.json()
+        tag = str(payload.get("tag_name") or "").strip()
+        latest = tag.lstrip("vV")
+        assets = payload.get("assets") or []
+        download_url = None
+        for asset in assets:
+            name = str(asset.get("name") or "").lower()
+            url = str(asset.get("browser_download_url") or "").strip()
+            if url and name.endswith("-setup.exe"):
+                download_url = url
+                break
+        if not download_url:
+            for asset in assets:
+                name = str(asset.get("name") or "").lower()
+                url = str(asset.get("browser_download_url") or "").strip()
+                if url and (name.endswith(".exe") or name.endswith(".msi")):
+                    download_url = url
+                    break
+        has_update = bool(latest and _parse_semver_tuple(latest) > _parse_semver_tuple(current))
+        return ok({
+            "current_version": current,
+            "latest_version": latest or current,
+            "has_update": has_update,
+            "release_url": str(payload.get("html_url") or GITHUB_RELEASES_PAGE),
+            "download_url": download_url,
+            "release_notes": str(payload.get("body") or "")[:3000],
+            "published_at": payload.get("published_at"),
+            "error": None,
+        })
+    except Exception as exc:
+        logger.info("检查应用更新请求未完成：%s", exc)
+        return ok({
+            "current_version": current,
+            "latest_version": None,
+            "has_update": False,
+            "release_url": GITHUB_RELEASES_PAGE,
+            "download_url": None,
+            "release_notes": "",
+            "published_at": None,
+            "error": "无法连接 GitHub 发布源，请检查网络或手动访问 Releases 页面。",
+        })

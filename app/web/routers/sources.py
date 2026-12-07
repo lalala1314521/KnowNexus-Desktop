@@ -6,6 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Response, Query
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from app.config import config
 from app.memory import repository
@@ -211,6 +212,47 @@ def reparse_source_version(source_id: str, version_id: str):
     new_content = (parsed.get("content") or "").strip()
     if not new_content:
         raise ApiError("重新解析未提取到有效正文内容", status=422)
+
+    updated = repository.update_version(
+        version_id,
+        parsed_content=new_content,
+        parse_status="ready",
+        parse_error="",
+    )
+    if not updated:
+        raise ApiError("资料版本不存在", status=404)
+
+    from app.services.source_index import ensure_source_index
+
+    index_state = ensure_source_index(version_id, force=True)
+    return ok({
+        "version": updated,
+        "index_status": index_state,
+        "content_length": len(new_content),
+    })
+
+
+class SourceVersionContentUpdate(BaseModel):
+    parsed_content: str
+
+
+@router.patch("/sources/{source_id}/versions/{version_id}/content")
+def update_source_version_content(
+    source_id: str,
+    version_id: str,
+    payload: SourceVersionContentUpdate,
+):
+    """允许在阅读器中直接编辑并保存该版本的 Markdown 排版正文，并同步更新全文索引。"""
+    init_db()
+    source = repository.get_source(source_id)
+    version = repository.get_version(version_id)
+    if not source or not version or version.get("source_id") != source_id:
+        raise ApiError("资料版本不存在", status=404)
+    new_content = (payload.parsed_content or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not new_content:
+        raise ApiError("正文内容不能为空", status=400)
+    if len(new_content.encode("utf-8")) > 5 * 1024 * 1024:
+        raise ApiError("正文内容过大（上限 5 MB）", status=400)
 
     updated = repository.update_version(
         version_id,

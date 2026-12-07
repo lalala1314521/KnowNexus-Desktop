@@ -27,7 +27,12 @@ import { AssociativeGlyph } from "../../components/ui/AssociativeGlyphs";
 import { Button } from "../../components/ui/Button";
 import { LibraryEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
-import { cleanDisplayTitle, formatShortDate, sourceTypeLabel } from "../../lib/format";
+import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
+import {
+  cleanDisplayTitle,
+  extractSourceDisplayMeta,
+  formatShortDate,
+} from "../../lib/format";
 import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -58,6 +63,38 @@ export default function HomePage() {
   const [quickNoteBody, setQuickNoteBody] = useState("");
   const [orbitBatch, setOrbitBatch] = useState(0);
   const hydratedKeysRef = useRef<Set<string>>(new Set());
+  const heroRef = useRef<HTMLElement | null>(null);
+  const parallaxRafRef = useRef<number | null>(null);
+
+  const handleHeroPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const el = heroRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+    const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+    if (parallaxRafRef.current !== null) return;
+    parallaxRafRef.current = window.requestAnimationFrame(() => {
+      parallaxRafRef.current = null;
+      el.style.setProperty("--px", nx.toFixed(3));
+      el.style.setProperty("--py", ny.toFixed(3));
+    });
+  };
+
+  const handleHeroPointerLeave = () => {
+    const el = heroRef.current;
+    if (!el) return;
+    el.style.setProperty("--px", "0");
+    el.style.setProperty("--py", "0");
+  };
+
+  useEffect(() => {
+    return () => {
+      if (parallaxRafRef.current !== null) {
+        window.cancelAnimationFrame(parallaxRafRef.current);
+      }
+    };
+  }, []);
 
   // Shared search hook: same backend `/search` contract as the search page and
   // command palette; the inline dropdown only renders the first few hits.
@@ -116,15 +153,19 @@ export default function HomePage() {
     orbitItems: OrbitCardItem[];
     totalOrbitPool: number;
   }>(() => {
-    const sourceCards: OrbitCardItem[] = sources.map((src) => ({
-      id: `src-${src.id}`,
-      kind: "source",
-      title: cleanDisplayTitle(src.title || src.source_name),
-      excerpt: src.summary || "",
-      accent: "var(--accent)",
-      badge: sourceTypeLabel(src.type),
-      onClick: () => openSource(src),
-    }));
+    const sourceCards: OrbitCardItem[] = sources.map((src) => {
+      const meta = extractSourceDisplayMeta(src);
+      return {
+        id: `src-${src.id}`,
+        kind: "source",
+        title: meta.displayTitle,
+        excerpt: meta.excerpt,
+        accent: meta.formatTint,
+        badge: meta.format,
+        fileName: meta.fileName,
+        onClick: () => openSource(src),
+      };
+    });
     const noteCards: OrbitCardItem[] = [
       ...allHighlights.map((hl): OrbitCardItem => {
         const src = sourceById.get(hl.sourceId);
@@ -268,9 +309,17 @@ export default function HomePage() {
         />
 
         <div className="flex-1 min-h-0 overflow-y-auto">
-          {/* Restrained Explore Hero Stage */}
-          <section className="v2-home-hero px-6 sm:px-10 pt-8 pb-10">
-            <OrbitCardsRing items={orbitItems} />
+          {/* Craft-Inspired Explore Hero Stage with Subtle Watercolor Wash & Parallax Orbit */}
+          <section
+            ref={heroRef}
+            onPointerMove={handleHeroPointerMove}
+            onPointerLeave={handleHeroPointerLeave}
+            className="v2-home-hero px-6 sm:px-10 pt-8 pb-10"
+          >
+            <div className="absolute inset-0 pointer-events-none">
+              <WatercolorHeroWash tone="explore" />
+            </div>
+            <OrbitCardsRing items={orbitItems} batchKey={orbitBatch} />
 
             <div className="relative z-10 w-full max-w-xl mx-auto flex flex-col items-center text-center space-y-5">
               <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink-primary)] leading-tight">
@@ -442,8 +491,8 @@ export default function HomePage() {
             </div>
           </section>
 
-          {/* Below-the-Fold Clean Workspace Stream */}
-          <div className="max-w-6xl mx-auto px-5 sm:px-8 pb-14 space-y-10">
+          {/* Below-the-Fold Clean Workspace Stream (adaptive up to 27" monitors) */}
+          <div style={{ maxWidth: 1440 }} className="mx-auto px-5 sm:px-8 pb-14 space-y-10">
             {/* Continue Reading */}
             <section className="space-y-3.5">
               <div className="flex items-center justify-between gap-2">
@@ -485,7 +534,7 @@ export default function HomePage() {
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                   {continueSources.map((source) => {
-                    const title = cleanDisplayTitle(source.title || source.source_name);
+                    const meta = extractSourceDisplayMeta(source);
                     const pct = readingProgress[source.id] ?? 0;
                     const isActiveReading = pct > 0 && pct < 95;
                     const isCompleted = pct >= 95;
@@ -498,7 +547,7 @@ export default function HomePage() {
                       >
                         <div className="space-y-2">
                           <div className="flex items-center justify-between gap-2 text-xs">
-                            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)]">
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink-secondary)]">
                               <span
                                 className="h-1.5 w-1.5 rounded-full shrink-0"
                                 style={{
@@ -506,21 +555,21 @@ export default function HomePage() {
                                     ? "var(--ok)"
                                     : isActiveReading
                                       ? "var(--accent)"
-                                      : "var(--ink-muted)",
+                                      : meta.formatTint,
                                 }}
                               />
-                              {sourceTypeLabel(source.type)}
+                              {meta.format}
                             </span>
                             <span className="text-[var(--ink-muted)] tabular-nums">
                               {pct > 0 ? `${pct}%` : formatShortDate(source.captured_at)}
                             </span>
                           </div>
                           <h3 className="text-sm font-semibold text-[var(--ink-primary)] line-clamp-2 leading-snug group-hover:text-[var(--accent)] transition-colors">
-                            {title}
+                            {meta.displayTitle}
                           </h3>
-                          {source.summary ? (
+                          {meta.excerpt ? (
                             <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                              {source.summary}
+                              {meta.excerpt}
                             </p>
                           ) : null}
                         </div>

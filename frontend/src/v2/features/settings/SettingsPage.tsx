@@ -8,6 +8,7 @@ import {
   Copy,
   Database,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FolderCog,
@@ -36,6 +37,7 @@ import {
 } from "lucide-react";
 import { api, configureApiConnection, ModelMutationOutcomeUnknownError } from "../../../api";
 import type {
+  AppUpdateCheckResult,
   BackupRecord,
   BackupVerifyResult,
   ModelProbeResult,
@@ -54,12 +56,14 @@ import { FieldLabel, Input } from "../../components/ui/Input";
 import { Switch } from "../../components/ui/Switch";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
+import { WatercolorSpotArt } from "../../components/ui/WatercolorArt";
 import { cn } from "../../lib/cn";
 import {
   copyPlainText,
   desktopBridge,
   desktopRuntimeLabel,
   isTauriDesktop,
+  openExternalUrl,
   type AppPreferences,
   type AppRuntimeInfo,
   type BackupProgressEvent,
@@ -260,6 +264,33 @@ export default function SettingsPage() {
   const [appInfo, setAppInfo] = useState<AppRuntimeInfo | null>(null);
   const [shortcutStatuses, setShortcutStatuses] = useState<GlobalShortcutStatus[]>([]);
   const [copyingDiagnostics, setCopyingDiagnostics] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
+
+  const handleCheckUpdate = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const currentVer = appInfo?.appVersion || systemQuery.data?.app_version || "0.2.0";
+      const res = await api.checkAppUpdate(currentVer);
+      setUpdateInfo(res);
+      if (res.error) {
+        pushToast({ kind: "info", title: "暂时无法获取更新信息", description: res.error });
+      } else if (res.has_update && res.latest_version) {
+        pushToast({
+          kind: "success",
+          title: `发现新版本 v${res.latest_version}`,
+          description: "可在下方一键打开下载链接。",
+        });
+      } else {
+        pushToast({ kind: "success", title: `当前已是最新版本 (v${res.current_version})` });
+      }
+    } catch (err) {
+      pushToast({ kind: "error", title: "检查更新失败", description: errorMessage(err) });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   useEffect(() => {
     let alive = true;
@@ -1042,7 +1073,7 @@ export default function SettingsPage() {
           aria-labelledby={`settings-tab-${activeTab}`}
           className="v2-tab-panel flex-1 overflow-y-auto px-5 py-6"
         >
-          <div className="max-w-3xl mx-auto space-y-6">
+          <div className="max-w-4xl xl:max-w-5xl mx-auto space-y-6">
             {/* Unknown Mutation Warning */}
             {unknownWarning ? (
               <div
@@ -1100,7 +1131,7 @@ export default function SettingsPage() {
                     />
                   ) : profiles.length === 0 ? (
                     <EmptyState
-                      icon={<KeyRound className="h-5 w-5" />}
+                      illustration={<WatercolorSpotArt kind="model" />}
                       title="尚未配置 AI 模型"
                       description="添加 DeepSeek、OpenCode Go、Kimi、本地 Ollama 或任意 OpenAI / Anthropic 兼容接口后，即可使用伴读问答与脉络生成。"
                       action={
@@ -1958,7 +1989,7 @@ export default function SettingsPage() {
                     <div className="px-4 py-3 flex items-center justify-between gap-4">
                       <dt className="text-[var(--ink-secondary)]">应用版本</dt>
                       <dd className="text-[var(--ink-primary)] font-mono text-xs tabular-nums">
-                        v{appInfo?.appVersion || systemInfo?.app_version || "0.1.0"}
+                        v{appInfo?.appVersion || systemInfo?.app_version || "0.2.0"}
                       </dd>
                     </div>
                     <div className="px-4 py-3 flex items-center justify-between gap-4">
@@ -1976,16 +2007,70 @@ export default function SettingsPage() {
                           : "—"}
                       </dd>
                     </div>
-                    <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div>
-                        <dt className="text-[var(--ink-primary)] font-medium">自动更新（待配置发布源）</dt>
-                        <dd className="text-xs text-[var(--ink-muted)] mt-0.5">
-                          当前为本地构建版本；在线自动更新需配置发布源与离线签名密钥后启用。
-                        </dd>
+                    <div className="px-4 py-3.5 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <dt className="text-[var(--ink-primary)] font-medium flex items-center gap-2">
+                            <span>版本更新检查</span>
+                            {updateInfo ? (
+                              updateInfo.error ? (
+                                <Badge variant="warning">检查未完成</Badge>
+                              ) : updateInfo.has_update && updateInfo.latest_version ? (
+                                <Badge variant="brand">发现新版本 v{updateInfo.latest_version}</Badge>
+                              ) : (
+                                <Badge variant="success">已是最新版本</Badge>
+                              )
+                            ) : null}
+                          </dt>
+                          <dd className="text-xs text-[var(--ink-muted)] mt-0.5">
+                            {updateInfo?.error
+                              ? updateInfo.error
+                              : updateInfo?.has_update && updateInfo.latest_version
+                                ? `检测到 GitHub Releases 新版本 v${updateInfo.latest_version}（当前 v${updateInfo.current_version}），支持直接下载覆盖安装且保留本地数据。`
+                                : "连接 GitHub Releases 检查 KnowNexus Desktop 最新安装包。"}
+                          </dd>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <Button
+                            size="sm"
+                            variant={updateInfo?.has_update ? "outline" : "secondary"}
+                            disabled={checkingUpdate}
+                            onClick={() => void handleCheckUpdate()}
+                          >
+                            {checkingUpdate ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            )}
+                            {checkingUpdate ? "检查中…" : "检查更新"}
+                          </Button>
+                          {updateInfo?.has_update && updateInfo.download_url ? (
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              onClick={() => void openExternalUrl(updateInfo.download_url!)}
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              下载新版安装包
+                            </Button>
+                          ) : null}
+                          {updateInfo?.release_url ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => void openExternalUrl(updateInfo.release_url)}
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              查看 Releases
+                            </Button>
+                          ) : null}
+                        </div>
                       </div>
-                      <Badge variant="neutral" className="self-start sm:self-center shrink-0">
-                        手动安装更新
-                      </Badge>
+                      {updateInfo?.has_update && updateInfo.release_notes ? (
+                        <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] p-3 text-xs text-[var(--ink-secondary)] whitespace-pre-wrap max-h-40 overflow-y-auto leading-relaxed">
+                          {updateInfo.release_notes.slice(0, 900)}
+                        </div>
+                      ) : null}
                     </div>
                     <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div>

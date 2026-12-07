@@ -402,6 +402,95 @@ _DOUBLE_QUOTED_LITERAL_RE = re.compile(r'""([^"\n]+?)""')
 _SPHINX_SPACED_EMPHASIS_RE = re.compile(
     r"(\S)[ \t]+\*[ \t]+([^\n*]*[\u3000-\u9fff][^\n*]*?)\*(?=[ \t]|$|[，。；：、！？）)])"
 )
+_RST_ADMONITION_RE = re.compile(
+    r"^[ \t]*\.\.[ \t]+(note|warning|tip|important|caution|seealso|versionadded|versionchanged|deprecated)::[ \t]*(.*)$",
+    re.IGNORECASE,
+)
+_SPHINX_VERSION_LINE_RE = re.compile(
+    r"^[ \t]*(Added in version|Changed in version|Deprecated since version)[ \t]+([^\n]+?)\.?[ \t]*$"
+)
+_CODE_LINE_HINT_RE = re.compile(
+    r"^(?:def |class |import |from |return |if |for |while |try:|except|elif |else:|with |async |const |let |var |function |public |private |#include|struct |typedef |//|/\*|>>>|\.\.\.)"
+)
+
+_ADMONITION_LABELS: dict[str, str] = {
+    "note": "提示",
+    "tip": "技巧",
+    "warning": "注意",
+    "important": "重要",
+    "caution": "警告",
+    "seealso": "参见",
+    "versionadded": "版本新增",
+    "versionchanged": "版本变更",
+    "deprecated": "已弃用",
+}
+
+
+def _dedent_sphinx_cjk_prose(text: str) -> str:
+    """解除 Sphinx 纯文本中 4-8 空格缩进的中文正文描述，避免 Markdown 误渲染为代码块。"""
+    lines = text.split("\n")
+    out: list[str] = []
+    in_fence = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        leading = len(line) - len(line.lstrip(" "))
+        if (
+            4 <= leading <= 8
+            and stripped
+            and not stripped.startswith(("#", "-", "*", "+", ">", "|", ".. ", ">>>"))
+            and not _CODE_LINE_HINT_RE.match(stripped)
+            and len(_CJK_CHAR_RE.findall(stripped)) >= 4
+            and not stripped.endswith(("{", "}", ";"))
+        ):
+            out.append(stripped)
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _convert_rst_admonitions(text: str) -> str:
+    """将 Sphinx/RST 提示指令与版本说明转换为清晰的 Markdown 引用块。"""
+    lines = text.split("\n")
+    out: list[str] = []
+    in_fence = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        adm = _RST_ADMONITION_RE.match(line)
+        if adm:
+            kind = adm.group(1).lower()
+            rest = adm.group(2).strip()
+            label = _ADMONITION_LABELS.get(kind, kind)
+            out.append(f"> **{label}**：{rest}" if rest else f"> **{label}**")
+            continue
+        ver = _SPHINX_VERSION_LINE_RE.match(line)
+        if ver:
+            verb = ver.group(1)
+            ver_num = ver.group(2).strip()
+            label = (
+                "版本新增"
+                if verb.startswith("Added")
+                else "版本变更"
+                if verb.startswith("Changed")
+                else "版本弃用"
+            )
+            out.append(f"> **{label}**：{ver_num}")
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 def _convert_python_doctest_blocks(text: str) -> str:
@@ -556,6 +645,8 @@ def parse_document(file_path: str) -> dict:
             normalized = _convert_rst_simple_tables(normalized)
             normalized = _convert_python_doctest_blocks(normalized)
             normalized = _normalize_rst_headings(normalized)
+            normalized = _dedent_sphinx_cjk_prose(normalized)
+            normalized = _convert_rst_admonitions(normalized)
             normalized = _unwrap_cjk_prose_lines(normalized)
             normalized = _clean_sphinx_inline_literals(normalized)
             content = _normalize_whitespace(normalized)

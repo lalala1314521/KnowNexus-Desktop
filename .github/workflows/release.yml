@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.1)"
+        description: "Release tag (e.g. v0.2.0)"
         required: false
-        default: "v0.1.1"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -90,19 +90,21 @@ jobs:
             "",
             "### 简体中文更新亮点",
             "",
-            "- **首页探索环岛满槽展示与一键「换一批」**：修复导入大量资料且暂无笔记时首页星环只显示 4 张卡片的问题，现动态填满 8 个对称环岛槽位，并在资料库超过 8 项时提供「换一批」快速轮换浏览。",
-            "- **阅读划线标注排版修复**：修复跨段落划线/波浪线标注时误包裹段间空白文本节点导致多出空行的问题，并禁用波浪线/实线下划线的字形断开（`text-decoration-skip-ink: none`），标注连贯紧凑不偏移。",
-            "- **Sphinx / RST 文档格式解析增强**：修复含跨行合并分隔线（`|   +---+`）的 RST 网格表被错误折叠成单行的问题，修复 Sphinx 含前导空格中文斜体（`* 属于 ...*`）与代码块内下划线误识别，旧资料无需重新导入即可自动正常排版。",
-            "- **开箱即用独立桌面体验**：内置 PyInstaller 独立 Python Sidecar（免本地 Python 环境）、隐藏未配置密钥的虚拟环境变量占位项（全新安装直达干净引导页），并保留自定义数据/日志/备份目录与多协议模型中心（含 OpenCode Go）。",
+            "- **Craft 风格视觉焕新与水彩趣味元素**：重构浅色/深色双主题色彩体系（浅色告别偏黄浑浊、深色告别灰雾感，采用纯净白纸与深邃黑曜石配色、减少硬边框），并在探索首页、资料卡片、学习统计与空状态融入原创轻量 SVG 水彩晕染画风。",
+            "- **资料库网格 & 列表双视图彻底重设计**：告别廉价深色纯色块与清一色 `VAULT` 列表——自动识别真实文件格式（`TXT`/`MD`/`PDF`/`DOCX` 等）、智能提炼文档标题与去符号正文摘要，网格视图升级为水彩信笺预览卡，列表视图支持 27 寸宽屏结构化分栏与路径标识，海量文件夹一目了然。",
+            "- **探索首页环岛视差动效 & 27 寸全屏自适应**：首页环岛卡片升级为水彩信笺风格，新增 60fps 鼠标视差纵深动效与「换一批」错峰入场动画；同步强化宽屏侧边栏存在感，并将学习记录页重构为 27 寸自适应 Bento 仪表盘（时间胶囊满宽伸缩 + 专注时长/收录多维柱状图）。",
+            "- **正文在线编辑 & 文档格式深度增强**：阅读器新增「编辑正文」模式（支持 Markdown 快捷工具栏、实时分栏预览、`Ctrl+S` 保存并自动刷新全文检索索引）；后端与前端同步新增 Sphinx/RST 缩进中文正文自动还原、`.. note::`/`Added in version` 提示引用块美化。",
+            "- **内置应用更新检查**：设置 → 关于页面新增 GitHub Releases 自动版本检测，支持一键检查更新、预览更新日志并直达新版安装包下载，侧边栏同步提供非打扰式新版本红/蓝点提示。",
             "",
             "---",
             "",
             "### English Highlights",
             "",
-            "- **Full 8-Slot Explore Orbit Ring & Batch Rotation**: Fixed the Explore Home floating ring showing only 4 cards when many sources were imported with zero notes; it now dynamically fills all 8 balanced slots and adds a one-click **Shuffle / Next Batch** control for libraries with 8+ items.",
-            "- **Annotation Blank-Line Fix**: Fixed multi-paragraph highlights and wavy underlines accidentally wrapping inter-block whitespace text nodes into `<mark>` elements (which caused extra blank lines between paragraphs) and smoothed wavy/solid underlines with `text-decoration-skip-ink: none`.",
-            "- **Sphinx / RST Format Parsing Upgrades**: Added support for RST grid tables containing row-span partial separators (`|   +---+`), fixed Sphinx spaced CJK inline emphasis (`* ...*`), and guarded RST heading detection inside fenced code blocks — applied both at import time and render time for existing documents.",
-            "- **Standalone Out-of-the-Box Desktop Release**: Ships with a self-contained PyInstaller Python Sidecar (no local Python required), hides unconfigured environment model placeholders on fresh installs, and includes customizable Data/Log/Backup folders plus the multi-protocol AI Model Hub (incl. OpenCode Go)."
+            "- **Craft-Inspired Palette & Original Watercolor Art**: Rebuilt light & dark color tokens (crisp alabaster white without yellow cast, deep obsidian dark without grey haze, minimal hairline borders) paired with lightweight inline SVG watercolor washes across Home, Library cards, Report banners, and empty states.",
+            "- **Redesigned Library Grid & List Views**: Replaced opaque dark bricks and indistinguishable `VAULT` list rows with airy watercolor stationery document cards, real file-format detection (`TXT`/`MD`/`PDF`/`DOCX`), promoted headings, clean Markdown-stripped excerpts, and full-width structured list columns for 27\" displays.",
+            "- **Parallax Orbit Ring Motion & 27\" Fullscreen Adaptive Layout**: Upgraded Home Orbit cards with smooth GPU mouse-parallax depth and staggered batch rotation animations; improved wide-screen sidebar presence and redesigned Learning Report into a responsive Bento dashboard with full-width 90-day heatmap and multi-metric reading/import activity charts.",
+            "- **In-Place Document Editing & Format Upgrades**: Added an inline **Edit Content** Markdown editor directly inside the Document Reader (formatting bar, live split preview, `Ctrl+S` save + automatic FTS5 re-indexing), plus Sphinx/RST indented CJK prose dedenting and admonition/version callout rendering.",
+            "- **In-App Update Checker**: Added GitHub Releases update detection (`GET /api/v1/system/update-check`) in Settings → About with one-click check, release notes preview, direct installer download, and a quiet sidebar indicator when a newer release is available."
           )
           $notes -join "`n" | Set-Content -Path release_notes.md -Encoding utf8
 

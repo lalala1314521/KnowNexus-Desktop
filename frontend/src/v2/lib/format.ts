@@ -53,15 +53,134 @@ const SOURCE_TYPE_TINTS: Record<string, string> = {
   PDF: "#e11d48",
   MD: "#2563eb",
   DOCX: "#0284c7",
-  URL: "#059669",
-  TXT: "#7c3aed",
+  URL: "#0d9488",
+  TXT: "#6366f1",
+  RST: "#7c3aed",
+  HTML: "#ea580c",
   PY: "#d97706",
+  JSON: "#0891b2",
   正文: "#64748b",
+};
+
+const EXT_TO_FORMAT: Record<string, string> = {
+  pdf: "PDF",
+  md: "MD",
+  markdown: "MD",
+  docx: "DOCX",
+  txt: "TXT",
+  rst: "RST",
+  html: "HTML",
+  htm: "HTML",
+  py: "PY",
+  ts: "TS",
+  tsx: "TSX",
+  js: "JS",
+  json: "JSON",
+  ipynb: "IPYNB",
+  srt: "SRT",
+  vtt: "VTT",
 };
 
 export function sourceTypeTint(type?: string | null): string {
   const label = sourceTypeLabel(type);
   return SOURCE_TYPE_TINTS[label] ?? "#64748b";
+}
+
+/** Resolve real human-readable file format (PDF/MD/DOCX/TXT...) even for vault-imported files. */
+export function resolveSourceFormat(
+  source: Pick<SourceSummary, "type" | "source_name" | "title">,
+): string {
+  const rawType = (source.type || "").trim().toLowerCase();
+  if (rawType === "url" || rawType === "web") return "URL";
+  const pathCandidate = (source.source_name || source.title || "").trim();
+  const extMatch = pathCandidate.match(/\.([a-zA-Z0-9]{1,8})$/);
+  if (extMatch) {
+    const mapped = EXT_TO_FORMAT[extMatch[1].toLowerCase()];
+    if (mapped) return mapped;
+  }
+  if (rawType === "vault" || rawType === "file") return "TXT";
+  return sourceTypeLabel(source.type);
+}
+
+/** Extract concise filename & immediate parent folder from a full path or URL. */
+export function extractSourceLocation(sourceName?: string | null): {
+  fileName: string;
+  folderName: string;
+} {
+  const raw = (sourceName || "").trim();
+  if (!raw) return { fileName: "", folderName: "" };
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      return { fileName: u.hostname, folderName: "" };
+    } catch {
+      return { fileName: raw.slice(0, 32), folderName: "" };
+    }
+  }
+  const parts = raw.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return { fileName: "", folderName: "" };
+  const fileName = parts[parts.length - 1] ?? "";
+  const folderName = parts.length >= 2 ? parts[parts.length - 2] ?? "" : "";
+  return { fileName, folderName };
+}
+
+/** Strip raw Markdown/RST tokens so card & list excerpts read as clean prose. */
+export function cleanExcerptText(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/(^|\s)#{1,6}\s+/g, "$1")
+    .replace(/[*=~^#]{4,}/g, " ")
+    .replace(/[*_`~>]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Derive an editorial display title + clean excerpt for Library/Orbit cards.
+ * When `source.title` is a bare ASCII filename stem (e.g. `objimpl`) and `summary`
+ * begins with a Markdown heading (`# 对象实现支持 ...`), promotes that heading so
+ * large technical folders are immediately readable while preserving the filename pill.
+ */
+export function extractSourceDisplayMeta(
+  source: Pick<SourceSummary, "type" | "title" | "source_name" | "summary">,
+): {
+  displayTitle: string;
+  excerpt: string;
+  fileName: string;
+  folderName: string;
+  format: string;
+  formatTint: string;
+} {
+  const baseTitle = cleanDisplayTitle(source.title || source.source_name);
+  const { fileName, folderName } = extractSourceLocation(source.source_name);
+  const format = resolveSourceFormat(source);
+  const formatTint = sourceTypeTint(format);
+  const rawSummary = (source.summary || "").trim();
+
+  let displayTitle = baseTitle;
+  let excerptSource = rawSummary;
+
+  const isBareSlugTitle = /^[a-z0-9_.-]{1,36}$/i.test(baseTitle);
+  if (isBareSlugTitle && rawSummary.startsWith("#")) {
+    const headingMatch = rawSummary.match(/^#{1,4}\s+([^\r\n#]{2,42})(?:\s+([\s\S]*))?$/);
+    if (headingMatch) {
+      const candidateHeading = headingMatch[1].trim();
+      // If heading has clear CJK or human words followed by body separated by space, split cleanly
+      const splitIdx = candidateHeading.search(/\s{2,}|[。！？]/);
+      const cleanHeading =
+        splitIdx > 1 ? candidateHeading.slice(0, splitIdx).trim() : candidateHeading;
+      if (cleanHeading.length >= 2 && cleanHeading.length <= 36 && cleanHeading !== baseTitle) {
+        displayTitle = cleanHeading;
+        excerptSource = rawSummary.slice(rawSummary.indexOf(cleanHeading) + cleanHeading.length).trim();
+      }
+    }
+  }
+
+  const excerpt = cleanExcerptText(excerptSource || rawSummary);
+  return { displayTitle, excerpt, fileName, folderName, format, formatTint };
 }
 
 /** Strip Sphinx/RST underline runs (*** / ===) and Markdown heading hashes from display titles. */

@@ -15,6 +15,96 @@ const DOCTEST_PROMPT_RE = /^[ \t]*>>>(?:[ \t]|$)/;
 const DOUBLE_QUOTED_LITERAL_RE = /""([^"\n]+?)""/g;
 const SPHINX_SPACED_EMPHASIS_RE =
   /(\S)[ \t]+\*[ \t]+([^\n*]*[\u3000-\u9fff][^\n*]*?)\*(?=[ \t]|$|[，。；：、！？）)])/g;
+const RST_ADMONITION_RE =
+  /^[ \t]*\.\.[ \t]+(note|warning|tip|important|caution|seealso|versionadded|versionchanged|deprecated)::[ \t]*(.*)$/i;
+const SPHINX_VERSION_LINE_RE =
+  /^[ \t]*(Added in version|Changed in version|Deprecated since version)[ \t]+([^\n]+?)\.?[ \t]*$/;
+const CODE_LINE_HINT_RE =
+  /^(?:def |class |import |from |return |if |for |while |try:|except|elif |else:|with |async |const |let |var |function |public |private |#include|struct |typedef |\/\/|\/\*|>>>|\.\.\.)/;
+
+const ADMONITION_LABELS: Record<string, string> = {
+  note: "提示",
+  tip: "技巧",
+  warning: "注意",
+  important: "重要",
+  caution: "警告",
+  seealso: "参见",
+  versionadded: "版本新增",
+  versionchanged: "版本变更",
+  deprecated: "已弃用",
+};
+
+function dedentSphinxCjkProse(lines: string[]): string[] {
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    const leading = line.length - line.replace(/^ +/, "").length;
+    const cjkCount = (trimmed.match(/[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/g) ?? []).length;
+    if (
+      leading >= 4 &&
+      leading <= 8 &&
+      trimmed &&
+      !/^(?:#|-|\*|\+|>|\||\.\. |>>>)/.test(trimmed) &&
+      !CODE_LINE_HINT_RE.test(trimmed) &&
+      cjkCount >= 4 &&
+      !/[{};]$/.test(trimmed)
+    ) {
+      out.push(trimmed);
+    } else {
+      out.push(line);
+    }
+  }
+  return out;
+}
+
+function convertRstAdmonitions(lines: string[]): string[] {
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    const adm = line.match(RST_ADMONITION_RE);
+    if (adm) {
+      const kind = adm[1].toLowerCase();
+      const rest = adm[2].trim();
+      const label = ADMONITION_LABELS[kind] ?? kind;
+      out.push(rest ? `> **${label}**：${rest}` : `> **${label}**`);
+      continue;
+    }
+    const ver = line.match(SPHINX_VERSION_LINE_RE);
+    if (ver) {
+      const verb = ver[1];
+      const verNum = ver[2].trim();
+      const label = verb.startsWith("Added")
+        ? "版本新增"
+        : verb.startsWith("Changed")
+          ? "版本变更"
+          : "版本弃用";
+      out.push(`> **${label}**：${verNum}`);
+      continue;
+    }
+    out.push(line);
+  }
+  return out;
+}
 
 function isPartialGridSep(line: string): boolean {
   if (GRID_PARTIAL_SEP_RE.test(line) && /[-=]{2,}/.test(line)) return true;
@@ -424,7 +514,21 @@ export function normalizeDisplayMarkdown(content: string): string {
   const hasDoubleQuoted = content.includes('""');
   const hasSpacedEmphasis = /\S[ \t]+\*[ \t]+[^\n*]*[\u3000-\u9fff]/.test(content);
   const hasCjkNewline = /[\u3000-\u9fff]\r?\n[\u3000-\u9fff]/.test(content);
-  if (!hasGrid && !hasSimple && !hasDoctest && !hasDoubleQuoted && !hasSpacedEmphasis && !hasCjkNewline) {
+  const hasIndentedCjk = /^ {4,8}[^\s#*+>|`][^\n]*[\u3000-\u9fff]/m.test(content);
+  const hasAdmonition =
+    /^[ \t]*(?:\.\.[ \t]+(?:note|warning|tip|important|caution|seealso|versionadded|versionchanged|deprecated)::|(?:Added in version|Changed in version|Deprecated since version)[ \t]+)/im.test(
+      content,
+    );
+  if (
+    !hasGrid &&
+    !hasSimple &&
+    !hasDoctest &&
+    !hasDoubleQuoted &&
+    !hasSpacedEmphasis &&
+    !hasCjkNewline &&
+    !hasIndentedCjk &&
+    !hasAdmonition
+  ) {
     return content;
   }
 
@@ -432,6 +536,8 @@ export function normalizeDisplayMarkdown(content: string): string {
   if (hasGrid) lines = convertRstGridTables(lines);
   if (hasSimple) lines = convertRstSimpleTables(lines);
   if (hasDoctest) lines = convertPythonDoctestBlocks(lines);
+  if (hasIndentedCjk) lines = dedentSphinxCjkProse(lines);
+  if (hasAdmonition) lines = convertRstAdmonitions(lines);
   if (hasCjkNewline) lines = unwrapCjkProseLines(lines);
   if (hasDoubleQuoted || hasSpacedEmphasis) lines = cleanSphinxInlineLiterals(lines);
   return lines.join("\n");

@@ -25,6 +25,7 @@ import {
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
+import { WatercolorHeroWash, WatercolorSpotArt } from "../../components/ui/WatercolorArt";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -39,6 +40,7 @@ import { cleanDisplayTitle, errorMessage, formatShortDate } from "../../lib/form
 import { buildKnowledgeHref } from "../../lib/navigation";
 import { buildStudyHeatmap, toLocalDateKey } from "../../lib/studioLogic";
 import { useUiStore } from "../../stores/uiStore";
+import "../../styles/report.css";
 
 type DayRange = 7 | 5 | 3;
 
@@ -128,8 +130,27 @@ export default function ReportPage() {
 
   const [range, setRange] = useState<DayRange>(7);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [chartMode, setChartMode] = useState<"auto" | "reading" | "knowledge">("auto");
 
   const days = useMemo(() => (report?.activity ?? []).slice(-range), [report?.activity, range]);
+  const enrichedDays = useMemo(() => {
+    const importedByDay = new Map<string, number>();
+    for (const s of sources) {
+      const key = toLocalDateKey(s.captured_at);
+      if (key) importedByDay.set(key, (importedByDay.get(key) ?? 0) + 1);
+    }
+    return days.map((d) => ({
+      ...d,
+      minutesValue: Number(d.minutes ?? 0),
+      importedSources: importedByDay.get(toLocalDateKey(d.date) || d.date) ?? 0,
+    }));
+  }, [days, sources]);
+
+  const resolvedChartMode: "reading" | "knowledge" = useMemo(() => {
+    if (chartMode !== "auto") return chartMode;
+    const hasKnowledge = enrichedDays.some((d) => d.new_concepts > 0 || d.new_links > 0);
+    return hasKnowledge ? "knowledge" : "reading";
+  }, [chartMode, enrichedDays]);
 
   const heatmap = useMemo(() => {
     const counts = new Map<string, number>();
@@ -263,228 +284,300 @@ export default function ReportPage() {
             }
           />
         ) : (
-          <div className="max-w-5xl mx-auto space-y-6">
-            {/* Editorial Weekly Magazine Masthead */}
-            <section className="v2-section-group p-6 sm:p-7 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)]">
-                  <CalendarDays className="h-3.5 w-3.5" />
-                  本周知识沉淀
-                </span>
-                {heatmap.streak > 0 ? (
-                  <Badge variant="warm" className="tabular-nums">
-                    <Flame className="h-3 w-3" />
-                    连续记录 {heatmap.streak} 天
-                  </Badge>
-                ) : null}
+          <div style={{ maxWidth: 1440 }} className="mx-auto space-y-5">
+            {/* Editorial Weekly Magazine Masthead with Delicate Watercolor Wash */}
+            <section className="relative overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 sm:p-7 space-y-5 shadow-xs">
+              <div className="absolute inset-0 pointer-events-none">
+                <WatercolorHeroWash tone="report" />
               </div>
-
-              <h2 className="reader-serif text-xl sm:text-2xl font-semibold text-[var(--ink-primary)] leading-snug">
-                {buildWeeklyStory(report, heatmap.streak)}
-              </h2>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 border-t border-[var(--border-default)]">
-                {[
-                  { label: "本周新概念", value: formatNum(report.new_concepts), hint: "近 7 天写入" },
-                  { label: "本周新连线", value: formatNum(report.new_links), hint: "近 7 天建立" },
-                  { label: "知识总量", value: formatNum(report.total_concepts), hint: "全局概念快照" },
-                  {
-                    label: "收录资料",
-                    value: formatNum(overview?.sources ?? sources.length),
-                    hint: overview
-                      ? `${formatNum(overview.notes)} 随记 · ${formatNum(overview.annotations)} 划线`
-                      : "个人资料库总量",
-                  },
-                ].map((kpi) => (
-                  <div key={kpi.label} className="space-y-1">
-                    <p className="text-xs text-[var(--ink-secondary)]">{kpi.label}</p>
-                    <p className="reader-serif text-2xl font-semibold text-[var(--ink-primary)] tabular-nums leading-none">
-                      {kpi.value}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)] tabular-nums">{kpi.hint}</p>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            {/* Interactive 90-Day Footprint Heatmap */}
-            <section className="v2-section-group p-5 sm:p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">
-                    近 90 天时间胶囊
-                  </h2>
-                  <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-                    点击任意一天的小方块，回看当日导入的资料与生成的知识脉络
-                  </p>
-                </div>
-                <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-                  活跃 {heatmap.activeDays} / 91 天
-                </span>
-              </div>
-
-              <div className="overflow-x-auto pb-1">
-                <div
-                  className="grid gap-1"
-                  style={{
-                    gridTemplateRows: "repeat(7, 13px)",
-                    gridAutoFlow: "column",
-                    width: "max-content",
-                  }}
-                >
-                  {heatmap.cells.map((cell) => {
-                    const active = focusedDate === cell.date;
-                    return (
-                      <button
-                        key={cell.date}
-                        type="button"
-                        aria-pressed={active}
-                        aria-label={`${cell.date}，${cell.count} 项记录`}
-                        title={`${cell.date} · ${cell.count > 0 ? `${cell.count} 项学习记录` : "无记录"}`}
-                        onClick={() => setSelectedDate(cell.date)}
-                        className={cn(
-                          "h-3 w-3 rounded-xs transition-opacity hover:opacity-85",
-                          active && "ring-2 ring-[var(--warm)] ring-offset-1",
-                        )}
-                        style={{
-                          backgroundColor:
-                            cell.level === 0
-                              ? "var(--bg-surface)"
-                              : cell.level === 1
-                                ? "color-mix(in srgb, var(--accent) 28%, var(--bg-surface))"
-                                : cell.level === 2
-                                  ? "color-mix(in srgb, var(--accent) 52%, var(--bg-surface))"
-                                  : cell.level === 3
-                                    ? "color-mix(in srgb, var(--accent) 78%, var(--bg-surface))"
-                                    : "var(--accent)",
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Selected Day Footprint Detail */}
-              {dayFootprint ? (
-                <div className="pt-3.5 border-t border-[var(--border-default)] space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[var(--ink-primary)] tabular-nums">
-                      {dayFootprint.date} · 当日知识足迹
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-secondary)] tabular-nums">
-                      {dayFootprint.activityRow ? (
-                        <>
-                          <span>新增概念 {dayFootprint.activityRow.new_concepts}</span>
-                          <span>·</span>
-                          <span>新增关系 {dayFootprint.activityRow.new_links}</span>
-                          {dayFootprint.activityRow.minutes ? (
-                            <>
-                              <span>·</span>
-                              <span>研读 {dayFootprint.activityRow.minutes} 分钟</span>
-                            </>
-                          ) : null}
-                        </>
-                      ) : (
-                        <span>{dayFootprint.cellCount > 0 ? `共 ${dayFootprint.cellCount} 项活动` : "这一天在休息，没有记录"}</span>
-                      )}
-                    </div>
-                  </div>
-
-                  {dayFootprint.daySources.length > 0 || dayFootprint.dayGraphs.length > 0 ? (
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {dayFootprint.daySources.map((src) => (
-                        <Link
-                          key={src.id}
-                          to={
-                            src.latest_version_id
-                              ? `/sources/${encodeURIComponent(src.id)}?version_id=${encodeURIComponent(src.latest_version_id)}`
-                              : `/sources/${encodeURIComponent(src.id)}`
-                          }
-                          className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
-                        >
-                          <BookOpen className="h-3 w-3 text-[var(--warm)]" />
-                          <span className="max-w-xs truncate">{cleanDisplayTitle(src.title || src.source_name)}</span>
-                        </Link>
-                      ))}
-                      {dayFootprint.dayGraphs.map((g) => (
-                        <Link
-                          key={g.id}
-                          to={buildKnowledgeHref({ graph: g.id })}
-                          className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
-                        >
-                          <GitBranch className="h-3 w-3 text-[var(--accent)]" />
-                          <span className="max-w-xs truncate">{cleanDisplayTitle(g.title)}</span>
-                        </Link>
-                      ))}
-                    </div>
+              <div className="relative z-10 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)]">
+                    <CalendarDays className="h-3.5 w-3.5" />
+                    本周知识沉淀
+                  </span>
+                  {heatmap.streak > 0 ? (
+                    <Badge variant="warm" className="tabular-nums">
+                      <Flame className="h-3 w-3" />
+                      连续记录 {heatmap.streak} 天
+                    </Badge>
                   ) : null}
                 </div>
-              ) : null}
 
-              <div className="flex items-center justify-end gap-1.5 text-xs text-[var(--ink-muted)]">
-                <span>少</span>
-                {[0, 1, 2, 3, 4].map((lv) => (
-                  <span
-                    key={lv}
-                    className="h-2.5 w-2.5 rounded-xs"
-                    style={{
-                      backgroundColor:
-                        lv === 0
-                          ? "var(--bg-surface)"
-                          : lv === 1
-                            ? "color-mix(in srgb, var(--accent) 28%, var(--bg-surface))"
-                            : lv === 2
-                              ? "color-mix(in srgb, var(--accent) 52%, var(--bg-surface))"
-                              : lv === 3
-                                ? "color-mix(in srgb, var(--accent) 78%, var(--bg-surface))"
-                                : "var(--accent)",
-                    }}
-                  />
-                ))}
-                <span>多</span>
+                <h2 className="reader-serif text-xl sm:text-2xl font-semibold text-[var(--ink-primary)] leading-snug max-w-4xl">
+                  {buildWeeklyStory(report, heatmap.streak)}
+                </h2>
+
+                <div className="v2-report-kpis pt-4 border-t border-[var(--border-default)]">
+                  {[
+                    {
+                      label: "收录资料",
+                      value: formatNum(overview?.sources ?? sources.length),
+                      hint: overview
+                        ? `${formatNum(overview.notes)} 随记 · ${formatNum(overview.annotations)} 划线`
+                        : "个人资料库总量",
+                    },
+                    {
+                      label: "累计专注",
+                      value:
+                        typeof report.learning_minutes === "number"
+                          ? `${formatNum(report.learning_minutes)}m`
+                          : "—",
+                      hint: "阅读与整理计时",
+                    },
+                    { label: "本周新概念", value: formatNum(report.new_concepts), hint: "近 7 天写入" },
+                    { label: "本周新连线", value: formatNum(report.new_links), hint: "近 7 天建立" },
+                    { label: "知识总量", value: formatNum(report.total_concepts), hint: "全局概念快照" },
+                  ].map((kpi) => (
+                    <div key={kpi.label} className="space-y-1">
+                      <p className="text-xs text-[var(--ink-secondary)]">{kpi.label}</p>
+                      <p className="reader-serif text-2xl font-semibold text-[var(--ink-primary)] tabular-nums leading-none">
+                        {kpi.value}
+                      </p>
+                      <p className="text-xs text-[var(--ink-muted)] tabular-nums">{kpi.hint}</p>
+                    </div>
+                  ))}
+                </div>
               </div>
             </section>
 
-            {/* Activity Chart */}
-            <section className="v2-section-group p-5 sm:p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)] tabular-nums">
-                    每日知识生长（近 {range} 天）
-                  </h2>
-                  <div className="mt-1 flex items-center gap-3 text-xs text-[var(--ink-muted)] tabular-nums">
-                    {typeof report.learning_minutes === "number" ? (
-                      <span className="inline-flex items-center gap-1">
-                        <Clock className="h-3 w-3" />
-                        累计专注 {formatNum(report.learning_minutes)} 分钟
-                      </span>
-                    ) : null}
+            {/* Adaptive 2-Column Bento Row: 90-Day Time Capsule + Multi-Metric Activity Chart */}
+            <div className="v2-report-bento">
+              {/* Interactive 90-Day Footprint Heatmap */}
+              <section className="v2-report-bento-main v2-section-group p-5 sm:p-6 flex flex-col justify-between gap-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">
+                      近 90 天时间胶囊
+                    </h2>
+                    <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                      点击任意一天的小方块，回看当日导入的资料、专注时长与生成的知识脉络
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3 text-xs text-[var(--ink-muted)] tabular-nums">
+                    <span>活跃 {heatmap.activeDays} / 91 天</span>
+                    <div className="hidden sm:flex items-center gap-1">
+                      <span>少</span>
+                      {[0, 1, 2, 3, 4].map((lv) => (
+                        <span
+                          key={lv}
+                          className="h-2.5 w-2.5 rounded-xs"
+                          style={{
+                            backgroundColor:
+                              lv === 0
+                                ? "var(--bg-surface)"
+                                : lv === 1
+                                  ? "color-mix(in srgb, var(--accent) 26%, var(--bg-surface))"
+                                  : lv === 2
+                                    ? "color-mix(in srgb, var(--accent) 50%, var(--bg-surface))"
+                                    : lv === 3
+                                      ? "color-mix(in srgb, var(--accent) 76%, var(--bg-surface))"
+                                      : "var(--accent)",
+                          }}
+                        />
+                      ))}
+                      <span>多</span>
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-4 text-xs text-[var(--ink-secondary)]">
-                  <span className="inline-flex items-center gap-1.5">
-                    <i className="h-2.5 w-2.5 rounded-xs bg-[var(--accent)]" />
-                    新增概念
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <i className="h-2.5 w-2.5 rounded-xs bg-[var(--warm)]" />
-                    新增关系
-                  </span>
-                </div>
-              </div>
 
-              {days.length > 0 ? (
-                <ActivityBarChart days={days} />
-              ) : (
-                <div className="py-10 text-center text-sm text-[var(--ink-muted)] flex flex-col items-center gap-2">
-                  <BarChart3 className="h-5 w-5" />
-                  <span className="tabular-nums">近 {range} 天暂无活动记录</span>
+                {/* Responsive full-width 13-week x 7-day capsule grid */}
+                <div className="w-full overflow-x-auto pb-1">
+                  <div
+                    className="grid gap-1.5"
+                    style={{
+                      minWidth: 320,
+                      gridTemplateRows: "repeat(7, minmax(14px, 1fr))",
+                      gridTemplateColumns: `repeat(${Math.max(13, Math.ceil(heatmap.cells.length / 7))}, minmax(14px, 1fr))`,
+                      gridAutoFlow: "column",
+                    }}
+                  >
+                    {heatmap.cells.map((cell) => {
+                      const active = focusedDate === cell.date;
+                      return (
+                        <button
+                          key={cell.date}
+                          type="button"
+                          aria-pressed={active}
+                          aria-label={`${cell.date}，${cell.count} 项记录`}
+                          title={`${cell.date} · ${cell.count > 0 ? `${cell.count} 项学习记录` : "无记录"}`}
+                          onClick={() => setSelectedDate(cell.date)}
+                          className={cn(
+                            "v2-report-cell",
+                            active && "ring-2 ring-[var(--warm)] ring-offset-1",
+                          )}
+                          style={{
+                            backgroundColor:
+                              cell.level === 0
+                                ? "var(--bg-surface)"
+                                : cell.level === 1
+                                  ? "color-mix(in srgb, var(--accent) 26%, var(--bg-surface))"
+                                  : cell.level === 2
+                                    ? "color-mix(in srgb, var(--accent) 50%, var(--bg-surface))"
+                                    : cell.level === 3
+                                      ? "color-mix(in srgb, var(--accent) 76%, var(--bg-surface))"
+                                      : "var(--accent)",
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
                 </div>
-              )}
-            </section>
 
-            {/* Bottom Two Columns: Domains + Top Concepts & Ex-Libris Stamp Wall */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                {/* Selected Day Footprint Detail */}
+                {dayFootprint ? (
+                  <div className="pt-3.5 border-t border-[var(--border-default)] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--ink-primary)] tabular-nums">
+                        {dayFootprint.date} · 当日知识足迹
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-secondary)] tabular-nums">
+                        {dayFootprint.daySources.length > 0 ? (
+                          <>
+                            <span>收录资料 {dayFootprint.daySources.length}</span>
+                            <span>·</span>
+                          </>
+                        ) : null}
+                        {dayFootprint.activityRow ? (
+                          <>
+                            <span>新增概念 {dayFootprint.activityRow.new_concepts}</span>
+                            <span>·</span>
+                            <span>新增关系 {dayFootprint.activityRow.new_links}</span>
+                            {dayFootprint.activityRow.minutes ? (
+                              <>
+                                <span>·</span>
+                                <span>研读 {dayFootprint.activityRow.minutes} 分钟</span>
+                              </>
+                            ) : null}
+                          </>
+                        ) : (
+                          <span>{dayFootprint.cellCount > 0 ? `共 ${dayFootprint.cellCount} 项活动` : "这一天在休息，没有记录"}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {dayFootprint.daySources.length > 0 || dayFootprint.dayGraphs.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {dayFootprint.daySources.slice(0, 8).map((src) => (
+                          <Link
+                            key={src.id}
+                            to={
+                              src.latest_version_id
+                                ? `/sources/${encodeURIComponent(src.id)}?version_id=${encodeURIComponent(src.latest_version_id)}`
+                                : `/sources/${encodeURIComponent(src.id)}`
+                            }
+                            className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
+                          >
+                            <BookOpen className="h-3 w-3 text-[var(--warm)]" />
+                            <span className="v2-report-chip-label">{cleanDisplayTitle(src.title || src.source_name)}</span>
+                          </Link>
+                        ))}
+                        {dayFootprint.daySources.length > 8 ? (
+                          <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-muted)] tabular-nums">
+                            +{dayFootprint.daySources.length - 8} 份
+                          </span>
+                        ) : null}
+                        {dayFootprint.dayGraphs.map((g) => (
+                          <Link
+                            key={g.id}
+                            to={buildKnowledgeHref({ graph: g.id })}
+                            className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
+                          >
+                            <GitBranch className="h-3 w-3 text-[var(--accent)]" />
+                            <span className="v2-report-chip-label">{cleanDisplayTitle(g.title)}</span>
+                          </Link>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+
+              {/* Multi-Metric Activity Chart */}
+              <section className="v2-report-bento-side v2-section-group p-5 sm:p-6 flex flex-col justify-between gap-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)] tabular-nums">
+                      {resolvedChartMode === "reading"
+                        ? `每日研读与收录（近 ${range} 天）`
+                        : `每日知识生长（近 ${range} 天）`}
+                    </h2>
+                    <div className="mt-1 flex items-center gap-3 text-xs text-[var(--ink-muted)] tabular-nums">
+                      {typeof report.learning_minutes === "number" ? (
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="h-3 w-3" />
+                          累计专注 {formatNum(report.learning_minutes)} 分钟
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setChartMode("reading")}
+                      className={cn(
+                        "px-2 py-1 rounded-md transition-colors",
+                        resolvedChartMode === "reading"
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      研读与收录
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChartMode("knowledge")}
+                      className={cn(
+                        "px-2 py-1 rounded-md transition-colors",
+                        resolvedChartMode === "knowledge"
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      概念与连线
+                    </button>
+                  </div>
+                </div>
+
+                {enrichedDays.length > 0 ? (
+                  <ActivityBarChart days={enrichedDays} mode={resolvedChartMode} />
+                ) : (
+                  <div className="py-10 text-center text-sm text-[var(--ink-muted)] flex flex-col items-center gap-2">
+                    <BarChart3 className="h-5 w-5" />
+                    <span className="tabular-nums">近 {range} 天暂无活动记录</span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-4 text-xs text-[var(--ink-secondary)]">
+                  {resolvedChartMode === "reading" ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5">
+                        <i className="h-2.5 w-2.5 rounded-xs bg-[var(--accent)]" />
+                        专注时长（分钟）
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <i className="h-2.5 w-2.5 rounded-xs bg-[var(--ok)]" />
+                        新收录资料
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1.5">
+                        <i className="h-2.5 w-2.5 rounded-xs bg-[var(--accent)]" />
+                        新增概念
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <i className="h-2.5 w-2.5 rounded-xs bg-[var(--warm)]" />
+                        新增关系
+                      </span>
+                    </>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            {/* Adaptive 3-Column Bottom Row: Domains + Recent Boards + Milestones */}
+            <div className="v2-report-bottom">
               {/* Active Domains */}
               <section className="v2-section-group p-5 sm:p-6 space-y-4">
                 <div className="flex items-center justify-between">
@@ -495,7 +588,10 @@ export default function ReportPage() {
                 </div>
 
                 {report.active_domains.length === 0 ? (
-                  <p className="py-6 text-center text-sm text-[var(--ink-muted)]">暂无已归类领域</p>
+                  <div className="py-6 flex flex-col items-center text-center gap-2">
+                    <WatercolorSpotArt kind="compass" className="w-20 h-16" />
+                    <p className="text-xs text-[var(--ink-muted)]">生成知识脉络后，将自动汇聚你的学科版图</p>
+                  </div>
                 ) : (
                   <ul className="space-y-3.5">
                     {(() => {
@@ -528,87 +624,89 @@ export default function ReportPage() {
                 )}
               </section>
 
-              {/* Recent Knowledge Boards + Ex-Libris Stamp Achievements */}
-              <div className="space-y-5">
-                <section className="v2-section-group p-5 sm:p-6 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">近期沉淀白板</h2>
-                    <Link to="/knowledge" className="text-xs font-medium text-[var(--accent)] hover:underline">
-                      全部白板 →
-                    </Link>
-                  </div>
-                  {graphs.length === 0 ? (
-                    <p className="py-4 text-center text-sm text-[var(--ink-muted)]">
+              {/* Recent Knowledge Boards */}
+              <section className="v2-section-group p-5 sm:p-6 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">近期沉淀白板</h2>
+                  <Link to="/knowledge" className="text-xs font-medium text-[var(--accent)] hover:underline">
+                    全部白板 →
+                  </Link>
+                </div>
+                {graphs.length === 0 ? (
+                  <div className="py-6 flex flex-col items-center text-center gap-2">
+                    <WatercolorSpotArt kind="books" className="w-20 h-16" />
+                    <p className="text-xs text-[var(--ink-muted)] leading-relaxed max-w-xs">
                       导入资料并生成知识脉络后，这里会汇总你近期整理的线索白板。
                     </p>
-                  ) : (
-                    <ul className="divide-y divide-[var(--border-default)]">
-                      {graphs.slice(0, 5).map((g) => (
-                        <li key={g.id} className="py-2.5 flex items-center justify-between gap-2">
-                          <Link
-                            to={buildKnowledgeHref({ graph: g.id })}
-                            className="text-sm font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] truncate"
-                          >
-                            {cleanDisplayTitle(g.title)}
-                          </Link>
-                          <span className="text-xs tabular-nums text-[var(--ink-muted)] shrink-0">
-                            {formatShortDate(g.updated_at || g.created_at)}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </section>
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-[var(--border-default)]">
+                    {graphs.slice(0, 6).map((g) => (
+                      <li key={g.id} className="py-2.5 flex items-center justify-between gap-2">
+                        <Link
+                          to={buildKnowledgeHref({ graph: g.id })}
+                          className="text-sm font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] truncate"
+                        >
+                          {cleanDisplayTitle(g.title)}
+                        </Link>
+                        <span className="text-xs tabular-nums text-[var(--ink-muted)] shrink-0">
+                          {formatShortDate(g.updated_at || g.created_at)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
 
-                {achievements.length > 0 ? (
-                  <section className="v2-section-group p-5 sm:p-6 space-y-3.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Award className="h-4 w-4 text-[var(--warm)]" />
-                        <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">阶段里程碑</h2>
-                      </div>
-                      <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-                        已达成 {achievements.filter((a) => a.unlocked).length} / {achievements.length}
-                      </span>
+              {/* Ex-Libris Stamp Achievements */}
+              {achievements.length > 0 ? (
+                <section className="v2-report-milestones v2-section-group p-5 sm:p-6 space-y-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Award className="h-4 w-4 text-[var(--warm)]" />
+                      <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">阶段里程碑</h2>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {achievements.map((ach) => {
-                        const pct = Math.round((ach.progress ?? 0) * 100);
-                        return (
-                          <div
-                            key={ach.id}
-                            className={cn(
-                              "relative rounded-xl p-3 flex items-center justify-between gap-2.5 transition-colors",
-                              ach.unlocked
-                                ? "bg-[var(--warm-soft)] text-[var(--ink-primary)]"
-                                : "bg-[var(--bg-surface)] text-[var(--ink-secondary)]",
-                            )}
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <span
-                                className={cn(
-                                  "h-7 w-7 rounded-full inline-flex items-center justify-center shrink-0",
-                                  ach.unlocked
-                                    ? "bg-[var(--warm)] text-[var(--accent-ink)]"
-                                    : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]",
-                                )}
-                              >
-                                <Stamp className="h-3.5 w-3.5" />
-                              </span>
-                              <div className="min-w-0">
-                                <p className="reader-serif text-xs font-semibold truncate">{ach.name}</p>
-                                <p className="text-xs text-[var(--ink-muted)] tabular-nums">
-                                  {ach.unlocked ? "已落印收藏" : `进度 ${pct}%`}
-                                </p>
-                              </div>
+                    <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                      已达成 {achievements.filter((a) => a.unlocked).length} / {achievements.length}
+                    </span>
+                  </div>
+                  <div className="v2-report-milestone-grid">
+                    {achievements.map((ach) => {
+                      const pct = Math.round((ach.progress ?? 0) * 100);
+                      return (
+                        <div
+                          key={ach.id}
+                          className={cn(
+                            "relative rounded-xl px-3 py-2.5 flex items-center justify-between gap-2.5 transition-colors",
+                            ach.unlocked
+                              ? "bg-[var(--warm-soft)] text-[var(--ink-primary)]"
+                              : "bg-[var(--bg-surface)] text-[var(--ink-secondary)]",
+                          )}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={cn(
+                                "h-7 w-7 rounded-full inline-flex items-center justify-center shrink-0",
+                                ach.unlocked
+                                  ? "bg-[var(--warm)] text-[var(--accent-ink)]"
+                                  : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]",
+                              )}
+                            >
+                              <Stamp className="h-3.5 w-3.5" />
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold truncate">{ach.name}</p>
+                              <p className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                                {ach.unlocked ? "已落印收藏" : `进度 ${pct}%`}
+                              </p>
                             </div>
                           </div>
-                        );
-                      })}
-                    </div>
-                  </section>
-                ) : null}
-              </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : null}
             </div>
           </div>
         )}
@@ -620,25 +718,36 @@ export default function ReportPage() {
 
 function ActivityBarChart({
   days,
+  mode,
 }: {
-  days: NonNullable<WeeklyReport["activity"]>;
+  days: Array<
+    NonNullable<WeeklyReport["activity"]>[number] & {
+      minutesValue: number;
+      importedSources: number;
+    }
+  >;
+  mode: "reading" | "knowledge";
 }) {
-  const width = 760;
-  const height = 210;
-  const pad = { top: 18, right: 16, bottom: 32, left: 36 };
+  const width = 540;
+  const height = 220;
+  const pad = { top: 20, right: 16, bottom: 30, left: 36 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
-  const maxVal = Math.max(4, ...days.map((d) => Math.max(d.new_concepts, d.new_links)));
+
+  const seriesA = days.map((d) => (mode === "reading" ? d.minutesValue : d.new_concepts));
+  const seriesB = days.map((d) => (mode === "reading" ? d.importedSources : d.new_links));
+  const rawMax = Math.max(4, ...seriesA, ...seriesB);
+  const maxVal = Math.ceil(rawMax);
   const yTicks = [0, Math.ceil(maxVal / 2), maxVal];
   const slotW = plotW / Math.max(1, days.length);
-  const barW = Math.min(22, slotW * 0.28);
+  const barW = Math.min(20, slotW * 0.28);
 
   return (
     <svg
       viewBox={`0 0 ${width} ${height}`}
-      className="w-full h-52 select-none"
+      className="v2-report-chart"
       role="img"
-      aria-label="每日新增概念与关系柱状图"
+      aria-label={mode === "reading" ? "每日专注研读与资料收录柱状图" : "每日新增概念与关系柱状图"}
     >
       {yTicks.map((tick) => {
         const y = pad.top + plotH - (tick / maxVal) * plotH;
@@ -653,20 +762,37 @@ function ActivityBarChart({
       })}
 
       {days.map((day, idx) => {
+        const valA = seriesA[idx];
+        const valB = seriesB[idx];
         const cx = pad.left + slotW * idx + slotW / 2;
-        const h1 = day.new_concepts > 0 ? Math.max(3, (day.new_concepts / maxVal) * plotH) : 0;
-        const h2 = day.new_links > 0 ? Math.max(3, (day.new_links / maxVal) * plotH) : 0;
+        const h1 = valA > 0 ? Math.max(4, (valA / maxVal) * plotH) : 0;
+        const h2 = valB > 0 ? Math.max(4, (valB / maxVal) * plotH) : 0;
         const base = pad.top + plotH;
         return (
           <g key={day.date}>
             {h1 > 0 ? (
-              <rect x={cx - barW - 2} y={base - h1} width={barW} height={h1} rx={4} fill="var(--accent)">
-                <title>{`${day.date} · 新增概念 ${day.new_concepts}`}</title>
+              <rect x={cx - barW - 2} y={base - h1} width={barW} height={h1} rx={5} fill="var(--accent)">
+                <title>
+                  {mode === "reading"
+                    ? `${day.date} · 专注研读 ${valA} 分钟`
+                    : `${day.date} · 新增概念 ${valA}`}
+                </title>
               </rect>
             ) : null}
             {h2 > 0 ? (
-              <rect x={cx + 2} y={base - h2} width={barW} height={h2} rx={4} fill="var(--warm)">
-                <title>{`${day.date} · 新增关系 ${day.new_links}`}</title>
+              <rect
+                x={cx + 2}
+                y={base - h2}
+                width={barW}
+                height={h2}
+                rx={5}
+                fill={mode === "reading" ? "var(--ok)" : "var(--warm)"}
+              >
+                <title>
+                  {mode === "reading"
+                    ? `${day.date} · 新收录资料 ${valB} 份`
+                    : `${day.date} · 新增关系 ${valB}`}
+                </title>
               </rect>
             ) : null}
             <text x={cx} y={height - 10} textAnchor="middle" fontSize="11" fill="var(--ink-muted)">

@@ -216,3 +216,21 @@
   inset: 0 2.5px;
   background: var(--accent);
 }
+
+/* Inline Markdown Source Editor Split Layout */
+.v2-doc-edit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.v2-doc-edit-grid[data-split="true"] > :nth-child(2) {
+  border-top: 1px solid var(--border-default);
+}
+@media (min-width: 1024px) {
+  .v2-doc-edit-grid[data-split="true"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .v2-doc-edit-grid[data-split="true"] > :nth-child(2) {
+    border-top: 0;
+    border-left: 1px solid var(--border-default);
+  }
+}

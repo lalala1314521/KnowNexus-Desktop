@@ -184,4 +184,19 @@ test("selectOrbitBatch fills all 8 orbit slots from 50+ sources when notes are e
   );
   assert.match(docPaneSrc, /function isInterBlockWhitespaceNode/);
   assert.match(docPaneSrc, /!isInterBlockWhitespaceNode\(current, root\)/);
+  assert.match(docPaneSrc, /updateSourceVersionContent/);
+});
+
+test("normalizeDisplayMarkdown dedents Sphinx indented CJK prose and converts RST admonitions", () => {
+  const input = [
+    "      返回两个复数的和，用 C 类型表示。",
+    "",
+    ".. warning:: 该宏仅适用于非空对象指针。",
+    "Added in version 3.12.",
+  ].join("\n");
+
+  const out = normalizeDisplayMarkdown(input);
+  assert.match(out, /^返回两个复数的和，用 C 类型表示。/m);
+  assert.match(out, /> \*\*注意\*\*：该宏仅适用于非空对象指针。/);
+  assert.match(out, /> \*\*版本新增\*\*：3\.12/);
 });

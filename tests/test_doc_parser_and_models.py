@@ -301,6 +301,29 @@ class CustomStoragePathsTests(unittest.TestCase):
         self.assertNotIn("+----------+", content)
         self.assertIn("const unsigned long Py_Version *属于 稳定 ABI 自 3.11 版起.*", content)
 
+    def test_rst_admonitions_dedent_cjk_and_update_check_semver(self) -> None:
+        from app.web.routers.system import _parse_semver_tuple
+
+        raw = "\n".join([
+            "      返回两个复数的和，用 C 类型表示。",
+            "",
+            ".. note:: 该接口自 3.11 起纳入稳定 ABI。",
+            "Added in version 3.11.",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "capi.txt"
+            fp.write_text(raw, encoding="utf-8")
+            parsed = parse_document(str(fp))
+        content = parsed["content"]
+        self.assertIn("返回两个复数的和，用 C 类型表示。", content)
+        self.assertNotIn("      返回两个复数的和", content)
+        self.assertIn("> **提示**：该接口自 3.11 起纳入稳定 ABI。", content)
+        self.assertIn("> **版本新增**：3.11", content)
+
+        self.assertGreater(_parse_semver_tuple("v0.2.1"), _parse_semver_tuple("0.2.0"))
+        self.assertGreater(_parse_semver_tuple("0.2.0"), _parse_semver_tuple("0.2.0-beta.1"))
+        self.assertEqual(_parse_semver_tuple("v0.2.0"), _parse_semver_tuple("0.2.0"))
+
 
 if __name__ == "__main__":
     unittest.main()

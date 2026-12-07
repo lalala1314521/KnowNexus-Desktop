@@ -1,4 +1,4 @@
-import type { Achievement, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
+import type { Achievement, AppUpdateCheckResult, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
 
 export const SIDECAR_TOKEN_HEADER = "X-KnowNexus-Token";
 
@@ -489,6 +489,11 @@ export const api = {
       `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/reparse`,
       { method: "POST" },
     ),
+  updateSourceVersionContent: (sourceId: string, versionId: string, parsedContent: string) =>
+    request<{ version: SourceDetail["versions"][number]; index_status: SourceIndexStatus; content_length: number }>(
+      `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/content`,
+      { method: "PATCH", body: JSON.stringify({ parsed_content: parsedContent }) },
+    ),
   sourceChunk: (sourceId: string, versionId: string, chunkId: string) => request<SourceVersionChunk>(`/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/chunks/${encodeURIComponent(chunkId)}`),
   sourceVersionChunks: (sourceId: string, versionId: string, limit = 500, afterId = "", signal?: AbortSignal) => request<SourceVersionChunkPage>(
     `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/chunks?limit=${Math.max(1, Math.min(limit, 500))}${afterId ? `&after_id=${encodeURIComponent(afterId)}` : ""}`,
@@ -596,6 +601,10 @@ export const api = {
   retryJob: (id: string) => request<{ id: string }>(`/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   resumeJob: (id: string, input: ResumeJobInput, signal?: AbortSignal) => requestResumeJob(id, input, signal),
   systemInfo: () => request<SystemRuntimeInfo>("/system/info"),
+  checkAppUpdate: (currentVersion?: string) =>
+    request<AppUpdateCheckResult>(
+      `/system/update-check${currentVersion ? `?current_version=${encodeURIComponent(currentVersion)}` : ""}`,
+    ),
   updateStoragePaths: (payload: {
     data_dir?: string | null;
     backup_dir?: string | null;

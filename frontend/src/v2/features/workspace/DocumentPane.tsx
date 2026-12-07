@@ -14,6 +14,7 @@ import { useNavigate } from "react-router-dom";
 import {
   AlertCircle,
   BookOpenText,
+  Columns2,
   Copy,
   Download,
   FileCode2,
@@ -21,8 +22,10 @@ import {
   GripVertical,
   Maximize2,
   Minimize2,
+  Pencil,
   Quote,
   RefreshCw,
+  Save,
   Sparkles,
   StickyNote,
   Trash2,
@@ -53,6 +56,7 @@ import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanDisplayTitle, errorMessage, formatDate, indexStatusLabel } from "../../lib/format";
 import { applyDomFindMarks, clearDomFindMarks } from "../../lib/inPageFind";
+import { toggleLinePrefix, wrapSelection, type EditResult } from "../../lib/markdownEdit";
 import { prefersReducedMotion, scrollIntoViewSafe } from "../../lib/motion";
 import { hasMathSyntax, type NoteObjectEmbed } from "../../lib/noteSyntax";
 import { deleteAnnotationWithUndo } from "../../lib/trashActions";
@@ -1020,6 +1024,11 @@ export function DocumentPane({
   const [findQuery, setFindQuery] = useState("");
   const [findMatchCount, setFindMatchCount] = useState(0);
   const [findActiveIndex, setFindActiveIndex] = useState(0);
+  const [editingContent, setEditingContent] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [editSplitPreview, setEditSplitPreview] = useState(true);
+  const [savingContent, setSavingContent] = useState(false);
+  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1038,6 +1047,8 @@ export function DocumentPane({
     setFindQuery("");
     setFindMatchCount(0);
     setFindActiveIndex(0);
+    setEditingContent(false);
+    setEditDraft("");
   }, [sourceId, activeVersionId]);
 
   useEffect(() => {
@@ -1565,6 +1576,66 @@ export function DocumentPane({
     }
   };
 
+  const applyDocEditAction = (
+    kind: "h2" | "h3" | "bold" | "italic" | "code" | "quote" | "bullet" | "todo" | "table",
+  ) => {
+    const el = editTextareaRef.current;
+    if (!el) return;
+    const value = editDraft;
+    const start = el.selectionStart ?? value.length;
+    const end = el.selectionEnd ?? value.length;
+    let res: EditResult | null = null;
+    if (kind === "h2") res = toggleLinePrefix(value, start, end, "## ");
+    else if (kind === "h3") res = toggleLinePrefix(value, start, end, "### ");
+    else if (kind === "quote") res = toggleLinePrefix(value, start, end, "> ");
+    else if (kind === "bullet") res = toggleLinePrefix(value, start, end, "- ");
+    else if (kind === "todo") res = toggleLinePrefix(value, start, end, "- [ ] ");
+    else if (kind === "bold") res = wrapSelection(value, start, end, "**");
+    else if (kind === "italic") res = wrapSelection(value, start, end, "*");
+    else if (kind === "code") res = wrapSelection(value, start, end, "`");
+    else if (kind === "table") {
+      const snippet = "\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n";
+      res = {
+        text: value.slice(0, start) + snippet + value.slice(end),
+        selectionStart: start + snippet.length,
+        selectionEnd: start + snippet.length,
+      };
+    }
+    if (!res) return;
+    setEditDraft(res.text);
+    const nextStart = res.selectionStart;
+    const nextEnd = res.selectionEnd;
+    window.requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextStart, nextEnd);
+    });
+  };
+
+  const handleSaveEditedContent = async () => {
+    if (!version || savingContent) return;
+    const cleaned = editDraft.trim();
+    if (!cleaned) {
+      pushToast({ kind: "error", title: "正文不能为空" });
+      return;
+    }
+    setSavingContent(true);
+    try {
+      await api.updateSourceVersionContent(sourceId, version.id, editDraft);
+      await Promise.all([refetchContent(), refetchIndex()]);
+      invalidateWorkspace();
+      setEditingContent(false);
+      pushToast({
+        kind: "success",
+        title: "已保存正文修改",
+        description: "排版视图与全文搜索索引均已同步更新。",
+      });
+    } catch (err) {
+      pushToast({ kind: "error", title: "保存正文失败", description: errorMessage(err) });
+    } finally {
+      setSavingContent(false);
+    }
+  };
+
   const handleGenerateGraph = async () => {
     if (!version || !text.trim()) return;
     const taskId = `gen-${sourceId}-${Date.now()}`;
@@ -1650,7 +1721,51 @@ export function DocumentPane({
         </Button>
       ) : null}
 
-      {!pdfMode ? (
+      {!pdfMode && text && version ? (
+        editingContent ? (
+          <div className="inline-flex items-center gap-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={savingContent}
+              onClick={() => setEditingContent(false)}
+              className="h-7 px-2 text-xs"
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={savingContent}
+              onClick={() => void handleSaveEditedContent()}
+              className="h-7 px-2.5 text-xs"
+            >
+              <Save className="h-3 w-3" />
+              {savingContent ? "保存中…" : "保存"}
+            </Button>
+          </div>
+        ) : (
+          <SimpleTooltip label="直接编辑该资料的 Markdown 排版正文">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setSqueezeMode(false);
+                setSelectionPopup(null);
+                setMarkPopover(null);
+                setEditDraft(text);
+                setEditingContent(true);
+              }}
+              className="h-7 px-2 text-xs"
+            >
+              <Pencil className="h-3 w-3" />
+              <span className="hidden sm:inline">编辑正文</span>
+            </Button>
+          </SimpleTooltip>
+        )
+      ) : null}
+
+      {!pdfMode && !editingContent ? (
         <SimpleTooltip label={renderMode === "markdown" ? "查看原文偏移视图" : "切回排版视图"}>
           <Button
             size="icon"
@@ -1896,6 +2011,92 @@ export function DocumentPane({
             onSendExcerptToBoard={onSendExcerptToBoard}
           />
         </Suspense>
+      ) : editingContent ? (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
+          {/* Compact Craft-style Markdown Formatting Bar */}
+          <div className="px-4 sm:px-6 py-2 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  { id: "h2", label: "H2" },
+                  { id: "h3", label: "H3" },
+                  { id: "bold", label: "加粗" },
+                  { id: "italic", label: "斜体" },
+                  { id: "code", label: "代码" },
+                  { id: "quote", label: "引用" },
+                  { id: "bullet", label: "列表" },
+                  { id: "todo", label: "任务" },
+                  { id: "table", label: "表格" },
+                ] as const
+              ).map((btn) => (
+                <button
+                  key={btn.id}
+                  type="button"
+                  onClick={() => applyDocEditAction(btn.id)}
+                  className="h-7 px-2 rounded-lg text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] transition-colors"
+                >
+                  {btn.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="hidden md:inline text-[11px] text-[var(--ink-muted)]">
+                Ctrl+S 保存修改
+              </span>
+              <button
+                type="button"
+                onClick={() => setEditSplitPreview((v) => !v)}
+                className={cn(
+                  "inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-medium transition-colors",
+                  editSplitPreview
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)]",
+                )}
+              >
+                <Columns2 className="h-3.5 w-3.5" />
+                分栏预览
+              </button>
+            </div>
+          </div>
+
+          <div
+            data-split={editSplitPreview ? "true" : "false"}
+            className="flex-1 min-h-0 v2-doc-edit-grid overflow-hidden"
+          >
+            <textarea
+              ref={editTextareaRef}
+              value={editDraft}
+              onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                  e.preventDefault();
+                  void handleSaveEditedContent();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditingContent(false);
+                }
+              }}
+              spellCheck={false}
+              aria-label="编辑资料 Markdown 正文"
+              className="w-full h-full min-h-0 p-6 sm:p-8 bg-[var(--bg-surface)] text-sm font-mono leading-relaxed text-[var(--ink-primary)] focus:outline-none resize-none overflow-y-auto"
+            />
+            {editSplitPreview ? (
+              <div className="min-h-0 overflow-y-auto px-6 sm:px-8 py-6 bg-[var(--bg-canvas)]">
+                <div
+                  style={
+                    {
+                      "--doc-font-size": `${readerFontSize}px`,
+                      "--doc-line-height": String(readerLineHeight),
+                    } as CSSProperties
+                  }
+                  className={cn("max-w-3xl mx-auto", readerFont === "serif" && "reader-serif")}
+                >
+                  <MarkdownView content={editDraft} headingStyle={readerHeadingStyle} />
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
       ) : (
         <div
           ref={readerStageRef}
