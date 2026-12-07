@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
-import { BarChart3, FileUp, PanelLeft, Plus, Search, Settings } from "lucide-react";
+import { BarChart3, FileUp, Minimize2, PanelLeft, Plus, Search, Settings } from "lucide-react";
 import { AppMenuBar } from "../components/desktop/AppMenuBar";
 import { DesktopContextMenu } from "../components/desktop/DesktopContextMenu";
 import { PageHeaderRegistrationContext } from "../components/desktop/DesktopPageHeader";
@@ -197,11 +197,6 @@ export function AppShell({
 
   const isWorkspaceRoute =
     location.pathname.startsWith("/sources/") || location.pathname === "/ask";
-  useEffect(() => {
-    if (!isWorkspaceRoute && zenMode) {
-      setZenMode(false);
-    }
-  }, [isWorkspaceRoute, zenMode, setZenMode]);
 
   useEffect(() => {
     const media = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -240,6 +235,21 @@ export function AppShell({
           return;
         }
         clearChord();
+      }
+
+      // 专注模式下按 Escape 快速退出（无弹窗/命令面板遮挡时生效）
+      if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        const uiState = useUiStore.getState();
+        if (
+          uiState.zenMode &&
+          !uiState.commandOpen &&
+          !uiState.shortcutSheetOpen &&
+          !uiState.importOpen &&
+          !document.querySelector('[role="dialog"]')
+        ) {
+          uiState.setZenMode(false);
+          return;
+        }
       }
 
       // 命令中枢：菜单、快捷键与后续命令面板共享同一份 COMMANDS 定义。
@@ -319,7 +329,7 @@ export function AppShell({
     return location.pathname === to || location.pathname.startsWith(`${to}/`);
   };
 
-  const hideChrome = detached || (zenMode && isWorkspaceRoute);
+  const hideChrome = detached || zenMode;
 
   return (
     <div
@@ -393,6 +403,18 @@ export function AppShell({
             {children}
           </PageHeaderRegistrationContext.Provider>
         </main>
+
+        {/* Global Floating Exit Focus Mode Pill (workspace routes render their own reader zen pill) */}
+        {zenMode && !detached && !isWorkspaceRoute ? (
+          <button
+            type="button"
+            onClick={() => setZenMode(false)}
+            className="v2-glass-surface v2-pressable v2-pop-in fixed bottom-5 right-5 z-40 inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+          >
+            <Minimize2 className="h-3.5 w-3.5" />
+            退出专注模式 (Esc)
+          </button>
+        ) : null}
 
         {/* Restrained fallback indicator for detached windows whose page has no DesktopPageHeader yet */}
         {detached && pageHeaderCount === 0 ? (

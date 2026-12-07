@@ -32,6 +32,7 @@ import { AnimatedTabs, type AnimatedTabItem } from "../../components/ui/Tabs";
 import { cn } from "../../lib/cn";
 import { desktopBridge } from "../../lib/desktopBridge";
 import { errorMessage } from "../../lib/format";
+import "../../styles/search.css";
 import {
   SEARCH_TYPE_LABELS,
   SEARCH_TYPE_ORDER,
@@ -84,11 +85,13 @@ function SnippetLine({ segments }: { segments: ReturnType<typeof sliceSnippetRan
 
 function SearchResultRow({
   entry,
+  index,
   active,
   onOpen,
   buttonRef,
 }: {
   entry: SearchResultEntry;
+  index: number;
   active: boolean;
   onOpen: () => void;
   buttonRef: (element: HTMLButtonElement | null) => void;
@@ -104,8 +107,9 @@ function SearchResultRow({
       onClick={onOpen}
       aria-current={active ? "true" : undefined}
       title="Enter 打开 · Ctrl + Enter 在新窗口打开"
+      style={{ animationDelay: `${Math.min(Math.max(index, 0), 8) * 32}ms` }}
       className={cn(
-        "w-full text-left rounded-xl border px-3.5 py-3 transition-colors",
+        "v2-search-row-enter w-full text-left rounded-xl border px-3.5 py-3",
         active
           ? "border-[var(--accent)] bg-[var(--accent-soft)]"
           : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]",
@@ -635,6 +639,7 @@ export default function SearchPage() {
                           <SearchResultRow
                             key={searchEntryKey(entry)}
                             entry={entry}
+                            index={index}
                             active={index >= 0 && index === selectedIndex}
                             buttonRef={(element) => {
                               itemRefs.current[index] = element;

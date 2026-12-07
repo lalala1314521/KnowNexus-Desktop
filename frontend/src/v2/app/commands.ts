@@ -182,12 +182,17 @@ const COMMAND_SPECS: CommandSpec[] = [
     id: "view.zen",
     label: "专注模式",
     group: "视图",
-    description: "退出专注模式（专注模式开启时可用）",
-    accelerator: "Escape",
-    allowInEditable: true,
-    preventDefault: false,
-    when: () => ui().zenMode,
-    run: () => ui().toggleZenMode(),
+    description: "进入或退出专注模式（隐藏侧边栏与顶部菜单，按 Esc 退出）",
+    run: () => {
+      const state = ui();
+      const next = !state.zenMode;
+      state.setZenMode(next);
+      state.pushToast({
+        kind: "info",
+        title: next ? "已进入专注模式" : "已退出专注模式",
+        description: next ? "已隐藏侧边栏与顶部菜单，按 Esc 或点右下角按钮可随时退出。" : undefined,
+      });
+    },
   },
 
   // 转到

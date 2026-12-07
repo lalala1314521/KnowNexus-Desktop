@@ -60,7 +60,7 @@ import {
   type ReaderMetaSnapshot,
 } from "./DocumentPane";
 import { FloatingIslandContainer } from "./FloatingIslandContainer";
-import { NotesConnectIsland, type DroppedSelectionPayload } from "./NotesConnectIsland";
+import { NEXUS_SELECTION_MIME, NotesConnectIsland, type DroppedSelectionPayload } from "./NotesConnectIsland";
 
 const LazyRelationGraphCanvas = lazy(() =>
   import("../knowledge/RelationGraphCanvas").then((mod) => ({ default: mod.RelationGraphCanvas })),
@@ -149,6 +149,31 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   // Parallel Spatial Whiteboard Panel for `/sources/:sourceId` (LiquidText x Kinopio reading flow)
   const [parallelBoardOpen, setParallelBoardOpen] = useState(false);
   const [pendingBoardExcerpt, setPendingBoardExcerpt] = useState<PendingBoardExcerpt | null>(null);
+  const [draggingExcerpt, setDraggingExcerpt] = useState(false);
+  const [edgeWakeHovering, setEdgeWakeHovering] = useState(false);
+  const edgeWakeTimerRef = useRef<number | null>(null);
+
+  const clearEdgeWakeTimer = useCallback(() => {
+    if (edgeWakeTimerRef.current !== null) {
+      window.clearTimeout(edgeWakeTimerRef.current);
+      edgeWakeTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleGlobalDragEnd = () => {
+      clearEdgeWakeTimer();
+      setDraggingExcerpt(false);
+      setEdgeWakeHovering(false);
+    };
+    window.addEventListener("dragend", handleGlobalDragEnd);
+    window.addEventListener("drop", handleGlobalDragEnd);
+    return () => {
+      clearEdgeWakeTimer();
+      window.removeEventListener("dragend", handleGlobalDragEnd);
+      window.removeEventListener("drop", handleGlobalDragEnd);
+    };
+  }, [clearEdgeWakeTimer]);
   const { data: graphsList = [] } = useGraphsQuery();
   const matchedSourceGraph = useMemo(
     () =>
@@ -715,7 +740,19 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   // Borderless Document Reader + Frosted-Glass Floating Plugin Islands (`/sources/:sourceId`)
   return (
     <TooltipProvider>
-      <div className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-[var(--bg-surface)]">
+      <div
+        className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-[var(--bg-surface)]"
+        onDragStart={(e) => {
+          if (parallelBoardOpen) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest("input, textarea")) return;
+          const hasSelectionText = Boolean(window.getSelection()?.toString().trim());
+          const hasExcerptHandle = Boolean(target?.closest("[data-excerpt-drag='true']"));
+          if (hasSelectionText || hasExcerptHandle) {
+            setDraggingExcerpt(true);
+          }
+        }}
+      >
         {zenActive ? (
           <button
             type="button"
@@ -778,7 +815,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   setParams(next, { replace: true });
                 }}
                 onAskSelection={handleAskSelection}
-                onSendExcerptToBoard={parallelBoardOpen ? handleSendExcerptToParallelBoard : undefined}
+                onSendExcerptToBoard={handleSendExcerptToParallelBoard}
                 onOpenNotesIsland={(createdId) => {
                   if (createdId) setActiveNoteId(createdId);
                   openIsland("notes");
@@ -802,7 +839,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
           {/* Parallel Spatial Whiteboard Docked Right */}
           {parallelBoardOpen && parallelBoardId ? (
-            <div className="hidden lg:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-app)] border-l border-[var(--border-default)]">
+            <div className="hidden lg:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-app)] border-l border-[var(--border-default)] v2-board-panel-enter">
               <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <Network className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
@@ -892,6 +929,80 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               );
             })
           : null}
+
+        {/* Right-Edge Drag-Hover Auto-Wake Zone when Whiteboard is Closed */}
+        {draggingExcerpt && !parallelBoardOpen && !zenActive ? (
+          <div
+            aria-label="拖至右侧边缘停顿以唤醒空间白板"
+            data-hovering={edgeWakeHovering ? "true" : "false"}
+            className="hidden lg:flex v2-board-edge-wake"
+            onDragEnter={(e) => {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              setEdgeWakeHovering(true);
+              clearEdgeWakeTimer();
+              edgeWakeTimerRef.current = window.setTimeout(() => {
+                edgeWakeTimerRef.current = null;
+                setEdgeWakeHovering(false);
+                setParallelBoardOpen(true);
+              }, 380);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              if (!edgeWakeHovering) setEdgeWakeHovering(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+              clearEdgeWakeTimer();
+              setEdgeWakeHovering(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              clearEdgeWakeTimer();
+              setEdgeWakeHovering(false);
+              setDraggingExcerpt(false);
+              const rawPayload = e.dataTransfer.getData(NEXUS_SELECTION_MIME);
+              if (rawPayload) {
+                try {
+                  const parsed = JSON.parse(rawPayload) as DroppedSelectionPayload;
+                  if (parsed.quote?.trim()) {
+                    handleSendExcerptToParallelBoard({
+                      sourceId: parsed.sourceId || docTarget?.sourceId || "",
+                      versionId: parsed.versionId || docTarget?.versionId || "",
+                      sourceTitle: parsed.sourceTitle || currentSourceTitle || "未命名资料",
+                      quote: parsed.quote.trim(),
+                      charStart: parsed.charStart,
+                      charEnd: parsed.charEnd,
+                    });
+                    return;
+                  }
+                } catch {
+                  // Fallback to plain text below
+                }
+              }
+              const plain = e.dataTransfer.getData("text/plain").trim();
+              if (plain && docTarget?.sourceId) {
+                handleSendExcerptToParallelBoard({
+                  sourceId: docTarget.sourceId,
+                  versionId: docTarget.versionId || "",
+                  sourceTitle: currentSourceTitle || "未命名资料",
+                  quote: plain,
+                });
+              } else {
+                setParallelBoardOpen(true);
+              }
+            }}
+          >
+            <div className="v2-board-edge-pill">
+              {edgeWakeHovering ? <span className="v2-board-edge-progress" aria-hidden="true" /> : null}
+              <Network className="h-4 w-4 relative z-10 shrink-0" />
+              <span className="relative z-10">
+                {edgeWakeHovering ? "即将唤醒白板…" : "拖至边缘唤醒白板"}
+              </span>
+            </div>
+          </div>
+        ) : null}
 
         {/* Minimal Right-Edge Frosted-Glass Plugin Dock */}
         {!zenActive ? (

@@ -1,8 +1,11 @@
-import type { CSSProperties } from "react";
+import { useEffect, useRef, type CSSProperties } from "react";
 import {
   pickWatercolorPalette,
   WatercolorWashStrip,
 } from "../../components/ui/WatercolorArt";
+import { prefersReducedMotion } from "../../lib/motion";
+
+export type OrbitCardSize = "sm" | "md" | "lg";
 
 export type OrbitCardItem = {
   id: string;
@@ -12,40 +15,41 @@ export type OrbitCardItem = {
   accent: string;
   badge: string;
   fileName?: string;
+  readPct?: number;
+  size?: OrbitCardSize;
   onClick: () => void;
 };
 
-type OrbitStyle = CSSProperties & {
-  "--rot": string;
-  "--dur": string;
-  "--delay": string;
-  "--depth": string;
-  "--enter-delay": string;
-};
-
-type OrbitSlot = {
-  top?: string;
-  bottom?: string;
-  left?: string;
-  right?: string;
-  rot: string;
-  dur: string;
-  delay: string;
-  depth: string;
-  alt?: boolean;
+type OrbitRingNode = {
+  /** Base orbital phase in radians (unevenly spaced for natural clusters + overlaps) */
+  baseAngle: number;
+  /** Radial multiplier so cards form organic inner/outer overlaps rather than a stiff circle */
+  radiusScale: number;
+  /** Vertical drift offset (% of hero height) for organic asymmetry */
+  yJitter: number;
+  /** Distinct playful card tilt */
+  rot: number;
+  /** Parallax depth sensitivity */
+  depth: number;
+  /** Base visual stacking layer */
+  zBase: number;
 };
 
 export const ORBIT_SLOT_COUNT = 8;
 
-const ORBIT_SLOTS: readonly OrbitSlot[] = [
-  { top: "6%", left: "2.5%", rot: "-3.5deg", dur: "11s", delay: "0s", depth: "14px" },
-  { top: "8%", right: "2.5%", rot: "3.5deg", dur: "12s", delay: "-2.4s", depth: "14px", alt: true },
-  { bottom: "6%", left: "3%", rot: "2.2deg", dur: "12.5s", delay: "-4.1s", depth: "11px", alt: true },
-  { bottom: "5%", right: "3%", rot: "-2.8deg", dur: "11.4s", delay: "-1.8s", depth: "11px" },
-  { top: "11%", left: "14%", rot: "2deg", dur: "13s", delay: "-6.4s", depth: "20px", alt: true },
-  { top: "10%", right: "14%", rot: "-2.2deg", dur: "11.6s", delay: "-2.9s", depth: "20px" },
-  { bottom: "7%", left: "15.5%", rot: "-3deg", dur: "11.8s", delay: "-3.6s", depth: "17px" },
-  { bottom: "7%", right: "15.5%", rot: "3deg", dur: "10.8s", delay: "-5.2s", depth: "17px", alt: true },
+/**
+ * Intentionally asymmetric orbital angles & radial depths so adjacent cards
+ * naturally drift closer (creating subtle layered overlaps) and apart as the ring turns.
+ */
+const ORBIT_NODES: readonly OrbitRingNode[] = [
+  { baseAngle: 0.14, radiusScale: 1.02, yJitter: -5.5, rot: 4.8, depth: 18, zBase: 6 },
+  { baseAngle: 0.56, radiusScale: 0.85, yJitter: 3.5, rot: -5.4, depth: 24, zBase: 9 },
+  { baseAngle: 1.18, radiusScale: 0.96, yJitter: -2.0, rot: 3.2, depth: 14, zBase: 5 },
+  { baseAngle: 2.34, radiusScale: 1.04, yJitter: -6.0, rot: -5.8, depth: 20, zBase: 7 },
+  { baseAngle: 2.74, radiusScale: 0.84, yJitter: 2.8, rot: 5.2, depth: 25, zBase: 10 },
+  { baseAngle: 3.32, radiusScale: 0.98, yJitter: 6.5, rot: -3.6, depth: 15, zBase: 6 },
+  { baseAngle: 3.92, radiusScale: 0.87, yJitter: -3.5, rot: 4.2, depth: 22, zBase: 8 },
+  { baseAngle: 5.72, radiusScale: 0.92, yJitter: 5.0, rot: -4.4, depth: 17, zBase: 7 },
 ];
 
 function takeRotatedSlice<T>(items: readonly T[], start: number, count: number): T[] {
@@ -81,7 +85,6 @@ export function selectOrbitBatch<T>(
   const pickedSources = takeRotatedSlice(sourceItems, batchIndex * Math.max(sourceQuota, 1), sourceQuota);
   const pickedNotes = takeRotatedSlice(noteItems, batchIndex * Math.max(noteQuota, 1), noteQuota);
 
-  // Interleave sources and notes so left/right flanks remain visually balanced
   const out: T[] = [];
   const maxLen = Math.max(pickedSources.length, pickedNotes.length);
   for (let i = 0; i < maxLen; i += 1) {
@@ -91,10 +94,35 @@ export function selectOrbitBatch<T>(
   return out.slice(0, maxSlots);
 }
 
+function resolveCardSize(item: OrbitCardItem, idx: number): OrbitCardSize {
+  if (item.size) return item.size;
+  if (item.kind === "note") {
+    return item.title.length > 30 ? "md" : "sm";
+  }
+  const score =
+    (item.readPct && item.readPct > 0 ? 2 : 0) +
+    (item.excerpt.length >= 64 ? 2 : item.excerpt.length >= 26 ? 1 : 0) +
+    (item.title.length >= 8 ? 1 : 0);
+  if (score >= 4 || (idx % 3 === 0 && score >= 2)) return "lg";
+  if (score <= 1) return "sm";
+  return "md";
+}
+
+function hashTiltOffset(seed: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (((h >>> 0) % 7) - 3) * 0.85;
+}
+
 /**
- * Peripheral drifting memory ring populated exclusively with authentic
- * user documents and notes styled as airy watercolor stationery cards,
- * with smooth GPU mouse-parallax depth and staggered batch transitions.
+ * Organic elliptical orbital memory ring:
+ * - Cards glide smoothly along a wide planetary ring around the hero search center
+ * - Natural radial staggering creates playful partial overlaps & separation
+ * - Card dimensions adapt dynamically to content richness and reading engagement
+ * - Prominent editorial titles remain crisp and legible on wide 27-inch monitors
  */
 export function OrbitCardsRing({
   items,
@@ -103,7 +131,92 @@ export function OrbitCardsRing({
   items: OrbitCardItem[];
   batchKey?: number;
 }) {
-  if (items.length === 0) {
+  const layerRef = useRef<HTMLDivElement | null>(null);
+  const anchorRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const phaseRef = useRef(0);
+  const pausedRef = useRef(false);
+  const visibleItems = items.slice(0, ORBIT_NODES.length);
+
+  useEffect(() => {
+    const count = visibleItems.length;
+    if (count === 0) return;
+
+    const reduced = prefersReducedMotion();
+    const applyPositions = (phase: number) => {
+      const container = layerRef.current;
+      if (!container) return;
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (w <= 0 || h <= 0) return;
+
+      // Wide elliptical ring framing the central search stage
+      const rx = w * 0.415;
+      const ry = h * 0.365;
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+
+      for (let idx = 0; idx < count; idx += 1) {
+        const el = anchorRefs.current[idx];
+        const node = ORBIT_NODES[idx];
+        if (!el || !node) continue;
+
+        const theta = node.baseAngle + phase;
+        const cosT = Math.cos(theta);
+        const sinT = Math.sin(theta);
+
+        // Gentle orbital breathing creates subtle convergence/overlap and separation
+        const radialBreath = node.radiusScale + Math.sin(theta * 2 + idx) * 0.045;
+        const x = cx + cosT * rx * radialBreath;
+        const y = cy + sinT * ry * (0.94 + Math.cos(theta) * 0.06) + (node.yJitter / 100) * h;
+
+        // Cards crossing directly over/under the central search axis recede smoothly in depth
+        const flankFactor = Math.abs(cosT);
+        const depthScale = 0.86 + flankFactor * 0.16;
+        const depthOpacity = flankFactor < 0.24 ? 0.26 + flankFactor * 2.2 : Math.min(1, 0.72 + flankFactor * 0.28);
+        const zLayer = flankFactor < 0.28 ? 1 : node.zBase + Math.round(sinT * 3);
+
+        el.style.setProperty("--ox", `${x.toFixed(1)}px`);
+        el.style.setProperty("--oy", `${y.toFixed(1)}px`);
+        el.style.setProperty("--oscale", depthScale.toFixed(3));
+        el.style.opacity = depthOpacity.toFixed(3);
+        el.style.zIndex = String(zLayer);
+        el.dataset.center = flankFactor < 0.26 ? "true" : "false";
+      }
+    };
+
+    applyPositions(phaseRef.current);
+    if (reduced) {
+      const onResize = () => applyPositions(phaseRef.current);
+      window.addEventListener("resize", onResize);
+      return () => window.removeEventListener("resize", onResize);
+    }
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    // Serene ~0.048 rad/s orbital drift (~2 minutes per full revolution — calm & readable)
+    const SPEED_RAD_PER_SEC = 0.048;
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.06, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+      if (!pausedRef.current && !document.hidden) {
+        phaseRef.current = (phaseRef.current + dt * SPEED_RAD_PER_SEC) % (Math.PI * 2);
+        applyPositions(phaseRef.current);
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const onResize = () => applyPositions(phaseRef.current);
+    window.addEventListener("resize", onResize);
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [visibleItems.length, batchKey]);
+
+  if (visibleItems.length === 0) {
     return (
       <div aria-hidden="true" className="v2-orbit-layer hidden lg:block">
         <svg
@@ -119,54 +232,96 @@ export function OrbitCardsRing({
   }
 
   return (
-    <div aria-label="探索星环卡片" className="v2-orbit-layer hidden xl:block">
-      {items.slice(0, ORBIT_SLOTS.length).map((item, idx) => {
-        const slot = ORBIT_SLOTS[idx];
-        const baseStyle: OrbitStyle = {
-          top: slot.top,
-          bottom: slot.bottom,
-          left: slot.left,
-          right: slot.right,
-          "--rot": slot.rot,
-          "--dur": slot.dur,
-          "--delay": slot.delay,
-          "--depth": slot.depth,
-          "--enter-delay": `${idx * 38}ms`,
-        };
+    <div
+      ref={layerRef}
+      aria-label="探索星环卡片"
+      className="v2-orbit-layer hidden xl:block"
+    >
+      {/* Subtle orbital ring guide curves */}
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 1440 540"
+        fill="none"
+        preserveAspectRatio="none"
+        className="v2-orbit-track-svg"
+      >
+        <ellipse
+          cx="720"
+          cy="270"
+          rx="595"
+          ry="198"
+          stroke="var(--border-strong)"
+          strokeDasharray="3 9"
+          opacity="0.35"
+        />
+        <ellipse
+          cx="720"
+          cy="270"
+          rx="500"
+          ry="164"
+          stroke="var(--border-default)"
+          strokeDasharray="2 10"
+          opacity="0.45"
+        />
+      </svg>
+
+      {visibleItems.map((item, idx) => {
+        const node = ORBIT_NODES[idx];
+        const size = resolveCardSize(item, idx);
+        const rot = `${(node.rot + hashTiltOffset(item.id)).toFixed(1)}deg`;
+        const anchorStyle = {
+          "--depth": `${node.depth}px`,
+          "--rot": rot,
+          "--enter-delay": `${idx * 45}ms`,
+        } as CSSProperties;
 
         if (item.kind === "source") {
           const watercolor = pickWatercolorPalette(item.id);
           return (
             <div
               key={`${batchKey}:${item.id}`}
-              style={baseStyle}
+              ref={(el) => {
+                anchorRefs.current[idx] = el;
+              }}
+              style={anchorStyle}
               className="v2-orbit-anchor"
+              onMouseEnter={() => {
+                pausedRef.current = true;
+              }}
+              onMouseLeave={() => {
+                pausedRef.current = false;
+              }}
             >
               <button
                 type="button"
-                data-alt={slot.alt ? "true" : "false"}
+                data-size={size}
                 onClick={item.onClick}
                 className="v2-orbit-book group"
               >
-                <div className="relative h-12 w-full shrink-0 overflow-hidden bg-[var(--bg-subtle)]">
+                <div className="v2-orbit-book-wash">
                   <WatercolorWashStrip
                     palette={watercolor}
                     variant={idx % 4}
                     className="v2-wc-strip"
                   />
-                  <span className="v2-orbit-pill absolute left-2.5 top-2 inline-flex items-center gap-1 h-4 px-1.5 rounded-full text-[11px] font-semibold tracking-wider uppercase v2-backdrop-blur">
+                  <span className="v2-orbit-pill absolute left-3 top-2.5 inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-semibold tracking-wider uppercase v2-backdrop-blur">
                     <span
                       className="h-1.5 w-1.5 rounded-full shrink-0"
                       style={{ backgroundColor: item.accent }}
                     />
                     {item.badge}
                   </span>
+                  {item.readPct && item.readPct > 0 ? (
+                    <span className="v2-orbit-pill absolute right-3 top-2.5 inline-flex items-center h-5 px-1.5 rounded-full text-[11px] font-medium tabular-nums v2-backdrop-blur">
+                      {item.readPct >= 95 ? "已读" : `${item.readPct}%`}
+                    </span>
+                  ) : null}
                 </div>
-                <div className="flex-1 min-h-0 px-3 py-2.5 flex flex-col justify-between bg-[var(--bg-surface)]">
-                  <span className="text-xs font-semibold leading-snug text-[var(--ink-primary)] line-clamp-2 group-hover:text-[var(--accent)] transition-colors">
+                <div className="v2-orbit-book-body">
+                  <span className="v2-orbit-title group-hover:text-[var(--accent)] transition-colors">
                     {item.title}
                   </span>
-                  <span className="v2-orbit-meta text-[var(--ink-muted)] line-clamp-2">
+                  <span className="v2-orbit-excerpt">
                     {item.excerpt || item.fileName || "点击展开研读"}
                   </span>
                 </div>
@@ -178,16 +333,25 @@ export function OrbitCardsRing({
         return (
           <div
             key={`${batchKey}:${item.id}`}
-            style={baseStyle}
+            ref={(el) => {
+              anchorRefs.current[idx] = el;
+            }}
+            style={anchorStyle}
             className="v2-orbit-anchor"
+            onMouseEnter={() => {
+              pausedRef.current = true;
+            }}
+            onMouseLeave={() => {
+              pausedRef.current = false;
+            }}
           >
             <button
               type="button"
-              data-alt={slot.alt ? "true" : "false"}
+              data-size={size}
               onClick={item.onClick}
-              className="v2-orbit-note"
+              className="v2-orbit-note group"
             >
-              <p className="reader-serif text-xs leading-relaxed line-clamp-4">
+              <p className="v2-orbit-note-title reader-serif group-hover:text-[var(--accent)] transition-colors">
                 “{item.title}”
               </p>
               <div className="v2-orbit-meta mt-2.5 flex items-center gap-1.5 text-[var(--ink-muted)] truncate">

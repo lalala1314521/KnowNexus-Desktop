@@ -48,6 +48,10 @@ SNIPPET_CONTEXT_CHARS = 40
 MAX_SNIPPETS_PER_ITEM = 2
 MAX_RANGES_PER_SNIPPET = 8
 TITLE_BONUS = 0.8
+FILENAME_EXACT_BONUS = 2.6
+FILENAME_PREFIX_BONUS = 1.8
+FILENAME_SUBSTRING_BONUS = 1.2
+FILENAME_FUZZY_BONUS = 0.65
 MAX_FRESHNESS_BONUS = 0.3
 FRESHNESS_HALF_LIFE_DAYS = 30.0
 MAX_FTS_QUERY_TOKENS = int(getattr(source_index, "MAX_FTS_QUERY_TOKENS", 64))
@@ -55,6 +59,9 @@ MAX_FTS_QUERY_TOKENS = int(getattr(source_index, "MAX_FTS_QUERY_TOKENS", 64))
 # LIKE 转义字符固定为 '!'，避免反斜杠在不同驱动/字面量中产生歧义。
 LIKE_ESCAPE_CHAR = "!"
 _CJK_RUN = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+$")
+_PATH_SPLIT = re.compile(r"[\\/]+")
+_QUERY_PARTS = re.compile(r"[\s/\\._-]+")
+_H1_HEADING = re.compile(r"^\s*#\s+(.+?)\s*$")
 _SCAN_BATCH_SIZE = 64
 
 
@@ -195,84 +202,420 @@ def search(
 
 
 def _search_sources(query: str, normalized_query: str) -> tuple[list[dict], bool]:
-    """检索资料正文，返回（按源聚合的结果, 是否降级）。"""
+    """检索资料文件名/标题与正文，返回（按源聚合的结果, 是否降级）。
+
+    文件名/标题/路径匹配（精确、前缀、子串、多词与有序模糊）与正文 FTS 并行召回并按
+    source_id 合并：精确文件名命中优先排在正文偶发命中之前，即使正文不包含文件名也能搜到。
+    """
     tokens = source_index._lexical_tokens(query)
-    if not normalized_query or not tokens:
+    if not normalized_query and not query.strip():
         return [], False
 
-    short_query = _is_short_query(query)
+    meta_hits = _search_source_metadata(query, normalized_query)
+
     degraded = False
-    rows: list[dict] | None = None
-    if short_query:
-        # CJK 单字/拉丁 1–2 字符无法可靠使用二元组 FTS，直接走有界扫描。
-        degraded = True
-    else:
-        try:
-            if _fts_available():
-                rows = source_index_repo.search_fts(
-                    _fts_and_query(tokens),
-                    source_index.CHUNK_SPEC,
-                    FTS_CANDIDATE_LIMIT,
-                    None,
-                )
-                if rows is None:
+    grouped: dict[str, list[dict]] = {}
+    body_terms = _split_query_terms(query)
+    used_multi_term = False
+
+    if normalized_query and tokens:
+        short_query = _is_short_query(query)
+        rows: list[dict] | None = None
+        if short_query:
+            # CJK 单字/拉丁 1–2 字符无法可靠使用二元组 FTS，直接走有界扫描。
+            degraded = True
+        else:
+            try:
+                if _fts_available():
+                    rows = source_index_repo.search_fts(
+                        _fts_and_query(tokens),
+                        source_index.CHUNK_SPEC,
+                        FTS_CANDIDATE_LIMIT,
+                        None,
+                    )
+                    if rows is None:
+                        degraded = True
+                else:
                     degraded = True
-            else:
+            except Exception:
+                logger.exception("资料正文 FTS 检索失败，退回有界扫描")
+                rows = None
                 degraded = True
-        except Exception:
-            logger.exception("资料正文 FTS 检索失败，退回有界扫描")
-            rows = None
+
+        if rows is None:
+            probe = normalized_query if short_query else _longest_token(tokens)
+            rows = _scan_active_chunks(probe)
             degraded = True
 
-    if rows is None:
-        probe = normalized_query if short_query else _longest_token(tokens)
-        rows = _scan_active_chunks(probe)
-        degraded = True
+        matched = [
+            row for row in rows
+            if normalized_query in _normalize_text(row.get("text") or "")
+        ]
+        # 若整串未连续命中且查询含多个空格分词，放宽为“同一片段同时包含所有分词”。
+        if not matched and len(body_terms) >= 2:
+            matched = [
+                row for row in rows
+                if _chunk_contains_all_terms(row.get("text") or "", body_terms)
+            ]
+            used_multi_term = bool(matched)
 
-    matched = [
-        row for row in rows
-        if normalized_query and normalized_query in _normalize_text(row.get("text") or "")
-    ]
-    if not matched:
+        if matched:
+            verified = _verify_source_rows(matched)
+            for row in verified:
+                grouped.setdefault(row["source_id"], []).append(row)
+
+    all_source_ids = set(grouped.keys()) | set(meta_hits.keys())
+    if not all_source_ids:
         return [], degraded
 
-    verified = _verify_source_rows(matched)
-    grouped: dict[str, list[dict]] = {}
-    for row in verified:
-        grouped.setdefault(row["source_id"], []).append(row)
-
     items: list[dict] = []
-    for source_id, chunks in grouped.items():
-        chunks.sort(
-            key=lambda row: (
-                -_occurrence_count(row.get("text") or "", normalized_query),
-                int(row.get("chunk_index") or 0),
-                str(row.get("id") or ""),
-            )
-        )
+    for source_id in all_source_ids:
+        chunks = grouped.get(source_id, [])
+        meta = meta_hits.get(source_id)
         snippets: list[dict] = []
-        for chunk in chunks:
-            remaining = MAX_SNIPPETS_PER_ITEM - len(snippets)
-            if remaining <= 0:
-                break
-            snippets.extend(_chunk_snippets(chunk, normalized_query, remaining))
+
+        if chunks:
+            chunks.sort(
+                key=lambda row: (
+                    -_occurrence_count(row.get("text") or "", normalized_query),
+                    int(row.get("chunk_index") or 0),
+                    str(row.get("id") or ""),
+                )
+            )
+            for chunk in chunks:
+                remaining = MAX_SNIPPETS_PER_ITEM - len(snippets)
+                if remaining <= 0:
+                    break
+                if used_multi_term:
+                    snippets.extend(_chunk_multi_term_snippets(chunk, body_terms, remaining))
+                else:
+                    snippets.extend(_chunk_snippets(chunk, normalized_query, remaining))
+
+        if meta and not snippets:
+            snippets = meta["snippets"]
         if not snippets:
             continue
-        first = chunks[0]
-        title = str(first.get("title") or "").strip()
+
+        if chunks:
+            first = chunks[0]
+            title = str(first.get("title") or "").strip()
+            subtitle = _source_subtitle(first, title)
+            updated_at = first.get("source_updated_at")
+        else:
+            assert meta is not None
+            title = meta["title"]
+            subtitle = meta["subtitle"]
+            updated_at = meta["updated_at"]
+
         title_hit = bool(normalized_query) and normalized_query in _normalize_text(title)
+        meta_bonus = float(meta["bonus"]) if meta else 0.0
+        base_score = _item_score("source", updated_at, title_hit and meta_bonus <= 0.0)
+        score = round(base_score + meta_bonus, 6)
+
         items.append(
             {
                 "id": source_id,
                 "title": title or "未命名资料",
-                "subtitle": _source_subtitle(first, title),
-                "score": _item_score("source", first.get("source_updated_at"), title_hit),
-                "updated_at": first.get("source_updated_at"),
+                "subtitle": subtitle,
+                "score": score,
+                "updated_at": updated_at,
                 "snippets": snippets[:MAX_SNIPPETS_PER_ITEM],
             }
         )
     items.sort(key=_item_sort_key)
     return items[:PER_TYPE_LIMIT], degraded
+
+
+def _split_query_terms(query: str) -> list[str]:
+    terms: list[str] = []
+    for part in (query or "").strip().split():
+        norm = _normalize_text(part)
+        if norm and norm not in terms:
+            terms.append(norm)
+    return terms
+
+
+def _chunk_contains_all_terms(text: str, terms: list[str]) -> bool:
+    if not text or not terms:
+        return False
+    norm_text = _normalize_text(text)
+    return all(term in norm_text for term in terms)
+
+
+def _chunk_multi_term_snippets(chunk: dict, terms: list[str], max_count: int) -> list[dict]:
+    text = chunk.get("text") or ""
+    if not text or not terms or max_count <= 0:
+        return []
+    anchor = max(terms, key=len)
+    snippets = _snippet_windows(
+        text,
+        anchor,
+        max_count,
+        source_meta={
+            "source_id": chunk.get("source_id"),
+            "version_id": chunk.get("source_version_id"),
+            "chunk_id": chunk.get("id"),
+        },
+        char_base=int(chunk.get("char_start") or 0),
+    )
+    for snippet in snippets:
+        merged: list[list[int]] = list(snippet.get("ranges") or [])
+        for term in terms:
+            if term == anchor:
+                continue
+            merged.extend(_find_occurrences(snippet["text"], term, 4))
+        snippet["ranges"] = _merge_ranges(merged)[:MAX_RANGES_PER_SNIPPET]
+    return snippets
+
+
+def _merge_ranges(ranges: list[list[int]]) -> list[list[int]]:
+    if not ranges:
+        return []
+    ordered = sorted((int(s), int(e)) for s, e in ranges if s < e)
+    merged: list[list[int]] = []
+    for start, end in ordered:
+        if not merged or start > merged[-1][1]:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+    return merged
+
+
+def _extract_basename(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    parts = [p for p in _PATH_SPLIT.split(cleaned) if p]
+    return parts[-1] if parts else cleaned
+
+
+def _strip_extension(filename: str) -> str:
+    if "." not in filename:
+        return filename
+    stem, ext = filename.rsplit(".", 1)
+    if stem and 1 <= len(ext) <= 8 and ext.isalnum():
+        return stem
+    return filename
+
+
+def _extract_first_heading(content: str) -> str:
+    if not content:
+        return ""
+    for line in content[:600].splitlines()[:12]:
+        match = _H1_HEADING.match(line)
+        if match:
+            heading = match.group(1).strip()
+            if heading:
+                return heading[:120]
+    return ""
+
+
+def _fuzzy_subsequence_ranges(text: str, normalized_query: str) -> list[list[int]]:
+    """在文件名或标题中执行有序模糊子序列匹配，返回合并后的高亮区间。"""
+    if not text or len(normalized_query) < 3:
+        return []
+    norm_text, offsets = _normalized_with_offsets(text)
+    if len(norm_text) < len(normalized_query):
+        return []
+
+    positions: list[int] = []
+    cursor = 0
+    for ch in normalized_query:
+        found = norm_text.find(ch, cursor)
+        if found == -1:
+            return []
+        positions.append(found)
+        cursor = found + 1
+
+    span = positions[-1] - positions[0] + 1
+    if span > max(len(normalized_query) * 3, len(normalized_query) + 6):
+        return []
+
+    raw_ranges = [[offsets[pos], offsets[pos] + 1] for pos in positions]
+    return _merge_ranges(raw_ranges)[:MAX_RANGES_PER_SNIPPET]
+
+
+def _find_raw_ranges(text: str, raw_query: str) -> list[list[int]]:
+    if not text or not raw_query:
+        return []
+    lower_text = text.casefold()
+    lower_query = raw_query.casefold()
+    pos = lower_text.find(lower_query)
+    if pos == -1:
+        return []
+    return [[pos, pos + len(lower_query)]]
+
+
+def _score_metadata_candidates(
+    query: str,
+    normalized_query: str,
+    primary_labels: list[str],
+    secondary_labels: list[str],
+) -> tuple[float, str, list[list[int]]]:
+    """对文件名、主标题、路径等候选标签打分，返回 (bonus, matched_label, ranges)。"""
+    raw_q = query.strip()
+    raw_lower = raw_q.casefold()
+    query_parts = [
+        _normalize_text(p) for p in _QUERY_PARTS.split(raw_q) if _normalize_text(p)
+    ]
+
+    best_bonus = 0.0
+    best_label = ""
+    best_ranges: list[list[int]] = []
+
+    def _consider(bonus: float, label: str, ranges: list[list[int]]) -> None:
+        nonlocal best_bonus, best_label, best_ranges
+        if bonus > best_bonus:
+            best_bonus = bonus
+            best_label = label
+            best_ranges = ranges
+
+    for label in primary_labels:
+        clean = label.strip()
+        if not clean:
+            continue
+        low = clean.casefold()
+        norm = _normalize_text(clean)
+
+        if raw_lower == low or (normalized_query and normalized_query == norm):
+            _consider(FILENAME_EXACT_BONUS, clean, [[0, len(clean)]])
+            continue
+        if raw_lower and low.startswith(raw_lower):
+            _consider(FILENAME_PREFIX_BONUS, clean, [[0, len(raw_q)]])
+            continue
+        if normalized_query and norm.startswith(normalized_query):
+            ranges = _find_occurrences(clean, normalized_query, 1)
+            _consider(FILENAME_PREFIX_BONUS, clean, ranges)
+            continue
+        if raw_lower and raw_lower in low:
+            _consider(FILENAME_SUBSTRING_BONUS, clean, _find_raw_ranges(clean, raw_q))
+            continue
+        if normalized_query and normalized_query in norm:
+            ranges = _find_occurrences(clean, normalized_query, MAX_RANGES_PER_SNIPPET)
+            _consider(FILENAME_SUBSTRING_BONUS, clean, ranges)
+            continue
+
+    for label in secondary_labels:
+        clean = label.strip()
+        if not clean:
+            continue
+        low = clean.casefold()
+        norm = _normalize_text(clean)
+
+        if raw_lower == low:
+            _consider(FILENAME_EXACT_BONUS - 0.1, clean, [[0, len(clean)]])
+        elif raw_lower and raw_lower in low:
+            _consider(FILENAME_SUBSTRING_BONUS - 0.15, clean, _find_raw_ranges(clean, raw_q))
+        elif normalized_query and normalized_query in norm:
+            ranges = _find_occurrences(clean, normalized_query, MAX_RANGES_PER_SNIPPET)
+            _consider(FILENAME_SUBSTRING_BONUS - 0.2, clean, ranges)
+
+    if best_bonus > 0.0:
+        return best_bonus, best_label, best_ranges
+
+    # 多词拆分匹配（例如 "c-api intro" 或 "init cfg" 匹配文件名与路径）。
+    if len(query_parts) >= 2:
+        for label in [*primary_labels, *secondary_labels]:
+            clean = label.strip()
+            if not clean:
+                continue
+            norm = _normalize_text(clean)
+            if all(part in norm for part in query_parts):
+                ranges: list[list[int]] = []
+                for part in query_parts:
+                    ranges.extend(_find_occurrences(clean, part, 2))
+                return FILENAME_FUZZY_BONUS + 0.25, clean, _merge_ranges(ranges)[:MAX_RANGES_PER_SNIPPET]
+
+    # 有序模糊子序列匹配（仅在文件名/主标题上执行，如 "icfg" -> "init_config.txt"）。
+    if normalized_query and len(normalized_query) >= 3:
+        for label in primary_labels:
+            clean = label.strip()
+            if not clean:
+                continue
+            ranges = _fuzzy_subsequence_ranges(clean, normalized_query)
+            if ranges:
+                return FILENAME_FUZZY_BONUS, clean, ranges
+
+    return 0.0, "", []
+
+
+def _search_source_metadata(query: str, normalized_query: str) -> dict[str, dict]:
+    """按文件名、原始文件名、路径与主标题检索未归档且解析就绪的资料。"""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT d.id AS source_id, d.title, d.source_name,
+                      d.updated_at AS source_updated_at,
+                      v.id AS source_version_id, v.original_filename,
+                      substr(COALESCE(v.parsed_content, ''), 1, 600) AS content_head
+               FROM source_documents d
+               JOIN source_versions v ON v.id = (
+                   SELECT newest.id FROM source_versions newest
+                   WHERE newest.source_id = d.id
+                   ORDER BY newest.version_number DESC, newest.id DESC
+                   LIMIT 1
+               )
+               WHERE d.archived_at IS NULL
+                 AND v.parse_status = 'ready'
+               ORDER BY d.updated_at DESC, d.id ASC""",
+        ).fetchall()
+    finally:
+        conn.close()
+
+    hits: dict[str, dict] = {}
+    for row in rows:
+        title = str(row["title"] or "").strip()
+        source_name = str(row["source_name"] or "").strip()
+        orig_filename = str(row["original_filename"] or "").strip()
+        content_head = str(row["content_head"] or "")
+
+        basename = _extract_basename(orig_filename or source_name)
+        stem = _strip_extension(basename) if basename else ""
+        h1_heading = _extract_first_heading(content_head)
+
+        primary_labels: list[str] = []
+        for candidate in (orig_filename, basename, stem, title, h1_heading):
+            if candidate and candidate not in primary_labels:
+                primary_labels.append(candidate)
+        secondary_labels: list[str] = []
+        if source_name and source_name not in primary_labels:
+            secondary_labels.append(source_name)
+
+        bonus, matched_label, ranges = _score_metadata_candidates(
+            query, normalized_query, primary_labels, secondary_labels
+        )
+        if bonus <= 0.0:
+            continue
+
+        source_id = str(row["source_id"])
+        version_id = str(row["source_version_id"])
+        snippets: list[dict] = [
+            {
+                "text": matched_label,
+                "ranges": ranges,
+                "source_id": source_id,
+                "version_id": version_id,
+            }
+        ]
+        preview = _preview(content_head, 110)
+        if preview and preview != matched_label:
+            snippets.append(
+                {
+                    "text": preview,
+                    "ranges": _find_occurrences(preview, normalized_query, 4) if normalized_query else [],
+                    "source_id": source_id,
+                    "version_id": version_id,
+                }
+            )
+
+        hits[source_id] = {
+            "title": title or basename or "未命名资料",
+            "subtitle": _source_subtitle({"source_name": source_name}, title or basename),
+            "updated_at": row["source_updated_at"],
+            "bonus": bonus,
+            "snippets": snippets,
+        }
+    return hits
 
 
 def _fts_available() -> bool:

@@ -3,9 +3,11 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   ArrowRight,
   ArrowUpRight,
+  Clock,
   Compass,
   FileText,
   GitBranch,
+  Loader2,
   Plus,
   RefreshCw,
   Search,
@@ -18,9 +20,11 @@ import { useGraphsQuery, useSourcesQuery } from "../../api/queries";
 import {
   SEARCH_TYPE_LABELS,
   flattenSearchGroups,
+  readRecentSearches,
   recordRecentSearch,
   searchItemHref,
   useSearchQuery,
+  type SearchType,
 } from "../search/useSearchQuery";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { AssociativeGlyph } from "../../components/ui/AssociativeGlyphs";
@@ -59,6 +63,9 @@ export default function HomePage() {
   const { data: graphs = [] } = useGraphsQuery(false);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchScope, setSearchScope] = useState<SearchType | "all">("all");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => readRecentSearches());
   const [quickNoteOpen, setQuickNoteOpen] = useState(false);
   const [quickNoteBody, setQuickNoteBody] = useState("");
   const [orbitBatch, setOrbitBatch] = useState(0);
@@ -98,11 +105,15 @@ export default function HomePage() {
 
   // Shared search hook: same backend `/search` contract as the search page and
   // command palette; the inline dropdown only renders the first few hits.
+  const searchTypes = useMemo<SearchType[]>(
+    () => (searchScope === "all" ? [] : [searchScope]),
+    [searchScope],
+  );
   const {
     data: searchData,
     isFetching: searchFetching,
     isError: searchError,
-  } = useSearchQuery(searchQuery, [], { limit: 6 });
+  } = useSearchQuery(searchQuery, searchTypes, { limit: 6 });
   const searchEntries = useMemo(
     () => flattenSearchGroups(searchData?.groups).slice(0, 6),
     [searchData],
@@ -163,6 +174,7 @@ export default function HomePage() {
         accent: meta.formatTint,
         badge: meta.format,
         fileName: meta.fileName,
+        readPct: readingProgress[src.id] ?? 0,
         onClick: () => openSource(src),
       };
     });
@@ -194,7 +206,7 @@ export default function HomePage() {
       totalOrbitPool: sourceCards.length + noteCards.length,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sources, allHighlights, standaloneNotes, sourceById, orbitBatch]);
+  }, [sources, allHighlights, standaloneNotes, sourceById, readingProgress, orbitBatch]);
 
   // Actively reading first, then recently imported
   const continueSources = useMemo(() => {
@@ -250,27 +262,35 @@ export default function HomePage() {
 
   const totalNotesCount = allHighlights.length + standaloneNotes.length;
 
+  const buildSearchHref = (q: string) => {
+    const p = new URLSearchParams();
+    if (q) p.set("q", q);
+    if (searchScope !== "all") p.set("type", searchScope);
+    const qs = p.toString();
+    return qs ? `/search?${qs}` : "/search";
+  };
+
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const q = searchQuery.trim();
     if (!q) {
-      navigate("/search");
+      navigate(buildSearchHref(""));
       return;
     }
-    recordRecentSearch(q);
-    navigate(`/search?q=${encodeURIComponent(q)}`);
+    setRecentSearches(recordRecentSearch(q));
+    navigate(buildSearchHref(q));
   };
 
   const openSearchEntry = (entry: (typeof searchEntries)[number]) => {
     const q = searchQuery.trim();
-    if (q) recordRecentSearch(q);
+    if (q) setRecentSearches(recordRecentSearch(q));
     navigate(searchItemHref(entry.type, entry.item));
   };
 
   const openAllSearchResults = () => {
     const q = searchQuery.trim();
-    if (q) recordRecentSearch(q);
-    navigate(q ? `/search?q=${encodeURIComponent(q)}` : "/search");
+    if (q) setRecentSearches(recordRecentSearch(q));
+    navigate(buildSearchHref(q));
   };
 
   const askWithQuery = () => {
@@ -326,17 +346,30 @@ export default function HomePage() {
                 探索下一个灵感脉络
               </h2>
 
-              {/* Floating Frosted Pill Search */}
-              <form onSubmit={handleSearchSubmit} className="w-full max-w-lg">
-                <div className="v2-cosmos-pill h-12 px-4 rounded-full flex items-center gap-3">
-                  <Search className="h-4 w-4 text-[var(--ink-muted)] shrink-0" />
+              {/* Expressive Omni Search Dock */}
+              <form onSubmit={handleSearchSubmit} className="w-full max-w-xl space-y-2.5">
+                <div className="v2-cosmos-pill px-4 rounded-full flex items-center gap-2.5">
+                  {searchFetching && searchQuery.trim() ? (
+                    <Loader2 className="h-4 w-4 text-[var(--accent)] animate-spin shrink-0" />
+                  ) : (
+                    <Search className="h-4 w-4 text-[var(--ink-muted)] shrink-0" />
+                  )}
                   <input
                     value={searchQuery}
+                    onFocus={() => setSearchFocused(true)}
+                    onBlur={() => {
+                      window.setTimeout(() => setSearchFocused(false), 160);
+                    }}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="搜索资料、随记、划线… 回车查看全部结果"
+                    placeholder="搜索文件名、正文、随记或划线… 支持模糊匹配"
                     aria-label="检索知识库，回车查看全部搜索结果"
                     className="flex-1 min-w-0 bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
                   />
+                  {searchQuery.trim() && searchData ? (
+                    <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium tabular-nums shrink-0">
+                      {searchData.total} 条
+                    </span>
+                  ) : null}
                   {searchQuery ? (
                     <button
                       type="button"
@@ -356,24 +389,73 @@ export default function HomePage() {
                       type="button"
                       aria-label="向 AI 提问"
                       onClick={askWithQuery}
-                      className="v2-pressable h-7 w-7 rounded-full inline-flex items-center justify-center bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] shrink-0"
+                      className="v2-pressable h-8 px-3 rounded-full inline-flex items-center gap-1 bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] text-xs font-medium shrink-0"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
+                      <span>问 AI</span>
                     </button>
                   </SimpleTooltip>
                 </div>
+
+                {/* Scope Filter Pills & Quick Recent Searches */}
+                {searchQuery.trim() || searchFocused ? (
+                  <div className="v2-search-stage-enter space-y-2">
+                    <div className="v2-search-scope-row" role="group" aria-label="检索范围筛选">
+                      {(
+                        [
+                          { id: "all", label: "全部" },
+                          { id: "source", label: "资料" },
+                          { id: "note", label: "随记" },
+                          { id: "annotation", label: "划线" },
+                          { id: "graph", label: "白板" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => setSearchScope(opt.id)}
+                          data-active={searchScope === opt.id ? "true" : "false"}
+                          className="v2-search-scope-pill"
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {!searchQuery.trim() && recentSearches.length > 0 ? (
+                      <div className="flex flex-wrap items-center justify-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+                          <Clock className="h-3 w-3" />
+                          最近：
+                        </span>
+                        {recentSearches.slice(0, 4).map((term) => (
+                          <button
+                            key={term}
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => setSearchQuery(term)}
+                            className="px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+                          >
+                            {term}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </form>
 
-              {/* Crisp-Reveal Live Search Results */}
+              {/* Silky Staggered Live Search Results */}
               {searchQuery.trim() ? (
-                <div className="w-full max-w-2xl text-left space-y-2 pt-1">
+                <div className="v2-search-stage-enter w-full max-w-2xl text-left space-y-2.5 pt-1">
                   {searchEntries.length > 0 ? (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {searchEntries.map((entry, idx) => (
                         <button
                           key={`${entry.type}:${entry.item.id}`}
                           type="button"
-                          style={{ animationDelay: `${Math.min(idx, 4) * 24}ms` }}
+                          style={{ animationDelay: `${Math.min(idx, 5) * 38}ms` }}
                           onClick={() => openSearchEntry(entry)}
                           className="v2-reveal-card v2-soft-card p-3.5 text-left flex flex-col justify-between gap-1.5"
                         >
@@ -383,7 +465,7 @@ export default function HomePage() {
                             </span>
                             <ArrowUpRight className="h-3.5 w-3.5" />
                           </div>
-                          <p className="text-sm font-medium text-[var(--ink-primary)] line-clamp-1">
+                          <p className="text-sm font-semibold text-[var(--ink-primary)] line-clamp-1">
                             {cleanDisplayTitle(entry.item.title, "未命名条目")}
                           </p>
                           <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">

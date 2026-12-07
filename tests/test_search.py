@@ -554,6 +554,61 @@ class SearchApiTestCase(unittest.TestCase):
         self.assertIn("个人批注内容乙", note_items[0]["snippets"][0]["text"])
         self.assertEqual(note_items[0]["subtitle"], "批注来源资料")
 
+    # -- 文件名精确匹配、路径匹配与模糊搜索 ---------------------------------
+
+    def test_exact_filename_path_heading_and_fuzzy_queries(self):
+        cfg = persist_source(
+            source_type="vault",
+            source_name=r"F:\docs\python\c-api\init_config.txt",
+            title="init_config",
+            original_filename="init_config.txt",
+            content="# Python 初始化配置\n这里介绍解释器启动参数和内存选项。",
+            parse_status="ready",
+        )
+        intro = persist_source(
+            source_type="vault",
+            source_name=r"F:\docs\python\c-api\intro.txt",
+            title="intro",
+            original_filename="intro.txt",
+            content="# C API 概览\n本节介绍对象协议与引用计数。",
+            parse_status="ready",
+        )
+        body_only = persist_source(
+            source_type="vault",
+            source_name=r"F:\docs\python\c-api\number.txt",
+            title="number",
+            original_filename="number.txt",
+            content="正文多次出现 int func(int a, int b) 以及 int 返回值。",
+            parse_status="ready",
+        )
+
+        # 1. 输入完整文件名（含扩展名）必须直接命中，即使正文完全不包含该文件名
+        exact = self._search(q="init_config.txt", types="source")
+        exact_items = self._items(exact, "source")
+        self.assertEqual([item["id"] for item in exact_items], [cfg["source"]["id"]])
+        self.assertIn("init_config.txt", exact_items[0]["snippets"][0]["text"])
+
+        # 2. 输入去扩展名或路径片段均可命中
+        by_path = self._search(q=r"c-api\intro.txt", types="source")
+        self.assertEqual(self._items(by_path, "source")[0]["id"], intro["source"]["id"])
+
+        # 3. 文件名前缀命中（intro.txt）应排在仅正文出现 "int" 的文件（number.txt）之前
+        prefix = self._search(q="int", types="source")
+        prefix_ids = [item["id"] for item in self._items(prefix, "source")]
+        self.assertIn(intro["source"]["id"], prefix_ids)
+        self.assertIn(body_only["source"]["id"], prefix_ids)
+        self.assertLess(prefix_ids.index(intro["source"]["id"]), prefix_ids.index(body_only["source"]["id"]))
+
+        # 4. 模糊子序列（icfg -> init_config.txt）与多词路径（c-api intro）与正文一级标题（Python 初始化配置）
+        fuzzy = self._search(q="icfg", types="source")
+        self.assertEqual(self._items(fuzzy, "source")[0]["id"], cfg["source"]["id"])
+
+        multi = self._search(q="c-api intro", types="source")
+        self.assertEqual(self._items(multi, "source")[0]["id"], intro["source"]["id"])
+
+        by_heading = self._search(q="初始化配置", types="source")
+        self.assertEqual(self._items(by_heading, "source")[0]["id"], cfg["source"]["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

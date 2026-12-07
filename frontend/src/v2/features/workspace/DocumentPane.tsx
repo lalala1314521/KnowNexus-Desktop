@@ -2323,6 +2323,7 @@ export function DocumentPane({
               <button
                 type="button"
                 draggable
+                data-excerpt-drag="true"
                 onDragStart={handleSelectionDragStart}
                 onClick={() => {
                   if (onSendExcerptToBoard) {

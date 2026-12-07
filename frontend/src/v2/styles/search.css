@@ -1,0 +1,31 @@
+/* Smooth Search Result Row Reveal & Hover Micro-Elevation (code-split with SearchPage) */
+
+@keyframes v2-search-row-glide {
+  from {
+    opacity: 0;
+    transform: translate3d(0, calc(12px * var(--m-on, 1)), 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.v2-search-row-enter {
+  --rm-a: 100ms;
+  animation: v2-search-row-glide 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms ease,
+    background-color 160ms ease,
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.v2-search-row-enter:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.05);
+}
+
+[data-theme="dark"] .v2-search-row-enter:hover {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.36);
+}
