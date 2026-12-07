@@ -35,6 +35,7 @@ import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
 import {
   cleanDisplayTitle,
   extractSourceDisplayMeta,
+  formatCompactSourcePath,
   formatShortDate,
 } from "../../lib/format";
 import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationStore";
@@ -460,10 +461,20 @@ export default function HomePage() {
                           className="v2-reveal-card v2-soft-card p-3.5 text-left flex flex-col justify-between gap-1.5"
                         >
                           <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
-                            <span className="font-medium text-[var(--accent)]">
-                              {SEARCH_TYPE_LABELS[entry.type]}
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <span className="font-medium text-[var(--accent)] shrink-0">
+                                {SEARCH_TYPE_LABELS[entry.type]}
+                              </span>
+                              {entry.item.subtitle && entry.item.subtitle !== "资料正文" ? (
+                                <span
+                                  title={entry.item.subtitle}
+                                  className="truncate text-[11px] font-mono text-[var(--ink-muted)]"
+                                >
+                                  {formatCompactSourcePath(entry.item.subtitle)}
+                                </span>
+                              ) : null}
                             </span>
-                            <ArrowUpRight className="h-3.5 w-3.5" />
+                            <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
                           </div>
                           <p className="text-sm font-semibold text-[var(--ink-primary)] line-clamp-1">
                             {cleanDisplayTitle(entry.item.title, "未命名条目")}

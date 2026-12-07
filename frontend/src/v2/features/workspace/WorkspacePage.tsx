@@ -11,19 +11,29 @@ import {
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
+  ArrowLeftRight,
   BookOpen,
+  Columns2,
   ExternalLink,
   List,
   Loader2,
   MessageSquare,
   Minimize2,
   Network,
+  Radar,
   Sparkles,
   StickyNote,
   Type,
   X,
 } from "lucide-react";
-import { useGraphDetailQuery, useGraphsQuery, useSourcesQuery } from "../../api/queries";
+import {
+  useGraphDetailQuery,
+  useGraphsQuery,
+  useRelatedSourcesQuery,
+  useSourcesQuery,
+} from "../../api/queries";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
+import { RelatedRadarPanel } from "./RelatedRadarPanel";
 import type { BoardSourceAnchor } from "../../stores/boardStore";
 import type { NormalizedEdge, PendingBoardExcerpt } from "../knowledge/RelationGraphCanvas";
 import { AnimatedTabs } from "../../components/ui/Tabs";
@@ -109,6 +119,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const startParam = params.get("start");
   const endParam = params.get("end");
   const snippetParam = params.get("snippet") ?? undefined;
+  const compareParam = params.get("compare") ?? null;
 
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadParam);
   const [docTarget, setDocTarget] = useState<{
@@ -146,12 +157,76 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const [jumpSecSignal, setJumpSecSignal] = useState<{ section: DocumentSection; nonce: number } | null>(null);
   const [squeezeNonce, setSqueezeNonce] = useState(0);
 
-  // Parallel Spatial Whiteboard Panel for `/sources/:sourceId` (LiquidText x Kinopio reading flow)
+  // Parallel Spatial Whiteboard + Dual-Document Compare + Gravitational Bézier Tether
   const [parallelBoardOpen, setParallelBoardOpen] = useState(false);
+  const [compareSourceId, setCompareSourceId] = useState<string | null>(compareParam);
+  const [comparePickerOpen, setComparePickerOpen] = useState(false);
+  const [compareFilter, setCompareFilter] = useState("");
   const [pendingBoardExcerpt, setPendingBoardExcerpt] = useState<PendingBoardExcerpt | null>(null);
   const [draggingExcerpt, setDraggingExcerpt] = useState(false);
   const [edgeWakeHovering, setEdgeWakeHovering] = useState(false);
+  const [tetherLine, setTetherLine] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    kind: "drag" | "hover";
+  } | null>(null);
+  const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const edgeWakeTimerRef = useRef<number | null>(null);
+
+  const { data: relatedSources = [], isLoading: relatedLoading } = useRelatedSourcesQuery(
+    mode === "source" ? (docTarget?.sourceId ?? null) : null,
+  );
+
+  useEffect(() => {
+    setCompareSourceId(compareParam);
+  }, [compareParam]);
+
+  const openCompareSource = useCallback(
+    (otherId: string) => {
+      if (!otherId || otherId === docTarget?.sourceId) return;
+      setParallelBoardOpen(false);
+      setCompareSourceId(otherId);
+      setComparePickerOpen(false);
+      setCompareFilter("");
+      const next = new URLSearchParams(params);
+      next.set("compare", otherId);
+      setParams(next, { replace: true });
+    },
+    [docTarget?.sourceId, params, setParams],
+  );
+
+  const closeCompareSource = useCallback(() => {
+    setCompareSourceId(null);
+    const next = new URLSearchParams(params);
+    next.delete("compare");
+    setParams(next, { replace: true });
+  }, [params, setParams]);
+
+  const swapCompareSources = useCallback(() => {
+    if (!compareSourceId || !docTarget?.sourceId) return;
+    const prevPrimary = docTarget.sourceId;
+    navigate(`/sources/${encodeURIComponent(compareSourceId)}?compare=${encodeURIComponent(prevPrimary)}`, {
+      replace: true,
+    });
+  }, [compareSourceId, docTarget?.sourceId, navigate]);
+
+  const compareSourceObj = useMemo(
+    () => (compareSourceId ? sources.find((s) => s.id === compareSourceId) ?? null : null),
+    [compareSourceId, sources],
+  );
+
+  const compareCandidates = useMemo(() => {
+    const q = compareFilter.trim().toLowerCase();
+    return sources
+      .filter((s) => s.id !== docTarget?.sourceId)
+      .filter((s) => {
+        if (!q) return true;
+        return `${s.title} ${s.source_name}`.toLowerCase().includes(q);
+      })
+      .slice(0, 14);
+  }, [sources, docTarget?.sourceId, compareFilter]);
 
   const clearEdgeWakeTimer = useCallback(() => {
     if (edgeWakeTimerRef.current !== null) {
@@ -163,15 +238,31 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   useEffect(() => {
     const handleGlobalDragEnd = () => {
       clearEdgeWakeTimer();
+      dragOriginRef.current = null;
       setDraggingExcerpt(false);
       setEdgeWakeHovering(false);
+      setTetherLine((cur) => (cur?.kind === "drag" ? null : cur));
+    };
+    const handleGlobalDragOver = (event: globalThis.DragEvent) => {
+      const origin = dragOriginRef.current;
+      if (!origin) return;
+      if (event.clientX === 0 && event.clientY === 0) return;
+      setTetherLine({
+        x1: origin.x,
+        y1: origin.y,
+        x2: event.clientX,
+        y2: event.clientY,
+        kind: "drag",
+      });
     };
     window.addEventListener("dragend", handleGlobalDragEnd);
     window.addEventListener("drop", handleGlobalDragEnd);
+    window.addEventListener("dragover", handleGlobalDragOver);
     return () => {
       clearEdgeWakeTimer();
       window.removeEventListener("dragend", handleGlobalDragEnd);
       window.removeEventListener("drop", handleGlobalDragEnd);
+      window.removeEventListener("dragover", handleGlobalDragOver);
     };
   }, [clearEdgeWakeTimer]);
   const { data: graphsList = [] } = useGraphsQuery();
@@ -210,9 +301,39 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   }, [matchedGraphDetail]);
 
   const handleSendExcerptToParallelBoard = useCallback((anchor: BoardSourceAnchor) => {
+    setCompareSourceId(null);
     setParallelBoardOpen(true);
     setPendingBoardExcerpt({ nonce: Date.now() + Math.random(), anchor });
   }, []);
+
+  const handleHoverBoardSourceAnchor = useCallback(
+    (info: { anchor: BoardSourceAnchor; x: number; y: number } | null) => {
+      if (!info || !stageRef.current) {
+        setTetherLine((cur) => (cur?.kind === "hover" ? null : cur));
+        return;
+      }
+      // Locate matching highlighted mark in the left document pane, or fall back to its right-edge midpoint
+      const stageRect = stageRef.current.getBoundingClientRect();
+      let x1 = stageRect.left + stageRect.width * 0.45;
+      let y1 = Math.max(stageRect.top + 80, Math.min(stageRect.bottom - 80, info.y));
+      const quoteNeedle = (info.anchor.quote || "").trim().slice(0, 24);
+      if (quoteNeedle) {
+        const marks = stageRef.current.querySelectorAll<HTMLElement>("mark[data-v2-hl], mark[data-v2-cite]");
+        for (const m of marks) {
+          if ((m.textContent || "").includes(quoteNeedle)) {
+            const r = m.getBoundingClientRect();
+            if (r.width > 0 && r.bottom >= stageRect.top && r.top <= stageRect.bottom) {
+              x1 = r.right;
+              y1 = r.top + r.height / 2;
+              break;
+            }
+          }
+        }
+      }
+      setTetherLine({ x1, y1, x2: info.x, y2: info.y, kind: "hover" });
+    },
+    [],
+  );
 
   const handleJumpFromParallelBoard = useCallback(
     (anchor: BoardSourceAnchor) => {
@@ -551,7 +672,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   // In source reader mode, detect whether a plugin island is docked on the right
   const dockedPluginId: IslandPluginId | null = useMemo(() => {
     if (mode !== "source" || zenActive) return null;
-    const keys: IslandPluginId[] = ["ask", "notes", "typography", "toc"];
+    const keys: IslandPluginId[] = ["ask", "notes", "radar", "typography", "toc"];
     return keys.find((k) => islands[k].mode === "docked-right") ?? null;
   }, [mode, zenActive, islands]);
 
@@ -603,6 +724,31 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         />
       );
     }
+    if (id === "radar") {
+      return (
+        <RelatedRadarPanel
+          items={relatedSources}
+          loading={relatedLoading}
+          compareSourceId={compareSourceId}
+          onCompare={(item) => openCompareSource(item.id)}
+          onSendToBoard={(item) =>
+            handleSendExcerptToParallelBoard({
+              sourceId: item.id,
+              versionId: item.latest_version_id,
+              sourceTitle: item.title,
+              quote: item.snippet || `相关资料：${item.title}（共同词：${item.shared_terms.join(" / ")}）`,
+            })
+          }
+          onOpen={(item) =>
+            navigate(
+              item.latest_version_id
+                ? `/sources/${encodeURIComponent(item.id)}?version_id=${encodeURIComponent(item.latest_version_id)}`
+                : `/sources/${encodeURIComponent(item.id)}`,
+            )
+          }
+        />
+      );
+    }
     if (id === "typography") {
       return <ReaderTypographyPanel />;
     }
@@ -624,6 +770,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       title: "随记与串联板",
       icon: StickyNote,
       badge: readerMeta?.annotations.length ?? 0,
+    },
+    radar: {
+      title: "库内关联雷达",
+      icon: Radar,
+      badge: relatedSources.length,
     },
     typography: { title: "排版与主题", icon: Type },
     toc: { title: "章节目录", icon: List },
@@ -743,13 +894,25 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       <div
         className="relative flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-[var(--bg-surface)]"
         onDragStart={(e) => {
-          if (parallelBoardOpen) return;
           const target = e.target as HTMLElement | null;
           if (target?.closest("input, textarea")) return;
-          const hasSelectionText = Boolean(window.getSelection()?.toString().trim());
+          const sel = window.getSelection();
+          const hasSelectionText = Boolean(sel?.toString().trim());
           const hasExcerptHandle = Boolean(target?.closest("[data-excerpt-drag='true']"));
           if (hasSelectionText || hasExcerptHandle) {
-            setDraggingExcerpt(true);
+            let ox = e.clientX;
+            let oy = e.clientY;
+            if (sel && sel.rangeCount > 0) {
+              const rect = sel.getRangeAt(0).getBoundingClientRect();
+              if (rect.width > 0 || rect.height > 0) {
+                ox = rect.right;
+                oy = rect.top + rect.height / 2;
+              }
+            }
+            dragOriginRef.current = { x: ox, y: oy };
+            if (!parallelBoardOpen) {
+              setDraggingExcerpt(true);
+            }
           }
         }}
       >
@@ -775,13 +938,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           {docTarget ? (
             <div
               style={
-                dockedPluginId || parallelBoardOpen
+                dockedPluginId || parallelBoardOpen || compareSourceId
                   ? ({ "--split-w": `${splitRatio}%` } as React.CSSProperties)
                   : { width: "100%" }
               }
               className={cn(
                 "h-full min-h-0 overflow-hidden flex flex-col",
-                dockedPluginId || parallelBoardOpen ? "v2-split-left lg:shrink-0 w-full" : "w-full",
+                dockedPluginId || parallelBoardOpen || compareSourceId ? "v2-split-left lg:shrink-0 w-full" : "w-full",
               )}
             >
               <DocumentPane
@@ -824,8 +987,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             </div>
           ) : null}
 
-          {/* Optional Split Handle when a Plugin Island or Parallel Whiteboard is Docked Right */}
-          {dockedPluginId || parallelBoardOpen ? (
+          {/* Optional Split Handle when a Plugin Island, Compare Reader, or Parallel Whiteboard is Docked Right */}
+          {dockedPluginId || parallelBoardOpen || compareSourceId ? (
             <div
               role="separator"
               aria-orientation="vertical"
@@ -835,6 +998,58 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               onDoubleClick={resetSplitRatio}
               className="hidden lg:block v2-split-handle"
             />
+          ) : null}
+
+          {/* Dual-Document Side-by-Side Compare Reader */}
+          {compareSourceId && !parallelBoardOpen ? (
+            <div className="hidden lg:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-surface)] border-l border-[var(--border-default)] v2-board-panel-enter">
+              <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Columns2 className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
+                    对照研读 · {cleanDisplayTitle(compareSourceObj?.title || compareSourceObj?.source_name, "对照文档")}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <SimpleTooltip label="交换左右文档">
+                    <button
+                      type="button"
+                      aria-label="交换左右文档"
+                      onClick={swapCompareSources}
+                      className="h-6 px-2 rounded-md text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 transition-colors"
+                    >
+                      <ArrowLeftRight className="h-3 w-3" />
+                      交换
+                    </button>
+                  </SimpleTooltip>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/sources/${encodeURIComponent(compareSourceId)}`)}
+                    className="h-6 px-2 rounded-md text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  >
+                    全屏打开
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="收起对照阅读"
+                    onClick={closeCompareSource}
+                    className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+                <DocumentPane
+                  key={`compare:${compareSourceId}`}
+                  sourceId={compareSourceId}
+                  versionId={compareSourceObj?.latest_version_id ?? undefined}
+                  showPageHeader={false}
+                  onAskSelection={handleAskSelection}
+                  onSendExcerptToBoard={handleSendExcerptToParallelBoard}
+                />
+              </div>
+            </div>
           ) : null}
 
           {/* Parallel Spatial Whiteboard Docked Right */}
@@ -889,6 +1104,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     onSelectNode={() => {}}
                     onSelectEdge={() => {}}
                     onJumpToSourceAnchor={handleJumpFromParallelBoard}
+                    onHoverSourceAnchor={handleHoverBoardSourceAnchor}
                   />
                 </Suspense>
               </div>
@@ -896,7 +1112,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           ) : null}
 
           {/* Docked Right Plugin Slot */}
-          {!parallelBoardOpen && dockedPluginId ? (() => {
+          {!parallelBoardOpen && !compareSourceId && dockedPluginId ? (() => {
             const cfg = ISLAND_CONFIG[dockedPluginId];
             const Icon = cfg.icon;
             return (
@@ -913,7 +1129,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
         {/* Floating Frosted-Glass Plugin Islands (Overlaying Borderless Canvas) */}
         {!zenActive
-          ? (["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
+          ? (["ask", "notes", "radar", "typography", "toc"] as IslandPluginId[]).map((id) => {
               if (islands[id].mode !== "floating") return null;
               const cfg = ISLAND_CONFIG[id];
               const Icon = cfg.icon;
@@ -929,6 +1145,20 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               );
             })
           : null}
+
+        {/* Reader <-> Spatial Whiteboard Animated Bézier Gravitational Tether Overlay */}
+        {tetherLine ? (() => {
+          const dx = Math.max(64, Math.abs(tetherLine.x2 - tetherLine.x1) * 0.45);
+          const d = `M ${tetherLine.x1} ${tetherLine.y1} C ${tetherLine.x1 + dx} ${tetherLine.y1}, ${tetherLine.x2 - dx} ${tetherLine.y2}, ${tetherLine.x2} ${tetherLine.y2}`;
+          return (
+            <svg className="v2-tether-svg" aria-hidden="true">
+              <path d={d} className="v2-tether-glow" />
+              <path d={d} className="v2-tether-path" />
+              <circle cx={tetherLine.x1} cy={tetherLine.y1} r="4.5" fill="var(--accent)" />
+              <circle cx={tetherLine.x2} cy={tetherLine.y2} r="4.5" fill="var(--accent)" opacity="0.85" />
+            </svg>
+          );
+        })() : null}
 
         {/* Right-Edge Drag-Hover Auto-Wake Zone when Whiteboard is Closed */}
         {draggingExcerpt && !parallelBoardOpen && !zenActive ? (
@@ -1015,13 +1245,80 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 type="button"
                 data-active={parallelBoardOpen ? "true" : "false"}
                 aria-label="空间阅读白板"
-                onClick={() => setParallelBoardOpen((v) => !v)}
+                onClick={() => {
+                  setParallelBoardOpen((v) => {
+                    if (!v) setCompareSourceId(null);
+                    return !v;
+                  });
+                }}
                 className="v2-plugin-dock-btn v2-pressable"
               >
                 <Network className="h-4 w-4" />
               </button>
             </SimpleTooltip>
-            {(["ask", "notes", "typography", "toc"] as IslandPluginId[]).map((id) => {
+            <Popover open={comparePickerOpen} onOpenChange={setComparePickerOpen}>
+              <SimpleTooltip
+                side="left"
+                label={compareSourceId ? "切换或收起双文档对照精读" : "双文档左右对照精读"}
+              >
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    data-active={compareSourceId ? "true" : "false"}
+                    aria-label="双文档对照精读"
+                    className="v2-plugin-dock-btn v2-pressable"
+                  >
+                    <Columns2 className="h-4 w-4" />
+                  </button>
+                </PopoverTrigger>
+              </SimpleTooltip>
+              <PopoverContent side="left" align="center" className="w-72 p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <span className="text-xs font-semibold text-[var(--ink-primary)]">选择对照文档</span>
+                  {compareSourceId ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeCompareSource();
+                        setComparePickerOpen(false);
+                      }}
+                      className="text-xs text-[var(--danger)] hover:underline"
+                    >
+                      关闭对照
+                    </button>
+                  ) : null}
+                </div>
+                <input
+                  value={compareFilter}
+                  onChange={(e) => setCompareFilter(e.target.value)}
+                  placeholder="输入文件名或标题筛选…"
+                  className="w-full h-7 px-2.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent)]"
+                />
+                <div className="max-h-56 overflow-y-auto space-y-0.5">
+                  {compareCandidates.length > 0 ? (
+                    compareCandidates.map((src) => (
+                      <button
+                        key={src.id}
+                        type="button"
+                        onClick={() => openCompareSource(src.id)}
+                        className={cn(
+                          "w-full text-left px-2 py-1.5 rounded-lg text-xs transition-colors flex items-center justify-between gap-2",
+                          compareSourceId === src.id
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                            : "text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                        )}
+                      >
+                        <span className="truncate">{cleanDisplayTitle(src.title || src.source_name)}</span>
+                        {compareSourceId === src.id ? <span className="shrink-0 text-[11px]">当前</span> : null}
+                      </button>
+                    ))
+                  ) : (
+                    <p className="px-2 py-3 text-xs text-[var(--ink-muted)] text-center">暂无可对照的其他资料</p>
+                  )}
+                </div>
+              </PopoverContent>
+            </Popover>
+            {(["ask", "notes", "radar", "typography", "toc"] as IslandPluginId[]).map((id) => {
               const cfg = ISLAND_CONFIG[id];
               const Icon = cfg.icon;
               const active = islands[id].mode !== "closed";

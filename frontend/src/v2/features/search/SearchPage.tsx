@@ -31,7 +31,7 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { AnimatedTabs, type AnimatedTabItem } from "../../components/ui/Tabs";
 import { cn } from "../../lib/cn";
 import { desktopBridge } from "../../lib/desktopBridge";
-import { errorMessage } from "../../lib/format";
+import { cleanDisplayTitle, errorMessage, formatCompactSourcePath } from "../../lib/format";
 import "../../styles/search.css";
 import {
   SEARCH_TYPE_LABELS,
@@ -99,6 +99,7 @@ function SearchResultRow({
   const Icon = TYPE_ICONS[entry.type];
   const { item } = entry;
   const snippets = item.snippets.slice(0, 2);
+  const compactSub = formatCompactSourcePath(item.subtitle);
 
   return (
     <button
@@ -128,21 +129,26 @@ function SearchResultRow({
           <Icon className="h-3.5 w-3.5" />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="flex items-baseline gap-2">
-            <span className="truncate text-sm font-medium text-[var(--ink-primary)]">
-              {item.title || "未命名条目"}
+          <span className="flex items-center gap-2 min-w-0">
+            <span className="truncate text-sm font-semibold text-[var(--ink-primary)]">
+              {cleanDisplayTitle(item.title, "未命名条目")}
             </span>
-            {item.subtitle ? (
-              <span className="shrink-0 text-xs text-[var(--ink-muted)]">{item.subtitle}</span>
+            {compactSub ? (
+              <span
+                title={item.subtitle || compactSub}
+                className="shrink-0 max-w-52 truncate px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--ink-muted)]"
+              >
+                {compactSub}
+              </span>
             ) : null}
           </span>
           {snippets.length > 0 ? (
-            snippets.map((snippet, index) => (
-              <SnippetLine key={index} segments={sliceSnippetRanges(snippet.text, snippet.ranges)} />
+            snippets.map((snippet, idx) => (
+              <SnippetLine key={idx} segments={sliceSnippetRanges(snippet.text, snippet.ranges)} />
             ))
-          ) : item.subtitle ? (
+          ) : compactSub ? (
             <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
-              {item.subtitle}
+              {compactSub}
             </p>
           ) : null}
         </span>
@@ -162,6 +168,7 @@ export default function SearchPage() {
   const typeFilter = useMemo(() => parseSearchTypeParam(params.get("type")), [params]);
 
   const [inputValue, setInputValue] = useState(queryParam);
+  const [sortBy, setSortBy] = useState<"relevance" | "title" | "updated">("relevance");
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [recentSearches, setRecentSearches] = useState<string[]>(() => readRecentSearches());
 
@@ -175,8 +182,22 @@ export default function SearchPage() {
     { limit: PAGE_LIMIT },
   );
 
+  const sortedGroups: SearchGroup[] = useMemo(() => {
+    const raw = (data?.groups ?? []).filter((group) => group.items.length > 0);
+    if (sortBy === "relevance") return raw;
+    return raw.map((group) => ({
+      ...group,
+      items: [...group.items].sort((a, b) => {
+        if (sortBy === "title") {
+          return cleanDisplayTitle(a.title, "").localeCompare(cleanDisplayTitle(b.title, ""), "zh-CN");
+        }
+        return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+      }),
+    }));
+  }, [data, sortBy]);
+
   const hasQuery = queryParam.trim().length > 0;
-  const entries = useMemo(() => flattenSearchGroups(data?.groups), [data]);
+  const entries = useMemo(() => flattenSearchGroups(sortedGroups), [sortedGroups]);
   const resultSignature = useMemo(() => entries.map(searchEntryKey).join("|"), [entries]);
 
   const updateParams = useCallback(
@@ -402,10 +423,7 @@ export default function SearchPage() {
     return index;
   }, [entries]);
 
-  const visibleGroups: SearchGroup[] = useMemo(
-    () => (data?.groups ?? []).filter((group) => group.items.length > 0),
-    [data],
-  );
+  const visibleGroups: SearchGroup[] = sortedGroups;
 
   return (
     <div className="flex flex-col flex-1 min-h-0 bg-[var(--bg-surface)]" onKeyDown={handleKeyDown}>
@@ -457,23 +475,51 @@ export default function SearchPage() {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <AnimatedTabs<SearchType | "all">
-                value={activeTypeTab}
-                onValueChange={selectTypeTab}
-                items={filterTabItems}
-                ariaLabel="按结果类型筛选"
-                className="max-w-full overflow-x-auto"
-              />
-              {typeFilter.length > 1 ? (
-                <button
-                  type="button"
-                  onClick={() => selectTypeTab("all")}
-                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium tabular-nums"
-                >
-                  <span>已筛选 {typeFilter.length} 类</span>
-                  <X className="h-3 w-3" />
-                </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <AnimatedTabs<SearchType | "all">
+                  value={activeTypeTab}
+                  onValueChange={selectTypeTab}
+                  items={filterTabItems}
+                  ariaLabel="按结果类型筛选"
+                  className="max-w-full overflow-x-auto"
+                />
+                {typeFilter.length > 1 ? (
+                  <button
+                    type="button"
+                    onClick={() => selectTypeTab("all")}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium tabular-nums"
+                  >
+                    <span>已筛选 {typeFilter.length} 类</span>
+                    <X className="h-3 w-3" />
+                  </button>
+                ) : null}
+              </div>
+
+              {hasQuery ? (
+                <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)] text-xs">
+                  {(
+                    [
+                      { id: "relevance", label: "相关度" },
+                      { id: "title", label: "名称" },
+                      { id: "updated", label: "最近更新" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSortBy(opt.id)}
+                      className={cn(
+                        "h-6 px-2 rounded-md transition-colors",
+                        sortBy === opt.id
+                          ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               ) : null}
             </div>
 

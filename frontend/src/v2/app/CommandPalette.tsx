@@ -38,7 +38,7 @@ import {
   type SearchType,
 } from "../features/search/useSearchQuery";
 import { desktopBridge, isDetachedWindow, isMacPlatform, isTauriDesktop } from "../lib/desktopBridge";
-import { cleanDisplayTitle, errorMessage, sourceTypeLabel } from "../lib/format";
+import { cleanDisplayTitle, errorMessage, formatCompactSourcePath, sourceTypeLabel } from "../lib/format";
 import { useNotesExtensionStore } from "../stores/notesExtensionStore";
 import { useUiStore } from "../stores/uiStore";
 import {
@@ -365,8 +365,11 @@ export function CommandPalette() {
                           {cleanDisplayTitle(entry.item.title, "未命名条目")}
                         </span>
                         {entry.item.subtitle ? (
-                          <span className="text-xs text-[var(--ink-muted)] shrink-0 max-w-36 truncate">
-                            {entry.item.subtitle}
+                          <span
+                            title={entry.item.subtitle}
+                            className="text-xs font-mono text-[var(--ink-muted)] shrink-0 max-w-40 truncate"
+                          >
+                            {formatCompactSourcePath(entry.item.subtitle)}
                           </span>
                         ) : null}
                         <span className="text-xs text-[var(--accent)] shrink-0">

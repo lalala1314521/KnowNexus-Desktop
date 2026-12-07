@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Check, ExternalLink, Folder, Sparkles, X } from "lucide-react";
+import { Check, ClipboardPaste, ExternalLink, Folder, Maximize2, Minimize2, Sparkles, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { CompactSelect } from "../../components/ui/Select";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
+import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
 import { desktopBridge } from "../../lib/desktopBridge";
 import { motionDuration } from "../../lib/motion";
 import { extractNoteTags } from "../../lib/noteSyntax";
@@ -65,9 +66,21 @@ export default function QuickCapturePage() {
   const [spaceId, setSpaceId] = useState<string | null>(initialDraft.spaceId);
   const [spaceTrigger, setSpaceTrigger] = useState<{ start: number; query: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [capsuleMode, setCapsuleMode] = useState(true);
   const [lastSavedId, setLastSavedId] = useState<string | null>(null);
   const [saveError, setSaveError] = useState("");
   const bodyRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const handlePasteClipboard = async () => {
+    try {
+      const clip = await navigator.clipboard?.readText?.();
+      if (!clip?.trim()) return;
+      setBody((prev) => (prev.trim() ? `${prev}\n${clip.trim()}` : clip.trim()));
+      bodyRef.current?.focus();
+    } catch {
+      setSaveError("无法读取剪贴板，请直接 Ctrl+V 粘贴。");
+    }
+  };
 
   useEffect(() => {
     bodyRef.current?.focus();
@@ -191,48 +204,87 @@ export default function QuickCapturePage() {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
       void handleSave(!event.shiftKey);
+      return;
+    }
+    // 极速单行胶囊模式下，按 Enter 直接归档并隐藏，Shift+Enter 换行展开
+    if (capsuleMode && event.key === "Enter" && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      void handleSave(true);
+    } else if (capsuleMode && event.key === "Enter" && event.shiftKey) {
+      setCapsuleMode(false);
     }
   };
 
   return (
     <TooltipProvider>
-      <div className="flex flex-col h-dvh w-full bg-[var(--bg-surface)] text-[var(--ink-primary)] select-none">
+      <div className="relative flex flex-col h-dvh w-full bg-[var(--bg-surface)] text-[var(--ink-primary)] select-none overflow-hidden">
+        <div className="absolute inset-x-0 top-0 h-24 pointer-events-none">
+          <WatercolorHeroWash tone="explore" />
+        </div>
         <header
           data-tauri-drag-region=""
-          className="h-10 px-4 flex items-center justify-between border-b border-[var(--border-default)] shrink-0"
+          className="relative z-10 h-10 px-4 flex items-center justify-between border-b border-[var(--border-default)] shrink-0"
         >
           <div data-tauri-drag-region="" className="flex items-center gap-2 min-w-0">
             <Sparkles className="h-4 w-4 text-[var(--accent)] shrink-0" />
-            <span className="text-xs font-semibold text-[var(--ink-primary)] shrink-0">快速捕笔记</span>
+            <span className="text-xs font-semibold text-[var(--ink-primary)] shrink-0">灵感胶囊</span>
             <span className="text-xs text-[var(--ink-muted)] truncate">
-              支持 @空间、#标签# · Ctrl+Enter 存入
+              {capsuleMode ? "回车秒存并隐身 · Shift+Enter 展开多行" : "支持 @空间、#标签# · Ctrl+Enter 存入"}
             </span>
           </div>
-          <button
-            type="button"
-            aria-label="关闭快速捕获窗口"
-            onClick={() => void desktopBridge.window.hideQuickCapture()}
-            className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <SimpleTooltip label="粘贴剪贴板灵感" side="bottom">
+              <button
+                type="button"
+                aria-label="粘贴剪贴板灵感"
+                onClick={() => void handlePasteClipboard()}
+                className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5" />
+              </button>
+            </SimpleTooltip>
+            <SimpleTooltip label={capsuleMode ? "展开标题与详细模式" : "切换极速单行胶囊"} side="bottom">
+              <button
+                type="button"
+                aria-label={capsuleMode ? "展开详细模式" : "极速胶囊模式"}
+                onClick={() => setCapsuleMode((v) => !v)}
+                className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                {capsuleMode ? <Maximize2 className="h-3.5 w-3.5" /> : <Minimize2 className="h-3.5 w-3.5" />}
+              </button>
+            </SimpleTooltip>
+            <button
+              type="button"
+              aria-label="关闭快速捕获窗口"
+              onClick={() => void desktopBridge.window.hideQuickCapture()}
+              className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </header>
 
-      <div className="relative flex-1 flex flex-col gap-2 p-4 min-h-0">
-        <input
-          type="text"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder="标题（可选）"
-          className="w-full select-text text-sm font-semibold bg-transparent text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
-        />
+      <div className="relative z-10 flex-1 flex flex-col gap-2 p-4 min-h-0">
+        {!capsuleMode ? (
+          <input
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="标题（可选）"
+            className="w-full select-text text-sm font-semibold bg-transparent text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+          />
+        ) : null}
         <textarea
           ref={bodyRef}
           value={body}
           onChange={(e) => handleBodyChange(e.target.value, e.target.selectionStart ?? e.target.value.length)}
           onKeyDown={handleKeyDown}
-          placeholder="记录灵感、摘录或行动项… 输入 @ 选择专题空间，输入 #标签# 自动归类"
+          placeholder={
+            capsuleMode
+              ? "闪念即记：输入灵感、摘录或 @空间 #标签#，按 Enter 立即归档…"
+              : "记录灵感、摘录或行动项… 输入 @ 选择专题空间，输入 #标签# 自动归类"
+          }
           className="flex-1 w-full select-text resize-none bg-transparent text-sm leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
         />
 

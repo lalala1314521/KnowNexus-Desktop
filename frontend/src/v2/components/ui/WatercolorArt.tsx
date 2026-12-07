@@ -182,20 +182,95 @@ export function WatercolorWashStrip({
   );
 }
 
+export type DaypartWatercolor = {
+  id: "dawn" | "day" | "dusk" | "night";
+  label: string;
+  w1a: string;
+  w1b: string;
+  w2a: string;
+  w2b: string;
+  w3a: string;
+};
+
+/**
+ * Resolve subtle time-of-day watercolor sky washes from local hour (0-23):
+ * dawn (05-10) -> cool mist azure & sage, day (11-16) -> crisp cobalt & iris,
+ * dusk (17-20) -> warm apricot & sakura, night (21-04) -> deep indigo & starlight cyan.
+ */
+export function resolveDaypartPalette(hour: number): DaypartWatercolor {
+  const h = ((Math.floor(hour) % 24) + 24) % 24;
+  if (h >= 5 && h < 11) {
+    return {
+      id: "dawn",
+      label: "晨雾微光",
+      w1a: "#93c5fd",
+      w1b: "#bfdbfe",
+      w2a: "#86efac",
+      w2b: "#a7f3d0",
+      w3a: "#a5f3fc",
+    };
+  }
+  if (h >= 11 && h < 17) {
+    return {
+      id: "day",
+      label: "晴空流云",
+      w1a: "#93c5fd",
+      w1b: "#c7d2fe",
+      w2a: "#a5b4fc",
+      w2b: "#bae6fd",
+      w3a: "#7dd3fc",
+    };
+  }
+  if (h >= 17 && h < 21) {
+    return {
+      id: "dusk",
+      label: "晚霞暖杏",
+      w1a: "#fdba74",
+      w1b: "#fed7aa",
+      w2a: "#fda4af",
+      w2b: "#fecdd3",
+      w3a: "#fde68a",
+    };
+  }
+  return {
+    id: "night",
+    label: "星夜微光",
+    w1a: "#6366f1",
+    w1b: "#818cf8",
+    w2a: "#38bdf8",
+    w2b: "#7dd3fc",
+    w3a: "#a78bfa",
+  };
+}
+
 /**
  * Soft ambient watercolor sky aura for Explore Home hero & Report masthead.
+ * In "explore" mode, softly shifts hues with the user's local time of day.
  */
 export function WatercolorHeroWash({
   tone = "explore",
+  hour,
   className,
 }: {
   tone?: "explore" | "report";
+  hour?: number;
   className?: string;
 }) {
   const uid = useId().replace(/:/g, "");
+  const daypart =
+    tone === "explore"
+      ? resolveDaypartPalette(typeof hour === "number" ? hour : new Date().getHours())
+      : null;
+  const w1a = daypart ? daypart.w1a : "#93c5fd";
+  const w1b = daypart ? daypart.w1b : "#bfdbfe";
+  const w2a = daypart ? daypart.w2a : "#99f6e4";
+  const w2b = daypart ? daypart.w2b : "#a7f3d0";
+  const w3a = daypart ? daypart.w3a : "#fde68a";
+
   return (
     <svg
       aria-hidden="true"
+      data-daypart={daypart?.id ?? "report"}
       viewBox="0 0 1200 320"
       preserveAspectRatio="xMidYMid slice"
       className={cn(
@@ -205,17 +280,17 @@ export function WatercolorHeroWash({
     >
       <defs>
         <radialGradient id={`${uid}-w1`} cx="24%" cy="32%" r="44%">
-          <stop offset="0%" stopColor={tone === "report" ? "#93c5fd" : "#a5b4fc"} stopOpacity="0.42" />
-          <stop offset="60%" stopColor={tone === "report" ? "#bfdbfe" : "#c7d2fe"} stopOpacity="0.12" />
-          <stop offset="100%" stopColor="#93c5fd" stopOpacity="0" />
+          <stop offset="0%" stopColor={w1a} stopOpacity="0.42" />
+          <stop offset="60%" stopColor={w1b} stopOpacity="0.12" />
+          <stop offset="100%" stopColor={w1a} stopOpacity="0" />
         </radialGradient>
         <radialGradient id={`${uid}-w2`} cx="74%" cy="28%" r="42%">
-          <stop offset="0%" stopColor={tone === "report" ? "#99f6e4" : "#fda4af"} stopOpacity="0.34" />
-          <stop offset="60%" stopColor={tone === "report" ? "#a7f3d0" : "#fed7aa"} stopOpacity="0.11" />
-          <stop offset="100%" stopColor="#99f6e4" stopOpacity="0" />
+          <stop offset="0%" stopColor={w2a} stopOpacity="0.34" />
+          <stop offset="60%" stopColor={w2b} stopOpacity="0.11" />
+          <stop offset="100%" stopColor={w2a} stopOpacity="0" />
         </radialGradient>
         <radialGradient id={`${uid}-w3`} cx="52%" cy="68%" r="38%">
-          <stop offset="0%" stopColor={tone === "report" ? "#fde68a" : "#7dd3fc"} stopOpacity="0.32" />
+          <stop offset="0%" stopColor={w3a} stopOpacity="0.32" />
           <stop offset="70%" stopColor="#bae6fd" stopOpacity="0.08" />
           <stop offset="100%" stopColor="#bae6fd" stopOpacity="0" />
         </radialGradient>

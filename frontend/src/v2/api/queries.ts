@@ -19,6 +19,7 @@ export const queryKeys = {
   source: (id: string) => ["source", id] as const,
   sourceContent: (sourceId: string, versionId: string) => ["sourceContent", sourceId, versionId] as const,
   sourceIndex: (sourceId: string, versionId: string) => ["sourceIndex", sourceId, versionId] as const,
+  relatedSources: (sourceId: string) => ["relatedSources", sourceId] as const,
   graphs: (includeArchived = false) => ["graphs", { includeArchived }] as const,
   graph: (id: string) => ["graph", id] as const,
   conceptReviews: (graphId?: string, state?: ConceptAlignmentReviewState) =>
@@ -98,6 +99,15 @@ export function useSourceIndexQuery(sourceId: string, versionId: string) {
     queryFn: () => api.sourceIndexStatus(sourceId, versionId),
     enabled: Boolean(sourceId && versionId),
     staleTime: 20_000,
+  });
+}
+
+export function useRelatedSourcesQuery(sourceId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.relatedSources(sourceId ?? ""),
+    queryFn: ({ signal }) => api.relatedSources(sourceId!, 6, signal),
+    enabled: Boolean(sourceId),
+    staleTime: 60_000,
   });
 }
 

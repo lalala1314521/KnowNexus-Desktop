@@ -27,6 +27,7 @@ import {
   RefreshCw,
   Save,
   Sparkles,
+  Stamp,
   StickyNote,
   Trash2,
   X,
@@ -971,7 +972,20 @@ export function DocumentPane({
   const readerFontSize = useUiStore((s) => s.readerFontSize);
   const readerLineHeight = useUiStore((s) => s.readerLineHeight);
   const readerWidth = useUiStore((s) => s.readerWidth);
+  const readingProgressBySource = useUiStore((s) => s.readingProgressBySource);
   const setSourceReadingProgress = useUiStore((s) => s.setSourceReadingProgress);
+  const currentReadPct = readingProgressBySource[sourceId] ?? 0;
+  const [stampOverlayOpen, setStampOverlayOpen] = useState(false);
+
+  const handleStampReadComplete = () => {
+    setSourceReadingProgress(sourceId, 100);
+    setStampOverlayOpen(false);
+    window.requestAnimationFrame(() => {
+      setStampOverlayOpen(true);
+      window.setTimeout(() => setStampOverlayOpen(false), 1200);
+    });
+    pushToast({ kind: "success", title: `已为《${title}》落印收藏`, description: "阅读进度已标记为 100%" });
+  };
 
   const addTask = useTaskStore((s) => s.addTask);
   const updateTask = useTaskStore((s) => s.updateTask);
@@ -1766,6 +1780,20 @@ export function DocumentPane({
       ) : null}
 
       {!pdfMode && !editingContent ? (
+        <SimpleTooltip label={currentReadPct >= 95 ? "已读落印 · 点击重播落印动画" : "标记已读完并加盖藏书票印章"}>
+          <Button
+            size="sm"
+            variant={currentReadPct >= 95 ? "secondary" : "ghost"}
+            onClick={handleStampReadComplete}
+            className="h-7 px-2 text-xs"
+          >
+            <Stamp className={cn("h-3 w-3", currentReadPct >= 95 && "text-[var(--warm)]")} />
+            <span className="hidden sm:inline">{currentReadPct >= 95 ? "已落印" : "已读落印"}</span>
+          </Button>
+        </SimpleTooltip>
+      ) : null}
+
+      {!pdfMode && !editingContent ? (
         <SimpleTooltip label={renderMode === "markdown" ? "查看原文偏移视图" : "切回排版视图"}>
           <Button
             size="icon"
@@ -2102,6 +2130,18 @@ export function DocumentPane({
           ref={readerStageRef}
           className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
         >
+          {stampOverlayOpen ? (
+            <div className="v2-reader-stamp-overlay" aria-live="polite">
+              <div className="v2-reader-stamp-seal">
+                <span className="v2-reader-stamp-bloom" aria-hidden="true" />
+                <div className="relative z-10 flex flex-col items-center gap-1">
+                  <Stamp className="h-6 w-6" />
+                  <span className="text-base font-bold tracking-widest">已读落印</span>
+                  <span className="text-[11px] opacity-80">EX LIBRIS · 脉络藏书</span>
+                </div>
+              </div>
+            </div>
+          ) : null}
           <InPageFindBar
             open={findOpen}
             query={findQuery}

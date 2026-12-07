@@ -28,6 +28,8 @@ pub struct AppPreferences {
     pub custom_backup_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_log_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_capture_shortcut: Option<String>,
 }
 
 /// Managed state holding the current preferences and where they are persisted.
@@ -105,6 +107,30 @@ impl PreferencesState {
                 if t.is_empty() { None } else { Some(t) }
             });
         }
+        if let Some(path) = self.path.as_deref() {
+            write_preferences(path, &next)?;
+        }
+        *guard = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_quick_capture_shortcut(
+        &self,
+        shortcut: Option<String>,
+    ) -> Result<AppPreferences, String> {
+        let mut guard = self
+            .prefs
+            .lock()
+            .map_err(|_| "快捷键偏好当前不可用".to_string())?;
+        let mut next = guard.clone();
+        next.quick_capture_shortcut = shortcut.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
         if let Some(path) = self.path.as_deref() {
             write_preferences(path, &next)?;
         }
@@ -239,6 +265,30 @@ mod tests {
         assert_eq!(reset_logs.custom_data_dir.as_deref(), Some(r"D:\KnowNexus\Data"));
         assert_eq!(reset_logs.custom_log_dir, None);
         assert_eq!(read_preferences(&target), reset_logs);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persists_quick_capture_shortcut_preference() {
+        use super::{read_preferences, AppPreferences, PreferencesState};
+        use std::sync::Mutex;
+
+        let root = std::env::temp_dir().join(format!("kn-prefs-sc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("preferences.json");
+
+        let state = PreferencesState {
+            prefs: Mutex::new(AppPreferences::default()),
+            path: Some(target.clone()),
+        };
+
+        let updated = state
+            .set_quick_capture_shortcut(Some("Alt+Space".to_string()))
+            .unwrap();
+        assert_eq!(updated.quick_capture_shortcut.as_deref(), Some("Alt+Space"));
+        assert_eq!(read_preferences(&target), updated);
 
         let _ = std::fs::remove_dir_all(&root);
     }

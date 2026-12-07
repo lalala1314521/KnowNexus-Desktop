@@ -38,6 +38,7 @@ import {
   ArrowRight,
   ArrowUpToLine,
   Group,
+  ImageDown,
   Layers,
   Lock,
   Map as MapIcon,
@@ -338,6 +339,7 @@ export type RelationGraphCanvasProps = {
   onSelectEdge: (id: string | null) => void;
   onRequestAddNode?: () => void;
   onJumpToSourceAnchor?: (anchor: BoardSourceAnchor) => void;
+  onHoverSourceAnchor?: (info: { anchor: BoardSourceAnchor; x: number; y: number } | null) => void;
 };
 
 function RelationGraphCanvasInner({
@@ -352,12 +354,13 @@ function RelationGraphCanvasInner({
   onSelectEdge,
   onRequestAddNode,
   onJumpToSourceAnchor,
+  onHoverSourceAnchor,
 }: RelationGraphCanvasProps) {
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const pushToast = useUiStore((s) => s.pushToast);
   const isDark = resolvedTheme === "dark";
 
-  const { screenToFlowPosition, setCenter } = useReactFlow();
+  const { screenToFlowPosition, setCenter, getNodes, getEdges } = useReactFlow();
   const wrapperRef = useRef<HTMLDivElement>(null);
   const connectingFromRef = useRef<string | null>(null);
   const lastFocusedRef = useRef<string | null>(null);
@@ -1951,6 +1954,69 @@ function RelationGraphCanvasInner({
               <RotateCcw className="h-4 w-4" />
             </button>
           </SimpleTooltip>
+          <SimpleTooltip label="导出高清 PNG 水彩脉络海报" side="right">
+            <button
+              type="button"
+              aria-label="导出水彩脉络海报"
+              onClick={async () => {
+                try {
+                  const rfNodes = getNodes();
+                  const rfEdges = getEdges();
+                  const nodeMap = new Map(rfNodes.map((n) => [n.id, n]));
+                  const posterNodes = rfNodes.map((n) => {
+                    const dataObj = (n.data ?? {}) as Record<string, unknown>;
+                    const w = Number(n.measured?.width ?? n.width ?? 220);
+                    const h = Number(n.measured?.height ?? n.height ?? 96);
+                    const label = String(dataObj.label ?? dataObj.title ?? dataObj.text ?? n.id);
+                    const subtext = String(dataObj.summary ?? dataObj.excerpt ?? dataObj.quote ?? "").slice(0, 80);
+                    const accent = String(dataObj.color ?? "#2563eb");
+                    return {
+                      id: n.id,
+                      label,
+                      subtext: subtext && subtext !== label ? subtext : undefined,
+                      x: n.position.x,
+                      y: n.position.y,
+                      width: w,
+                      height: h,
+                      accent,
+                      kind: (n.type === "boardGroup" ? "group" : "concept") as "group" | "concept",
+                    };
+                  });
+                  const posterEdges = rfEdges
+                    .map((e) => {
+                      const src = nodeMap.get(e.source);
+                      const dst = nodeMap.get(e.target);
+                      if (!src || !dst) return null;
+                      const sw = Number(src.measured?.width ?? src.width ?? 220);
+                      const sh = Number(src.measured?.height ?? src.height ?? 96);
+                      const dw = Number(dst.measured?.width ?? dst.width ?? 220);
+                      const dh = Number(dst.measured?.height ?? dst.height ?? 96);
+                      return {
+                        fromX: src.position.x + sw / 2,
+                        fromY: src.position.y + sh / 2,
+                        toX: dst.position.x + dw / 2,
+                        toY: dst.position.y + dh / 2,
+                        label: typeof e.label === "string" ? e.label : undefined,
+                      };
+                    })
+                    .filter((item): item is NonNullable<typeof item> => item !== null);
+                  const { exportBoardPosterPng } = await import("../../lib/posterExport");
+                  await exportBoardPosterPng({
+                    title: graphId.startsWith("source-board:") ? "空间阅读白板" : "线索脉络白板",
+                    nodes: posterNodes,
+                    edges: posterEdges,
+                    dark: useUiStore.getState().resolvedTheme === "dark",
+                  });
+                  pushToast({ kind: "success", title: "已导出高清 PNG 水彩白板海报" });
+                } catch {
+                  pushToast({ kind: "error", title: "白板海报导出失败" });
+                }
+              }}
+              className="v2-pressable v2-board-dock-btn"
+            >
+              <ImageDown className="h-4 w-4" />
+            </button>
+          </SimpleTooltip>
         </aside>
 
         {/* Right-Edge Minimalist Section TOC Dots */}
@@ -2209,6 +2275,21 @@ function RelationGraphCanvasInner({
           onNodeDragStop={handleNodeDragStop}
           onNodesDelete={handleNodesDelete}
           onEdgesDelete={handleEdgesDelete}
+          onNodeMouseEnter={(event, node) => {
+            if (!onHoverSourceAnchor) return;
+            const anchor = (node.data as { sourceAnchor?: BoardSourceAnchor } | undefined)?.sourceAnchor;
+            if (!anchor) return;
+            const targetEl = (event.target as HTMLElement | null)?.closest(".react-flow__node");
+            const rect = targetEl?.getBoundingClientRect();
+            onHoverSourceAnchor({
+              anchor,
+              x: rect ? rect.left : event.clientX,
+              y: rect ? rect.top + rect.height / 2 : event.clientY,
+            });
+          }}
+          onNodeMouseLeave={() => {
+            onHoverSourceAnchor?.(null);
+          }}
           onNodeClick={(_event, node) => {
             setSelectedCustomEdgeId(null);
             if (

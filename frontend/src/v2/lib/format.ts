@@ -183,6 +183,151 @@ export function extractSourceDisplayMeta(
   return { displayTitle, excerpt, fileName, folderName, format, formatTint };
 }
 
+/**
+ * Shorten noisy absolute disk paths (`F:\workbuddy\...\c-api\intro.txt`) into
+ * a compact, scannable relative path badge (`c-api/intro.txt`) while leaving
+ * short non-path labels (`资料正文`, `随记`) untouched.
+ */
+export function formatCompactSourcePath(raw?: string | null): string {
+  const cleaned = (raw || "").trim();
+  if (!cleaned) return "";
+  if (/^https?:\/\//i.test(cleaned)) {
+    try {
+      const u = new URL(cleaned);
+      const pathPart = u.pathname && u.pathname !== "/" ? u.pathname.slice(0, 28) : "";
+      return `${u.hostname}${pathPart}`;
+    } catch {
+      return cleaned;
+    }
+  }
+  if (!cleaned.includes("\\") && !cleaned.includes("/")) return cleaned;
+  const parts = cleaned.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return parts.join("/");
+  return parts.slice(-2).join("/");
+}
+
+/**
+ * Group sources by their normalized parent directory path, automatically stripping
+ * redundant shared disk prefixes so bulk-imported folders display crisp hierarchy labels.
+ */
+export function groupSourcesByFolder(
+  sources: SourceSummary[],
+): Array<{ key: string; label: string; fullPath: string; items: SourceSummary[] }> {
+  const folderSegsById = new Map<string, string[]>();
+  const allMultiSegs: string[][] = [];
+
+  for (const s of sources) {
+    const raw = (s.source_name || "").trim();
+    if (!raw || /^https?:\/\//i.test(raw) || (!raw.includes("\\") && !raw.includes("/"))) {
+      folderSegsById.set(s.id, []);
+      continue;
+    }
+    const parts = raw.split(/[\\/]+/).filter(Boolean);
+    const dirParts = parts.length > 1 ? parts.slice(0, -1) : [];
+    folderSegsById.set(s.id, dirParts);
+    if (dirParts.length > 0) allMultiSegs.push(dirParts);
+  }
+
+  // Compute common leading prefix to trim drive/workspace boilerplate while keeping >= 1 folder name
+  let commonLen = 0;
+  if (allMultiSegs.length > 1) {
+    const minLen = Math.min(...allMultiSegs.map((segs) => segs.length));
+    for (let i = 0; i < minLen - 1; i += 1) {
+      const ref = allMultiSegs[0][i].toLowerCase();
+      if (allMultiSegs.every((segs) => segs[i].toLowerCase() === ref)) {
+        commonLen = i + 1;
+      } else {
+        break;
+      }
+    }
+  } else if (allMultiSegs.length === 1 && allMultiSegs[0].length > 2) {
+    commonLen = allMultiSegs[0].length - 2;
+  }
+
+  const buckets = new Map<string, { key: string; label: string; fullPath: string; items: SourceSummary[] }>();
+  for (const s of sources) {
+    const dirParts = folderSegsById.get(s.id) ?? [];
+    if (dirParts.length === 0) {
+      const key = "__root__";
+      const bucket = buckets.get(key) ?? {
+        key,
+        label: "单篇与网页资料",
+        fullPath: "",
+        items: [],
+      };
+      bucket.items.push(s);
+      buckets.set(key, bucket);
+      continue;
+    }
+    const rel = dirParts.slice(commonLen);
+    const label = (rel.length > 0 ? rel : dirParts.slice(-1)).join(" / ");
+    const fullPath = dirParts.join("/");
+    const key = fullPath.toLowerCase();
+    const bucket = buckets.get(key) ?? { key, label, fullPath, items: [] };
+    bucket.items.push(s);
+    buckets.set(key, bucket);
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => {
+    if (a.key === "__root__") return 1;
+    if (b.key === "__root__") return -1;
+    return a.label.localeCompare(b.label, "zh-CN");
+  });
+}
+
+/** Client-side fuzzy/multi-token matcher aligned with backend `list_sources` & `/search`. */
+export function matchesFuzzySourceQuery(
+  source: Pick<SourceSummary, "type" | "title" | "source_name" | "summary">,
+  rawQuery: string,
+): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  const meta = extractSourceDisplayMeta(source);
+  const fields = [
+    source.title,
+    source.source_name,
+    meta.displayTitle,
+    meta.fileName,
+    meta.folderName,
+    meta.format,
+    source.summary,
+  ]
+    .filter(Boolean)
+    .map((v) => String(v).toLowerCase());
+  const combined = fields.join(" ");
+  if (combined.includes(q)) return true;
+
+  const parts = q.split(/[\s/\\._-]+/).filter(Boolean);
+  if (parts.length >= 2 && parts.every((p) => combined.includes(p))) return true;
+
+  const normQ = q.replace(/[^a-z0-9\u4e00-\u9fff]/g, "");
+  if (normQ.length >= 3) {
+    for (const candidate of fields.slice(0, 4)) {
+      const normC = candidate.replace(/[^a-z0-9\u4e00-\u9fff]/g, "");
+      if (!normC) continue;
+      if (normC.includes(normQ)) return true;
+      let cursor = 0;
+      let first = -1;
+      let last = -1;
+      let ok = true;
+      for (const ch of normQ) {
+        const idx = normC.indexOf(ch, cursor);
+        if (idx === -1) {
+          ok = false;
+          break;
+        }
+        if (first === -1) first = idx;
+        last = idx;
+        cursor = idx + 1;
+      }
+      if (ok && last - first + 1 <= Math.max(normQ.length * 3, normQ.length + 6)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Strip Sphinx/RST underline runs (*** / ===) and Markdown heading hashes from display titles. */
 export function cleanDisplayTitle(raw?: string | null, fallback = "未命名资料"): string {
   const text = (raw || "").trim();

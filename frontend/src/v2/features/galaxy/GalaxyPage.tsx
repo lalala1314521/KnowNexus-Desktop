@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  Crosshair,
   ExternalLink,
   List,
   Loader2,
@@ -22,8 +23,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../../api";
-import type { Concept } from "../../../types";
-import { useConceptDetailQuery, useGalaxyQuery } from "../../api/queries";
+import type { Concept, GalaxyData } from "../../../types";
+import { useConceptDetailQuery, useGalaxyQuery, useSourcesQuery } from "../../api/queries";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { Badge, type BadgeVariant } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
@@ -34,7 +35,7 @@ import { CompactSelect } from "../../components/ui/Select";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { errorMessage, masteryLabel, relationTypeLabel } from "../../lib/format";
+import { errorMessage, extractSourceDisplayMeta, formatShortDate, masteryLabel, relationTypeLabel } from "../../lib/format";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import { useUiStore } from "../../stores/uiStore";
 import {
@@ -148,6 +149,7 @@ function describeMastery(mastery?: Concept["mastery"]): MasteryPresentation {
 export default function GalaxyPage() {
   const [params, setParams] = useSearchParams();
   const { data, isLoading, isError, error, refetch, isFetching } = useGalaxyQuery();
+  const { data: librarySources = [] } = useSourcesQuery(false);
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -162,6 +164,8 @@ export default function GalaxyPage() {
   const [timelapseActive, setTimelapseActive] = useState(false);
   const [timelapsePlaying, setTimelapsePlaying] = useState(false);
   const [timelapseStep, setTimelapseStep] = useState(0);
+  const [timelapseSpeed, setTimelapseSpeed] = useState<0.5 | 1 | 2>(1);
+  const [timelapseAutoFollow, setTimelapseAutoFollow] = useState(true);
   const [query, setQuery] = useState("");
   const [viewMode, setViewMode] = useState<"canvas" | "list">("canvas");
   const [legendExpanded, setLegendExpanded] = useState(true);
@@ -183,9 +187,64 @@ export default function GalaxyPage() {
   } | null>(null);
   const [refreshingDomains, setRefreshingDomains] = useState(false);
 
-  const concepts = data?.concepts ?? [];
-  const links = data?.links ?? [];
-  const domains = data?.domains ?? [];
+  const isSourcePreviewNebula = (data?.concepts?.length ?? 0) === 0 && librarySources.length > 0;
+
+  const previewGalaxyData = useMemo<GalaxyData | null>(() => {
+    if (!isSourcePreviewNebula) return null;
+    const domainMap = new Map<string, { id: string; name: string; count: number }>();
+    const previewConcepts: Array<Concept & { created_at?: string }> = [];
+    const byFolder = new Map<string, string[]>();
+
+    for (const src of librarySources) {
+      const meta = extractSourceDisplayMeta(src);
+      const groupName = meta.folderName || meta.format || "资料收录";
+      const domainId = `src-dom:${groupName}`;
+      const existingDom = domainMap.get(domainId);
+      if (existingDom) existingDom.count += 1;
+      else domainMap.set(domainId, { id: domainId, name: groupName, count: 1 });
+
+      const cid = `src-node:${src.id}`;
+      previewConcepts.push({
+        id: cid,
+        canonical_label: meta.displayTitle,
+        summary: meta.excerpt || meta.fileName || "收录资料",
+        domain_id: domainId,
+        mention_count: Math.max(1, src.graph_count || 1),
+        created_at: src.captured_at || undefined,
+      });
+      const list = byFolder.get(domainId) ?? [];
+      list.push(cid);
+      byFolder.set(domainId, list);
+    }
+
+    const previewLinks: GalaxyData["links"] = [];
+    for (const ids of byFolder.values()) {
+      for (let i = 1; i < ids.length; i += 1) {
+        previewLinks.push({
+          id: `src-link:${ids[i - 1]}:${ids[i]}`,
+          from_concept: ids[i - 1],
+          to_concept: ids[i],
+          relation_type: "related",
+          directed: false,
+          confidence: 0.8,
+        });
+      }
+    }
+    return {
+      concepts: previewConcepts,
+      links: previewLinks,
+      domains: Array.from(domainMap.values()).map((d) => ({
+        id: d.id,
+        name: d.name,
+        concept_count: d.count,
+      })),
+    };
+  }, [isSourcePreviewNebula, librarySources]);
+
+  const effectiveGalaxyData = previewGalaxyData ?? data;
+  const concepts = effectiveGalaxyData?.concepts ?? [];
+  const links = effectiveGalaxyData?.links ?? [];
+  const domains = effectiveGalaxyData?.domains ?? [];
 
   const conceptSelectOptions = useMemo(
     () => concepts.map((c) => ({ value: c.id, label: c.canonical_label })),
@@ -215,6 +274,7 @@ export default function GalaxyPage() {
   useEffect(() => {
     if (!timelapsePlaying || !timelapseActive || chronologicalIds.length === 0) return;
     const stepInc = Math.max(1, Math.ceil(chronologicalIds.length / 40));
+    const intervalMs = Math.round(190 / timelapseSpeed);
     const timer = window.setInterval(() => {
       setTimelapseStep((prev) => {
         if (prev >= chronologicalIds.length) {
@@ -223,9 +283,9 @@ export default function GalaxyPage() {
         }
         return Math.min(chronologicalIds.length, prev + stepInc);
       });
-    }, 190);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [timelapsePlaying, timelapseActive, chronologicalIds.length]);
+  }, [timelapsePlaying, timelapseActive, chronologicalIds.length, timelapseSpeed]);
 
   const safeTimelapseStep =
     chronologicalConcepts.length > 0
@@ -241,6 +301,11 @@ export default function GalaxyPage() {
     if (!timelapseActive || safeTimelapseStep === 0) return null;
     return chronologicalConcepts[safeTimelapseStep - 1] ?? null;
   }, [timelapseActive, chronologicalConcepts, safeTimelapseStep]);
+
+  useEffect(() => {
+    if (!timelapseActive || !timelapseAutoFollow || !latestLitConcept) return;
+    canvasRef.current?.focus(latestLitConcept.id);
+  }, [timelapseActive, timelapseAutoFollow, latestLitConcept]);
 
   const latestLitCommunity = useMemo(() => {
     if (!latestLitConcept) return null;
@@ -668,7 +733,7 @@ export default function GalaxyPage() {
         ) : (
           <GalaxySigmaCanvas
             ref={canvasRef}
-            data={data!}
+            data={effectiveGalaxyData!}
             dark={resolvedTheme === "dark"}
             domainFilter={domainFilter}
             edgeKindFilter={edgeKindFilter}
@@ -685,6 +750,14 @@ export default function GalaxyPage() {
             onFallbackList={() => setViewMode("list")}
           />
         )}
+
+        {/* Gentle indicator when rendering Source-Import Preview Starfield */}
+        {isSourcePreviewNebula && viewMode === "canvas" ? (
+          <div className="absolute top-3 left-4 z-10 pointer-events-auto v2-glass-bar rounded-full px-3 py-1.5 text-xs text-[var(--ink-secondary)] flex items-center gap-2">
+            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+            <span>资料收录星云预览（配置 AI 生成脉络后自动升维为概念星图）</span>
+          </div>
+        ) : null}
 
         {/* Top-Right Floating Editorial Observatory Legend & Search Card (Canvas Mode Only) */}
         {concepts.length > 0 && viewMode === "canvas" ? (
@@ -977,16 +1050,21 @@ export default function GalaxyPage() {
                           <span className="truncate">{latestLitCommunity.label}</span>
                         </span>
                       ) : null}
+                      {(latestLitConcept as Concept & { created_at?: string }).created_at ? (
+                        <span className="hidden md:inline text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
+                          {formatShortDate((latestLitConcept as Concept & { created_at?: string }).created_at)}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                   <span className="text-xs font-medium text-[var(--ink-secondary)] tabular-nums shrink-0">
-                    {safeTimelapseStep} / {chronologicalConcepts.length} 颗星辰
+                    {safeTimelapseStep} / {chronologicalConcepts.length} {isSourcePreviewNebula ? "份资料" : "颗星辰"}
                   </span>
                 </div>
               ) : null}
 
-              {/* Playback Transport & Timeline Scrubber */}
-              <div className="flex items-center gap-2.5">
+              {/* Playback Transport, Speed, Auto-Follow & Timeline Scrubber */}
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   aria-label={timelapsePlaying ? "暂停回放" : "继续回放"}
@@ -1012,6 +1090,39 @@ export default function GalaxyPage() {
                   }}
                   className="flex-1 accent-[var(--accent)] cursor-pointer"
                 />
+                <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-default)] text-[11px] tabular-nums shrink-0">
+                  {([0.5, 1, 2] as const).map((spd) => (
+                    <button
+                      key={spd}
+                      type="button"
+                      onClick={() => setTimelapseSpeed(spd)}
+                      className={cn(
+                        "px-1.5 h-5 rounded-full transition-colors",
+                        timelapseSpeed === spd
+                          ? "bg-[var(--bg-surface)] text-[var(--accent)] font-semibold shadow-xs"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      {spd}x
+                    </button>
+                  ))}
+                </div>
+                <SimpleTooltip label={timelapseAutoFollow ? "已开启镜头跟随点亮星辰" : "开启镜头自动跟随"} side="top">
+                  <button
+                    type="button"
+                    aria-label="镜头跟随"
+                    aria-pressed={timelapseAutoFollow}
+                    onClick={() => setTimelapseAutoFollow((v) => !v)}
+                    className={cn(
+                      "v2-pressable p-1.5 rounded-full transition-colors",
+                      timelapseAutoFollow
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <Crosshair className="h-3.5 w-3.5" />
+                  </button>
+                </SimpleTooltip>
                 <SimpleTooltip label="重新播放" side="top">
                   <button
                     type="button"

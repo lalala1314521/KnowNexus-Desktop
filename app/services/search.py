@@ -62,6 +62,7 @@ _CJK_RUN = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+$")
 _PATH_SPLIT = re.compile(r"[\\/]+")
 _QUERY_PARTS = re.compile(r"[\s/\\._-]+")
 _H1_HEADING = re.compile(r"^\s*#\s+(.+?)\s*$")
+_BARE_SLUG_RE = re.compile(r"^[a-z0-9_.-]{1,36}$", re.IGNORECASE)
 _SCAN_BATCH_SIZE = 64
 
 
@@ -298,7 +299,8 @@ def _search_sources(query: str, normalized_query: str) -> tuple[list[dict], bool
 
         if chunks:
             first = chunks[0]
-            title = str(first.get("title") or "").strip()
+            raw_title = str(first.get("title") or "").strip()
+            title = (meta["title"] if meta and raw_title and _BARE_SLUG_RE.match(raw_title) else raw_title)
             subtitle = _source_subtitle(first, title)
             updated_at = first.get("source_updated_at")
         else:
@@ -608,9 +610,14 @@ def _search_source_metadata(query: str, normalized_query: str) -> dict[str, dict
                 }
             )
 
+        promoted_title = (
+            h1_heading
+            if h1_heading and (not title or _BARE_SLUG_RE.match(title))
+            else (title or basename or "未命名资料")
+        )
         hits[source_id] = {
-            "title": title or basename or "未命名资料",
-            "subtitle": _source_subtitle({"source_name": source_name}, title or basename),
+            "title": promoted_title,
+            "subtitle": _source_subtitle({"source_name": source_name}, promoted_title),
             "updated_at": row["source_updated_at"],
             "bonus": bonus,
             "snippets": snippets,
@@ -1162,3 +1169,155 @@ def _count_indexing_sources() -> int:
         return int(row[0] or 0) if row else 0
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 库内关联雷达（基于关键词/标识符重叠发现库内相关资料）
+# ---------------------------------------------------------------------------
+
+_RADAR_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,36}|[\u4e00-\u9fff]{2,6}")
+_RADAR_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "will", "into",
+    "return", "returns", "value", "object", "null", "none", "true", "false",
+    "version", "added", "changed", "deprecated", "note", "warning", "const", "void",
+    "如果", "可以", "一个", "这个", "或者", "以及", "通过", "使用", "用于", "返回",
+    "没有", "需要", "表示", "时候", "因为", "所以", "但是", "其中", "对于", "关于",
+})
+
+
+def _extract_radar_terms(title: str, content: str, max_terms: int = 16) -> list[str]:
+    """从文档标题与前段正文中提炼高区分度关键词与技术标识符。"""
+    counts: dict[str, float] = {}
+
+    def _feed(text: str, weight: float) -> None:
+        for match in _RADAR_IDENT_RE.finditer(text or ""):
+            raw = match.group(0).strip()
+            low = raw.casefold()
+            if len(low) < 2 or low in _RADAR_STOPWORDS or low.isdigit():
+                continue
+            counts[raw] = counts.get(raw, 0.0) + weight
+
+    _feed(title, 3.0)
+    _feed(_extract_first_heading(content), 2.8)
+    _feed((content or "")[:4000], 1.0)
+
+    # 按得分与区分度排序（偏爱驼峰/下划线标识符与 2-4 字中文词）
+    ranked = sorted(
+        counts.items(),
+        key=lambda item: (
+            -(item[1] * (1.5 if "_" in item[0] or any(c.isupper() for c in item[0][1:]) else 1.0)),
+            -len(item[0]),
+            item[0],
+        ),
+    )
+    deduped: list[str] = []
+    seen_low: set[str] = set()
+    for term, _ in ranked:
+        low = term.casefold()
+        if low in seen_low:
+            continue
+        seen_low.add(low)
+        deduped.append(term)
+        if len(deduped) >= max_terms:
+            break
+    return deduped
+
+
+def find_related_sources(source_id: str, limit: int = 6) -> list[dict]:
+    """发现库内与指定资料内容高度相关的其他未归档资料（排除自身）。"""
+    safe_limit = max(1, min(int(limit), 12))
+    conn = get_connection()
+    try:
+        target = conn.execute(
+            """SELECT d.id, d.title, d.source_name,
+                      v.id AS version_id, v.parsed_content
+               FROM source_documents d
+               JOIN source_versions v ON v.id = (
+                   SELECT newest.id FROM source_versions newest
+                   WHERE newest.source_id = d.id
+                   ORDER BY newest.version_number DESC, newest.id DESC
+                   LIMIT 1
+               )
+               WHERE d.id = ? AND d.archived_at IS NULL AND v.parse_status = 'ready'""",
+            (source_id,),
+        ).fetchone()
+        if not target:
+            return []
+
+        target_title = str(target["title"] or "")
+        target_content = str(target["parsed_content"] or "")
+        salient_terms = _extract_radar_terms(target_title, target_content, max_terms=14)
+        if not salient_terms:
+            return []
+
+        others = conn.execute(
+            """SELECT d.id AS source_id, d.title, d.source_name, d.updated_at,
+                      v.id AS version_id, v.original_filename,
+                      substr(COALESCE(v.parsed_content, ''), 1, 3600) AS content_slice
+               FROM source_documents d
+               JOIN source_versions v ON v.id = (
+                   SELECT newest.id FROM source_versions newest
+                   WHERE newest.source_id = d.id
+                   ORDER BY newest.version_number DESC, newest.id DESC
+                   LIMIT 1
+               )
+               WHERE d.id != ?
+                 AND d.archived_at IS NULL
+                 AND v.parse_status = 'ready'
+               ORDER BY d.updated_at DESC, d.id ASC
+               LIMIT 400""",
+            (source_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    scored: list[dict] = []
+    for row in others:
+        content_slice = str(row["content_slice"] or "")
+        raw_title = str(row["title"] or "").strip()
+        source_name = str(row["source_name"] or "").strip()
+        haystack_low = f"{raw_title}\n{source_name}\n{content_slice}".casefold()
+
+        shared: list[str] = []
+        score = 0.0
+        for idx, term in enumerate(salient_terms):
+            low_term = term.casefold()
+            if low_term in haystack_low:
+                shared.append(term)
+                term_weight = 1.6 if idx < 4 else 1.0
+                if low_term in raw_title.casefold():
+                    term_weight += 1.2
+                score += term_weight
+
+        if len(shared) < 2 and score < 2.2:
+            continue
+
+        h1 = _extract_first_heading(content_slice)
+        display_title = (
+            h1 if h1 and (not raw_title or _BARE_SLUG_RE.match(raw_title)) else (raw_title or _extract_basename(source_name) or "未命名资料")
+        )
+        # 截取命中第一个共享词的上下文摘要
+        first_term_low = shared[0].casefold()
+        pos = content_slice.casefold().find(first_term_low)
+        if pos >= 0:
+            s_start = max(0, pos - 36)
+            s_end = min(len(content_slice), pos + len(shared[0]) + 72)
+            snippet = " ".join(content_slice[s_start:s_end].split())
+        else:
+            snippet = _preview(content_slice, 110)
+
+        scored.append(
+            {
+                "id": str(row["source_id"]),
+                "title": display_title,
+                "subtitle": source_name or str(row["original_filename"] or ""),
+                "latest_version_id": str(row["version_id"]),
+                "shared_terms": shared[:5],
+                "score": round(score, 3),
+                "snippet": snippet,
+                "updated_at": row["updated_at"],
+            }
+        )
+
+    scored.sort(key=lambda item: (-item["score"], -len(item["shared_terms"]), item["id"]))
+    return scored[:safe_limit]

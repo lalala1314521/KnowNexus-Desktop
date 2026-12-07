@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: false
-        default: "v0.2.0"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -90,21 +90,23 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **全新轻盈纸笺视觉与原创水彩元素**：重构浅色/深色双主题色彩体系（浅色告别偏黄浑浊、深色告别灰雾感，采用纯净白纸与深邃黑曜石配色、减少硬边框），并在探索首页、资料卡片、学习统计与空状态融入原创轻量 SVG 水彩晕染画风。
-          - **资料库网格 & 列表双视图彻底重设计**：告别廉价深色纯色块与清一色 `VAULT` 列表——自动识别真实文件格式（`TXT`/`MD`/`PDF`/`DOCX` 等）、智能提炼文档标题与去符号正文摘要，网格视图升级为水彩信笺预览卡，列表视图支持 27 寸宽屏结构化分栏与路径标识，海量文件夹一目了然。
-          - **探索首页环岛视差动效 & 27 寸全屏自适应**：首页环岛卡片升级为水彩信笺风格，新增 60fps 鼠标视差纵深动效与「换一批」错峰入场动画；同步强化宽屏侧边栏存在感，并将学习记录页重构为 27 寸自适应 Bento 仪表盘（时间胶囊满宽伸缩 + 专注时长/收录多维柱状图）。
-          - **正文在线编辑 & 文档格式深度增强**：阅读器新增「编辑正文」模式（支持 Markdown 快捷工具栏、实时分栏预览、`Ctrl+S` 保存并自动刷新全文检索索引）；后端与前端同步新增 Sphinx/RST 缩进中文正文自动还原、`.. note::`/`Added in version` 提示引用块美化。
-          - **内置应用更新检查**：设置 → 关于页面新增 GitHub Releases 自动版本检测，支持一键检查更新、预览更新日志并直达新版安装包下载，侧边栏同步提供非打扰式新版本提示。
+          - **资料库目录树分组 & 检索筛选统一**：资料库新增「按时间 / 按目录」一键切换，批量导入的文件夹自动按相对目录层级折叠归组并支持「本目录联读」；修复 Vault 文件夹导入文档按 `TXT`/`MD`/`PDF`/`DOCX` 格式筛选不命中的问题，同步对齐模糊文件名与一级标题筛选。
+          - **精准文件名/模糊统一检索 & 搜索降噪**：重做后端统一检索引擎，支持完整文件名（含扩展名）、路径片段、正文一级标题与有序模糊子序列（如 `icfg` → `init_config.txt`），文件名命中权重严格高于正文偶发命中；全文检索页与 `Ctrl+K` 命令面板全面精简超长本地路径、提炼可读标题并新增「相关度 / 名称 / 最近更新」排序。
+          - **探索首页星环流转、3D 实体卡纸微倾 & 昼夜水彩氛围**：首页浮空卡重构为宽幅椭圆星环缓缓流转，卡片按阅读进度与内容丰富度动态匹配 S/M/L 尺寸、标题放大更醒目、悬停自动停驻并呈现 GPU 3D 实体卡纸微倾与纸面流光；顶部水彩背景随清晨/午后/黄昏/深夜本地时间柔和变化；搜索栏升级支持范围筛选、命中计数、最近搜索回填与丝滑弹出动效。
+          - **藏书票动态落印 & 水彩海报长图一键导出**：学习记录里程碑升级为可 3D 微倾交互的水彩藏书票卡，阅读器新增「已读落印」阻尼弹簧盖章与墨晕扩散动效；周报页与空间白板均支持零依赖 2× 高清 PNG 水彩海报一键导出。
+          - **深度研读三件套（关联雷达 + 双文档对照 + 引力连线）**：新增「库内关联雷达」自动发现共享关键词的相关资料，支持一键进入「双文档左右对照精读」或拉入白板；拖拽划词至阅读器右侧边缘停顿即可自动唤醒空间白板，并配有实时流动的原文 ↔ 白板贝塞尔引力连线；同步修复任意页面生效的全局「视图 → 专注模式」。
+          - **极速全局灵感胶囊 & 知识星图时光回放增强**：全局灵感胶囊支持单行回车秒存隐身、剪贴板一键粘贴与设置页自由切换 `Ctrl+Shift+N` / `Alt+Space` / `Ctrl+Alt+N`；概念星图时光回放新增 `0.5x / 1x / 2x` 倍速、镜头自动跟随、日期里程碑字幕，并在未提取概念前自动呈现「资料收录星云预览」。
 
           ---
 
           ### English Highlights
 
-          - **Refined Minimalist Palette & Original Watercolor Art**: Rebuilt light & dark color tokens (crisp alabaster white without yellow cast, deep obsidian dark without grey haze, minimal hairline borders) paired with lightweight inline SVG watercolor washes across Home, Library cards, Report banners, and empty states.
-          - **Redesigned Library Grid & List Views**: Replaced opaque dark bricks and indistinguishable `VAULT` list rows with airy watercolor stationery document cards, real file-format detection (`TXT`/`MD`/`PDF`/`DOCX`), promoted headings, clean Markdown-stripped excerpts, and full-width structured list columns for 27-inch displays.
-          - **Parallax Orbit Ring Motion & 27-inch Fullscreen Adaptive Layout**: Upgraded Home Orbit cards with smooth GPU mouse-parallax depth and staggered batch rotation animations; improved wide-screen sidebar presence and redesigned Learning Report into a responsive Bento dashboard with full-width 90-day heatmap and multi-metric reading/import activity charts.
-          - **In-Place Document Editing & Format Upgrades**: Added an inline **Edit Content** Markdown editor directly inside the Document Reader (formatting bar, live split preview, `Ctrl+S` save + automatic FTS5 re-indexing), plus Sphinx/RST indented CJK prose dedenting and admonition/version callout rendering.
-          - **In-App Update Checker**: Added GitHub Releases update detection (`GET /api/v1/system/update-check`) in Settings → About with one-click check, release notes preview, direct installer download, and a quiet sidebar indicator when a newer release is available.
+          - **Library Folder Grouping & Unified Format/Fuzzy Filtering**: Added a **Date / Folder** grouping toggle in Library with collapsible directory sections and one-click folder AI study; fixed real file-extension filtering (`TXT`/`MD`/`PDF`/`DOCX`) for vault-imported folders and aligned fuzzy filename + heading search across the Library bar.
+          - **Exact Filename & Fuzzy Unified Search + Clean Path Badges**: Upgraded `/api/v1/search` to rank exact filenames (with extension), paths, promoted H1 headings, and ordered fuzzy subsequences above incidental body hits; shortened verbose absolute disk paths across SearchPage, Home live search, and the Command Palette, and added relevance/title/date sorting.
+          - **Organic Orbital Ring, 3D Card Tilt & Daypart Watercolor Sky**: Rebuilt the Explore Home orbit ring with serene elliptical drift, natural layered overlap, dynamic S/M/L sizing, bolder headlines, GPU 3D perspective tilt + subtle paper sheen, time-of-day watercolor sky washes (dawn/day/dusk/night), and an upgraded search dock with scope chips and silky spring-glide reveal animations.
+          - **Interactive Ex-Libris Stamps & High-DPI Watercolor Poster Export**: Upgraded Learning Report milestones into 3D watercolor Ex-Libris stamp cards with damped-spring impact & ink-bloom animations (plus an in-reader **Stamp as Read** action); added zero-dependency 2x HiDPI PNG watercolor poster export for both Weekly Reports and Spatial Whiteboards.
+          - **Related Sources Radar, Dual-Document Compare & Bézier Tether**: Added local cross-document Related Radar (`GET /api/v1/sources/{id}/related`), side-by-side Dual-Document Compare mode (`?compare=`), right-edge drag-hover auto-wake for the Spatial Whiteboard, animated SVG Bézier gravitational tether arcs between reader excerpts and whiteboard cards, and app-wide Focus Mode (`View → Focus Mode`).
+          - **Global Inspiration Capsule & Cinematic Galaxy Timelapse**: Upgraded Quick Capture into a watercolor single-line capsule (Enter to save & hide, clipboard paste, switchable `Ctrl+Shift+N` / `Alt+Space` / `Ctrl+Alt+N` global shortcut in Settings) and enhanced Galaxy Timelapse with `0.5x / 1x / 2x` speed, auto-follow camera, date captions, and a Source-Import Nebula preview when concepts are not yet extracted.
           '@
           $notes = $notes.Replace("__TAG__", $tag)
           $notes | Set-Content -Path release_notes.md -Encoding utf8

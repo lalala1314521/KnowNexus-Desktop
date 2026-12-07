@@ -608,6 +608,47 @@ class SearchApiTestCase(unittest.TestCase):
 
         by_heading = self._search(q="初始化配置", types="source")
         self.assertEqual(self._items(by_heading, "source")[0]["id"], cfg["source"]["id"])
+        self.assertEqual(self._items(by_heading, "source")[0]["title"], "Python 初始化配置")
+
+        # 5. 资料库 list_sources 支持 vault 真实扩展名筛选与模糊/一级标题检索
+        txt_rows = repository.list_sources(source_type="TXT")
+        txt_ids = {row["id"] for row in txt_rows}
+        self.assertIn(cfg["source"]["id"], txt_ids)
+        self.assertIn(intro["source"]["id"], txt_ids)
+        fuzzy_lib = repository.list_sources(query="icfg")
+        self.assertEqual([row["id"] for row in fuzzy_lib], [cfg["source"]["id"]])
+        heading_lib = repository.list_sources(query="初始化配置")
+        self.assertEqual([row["id"] for row in heading_lib], [cfg["source"]["id"]])
+
+    def test_find_related_sources_radar_excludes_self_and_ranks_shared_terms(self):
+        from app.services.search import find_related_sources
+
+        doc_a = persist_source(
+            source_type="vault",
+            source_name=r"F:\docs\c-api\objimpl.txt",
+            title="objimpl",
+            content="# 对象实现支持\nPyObject_Malloc 与 PyTypeObject 共同管理对象内存分配与引用计数。",
+            parse_status="ready",
+        )
+        doc_b = persist_source(
+            source_type="vault",
+            source_name=r"F:\docs\c-api\typeobj.txt",
+            title="typeobj",
+            content="# 类型对象协议\nPyTypeObject 定义了类型槽位，并配合 PyObject_Malloc 完成实例分配。",
+            parse_status="ready",
+        )
+        persist_source(
+            source_type="vault",
+            source_name=r"F:\docs\c-api\unrelated.txt",
+            title="unrelated",
+            content="# 气象观察记录\n今日晴朗微风，气温适宜外出散步。",
+            parse_status="ready",
+        )
+
+        related = find_related_sources(doc_a["source"]["id"], limit=5)
+        self.assertEqual([item["id"] for item in related], [doc_b["source"]["id"]])
+        self.assertEqual(related[0]["title"], "类型对象协议")
+        self.assertGreaterEqual(len(related[0]["shared_terms"]), 2)
 
 
 if __name__ == "__main__":

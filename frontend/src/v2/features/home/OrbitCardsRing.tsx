@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties } from "react";
+import { useEffect, useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
   pickWatercolorPalette,
   WatercolorWashStrip,
@@ -106,6 +106,29 @@ function resolveCardSize(item: OrbitCardItem, idx: number): OrbitCardSize {
   if (score >= 4 || (idx % 3 === 0 && score >= 2)) return "lg";
   if (score <= 1) return "sm";
   return "md";
+}
+
+function applyCard3DTilt(e: ReactPointerEvent<HTMLButtonElement>) {
+  if (prefersReducedMotion()) return;
+  const el = e.currentTarget;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const px = (e.clientX - rect.left) / rect.width;
+  const py = (e.clientY - rect.top) / rect.height;
+  const tiltY = ((px - 0.5) * 14).toFixed(2);
+  const tiltX = ((0.5 - py) * 14).toFixed(2);
+  el.style.setProperty("--tilt-x", `${tiltX}deg`);
+  el.style.setProperty("--tilt-y", `${tiltY}deg`);
+  el.style.setProperty("--glare-x", `${(px * 100).toFixed(1)}%`);
+  el.style.setProperty("--glare-y", `${(py * 100).toFixed(1)}%`);
+}
+
+function resetCard3DTilt(e: ReactPointerEvent<HTMLButtonElement>) {
+  const el = e.currentTarget;
+  el.style.setProperty("--tilt-x", "0deg");
+  el.style.setProperty("--tilt-y", "0deg");
+  el.style.setProperty("--glare-x", "50%");
+  el.style.setProperty("--glare-y", "50%");
 }
 
 function hashTiltOffset(seed: string): number {
@@ -296,7 +319,9 @@ export function OrbitCardsRing({
                 type="button"
                 data-size={size}
                 onClick={item.onClick}
-                className="v2-orbit-book group"
+                onPointerMove={applyCard3DTilt}
+                onPointerLeave={resetCard3DTilt}
+                className="v2-orbit-book v2-tilt-card group"
               >
                 <div className="v2-orbit-book-wash">
                   <WatercolorWashStrip
@@ -349,7 +374,9 @@ export function OrbitCardsRing({
               type="button"
               data-size={size}
               onClick={item.onClick}
-              className="v2-orbit-note group"
+              onPointerMove={applyCard3DTilt}
+              onPointerLeave={resetCard3DTilt}
+              className="v2-orbit-note v2-tilt-card group"
             >
               <p className="v2-orbit-note-title reader-serif group-hover:text-[var(--accent)] transition-colors">
                 “{item.title}”

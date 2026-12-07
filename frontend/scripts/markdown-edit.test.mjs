@@ -8,6 +8,11 @@ import {
   wrapSelection,
 } from "../src/v2/lib/markdownEdit.ts";
 import { normalizeDisplayMarkdown } from "../src/v2/lib/markdownNormalize.ts";
+import {
+  formatCompactSourcePath,
+  groupSourcesByFolder,
+  matchesFuzzySourceQuery,
+} from "../src/v2/lib/format.ts";
 
 test("wrapSelection wraps, unwraps, handles empty selection and reversed range", () => {
   const wrapped = wrapSelection("hello world", 6, 11, "**");
@@ -199,4 +204,54 @@ test("normalizeDisplayMarkdown dedents Sphinx indented CJK prose and converts RS
   assert.match(out, /^返回两个复数的和，用 C 类型表示。/m);
   assert.match(out, /> \*\*注意\*\*：该宏仅适用于非空对象指针。/);
   assert.match(out, /> \*\*版本新增\*\*：3\.12/);
+});
+
+test("formatCompactSourcePath, groupSourcesByFolder, and matchesFuzzySourceQuery handle vault paths", () => {
+  assert.equal(
+    formatCompactSourcePath("F:\\workbuddy\\claw\\Codex\\Thesis paper\\python-3.13-docs-text\\c-api\\intro.txt"),
+    "c-api/intro.txt",
+  );
+  assert.equal(formatCompactSourcePath("资料正文"), "资料正文");
+
+  const sampleSources = [
+    {
+      id: "1",
+      title: "intro",
+      type: "vault",
+      source_name: "F:\\docs\\python\\c-api\\intro.txt",
+      summary: "# C API 概览\n核心接口说明",
+      version: 1,
+      size: 120,
+      chunks: 1,
+    },
+    {
+      id: "2",
+      title: "init_config",
+      type: "vault",
+      source_name: "F:\\docs\\python\\c-api\\init_config.txt",
+      summary: "# Python 初始化配置\n启动参数",
+      version: 1,
+      size: 140,
+      chunks: 1,
+    },
+    {
+      id: "3",
+      title: "guide",
+      type: "vault",
+      source_name: "F:\\docs\\python\\howto\\guide.md",
+      summary: "# 使用指南\n详细教程",
+      version: 1,
+      size: 90,
+      chunks: 1,
+    },
+  ];
+  const groups = groupSourcesByFolder(sampleSources);
+  assert.deepEqual(
+    groups.map((g) => g.label),
+    ["c-api", "howto"],
+  );
+  assert.equal(groups[0].items.length, 2);
+  assert.equal(matchesFuzzySourceQuery(sampleSources[1], "icfg"), true);
+  assert.equal(matchesFuzzySourceQuery(sampleSources[1], "初始化配置"), true);
+  assert.equal(matchesFuzzySourceQuery(sampleSources[0], "init_config.txt"), false);
 });

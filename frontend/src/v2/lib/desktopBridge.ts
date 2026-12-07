@@ -477,6 +477,15 @@ export const desktopBridge = {
       }
     },
 
+    async setQuickCaptureShortcut(shortcut: string): Promise<GlobalShortcutStatus> {
+      if (!isTauriDesktop()) {
+        throw new Error("仅桌面原生端支持修改系统级全局快捷键。");
+      }
+      const res = await tauriInvoke<GlobalShortcutStatus>("set_quick_capture_shortcut", { shortcut });
+      if (!res) throw new Error("未收到快捷键注册响应。");
+      return res;
+    },
+
     async restoreBackup(backupId: string): Promise<void> {
       if (!isTauriDesktop()) {
         throw new Error("仅桌面原生端支持在线编排离线恢复，Web 模式请使用命令行恢复工具。");

@@ -654,6 +654,23 @@ pub fn hide_quick_capture(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn set_quick_capture_shortcut(
+    app: AppHandle,
+    prefs: State<'_, PreferencesState>,
+    shortcut: String,
+) -> Result<GlobalShortcutStatus, String> {
+    let trimmed = shortcut.trim();
+    if !crate::shortcut::ALLOWED_QUICK_CAPTURE_SHORTCUTS.contains(&trimmed) {
+        return Err("不支持的快捷键组合，请从预设列表中选择".to_string());
+    }
+    let status = crate::shortcut::register_quick_capture_shortcut(&app, trimmed);
+    if status.registered {
+        prefs.set_quick_capture_shortcut(Some(trimmed.to_string()))?;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
 pub fn reveal_path_in_file_manager(
     state: State<'_, Arc<SidecarManager>>,
     path: String,

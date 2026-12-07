@@ -219,13 +219,47 @@
   background-color: var(--bg-elevated);
 }
 
+.v2-tilt-card {
+  position: relative;
+  transform-style: preserve-3d;
+}
+
+.v2-tilt-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    220px circle at var(--glare-x, 50%) var(--glare-y, 50%),
+    rgba(255, 255, 255, 0.34),
+    rgba(255, 255, 255, 0.08) 42%,
+    transparent 74%
+  );
+  transition: opacity 240ms ease;
+}
+
+[data-theme="dark"] .v2-tilt-card::after {
+  background: radial-gradient(
+    220px circle at var(--glare-x, 50%) var(--glare-y, 50%),
+    rgba(255, 255, 255, 0.14),
+    rgba(255, 255, 255, 0.03) 45%,
+    transparent 76%
+  );
+}
+
 .v2-orbit-book:hover,
 .v2-orbit-note:hover,
 .v2-orbit-book:focus-visible,
 .v2-orbit-note:focus-visible {
-  transform: translate3d(0, -6px, 0) rotate(0deg) scale(1.06);
+  transform: perspective(900px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg)) translate3d(0, -6px, 0) scale(1.06);
   border-color: var(--border-strong);
-  box-shadow: 0 20px 42px rgba(15, 23, 42, 0.14);
+  box-shadow: 0 22px 44px rgba(15, 23, 42, 0.15);
+}
+
+.v2-tilt-card:hover::after {
+  opacity: 1;
 }
 
 [data-theme="dark"] .v2-orbit-book:hover,

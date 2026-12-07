@@ -1093,3 +1093,14 @@ export type AppUpdateCheckResult = {
   published_at: string | null;
   error: string | null;
 };
+
+export type RelatedSourceItem = {
+  id: string;
+  title: string;
+  subtitle: string;
+  latest_version_id: string;
+  shared_terms: string[];
+  score: number;
+  snippet: string;
+  updated_at?: string | null;
+};

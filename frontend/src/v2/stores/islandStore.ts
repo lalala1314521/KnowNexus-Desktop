@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { api } from "../../api";
 import { desktopBridge } from "../lib/desktopBridge";
 
-export type IslandPluginId = "ask" | "notes" | "typography" | "toc";
+export type IslandPluginId = "ask" | "notes" | "radar" | "typography" | "toc";
 export type IslandDisplayMode = "closed" | "floating" | "docked-right";
 
 export type IslandWindowState = {
@@ -36,6 +36,15 @@ function defaultIslands(): Record<IslandPluginId, IslandWindowState> {
       y: 88,
       width: 410,
       height: 540,
+      zIndex: 31,
+    },
+    radar: {
+      id: "radar",
+      mode: "closed",
+      x: 480,
+      y: 92,
+      width: 390,
+      height: 500,
       zIndex: 31,
     },
     typography: {

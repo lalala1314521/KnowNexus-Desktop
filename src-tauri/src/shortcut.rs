@@ -1,3 +1,4 @@
+use crate::preferences::PreferencesState;
 use crate::window::toggle_quick_capture;
 use serde::Serialize;
 use std::sync::Mutex;
@@ -5,6 +6,12 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 pub const DEFAULT_QUICK_CAPTURE_SHORTCUT: &str = "CmdOrCtrl+Shift+N";
+
+pub const ALLOWED_QUICK_CAPTURE_SHORTCUTS: &[&str] = &[
+    "CmdOrCtrl+Shift+N",
+    "Alt+Space",
+    "CmdOrCtrl+Alt+N",
+];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,8 +48,8 @@ impl ShortcutRegistryState {
     }
 }
 
-pub fn register_default_shortcuts(app: &AppHandle) {
-    let shortcut = DEFAULT_QUICK_CAPTURE_SHORTCUT;
+pub fn register_quick_capture_shortcut(app: &AppHandle, shortcut: &str) -> GlobalShortcutStatus {
+    let _ = app.global_shortcut().unregister_all();
     let status = match app
         .global_shortcut()
         .on_shortcut(shortcut, |app_handle, _shortcut, event| {
@@ -52,7 +59,7 @@ pub fn register_default_shortcuts(app: &AppHandle) {
         }) {
         Ok(()) => GlobalShortcutStatus {
             id: "global.quickCapture".to_string(),
-            label: "全局快速捕获".to_string(),
+            label: "全局灵感胶囊".to_string(),
             accelerator: shortcut.to_string(),
             registered: true,
             error: None,
@@ -62,7 +69,7 @@ pub fn register_default_shortcuts(app: &AppHandle) {
             eprintln!("[KnowNexus] 注册全局快捷键 {shortcut} 失败: {reason}");
             GlobalShortcutStatus {
                 id: "global.quickCapture".to_string(),
-                label: "全局快速捕获".to_string(),
+                label: "全局灵感胶囊".to_string(),
                 accelerator: shortcut.to_string(),
                 registered: false,
                 error: Some(reason),
@@ -70,9 +77,19 @@ pub fn register_default_shortcuts(app: &AppHandle) {
         }
     };
 
-    let list = vec![status];
+    let list = vec![status.clone()];
     if let Some(state) = app.try_state::<ShortcutRegistryState>() {
         state.set_statuses(list.clone());
     }
     let _ = app.emit("knownexus://shortcut-status", list);
+    status
+}
+
+pub fn register_default_shortcuts(app: &AppHandle) {
+    let preferred = app
+        .try_state::<PreferencesState>()
+        .and_then(|st| st.snapshot().quick_capture_shortcut)
+        .filter(|s| ALLOWED_QUICK_CAPTURE_SHORTCUTS.contains(&s.as_str()))
+        .unwrap_or_else(|| DEFAULT_QUICK_CAPTURE_SHORTCUT.to_string());
+    let _ = register_quick_capture_shortcut(app, &preferred);
 }

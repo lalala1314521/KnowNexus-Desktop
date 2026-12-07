@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertCircle,
@@ -127,10 +127,88 @@ export default function ReportPage() {
   const { data: sources = [] } = useSourcesQuery(false);
   const { data: overview } = useLibraryOverviewQuery();
   const pushToast = useUiStore((s) => s.pushToast);
+  const resolvedTheme = useUiStore((s) => s.resolvedTheme);
 
   const [range, setRange] = useState<DayRange>(7);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [chartMode, setChartMode] = useState<"auto" | "reading" | "knowledge">("auto");
+  const [stampingId, setStampingId] = useState<string | null>(null);
+  const [exportingPoster, setExportingPoster] = useState(false);
+
+  const handleStampReplay = (id: string) => {
+    setStampingId(null);
+    window.requestAnimationFrame(() => {
+      setStampingId(id);
+      window.setTimeout(() => {
+        setStampingId((cur) => (cur === id ? null : cur));
+      }, 720);
+    });
+  };
+
+  const handleExlibrisTilt = (e: ReactPointerEvent<HTMLElement>) => {
+    const el = e.currentTarget;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const px = (e.clientX - r.left) / r.width;
+    const py = (e.clientY - r.top) / r.height;
+    el.style.setProperty("--tilt-y", `${((px - 0.5) * 10).toFixed(2)}deg`);
+    el.style.setProperty("--tilt-x", `${((0.5 - py) * 10).toFixed(2)}deg`);
+  };
+
+  const resetExlibrisTilt = (e: ReactPointerEvent<HTMLElement>) => {
+    e.currentTarget.style.setProperty("--tilt-x", "0deg");
+    e.currentTarget.style.setProperty("--tilt-y", "0deg");
+  };
+
+  const handleExportPoster = async () => {
+    if (!report || exportingPoster) return;
+    setExportingPoster(true);
+    try {
+      const { exportWeeklyReportPosterPng } = await import("../../lib/posterExport");
+      await exportWeeklyReportPosterPng({
+        weekEnd: report.week_end || new Date().toISOString().slice(0, 10),
+        story: buildWeeklyStory(report, heatmap.streak),
+        streak: heatmap.streak,
+        kpis: [
+          {
+            label: "收录资料",
+            value: formatNum(overview?.sources ?? sources.length),
+            hint: overview
+              ? `${formatNum(overview.notes)} 随记 · ${formatNum(overview.annotations)} 划线`
+              : "个人资料库总量",
+          },
+          {
+            label: "累计专注",
+            value:
+              typeof report.learning_minutes === "number"
+                ? `${formatNum(report.learning_minutes)}m`
+                : "—",
+            hint: "阅读与整理计时",
+          },
+          { label: "本周新概念", value: formatNum(report.new_concepts), hint: "近 7 天写入" },
+          { label: "本周新连线", value: formatNum(report.new_links), hint: "近 7 天建立" },
+          { label: "知识总量", value: formatNum(report.total_concepts), hint: "全局概念快照" },
+        ],
+        heatmapCells: heatmap.cells.map((c) => ({ date: c.date, level: c.level })),
+        activeDays: heatmap.activeDays,
+        domains: report.active_domains.map((d) => ({
+          name: d.name,
+          count: d.concept_count ?? 0,
+        })),
+        achievements: achievements.map((a) => ({
+          name: a.name,
+          unlocked: a.unlocked,
+          progressPct: Math.round((a.progress ?? 0) * 100),
+        })),
+        dark: resolvedTheme === "dark",
+      });
+      pushToast({ kind: "success", title: "已生成高清 PNG 水彩周报海报" });
+    } catch (err) {
+      pushToast({ kind: "error", title: "海报导出失败", description: errorMessage(err) });
+    } finally {
+      setExportingPoster(false);
+    }
+  };
 
   const days = useMemo(() => (report?.activity ?? []).slice(-range), [report?.activity, range]);
   const enrichedDays = useMemo(() => {
@@ -239,6 +317,9 @@ export default function ReportPage() {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => void handleExportPoster()} disabled={exportingPoster}>
+                    导出水彩周报海报 (.png)
+                  </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => handleExportText("md")}>
                     导出 Markdown (.md)
                   </DropdownMenuItem>
@@ -673,35 +754,58 @@ export default function ReportPage() {
                   <div className="v2-report-milestone-grid">
                     {achievements.map((ach) => {
                       const pct = Math.round((ach.progress ?? 0) * 100);
+                      const isStamping = stampingId === ach.id;
                       return (
-                        <div
+                        <button
                           key={ach.id}
-                          className={cn(
-                            "relative rounded-xl px-3 py-2.5 flex items-center justify-between gap-2.5 transition-colors",
-                            ach.unlocked
-                              ? "bg-[var(--warm-soft)] text-[var(--ink-primary)]"
-                              : "bg-[var(--bg-surface)] text-[var(--ink-secondary)]",
-                          )}
+                          type="button"
+                          data-unlocked={ach.unlocked ? "true" : "false"}
+                          onPointerMove={handleExlibrisTilt}
+                          onPointerLeave={resetExlibrisTilt}
+                          onClick={() => {
+                            if (ach.unlocked) handleStampReplay(ach.id);
+                          }}
+                          title={ach.unlocked ? "点击重播藏书票落印动效" : `完成进度 ${pct}%`}
+                          className="v2-exlibris-card text-left flex items-center justify-between gap-2.5 w-full"
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <span
                               className={cn(
-                                "h-7 w-7 rounded-full inline-flex items-center justify-center shrink-0",
+                                "h-8 w-8 rounded-full inline-flex items-center justify-center shrink-0",
                                 ach.unlocked
                                   ? "bg-[var(--warm)] text-[var(--accent-ink)]"
                                   : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]",
                               )}
                             >
-                              <Stamp className="h-3.5 w-3.5" />
+                              <Stamp className="h-4 w-4" />
                             </span>
-                            <div className="min-w-0">
-                              <p className="text-xs font-semibold truncate">{ach.name}</p>
-                              <p className="text-[11px] text-[var(--ink-muted)] tabular-nums">
-                                {ach.unlocked ? "已落印收藏" : `进度 ${pct}%`}
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-semibold text-[var(--ink-primary)] truncate">
+                                {ach.name}
                               </p>
+                              <p className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                                {ach.unlocked ? "藏书票已收藏 · 点击重印" : `进度 ${pct}%`}
+                              </p>
+                              {!ach.unlocked ? (
+                                <div className="mt-1 h-1 w-24 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                                  <div
+                                    className="h-full rounded-full bg-[var(--warm)]"
+                                    style={{ width: `${Math.max(4, pct)}%` }}
+                                  />
+                                </div>
+                              ) : null}
                             </div>
                           </div>
-                        </div>
+                          {ach.unlocked ? (
+                            <span
+                              data-stamping={isStamping ? "true" : "false"}
+                              className="v2-exlibris-seal shrink-0"
+                            >
+                              {isStamping ? <span className="v2-exlibris-bloom" aria-hidden="true" /> : null}
+                              已落印
+                            </span>
+                          ) : null}
+                        </button>
                       );
                     })}
                   </div>

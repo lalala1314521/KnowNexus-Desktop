@@ -96,6 +96,14 @@ def get_library_overview():
     return ok(repository.get_library_overview())
 
 
+@router.get("/sources/{source_id}/related")
+def get_related_sources(source_id: str, limit: int = Query(6, ge=1, le=12)):
+    init_db()
+    from app.services.search import find_related_sources
+
+    return ok(find_related_sources(source_id, limit=limit))
+
+
 @router.post("/sources/{source_id}/archive")
 def archive_source(source_id: str):
     init_db()

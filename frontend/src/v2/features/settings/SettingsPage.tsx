@@ -1905,16 +1905,71 @@ export default function SettingsPage() {
                   </p>
                 </div>
 
-                {/* Global OS Shortcuts Status */}
+                {/* Global OS Shortcuts Status & Quick-Capture Preset Switcher */}
                 <div className="v2-section-group overflow-hidden">
-                  <div className="px-4 py-3 border-b border-[var(--border-default)]">
-                    <h3 className="text-sm font-medium text-[var(--ink-primary)]">系统级全局快捷键</h3>
+                  <div className="px-4 py-3 border-b border-[var(--border-default)] flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-medium text-[var(--ink-primary)]">系统级全局快捷键</h3>
+                      <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                        在任意软件上方秒唤水彩灵感胶囊；若与输入法或启动器冲突可随时切换预设。
+                      </p>
+                    </div>
+                    {isTauriDesktop() ? (
+                      <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs">
+                        {(
+                          [
+                            { id: "CmdOrCtrl+Shift+N", label: "Ctrl+Shift+N" },
+                            { id: "Alt+Space", label: "Alt+Space" },
+                            { id: "CmdOrCtrl+Alt+N", label: "Ctrl+Alt+N" },
+                          ] as const
+                        ).map((preset) => {
+                          const active = shortcutStatuses.some(
+                            (s) => s.id === "global.quickCapture" && s.accelerator === preset.id,
+                          );
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const status = await desktopBridge.app.setQuickCaptureShortcut(preset.id);
+                                  setShortcutStatuses([status]);
+                                  pushToast(
+                                    status.registered
+                                      ? { kind: "success", title: `已将全局灵感胶囊快捷键设为 ${preset.label}` }
+                                      : {
+                                          kind: "error",
+                                          title: `${preset.label} 注册失败`,
+                                          description: status.error ?? "可能已被其他程序占用",
+                                        },
+                                  );
+                                } catch (err) {
+                                  pushToast({
+                                    kind: "error",
+                                    title: "切换全局快捷键失败",
+                                    description: errorMessage(err),
+                                  });
+                                }
+                              }}
+                              className={cn(
+                                "h-6 px-2 rounded-md font-mono transition-colors",
+                                active
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                              )}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
                   </div>
                   {shortcutStatuses.length === 0 ? (
                     <p className="px-4 py-4 text-xs text-[var(--ink-muted)]">
                       {isTauriDesktop()
                         ? "未检测到已声明的系统级全局快捷键。"
-                        : "浏览器模式不注册系统级全局快捷键（桌面端支持 Ctrl+Shift+N 随时唤起快速捕获）。"}
+                        : "浏览器模式不注册系统级全局快捷键（桌面端支持 Ctrl+Shift+N 或 Alt+Space 随时唤起全局灵感胶囊）。"}
                     </p>
                   ) : (
                     <ul className="divide-y divide-[var(--border-default)]">

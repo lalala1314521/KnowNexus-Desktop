@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime
 
@@ -207,6 +208,59 @@ def source_object_is_referenced(object_key: str) -> bool:
         conn.close()
 
 
+_FORMAT_EXTENSION_MAP: dict[str, tuple[str, ...]] = {
+    "TXT": (".txt", ".rst", ".log", ".csv"),
+    "MD": (".md", ".markdown", ".mdx"),
+    "PDF": (".pdf",),
+    "DOCX": (".docx", ".doc"),
+    "HTML": (".html", ".htm"),
+    "PY": (".py",),
+    "JSON": (".json",),
+    "IPYNB": (".ipynb",),
+}
+
+
+def _match_source_query_fuzzy(row: dict, raw_query: str) -> bool:
+    """支持资料库搜索框的文件名/路径/一级标题子串、多词与有序模糊匹配。"""
+    q = (raw_query or "").strip().casefold()
+    if not q:
+        return True
+    haystacks = [
+        str(row.get("title") or ""),
+        str(row.get("source_name") or ""),
+        str(row.get("latest_original_filename") or ""),
+        str(row.get("latest_content") or ""),
+    ]
+    combined = " ".join(haystacks).casefold()
+    if q in combined:
+        return True
+    parts = [p for p in re.split(r"[\s/\\._-]+", q) if p]
+    if len(parts) >= 2 and all(part in combined for part in parts):
+        return True
+    norm_q = "".join(ch for ch in q if ch.isalnum())
+    if len(norm_q) >= 3:
+        for candidate in haystacks[:3]:
+            norm_c = "".join(ch for ch in candidate.casefold() if ch.isalnum())
+            if not norm_c:
+                continue
+            if norm_q in norm_c:
+                return True
+            pos = 0
+            positions: list[int] = []
+            for ch in norm_q:
+                found = norm_c.find(ch, pos)
+                if found == -1:
+                    positions = []
+                    break
+                positions.append(found)
+                pos = found + 1
+            if positions:
+                span = positions[-1] - positions[0] + 1
+                if span <= max(len(norm_q) * 3, len(norm_q) + 6):
+                    return True
+    return False
+
+
 def list_sources(
     query: str = "",
     limit: int = 100,
@@ -223,18 +277,28 @@ def list_sources(
         params: list = []
         if not include_archived:
             clauses.append("d.archived_at IS NULL")
-        if query:
-            clauses.append("(d.title LIKE ? OR d.source_name LIKE ?)")
-            params.extend((f"%{query}%", f"%{query}%"))
         clean_type = (source_type or "").strip().upper()
         if clean_type and clean_type not in {"ALL", "全部"}:
+            exts = _FORMAT_EXTENSION_MAP.get(clean_type, ())
+            ext_clauses = []
+            ext_params: list[str] = []
+            for ext in exts:
+                ext_clauses.append("LOWER(COALESCE(v.original_filename, '')) LIKE ?")
+                ext_params.append(f"%{ext}")
+                ext_clauses.append("LOWER(COALESCE(d.source_name, '')) LIKE ?")
+                ext_params.append(f"%{ext}")
             if clean_type == "TXT":
-                clauses.append("UPPER(COALESCE(d.source_type, '')) IN ('TXT', 'TEXT')")
+                base_type_clause = "UPPER(COALESCE(d.source_type, '')) IN ('TXT', 'TEXT')"
             elif clean_type == "正文":
-                clauses.append("UPPER(COALESCE(d.source_type, '')) = 'EXTRACTED_TEXT'")
+                base_type_clause = "UPPER(COALESCE(d.source_type, '')) = 'EXTRACTED_TEXT'"
             else:
-                clauses.append("UPPER(COALESCE(d.source_type, '')) = ?")
-                params.append(clean_type)
+                base_type_clause = "UPPER(COALESCE(d.source_type, '')) = ?"
+                ext_params.insert(0, clean_type)
+            if ext_clauses:
+                clauses.append(f"({base_type_clause} OR {' OR '.join(ext_clauses)})")
+            else:
+                clauses.append(base_type_clause)
+            params.extend(ext_params)
         clean_space = (space_id or "").strip()
         if clean_space:
             clauses.append(
@@ -269,15 +333,19 @@ def list_sources(
                 )"""
             )
             params.extend((like_tag, like_tag, like_tag))
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        clean_query = (query or "").strip()
         safe_limit = max(1, min(int(limit), 1000))
         safe_offset = max(0, int(offset))
-        params.extend((safe_limit, safe_offset))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql_limit = 2000 if clean_query else safe_limit
+        sql_offset = 0 if clean_query else safe_offset
+        params.extend((sql_limit, sql_offset))
         rows = conn.execute(
             f"""SELECT d.*, v.id AS latest_version_id, v.version_number AS latest_version,
                        v.content_hash AS latest_hash, v.parse_status AS latest_parse_status,
+                       v.original_filename AS latest_original_filename,
                        v.original_size AS latest_size, v.object_key AS latest_object_key,
-                       SUBSTR(v.parsed_content, 1, 180) AS latest_content,
+                       SUBSTR(v.parsed_content, 1, 240) AS latest_content,
                        ist.status AS __index_status,
                        ist.building_generation_id AS __index_building_generation_id,
                        ist.error AS __index_error,
@@ -307,9 +375,15 @@ def list_sources(
                 ORDER BY d.updated_at DESC, d.id DESC LIMIT ? OFFSET ?""",
             params,
         ).fetchall()
+        matched_rows = [dict(row) for row in rows]
+        if clean_query:
+            matched_rows = [
+                r for r in matched_rows if _match_source_query_fuzzy(r, clean_query)
+            ][safe_offset:safe_offset + safe_limit]
         sources = []
-        for row in rows:
-            source = _source(dict(row))
+        for row in matched_rows:
+            source = _source(row)
+            source.pop("latest_original_filename", None)
             index_status = source.pop("__index_status", None)
             building_generation_id = source.pop("__index_building_generation_id", None)
             index_error = source.pop("__index_error", None)

@@ -1,6 +1,6 @@
 [package]
 name = "knownexus-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "KnowNexus Native Desktop Shell (Tauri v2 + Python FastAPI Sidecar)"
 authors = ["KnowNexus"]
 license = "Apache-2.0"

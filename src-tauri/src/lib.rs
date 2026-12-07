@@ -160,6 +160,7 @@ pub fn run() {
             commands::set_window_progress,
             commands::emit_state_sync,
             commands::hide_quick_capture,
+            commands::set_quick_capture_shortcut,
             commands::reveal_path_in_file_manager,
             commands::get_app_preferences,
             commands::set_close_action,
