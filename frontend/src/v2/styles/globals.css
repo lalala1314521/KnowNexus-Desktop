@@ -167,7 +167,7 @@
   box-shadow: var(--glass-highlight), var(--glass-island-shadow);
 }
 
-/* Borderless Craft-inspired soft container (minimal chrome, subtle luminance step) */
+/* Borderless soft container (minimal chrome, subtle luminance step) */
 .v2-section-group {
   background-color: var(--bg-subtle);
   border-radius: 14px;

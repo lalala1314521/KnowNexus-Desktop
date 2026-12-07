@@ -93,7 +93,7 @@ export function selectOrbitBatch<T>(
 
 /**
  * Peripheral drifting memory ring populated exclusively with authentic
- * user documents and notes styled as airy Craft watercolor stationery cards,
+ * user documents and notes styled as airy watercolor stationery cards,
  * with smooth GPU mouse-parallax depth and staggered batch transitions.
  */
 export function OrbitCardsRing({

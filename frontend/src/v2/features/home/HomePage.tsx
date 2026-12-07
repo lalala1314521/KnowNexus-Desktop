@@ -309,7 +309,7 @@ export default function HomePage() {
         />
 
         <div className="flex-1 min-h-0 overflow-y-auto">
-          {/* Craft-Inspired Explore Hero Stage with Subtle Watercolor Wash & Parallax Orbit */}
+          {/* Airy Explore Hero Stage with Subtle Watercolor Wash & Parallax Orbit */}
           <section
             ref={heroRef}
             onPointerMove={handleHeroPointerMove}

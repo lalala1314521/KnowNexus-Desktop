@@ -81,7 +81,7 @@ function shouldHandOffToMainWindow(path: string): boolean {
 }
 
 /**
- * Frameless Native Desktop Shell (Things 3 / Bear / Craft / Heptabase aesthetic):
+ * Frameless Native Desktop Shell (minimalist content-first desktop aesthetic):
  * - Zero browser tab strip, zero bottom IDE status bar.
  * - Full-height translucent left sidebar + pure open canvas + floating native window controls.
  * - Detached focus windows omit global sidebar/menu chrome and hand off global routes to main window.

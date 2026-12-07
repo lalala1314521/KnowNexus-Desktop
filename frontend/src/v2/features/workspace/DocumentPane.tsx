@@ -2013,7 +2013,7 @@ export function DocumentPane({
         </Suspense>
       ) : editingContent ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
-          {/* Compact Craft-style Markdown Formatting Bar */}
+          {/* Compact Markdown Formatting Bar */}
           <div className="px-4 sm:px-6 py-2 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex flex-wrap items-center gap-1">
               {(

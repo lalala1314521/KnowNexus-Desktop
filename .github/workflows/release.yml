@@ -90,7 +90,7 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **Craft 风格视觉焕新与水彩趣味元素**：重构浅色/深色双主题色彩体系（浅色告别偏黄浑浊、深色告别灰雾感，采用纯净白纸与深邃黑曜石配色、减少硬边框），并在探索首页、资料卡片、学习统计与空状态融入原创轻量 SVG 水彩晕染画风。
+          - **全新轻盈纸笺视觉与原创水彩元素**：重构浅色/深色双主题色彩体系（浅色告别偏黄浑浊、深色告别灰雾感，采用纯净白纸与深邃黑曜石配色、减少硬边框），并在探索首页、资料卡片、学习统计与空状态融入原创轻量 SVG 水彩晕染画风。
           - **资料库网格 & 列表双视图彻底重设计**：告别廉价深色纯色块与清一色 `VAULT` 列表——自动识别真实文件格式（`TXT`/`MD`/`PDF`/`DOCX` 等）、智能提炼文档标题与去符号正文摘要，网格视图升级为水彩信笺预览卡，列表视图支持 27 寸宽屏结构化分栏与路径标识，海量文件夹一目了然。
           - **探索首页环岛视差动效 & 27 寸全屏自适应**：首页环岛卡片升级为水彩信笺风格，新增 60fps 鼠标视差纵深动效与「换一批」错峰入场动画；同步强化宽屏侧边栏存在感，并将学习记录页重构为 27 寸自适应 Bento 仪表盘（时间胶囊满宽伸缩 + 专注时长/收录多维柱状图）。
           - **正文在线编辑 & 文档格式深度增强**：阅读器新增「编辑正文」模式（支持 Markdown 快捷工具栏、实时分栏预览、`Ctrl+S` 保存并自动刷新全文检索索引）；后端与前端同步新增 Sphinx/RST 缩进中文正文自动还原、`.. note::`/`Added in version` 提示引用块美化。
@@ -100,7 +100,7 @@ jobs:
 
           ### English Highlights
 
-          - **Craft-Inspired Palette & Original Watercolor Art**: Rebuilt light & dark color tokens (crisp alabaster white without yellow cast, deep obsidian dark without grey haze, minimal hairline borders) paired with lightweight inline SVG watercolor washes across Home, Library cards, Report banners, and empty states.
+          - **Refined Minimalist Palette & Original Watercolor Art**: Rebuilt light & dark color tokens (crisp alabaster white without yellow cast, deep obsidian dark without grey haze, minimal hairline borders) paired with lightweight inline SVG watercolor washes across Home, Library cards, Report banners, and empty states.
           - **Redesigned Library Grid & List Views**: Replaced opaque dark bricks and indistinguishable `VAULT` list rows with airy watercolor stationery document cards, real file-format detection (`TXT`/`MD`/`PDF`/`DOCX`), promoted headings, clean Markdown-stripped excerpts, and full-width structured list columns for 27-inch displays.
           - **Parallax Orbit Ring Motion & 27-inch Fullscreen Adaptive Layout**: Upgraded Home Orbit cards with smooth GPU mouse-parallax depth and staggered batch rotation animations; improved wide-screen sidebar presence and redesigned Learning Report into a responsive Bento dashboard with full-width 90-day heatmap and multi-metric reading/import activity charts.
           - **In-Place Document Editing & Format Upgrades**: Added an inline **Edit Content** Markdown editor directly inside the Document Reader (formatting bar, live split preview, `Ctrl+S` save + automatic FTS5 re-indexing), plus Sphinx/RST indented CJK prose dedenting and admonition/version callout rendering.

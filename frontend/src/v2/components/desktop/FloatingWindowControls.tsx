@@ -10,7 +10,7 @@ import { useUiStore } from "../../stores/uiStore";
 
 /**
  * Seamless borderless desktop window controls floating directly over the canvas
- * (Things 3 / Craft / Heptabase aesthetic — zero heavy browser titlebar).
+ * (minimalist borderless desktop aesthetic — zero heavy browser titlebar).
  * Renders native-feeling macOS traffic lights on top-left and Windows 11 captions on top-right,
  * and maintains global CSS safe-area inset variables (`--win-controls-inset-left` / `-right`).
  */

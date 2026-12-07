@@ -27,7 +27,7 @@ export type BookCoverPalette = {
   watercolorId: string;
 };
 
-/* Craft-inspired airy watercolor stationery presets (backwards-compatible preset IDs) */
+/* Airy watercolor stationery presets (backwards-compatible preset IDs) */
 export const BOOK_COVER_PRESETS: readonly BookCoverPalette[] = [
   {
     id: "navy",
@@ -263,7 +263,7 @@ export type BookCoverCardProps = {
 };
 
 /**
- * Craft-inspired airy paper document card:
+ * Airy paper stationery document card:
  * - Translucent organic watercolor wash header (or user custom photo/color)
  * - Clean paper body with promoted heading, stripped plain-text excerpt, real file format pill & filename context
  * - Subtle hover elevation without harsh opaque color blocks
@@ -313,20 +313,20 @@ export function BookCoverCard({
         }}
         aria-label={selectionMode ? `切换选择：${headline}` : `打开《${headline}》`}
         className={cn(
-          "v2-craft-doc-card flex flex-col w-full text-left overflow-hidden cursor-pointer",
+          "v2-doc-card flex flex-col w-full text-left overflow-hidden cursor-pointer",
           selected && "ring-2 ring-[var(--accent)] ring-offset-2",
         )}
       >
         {/* Top Watercolor / Custom Cover Header Band */}
         <div
-          className="v2-craft-doc-header"
+          className="v2-doc-card-header"
           style={hasCustomSurface ? coverStyle : undefined}
         >
           {!hasCustomSurface ? (
             <WatercolorWashStrip
               palette={watercolor}
               variant={motifIndex}
-              className="v2-wc-strip v2-craft-doc-wash"
+              className="v2-wc-strip v2-doc-card-wash"
             />
           ) : null}
 
@@ -336,8 +336,8 @@ export function BookCoverCard({
               className={cn(
                 "inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-semibold tracking-wider uppercase v2-backdrop-blur",
                 coverOverride?.customImage
-                  ? "v2-craft-pill-photo"
-                  : "v2-craft-pill shadow-xs",
+                  ? "v2-doc-pill-photo"
+                  : "v2-doc-pill shadow-xs",
               )}
             >
               <span
@@ -354,7 +354,7 @@ export function BookCoverCard({
                   "h-5 px-1.5 rounded-full text-[11px] font-medium tabular-nums inline-flex items-center v2-backdrop-blur",
                   isCompleted
                     ? "bg-[var(--ok-soft)] text-[var(--ok)]"
-                    : "v2-craft-pill",
+                    : "v2-doc-pill",
                 )}
               >
                 {isCompleted ? "已读完" : `${readPct}%`}
@@ -369,8 +369,8 @@ export function BookCoverCard({
               className={cn(
                 "absolute left-3 bottom-2 truncate px-1.5 py-0.5 rounded-md text-[11px] font-mono",
                 coverOverride?.customImage
-                  ? "v2-craft-pill-photo"
-                  : "v2-craft-pill",
+                  ? "v2-doc-pill-photo"
+                  : "v2-doc-pill",
               )}
             >
               {meta.fileName}

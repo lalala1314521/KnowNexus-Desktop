@@ -1,7 +1,7 @@
 /* Restrained Commercial Desktop Library & Serendipity Styles (code-split with LibraryPage / NotesWallView) */
 
-/* Craft-inspired Airy Stationery Document Card — borderless micro-elevation */
-.v2-craft-doc-card {
+/* Airy Stationery Document Card — borderless micro-elevation */
+.v2-doc-card {
   position: relative;
   height: 240px;
   border-radius: 14px;
@@ -14,13 +14,13 @@
     box-shadow var(--motion-normal, 200ms) var(--ease-out-crisp, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
-.v2-craft-doc-card:hover {
+.v2-doc-card:hover {
   transform: translateY(-2px);
   border-color: var(--border-strong);
   box-shadow: 0 10px 24px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
 }
 
-.v2-craft-doc-header {
+.v2-doc-card-header {
   position: relative;
   height: 88px;
   width: 100%;
@@ -29,20 +29,20 @@
   background-color: var(--bg-subtle);
 }
 
-.v2-craft-doc-wash {
+.v2-doc-card-wash {
   transition: transform 300ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.v2-craft-doc-card:hover .v2-craft-doc-wash {
+.v2-doc-card:hover .v2-doc-card-wash {
   transform: scale(1.05);
 }
 
-.v2-craft-pill {
+.v2-doc-pill {
   background-color: var(--glass-bg);
   color: var(--ink-primary);
 }
 
-.v2-craft-pill-photo {
+.v2-doc-pill-photo {
   background-color: rgba(15, 23, 42, 0.48);
   color: #ffffff;
 }
@@ -51,11 +51,11 @@
   min-width: 44px;
 }
 
-[data-theme="dark"] .v2-craft-doc-card {
+[data-theme="dark"] .v2-doc-card {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
 }
 
-[data-theme="dark"] .v2-craft-doc-card:hover {
+[data-theme="dark"] .v2-doc-card:hover {
   border-color: rgba(255, 255, 255, 0.14);
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.44);
 }

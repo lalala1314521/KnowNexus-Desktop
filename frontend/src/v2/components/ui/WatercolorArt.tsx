@@ -13,7 +13,7 @@ export type WatercolorPalette = {
 };
 
 /**
- * Craft-inspired organic translucent watercolor washes for stationery cards,
+ * Organic translucent watercolor washes for stationery cards,
  * ambient hero headers, and playful spot art — clean on both crisp white and deep obsidian.
  */
 export const WATERCOLOR_PALETTES: readonly WatercolorPalette[] = [
@@ -87,7 +87,7 @@ export function pickWatercolorPalette(seed: string, explicitId?: string | null):
 }
 
 /**
- * Delicate SVG watercolor wash strip used as Craft-style document & orbit card header art.
+ * Delicate SVG watercolor wash strip used as stationery document & orbit card header art.
  */
 export function WatercolorWashStrip({
   palette,
