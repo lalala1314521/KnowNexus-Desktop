@@ -51,6 +51,7 @@
   text-decoration-color: var(--hl-line);
   text-decoration-thickness: 2px;
   text-underline-offset: 3px;
+  text-decoration-skip-ink: none;
 }
 .v2-hl-style-wavy-underline {
   background-color: transparent;
@@ -59,6 +60,7 @@
   text-decoration-color: var(--hl-line);
   text-decoration-thickness: 1.6px;
   text-underline-offset: 3px;
+  text-decoration-skip-ink: none;
 }
 .v2-hl-style-dashed-underline {
   background-color: transparent;

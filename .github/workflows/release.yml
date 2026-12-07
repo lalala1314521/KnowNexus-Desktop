@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.1)"
         required: false
-        default: "v0.1.0"
+        default: "v0.1.1"
 
 permissions:
   contents: write
@@ -47,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           uv sync --frozen
-          uv run python -m unittest tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
+          uv run python -m unittest tests.test_doc_parser_and_models tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 
       - name: Install frontend dependencies & verify budgets
         working-directory: frontend
@@ -90,19 +90,19 @@ jobs:
             "",
             "### 简体中文更新亮点",
             "",
-            "- **DOCX / PDF 阅读深度适配**：重构 DOCX 合并单元格与长正文表单/任务书排版、PDF 坐标视觉排序与双栏/字号识别，PDF 默认原件视图并支持旧资料一键「重新解析」。",
-            "- **自定义存储目录**：数据目录、日志目录与备份目录均支持自定义保存位置（桌面端原生目录选择 + 数据目录非破坏性迁移 + 一键恢复默认）。",
-            "- **多协议 AI 模型中心（含 OpenCode Go）**：新增 Anthropic Messages 兼容适配器、15 组一键厂商预设、Endpoint 自动规范化、一键拉取模型列表与实测连通性（含协议纠偏建议）。",
-            "- **深度写作与研读体验升级**：通用居中栏边缘拖拽调宽、笔记 `/` 斜杠命令与剪贴板图片本地保存、资料库批量专题与标题双击重命名、AI 伴读流式输出/单轮重发/整段沉淀笔记，以及 `Ctrl+F` 页内查找。",
+            "- **首页探索环岛满槽展示与一键「换一批」**：修复导入大量资料且暂无笔记时首页星环只显示 4 张卡片的问题，现动态填满 8 个对称环岛槽位，并在资料库超过 8 项时提供「换一批」快速轮换浏览。",
+            "- **阅读划线标注排版修复**：修复跨段落划线/波浪线标注时误包裹段间空白文本节点导致多出空行的问题，并禁用波浪线/实线下划线的字形断开（`text-decoration-skip-ink: none`），标注连贯紧凑不偏移。",
+            "- **Sphinx / RST 文档格式解析增强**：修复含跨行合并分隔线（`|   +---+`）的 RST 网格表被错误折叠成单行的问题，修复 Sphinx 含前导空格中文斜体（`* 属于 ...*`）与代码块内下划线误识别，旧资料无需重新导入即可自动正常排版。",
+            "- **开箱即用独立桌面体验**：内置 PyInstaller 独立 Python Sidecar（免本地 Python 环境）、隐藏未配置密钥的虚拟环境变量占位项（全新安装直达干净引导页），并保留自定义数据/日志/备份目录与多协议模型中心（含 OpenCode Go）。",
             "",
             "---",
             "",
             "### English Highlights",
             "",
-            "- **Enhanced DOCX & PDF Reading**: Smart DOCX table/prose extraction with merged-cell deduplication, coordinate-based PDF visual reading order & two-column detection, native PDF.js original viewer by default, and one-click **Reparse** for existing sources.",
-            "- **Customizable Storage Locations**: Configure custom **Data**, **Log**, and **Backup** directories in Settings with native folder picker, non-destructive data migration, and one-click reset to defaults.",
-            "- **Universal Multi-Protocol AI Hub (incl. OpenCode Go)**: Supports **OpenAI-compatible (`/chat/completions`)**, **Anthropic-compatible (`/messages`)**, DeepSeek, and Moonshot protocols with 15 built-in presets, automatic URL normalization, live `/models` discovery, and connection testing with protocol auto-suggestions.",
-            "- **Refined Reading & Authoring**: Edge-drag column width handles, Notes `/` slash commands & local clipboard image paste, bulk Library space management, inline title rename, streaming AI Companion with edit-resend & save-thread-to-note, and `Ctrl+F` in-page search."
+            "- **Full 8-Slot Explore Orbit Ring & Batch Rotation**: Fixed the Explore Home floating ring showing only 4 cards when many sources were imported with zero notes; it now dynamically fills all 8 balanced slots and adds a one-click **Shuffle / Next Batch** control for libraries with 8+ items.",
+            "- **Annotation Blank-Line Fix**: Fixed multi-paragraph highlights and wavy underlines accidentally wrapping inter-block whitespace text nodes into `<mark>` elements (which caused extra blank lines between paragraphs) and smoothed wavy/solid underlines with `text-decoration-skip-ink: none`.",
+            "- **Sphinx / RST Format Parsing Upgrades**: Added support for RST grid tables containing row-span partial separators (`|   +---+`), fixed Sphinx spaced CJK inline emphasis (`* ...*`), and guarded RST heading detection inside fenced code blocks — applied both at import time and render time for existing documents.",
+            "- **Standalone Out-of-the-Box Desktop Release**: Ships with a self-contained PyInstaller Python Sidecar (no local Python required), hides unconfigured environment model placeholders on fresh installs, and includes customizable Data/Log/Backup folders plus the multi-protocol AI Model Hub (incl. OpenCode Go)."
           )
           $notes -join "`n" | Set-Content -Path release_notes.md -Encoding utf8
 

@@ -7,6 +7,7 @@ import {
   FileText,
   GitBranch,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   StickyNote,
@@ -31,7 +32,12 @@ import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationSt
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/home.css";
-import { OrbitCardsRing, type OrbitCardItem } from "./OrbitCardsRing";
+import {
+  ORBIT_SLOT_COUNT,
+  OrbitCardsRing,
+  selectOrbitBatch,
+  type OrbitCardItem,
+} from "./OrbitCardsRing";
 
 export default function HomePage() {
   const navigate = useNavigate();
@@ -50,6 +56,7 @@ export default function HomePage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [quickNoteOpen, setQuickNoteOpen] = useState(false);
   const [quickNoteBody, setQuickNoteBody] = useState("");
+  const [orbitBatch, setOrbitBatch] = useState(0);
   const hydratedKeysRef = useRef<Set<string>>(new Set());
 
   // Shared search hook: same backend `/search` contract as the search page and
@@ -103,34 +110,35 @@ export default function HomePage() {
     navigate(`/sources/${encodeURIComponent(hl.sourceId)}?${q.toString()}`);
   };
 
-  // Build authentic Orbit cards from real user sources + highlights + standalone notes
-  const orbitItems = useMemo<OrbitCardItem[]>(() => {
-    const list: OrbitCardItem[] = [];
-    for (const src of sources.slice(0, 4)) {
-      list.push({
-        id: `src-${src.id}`,
-        kind: "source",
-        title: cleanDisplayTitle(src.title || src.source_name),
-        excerpt: src.summary || "",
-        accent: "var(--accent)",
-        badge: sourceTypeLabel(src.type),
-        onClick: () => openSource(src),
-      });
-    }
-    for (const hl of allHighlights.slice(0, 3)) {
-      const src = sourceById.get(hl.sourceId);
-      list.push({
-        id: `hl-${hl.id}`,
-        kind: "note",
-        title: hl.quote.slice(0, 56),
-        excerpt: hl.note || cleanDisplayTitle(src?.title || src?.source_name, "原文摘录"),
-        accent: "var(--accent)",
-        badge: "摘录随记",
-        onClick: () => openHighlight(hl),
-      });
-    }
-    for (const sn of standaloneNotes.slice(0, 2)) {
-      list.push({
+  // Build authentic Orbit cards from ALL user sources + highlights + standalone notes,
+  // dynamically filling all 8 ring slots and supporting batch rotation for large libraries.
+  const { orbitItems, totalOrbitPool } = useMemo<{
+    orbitItems: OrbitCardItem[];
+    totalOrbitPool: number;
+  }>(() => {
+    const sourceCards: OrbitCardItem[] = sources.map((src) => ({
+      id: `src-${src.id}`,
+      kind: "source",
+      title: cleanDisplayTitle(src.title || src.source_name),
+      excerpt: src.summary || "",
+      accent: "var(--accent)",
+      badge: sourceTypeLabel(src.type),
+      onClick: () => openSource(src),
+    }));
+    const noteCards: OrbitCardItem[] = [
+      ...allHighlights.map((hl): OrbitCardItem => {
+        const src = sourceById.get(hl.sourceId);
+        return {
+          id: `hl-${hl.id}`,
+          kind: "note",
+          title: hl.quote.slice(0, 56),
+          excerpt: hl.note || cleanDisplayTitle(src?.title || src?.source_name, "原文摘录"),
+          accent: "var(--accent)",
+          badge: "摘录随记",
+          onClick: () => openHighlight(hl),
+        };
+      }),
+      ...standaloneNotes.map((sn): OrbitCardItem => ({
         id: `sn-${sn.id}`,
         kind: "note",
         title: sn.title || sn.body.slice(0, 48),
@@ -138,11 +146,14 @@ export default function HomePage() {
         accent: "var(--ink-muted)",
         badge: "随手记",
         onClick: () => navigate(`/notes?id=${encodeURIComponent(sn.id)}`),
-      });
-    }
-    return list.slice(0, 8);
+      })),
+    ];
+    return {
+      orbitItems: selectOrbitBatch(sourceCards, noteCards, orbitBatch, ORBIT_SLOT_COUNT),
+      totalOrbitPool: sourceCards.length + noteCards.length,
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sources, allHighlights, standaloneNotes, sourceById]);
+  }, [sources, allHighlights, standaloneNotes, sourceById, orbitBatch]);
 
   // Actively reading first, then recently imported
   const continueSources = useMemo(() => {
@@ -384,6 +395,18 @@ export default function HomePage() {
                     <AssociativeGlyph kind="board" />
                     进入线索白板
                   </Button>
+                  {totalOrbitPool > ORBIT_SLOT_COUNT ? (
+                    <SimpleTooltip label={`共 ${totalOrbitPool} 项，切换下一组环岛卡片`}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setOrbitBatch((n) => n + 1)}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
+                        换一批
+                      </Button>
+                    </SimpleTooltip>
+                  ) : null}
                 </div>
               )}
 

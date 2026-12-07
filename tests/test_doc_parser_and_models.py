@@ -276,6 +276,31 @@ class CustomStoragePathsTests(unittest.TestCase):
                 update_storage_paths(StoragePathsUpdateRequest(log_dir=r"\\server\share\logs"))
             self.assertEqual(unc_ctx.exception.status, 400)
 
+    def test_rst_grid_table_rowspan_partial_sep_and_spaced_emphasis(self) -> None:
+        raw = "\n".join([
+            "+----------+--------------------+--------------------+----------------+",
+            '| 字节串   | 位数（大端字节序） | 含意               | "3.4.1a2" 的值 |',
+            "|==========|====================|====================|================|",
+            '| 1        | 1-8                | "PY_MAJOR_VERSION" | "0x03"         |',
+            "+----------+--------------------+--------------------+----------------+",
+            '| 4        | 25-28              | "PY_RELEASE_LEVEL" | "0xA"          |',
+            "|          +--------------------+--------------------+----------------+",
+            '|          | 29-32              | "PY_RELEASE_SERIAL"| "0x2"          |',
+            "+----------+--------------------+--------------------+----------------+",
+            "",
+            "const unsigned long Py_Version * 属于 稳定 ABI 自 3.11 版起.*",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "apiabiversion.txt"
+            fp.write_text(raw, encoding="utf-8")
+            parsed = parse_document(str(fp))
+        content = parsed["content"]
+        self.assertIn('| 字节串 | 位数（大端字节序） | 含意 | "3.4.1a2" 的值 |', content)
+        self.assertIn('| 4 | 25-28 | "PY_RELEASE_LEVEL" | "0xA" |', content)
+        self.assertIn('|  | 29-32 | "PY_RELEASE_SERIAL" | "0x2" |', content)
+        self.assertNotIn("+----------+", content)
+        self.assertIn("const unsigned long Py_Version *属于 稳定 ABI 自 3.11 版起.*", content)
+
 
 if __name__ == "__main__":
     unittest.main()

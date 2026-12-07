@@ -521,6 +521,31 @@ function unwrapCitationMarks(root: HTMLElement): void {
   unwrapMarks(root, 'mark[data-v2-cite="true"]');
 }
 
+const CONTAINER_BLOCK_TAGS = new Set([
+  "DIV",
+  "SECTION",
+  "ARTICLE",
+  "UL",
+  "OL",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TFOOT",
+  "TR",
+  "BLOCKQUOTE",
+  "DL",
+]);
+
+function isInterBlockWhitespaceNode(textNode: Text, root: HTMLElement): boolean {
+  const val = textNode.nodeValue ?? "";
+  if (val.trim().length > 0) return false;
+  const parent = textNode.parentElement;
+  if (!parent || parent === root) return true;
+  if (CONTAINER_BLOCK_TAGS.has(parent.tagName)) return true;
+  if (val.includes("\n") && parent.children.length > 0) return true;
+  return false;
+}
+
 function nearestBlockAncestor(node: Text, root: HTMLElement): HTMLElement | null {
   let el = node.parentElement;
   while (el && el !== root) {
@@ -626,11 +651,15 @@ function wrapTextNodeRange(
   start: number,
   end: number,
   configure: (mark: HTMLElement) => void,
+  root?: HTMLElement,
 ): boolean {
-  const len = textNode.nodeValue?.length ?? 0;
+  const raw = textNode.nodeValue ?? "";
+  const len = raw.length;
   const safeStart = Math.max(0, Math.min(start, len));
   const safeEnd = Math.max(safeStart, Math.min(end, len));
   if (safeEnd <= safeStart) return false;
+  if (root && isInterBlockWhitespaceNode(textNode, root)) return false;
+  if (!raw.slice(safeStart, safeEnd).trim() && raw.includes("\n")) return false;
 
   const range = document.createRange();
   range.setStart(textNode, safeStart);
@@ -659,7 +688,8 @@ function applyCitationHighlight(
     const parentEl = current.parentElement;
     if (
       parentEl &&
-      !parentEl.closest(`mark[data-v2-cite="true"], ${SKIP_WALKER_SELECTOR}`)
+      !parentEl.closest(`mark[data-v2-cite="true"], ${SKIP_WALKER_SELECTOR}`) &&
+      !isInterBlockWhitespaceNode(current, root)
     ) {
       const val = current.nodeValue ?? "";
       if (val.length > 0) {
@@ -739,10 +769,16 @@ function applyCitationHighlight(
     if (perNode.size > 0) {
       let wrapped = 0;
       for (const [textNode, span] of perNode.entries()) {
-        const ok = wrapTextNodeRange(textNode, span.start, span.end, (mark) => {
-          mark.dataset.v2Cite = "true";
-          mark.className = "doc-cite-mark v2-cite-pulse";
-        });
+        const ok = wrapTextNodeRange(
+          textNode,
+          span.start,
+          span.end,
+          (mark) => {
+            mark.dataset.v2Cite = "true";
+            mark.className = "doc-cite-mark v2-cite-pulse";
+          },
+          root,
+        );
         if (ok) wrapped += 1;
       }
       if (wrapped > 0) return true;
@@ -764,23 +800,36 @@ function applyHighlights(
     if (needle.length < 2) continue;
 
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    const segments: Array<{ node: Text; text: string }> = [];
+    const segments: Array<{ node: Text; text: string; block: HTMLElement | null }> = [];
     let current = walker.nextNode() as Text | null;
     while (current) {
       const parentEl = current.parentElement;
-      if (parentEl && !parentEl.closest(`mark[data-v2-hl], ${SKIP_WALKER_SELECTOR}`)) {
+      if (
+        parentEl &&
+        !parentEl.closest(`mark[data-v2-hl], ${SKIP_WALKER_SELECTOR}`) &&
+        !isInterBlockWhitespaceNode(current, root)
+      ) {
         const val = current.nodeValue ?? "";
-        if (val.length > 0) segments.push({ node: current, text: val });
+        if (val.length > 0) {
+          segments.push({ node: current, text: val, block: nearestBlockAncestor(current, root) });
+        }
       }
       current = walker.nextNode() as Text | null;
     }
     if (segments.length === 0) continue;
 
     const chars: string[] = [];
-    const posMap: Array<{ node: Text; offset: number }> = [];
+    const posMap: Array<{ node: Text; offset: number } | null> = [];
     let prevWasSpace = false;
+    let prevBlock: HTMLElement | null = null;
 
     for (const seg of segments) {
+      if (prevBlock && seg.block !== prevBlock && chars.length > 0 && !prevWasSpace) {
+        chars.push(" ");
+        posMap.push(null);
+        prevWasSpace = true;
+      }
+      prevBlock = seg.block;
       for (let i = 0; i < seg.text.length; i += 1) {
         const ch = seg.text[i];
         const isSpace = /\s/.test(ch);
@@ -806,9 +855,10 @@ function applyHighlights(
         const compactChars: string[] = [];
         const compactMap: Array<{ node: Text; offset: number }> = [];
         for (let i = 0; i < chars.length; i += 1) {
-          if (chars[i] !== " ") {
+          const pos = posMap[i];
+          if (chars[i] !== " " && pos !== null) {
             compactChars.push(chars[i]);
-            compactMap.push(posMap[i]);
+            compactMap.push(pos);
           }
         }
         const compactFlat = compactChars.join("");
@@ -822,7 +872,7 @@ function applyHighlights(
             else entry.end = Math.max(entry.end, p.offset + 1);
           }
           for (const [textNode, span] of perNode.entries()) {
-            wrapTextNodeSlice(textNode, span.start, span.end, item, style);
+            wrapTextNodeSlice(textNode, span.start, span.end, item, style, root);
           }
         }
       }
@@ -832,12 +882,13 @@ function applyHighlights(
     const perNode = new Map<Text, { start: number; end: number }>();
     for (let k = matchStart; k < matchStart + needle.length; k += 1) {
       const p = posMap[k];
+      if (!p) continue;
       const entry = perNode.get(p.node);
       if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
       else entry.end = Math.max(entry.end, p.offset + 1);
     }
     for (const [textNode, span] of perNode.entries()) {
-      wrapTextNodeSlice(textNode, span.start, span.end, item, style);
+      wrapTextNodeSlice(textNode, span.start, span.end, item, style, root);
     }
   }
 }
@@ -848,12 +899,19 @@ function wrapTextNodeSlice(
   end: number,
   item: DocumentAnnotation,
   style: HighlightStyle,
+  root: HTMLElement,
 ): void {
-  wrapTextNodeRange(textNode, start, end, (mark) => {
-    mark.dataset.v2Hl = item.id;
-    mark.className = `v2-hl v2-hl-${item.color} v2-hl-style-${style}`;
-    mark.title = item.note ? `随记：${item.note}` : "点击查看或编辑随记";
-  });
+  wrapTextNodeRange(
+    textNode,
+    start,
+    end,
+    (mark) => {
+      mark.dataset.v2Hl = item.id;
+      mark.className = `v2-hl v2-hl-${item.color} v2-hl-style-${style}`;
+      mark.title = item.note ? `随记：${item.note}` : "点击查看或编辑随记";
+    },
+    root,
+  );
 }
 
 export function DocumentPane({

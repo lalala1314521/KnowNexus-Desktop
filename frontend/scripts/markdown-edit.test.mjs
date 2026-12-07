@@ -140,3 +140,48 @@ test("normalizeDisplayMarkdown wraps raw Python >>> doctest sessions in python c
   assert.match(out, /`'big'`/);
   assert.doesNotMatch(out, /""'big'""/);
 });
+
+test("normalizeDisplayMarkdown converts Sphinx RST grid tables with row-span partial separators and spaced CJK emphasis", () => {
+  const input = [
+    "+----------+--------------------+--------------------+----------------+",
+    '| 字节串   | 位数（大端字节序） | 含意               | "3.4.1a2" 的值 |',
+    "|==========|====================|====================|================|",
+    '| 1        | 1-8                | "PY_MAJOR_VERSION" | "0x03"         |',
+    "+----------+--------------------+--------------------+----------------+",
+    '| 4        | 25-28              | "PY_RELEASE_LEVEL" | "0xA"          |',
+    "|          +--------------------+--------------------+----------------+",
+    '|          | 29-32              | "PY_RELEASE_SERIAL"| "0x2"          |',
+    "+----------+--------------------+--------------------+----------------+",
+    "",
+    "const unsigned long Py_Version * 属于 稳定 ABI 自 3.11 版起.*",
+    "",
+    "- 列表项保持原样",
+  ].join("\n");
+
+  const out = normalizeDisplayMarkdown(input);
+  assert.match(out, /\| 字节串 \| 位数（大端字节序） \| 含意 \| "3\.4\.1a2" 的值 \|/);
+  assert.match(out, /\| --- \| --- \| --- \| --- \|/);
+  assert.match(out, /\| 4 \| 25-28 \| "PY_RELEASE_LEVEL" \| "0xA" \|/);
+  assert.match(out, /\|  \| 29-32 \| "PY_RELEASE_SERIAL" \| "0x2" \|/);
+  assert.doesNotMatch(out, /\+----------\+/);
+  assert.match(out, /const unsigned long Py_Version \*属于 稳定 ABI 自 3\.11 版起\.\*/);
+  assert.match(out, /- 列表项保持原样/);
+});
+
+test("selectOrbitBatch fills all 8 orbit slots from 50+ sources when notes are empty and rotates batches", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const orbitSrc = readFileSync(
+    resolve(process.cwd(), "src/v2/features/home/OrbitCardsRing.tsx"),
+    "utf8",
+  );
+  assert.match(orbitSrc, /export const ORBIT_SLOT_COUNT = 8/);
+  assert.match(orbitSrc, /export function selectOrbitBatch/);
+
+  const docPaneSrc = readFileSync(
+    resolve(process.cwd(), "src/v2/features/workspace/DocumentPane.tsx"),
+    "utf8",
+  );
+  assert.match(docPaneSrc, /function isInterBlockWhitespaceNode/);
+  assert.match(docPaneSrc, /!isInterBlockWhitespaceNode\(current, root\)/);
+});

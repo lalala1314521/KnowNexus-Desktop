@@ -38,16 +38,61 @@ type OrbitSlot = {
   alt?: boolean;
 };
 
+export const ORBIT_SLOT_COUNT = 8;
+
 const ORBIT_SLOTS: readonly OrbitSlot[] = [
-  { top: "7%", left: "4%", rot: "-4deg", dur: "11s", delay: "0s" },
-  { top: "12%", right: "5%", rot: "4deg", dur: "12s", delay: "-2.4s", alt: true },
-  { top: "42%", left: "2.5%", rot: "-2deg", dur: "12.5s", delay: "-4.1s", alt: true },
-  { top: "40%", right: "2.5%", rot: "2.5deg", dur: "11.4s", delay: "-1.8s" },
-  { bottom: "6%", left: "7%", rot: "-3.5deg", dur: "11.8s", delay: "-3.6s" },
-  { bottom: "5%", right: "7%", rot: "4.5deg", dur: "10.8s", delay: "-5.2s", alt: true },
-  { top: "8%", left: "22%", rot: "2.5deg", dur: "13s", delay: "-6.4s", alt: true },
-  { bottom: "6%", right: "24%", rot: "-2deg", dur: "11.6s", delay: "-2.9s" },
+  { top: "6%", left: "2.5%", rot: "-4deg", dur: "11s", delay: "0s" },
+  { top: "8%", right: "2.5%", rot: "4deg", dur: "12s", delay: "-2.4s", alt: true },
+  { bottom: "6%", left: "3%", rot: "2.5deg", dur: "12.5s", delay: "-4.1s", alt: true },
+  { bottom: "5%", right: "3%", rot: "-3deg", dur: "11.4s", delay: "-1.8s" },
+  { top: "12%", left: "14%", rot: "2.5deg", dur: "13s", delay: "-6.4s", alt: true },
+  { top: "11%", right: "14%", rot: "-2.5deg", dur: "11.6s", delay: "-2.9s" },
+  { bottom: "7%", left: "15.5%", rot: "-3.5deg", dur: "11.8s", delay: "-3.6s" },
+  { bottom: "7%", right: "15.5%", rot: "3.5deg", dur: "10.8s", delay: "-5.2s", alt: true },
 ];
+
+function takeRotatedSlice<T>(items: readonly T[], start: number, count: number): T[] {
+  if (items.length === 0 || count <= 0) return [];
+  const limit = Math.min(count, items.length);
+  const offset = ((start % items.length) + items.length) % items.length;
+  const out: T[] = [];
+  for (let i = 0; i < limit; i += 1) {
+    out.push(items[(offset + i) % items.length]);
+  }
+  return out;
+}
+
+/**
+ * Dynamically fill all available Orbit slots (up to `maxSlots`, default 8) from sources and notes.
+ * When one bucket is empty (e.g. 50+ imported sources and 0 notes), the other bucket fills all 8 slots.
+ * Supports paging via `batchIndex` so users can cycle through large libraries.
+ */
+export function selectOrbitBatch<T>(
+  sourceItems: readonly T[],
+  noteItems: readonly T[],
+  batchIndex = 0,
+  maxSlots = ORBIT_SLOT_COUNT,
+): T[] {
+  if (maxSlots <= 0) return [];
+  const total = sourceItems.length + noteItems.length;
+  if (total === 0) return [];
+
+  const preferredNotes = noteItems.length === 0 ? 0 : Math.min(noteItems.length, 3);
+  const sourceQuota = Math.min(sourceItems.length, maxSlots - preferredNotes);
+  const noteQuota = Math.min(noteItems.length, maxSlots - sourceQuota);
+
+  const pickedSources = takeRotatedSlice(sourceItems, batchIndex * Math.max(sourceQuota, 1), sourceQuota);
+  const pickedNotes = takeRotatedSlice(noteItems, batchIndex * Math.max(noteQuota, 1), noteQuota);
+
+  // Interleave sources and notes so left/right flanks remain visually balanced
+  const out: T[] = [];
+  const maxLen = Math.max(pickedSources.length, pickedNotes.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i < pickedSources.length) out.push(pickedSources[i]);
+    if (i < pickedNotes.length) out.push(pickedNotes[i]);
+  }
+  return out.slice(0, maxSlots);
+}
 
 function coverForSeed(seed: string): BookTone {
   let h = 2166136261;

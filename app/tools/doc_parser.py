@@ -87,8 +87,16 @@ def _validate_magic(fp: Path, suffix: str) -> str | None:
 _CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]")
 _GRID_ROW_SEP_RE = re.compile(r"^[ \t]*\+(?:-+\+)+[ \t]*$")
 _GRID_HEADER_SEP_RE = re.compile(r"^[ \t]*[+|](?:=+[+|])+[ \t]*$")
+_GRID_PARTIAL_SEP_RE = re.compile(r"^[ \t]*[+|](?:(?:[ \t]+|-+|=+)[+|])+[ \t]*$")
+_GRID_TEXT_PARTIAL_SEP_RE = re.compile(r"^[ \t]*\|([^|+\n]*)\+(?:[-=]+\+)+[ \t]*$")
 _GRID_DATA_ROW_RE = re.compile(r"^[ \t]*\|.*\|[ \t]*$")
 _SIMPLE_TABLE_BORDER_RE = re.compile(r"^[ \t]*={2,}(?:[ \t]+={2,})+[ \t]*$")
+
+
+def _is_partial_grid_sep(line: str) -> bool:
+    if _GRID_PARTIAL_SEP_RE.match(line) and re.search(r"[-=]{2,}", line):
+        return True
+    return bool(_GRID_TEXT_PARTIAL_SEP_RE.match(line))
 
 
 def _display_width(text: str) -> int:
@@ -189,10 +197,22 @@ def _convert_rst_grid_tables(text: str) -> str:
                 flush_row()
                 j += 1
                 # 检查下一行是否仍属于当前表格
-                if j < n and (_GRID_DATA_ROW_RE.match(lines[j]) or _GRID_HEADER_SEP_RE.match(lines[j])):
+                if j < n and (
+                    _GRID_DATA_ROW_RE.match(lines[j])
+                    or _GRID_HEADER_SEP_RE.match(lines[j])
+                    or _is_partial_grid_sep(lines[j])
+                ):
                     continue
                 valid = has_data
                 break
+            if _is_partial_grid_sep(cur):
+                if not _GRID_PARTIAL_SEP_RE.match(cur):
+                    text_partial = _GRID_TEXT_PARTIAL_SEP_RE.match(cur)
+                    if text_partial and text_partial.group(1).strip():
+                        current_cell_lines[0].append(text_partial.group(1).strip())
+                flush_row()
+                j += 1
+                continue
             if _GRID_DATA_ROW_RE.match(cur):
                 has_data = True
                 cells = _split_grid_cells(cur, col_count)
@@ -379,6 +399,9 @@ def _unwrap_cjk_prose_lines(text: str) -> str:
 
 _DOCTEST_PROMPT_RE = re.compile(r"^[ \t]*>>>(?:[ \t]|$)")
 _DOUBLE_QUOTED_LITERAL_RE = re.compile(r'""([^"\n]+?)""')
+_SPHINX_SPACED_EMPHASIS_RE = re.compile(
+    r"(\S)[ \t]+\*[ \t]+([^\n*]*[\u3000-\u9fff][^\n*]*?)\*(?=[ \t]|$|[，。；：、！？）)])"
+)
 
 
 def _convert_python_doctest_blocks(text: str) -> str:
@@ -434,7 +457,7 @@ def _convert_python_doctest_blocks(text: str) -> str:
 
 
 def _clean_sphinx_inline_literals(text: str) -> str:
-    """清理 Sphinx 纯文本输出中形如 ""'big'"" 的双引号字面量包装（跳过围栏代码块）。"""
+    """清理 Sphinx 纯文本输出中形如 ""'big'"" 的双引号字面量与含前导空格的斜体标记（跳过围栏代码块）。"""
     lines = text.split("\n")
     out: list[str] = []
     in_fence = False
@@ -446,20 +469,35 @@ def _clean_sphinx_inline_literals(text: str) -> str:
         if in_fence:
             out.append(line)
             continue
-        out.append(_DOUBLE_QUOTED_LITERAL_RE.sub(r"`\1`", line))
+        cleaned = _DOUBLE_QUOTED_LITERAL_RE.sub(r"`\1`", line)
+        cleaned = _SPHINX_SPACED_EMPHASIS_RE.sub(
+            lambda m: f"{m.group(1)} *{m.group(2).strip()}*" if m.group(2).strip() else m.group(0),
+            cleaned,
+        )
+        out.append(cleaned)
     return "\n".join(out)
 
 
 def _normalize_rst_headings(text: str) -> str:
-    """将 Sphinx/reStructuredText 风格的纯文本下划线标题转为标准 Markdown 标题。"""
+    """将 Sphinx/reStructuredText 风格的纯文本下划线标题转为标准 Markdown 标题（跳过围栏代码块）。"""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     level_by_char = {"*": "#", "=": "##", "-": "###", "~": "####", "^": "####"}
     out: list[str] = []
     i = 0
     n = len(lines)
+    in_fence = False
     while i < n:
         cur = lines[i]
         stripped = cur.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out.append(cur)
+            i += 1
+            continue
+        if in_fence:
+            out.append(cur)
+            i += 1
+            continue
         # 处理上划线+标题+下划线形式（如 ******\n标题\n******）
         if (
             i + 2 < n

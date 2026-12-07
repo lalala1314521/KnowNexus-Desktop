@@ -7,10 +7,19 @@
 const CJK_CHAR_RE = /[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 const GRID_ROW_SEP_RE = /^[ \t]*\+(?:-+\+)+[ \t]*$/;
 const GRID_HEADER_SEP_RE = /^[ \t]*[+|](?:=+[+|])+[ \t]*$/;
+const GRID_PARTIAL_SEP_RE = /^[ \t]*[+|](?:(?:[ \t]+|-+|=+)[+|])+[ \t]*$/;
+const GRID_TEXT_PARTIAL_SEP_RE = /^[ \t]*\|([^|+\n]*)\+(?:[-=]+\+)+[ \t]*$/;
 const GRID_DATA_ROW_RE = /^[ \t]*\|.*\|[ \t]*$/;
 const SIMPLE_TABLE_BORDER_RE = /^[ \t]*={2,}(?:[ \t]+={2,})+[ \t]*$/;
 const DOCTEST_PROMPT_RE = /^[ \t]*>>>(?:[ \t]|$)/;
 const DOUBLE_QUOTED_LITERAL_RE = /""([^"\n]+?)""/g;
+const SPHINX_SPACED_EMPHASIS_RE =
+  /(\S)[ \t]+\*[ \t]+([^\n*]*[\u3000-\u9fff][^\n*]*?)\*(?=[ \t]|$|[，。；：、！？）)])/g;
+
+function isPartialGridSep(line: string): boolean {
+  if (GRID_PARTIAL_SEP_RE.test(line) && /[-=]{2,}/.test(line)) return true;
+  return GRID_TEXT_PARTIAL_SEP_RE.test(line);
+}
 
 function displayWidth(text: string): number {
   let width = 0;
@@ -110,11 +119,27 @@ function convertRstGridTables(lines: string[]): string[] {
       if (GRID_ROW_SEP_RE.test(cur)) {
         flushRow();
         j += 1;
-        if (j < lines.length && (GRID_DATA_ROW_RE.test(lines[j]) || GRID_HEADER_SEP_RE.test(lines[j]))) {
+        if (
+          j < lines.length &&
+          (GRID_DATA_ROW_RE.test(lines[j]) ||
+            GRID_HEADER_SEP_RE.test(lines[j]) ||
+            isPartialGridSep(lines[j]))
+        ) {
           continue;
         }
         valid = hasData;
         break;
+      }
+      if (isPartialGridSep(cur)) {
+        if (!GRID_PARTIAL_SEP_RE.test(cur)) {
+          const textPartial = cur.match(GRID_TEXT_PARTIAL_SEP_RE);
+          if (textPartial && textPartial[1]?.trim()) {
+            currentCells[0].push(textPartial[1].trim());
+          }
+        }
+        flushRow();
+        j += 1;
+        continue;
       }
       if (GRID_DATA_ROW_RE.test(cur)) {
         hasData = true;
@@ -380,7 +405,13 @@ function cleanSphinxInlineLiterals(lines: string[]): string[] {
       out.push(line);
       continue;
     }
-    out.push(line.replace(DOUBLE_QUOTED_LITERAL_RE, "`$1`"));
+    const cleaned = line
+      .replace(DOUBLE_QUOTED_LITERAL_RE, "`$1`")
+      .replace(SPHINX_SPACED_EMPHASIS_RE, (_m, prev: string, inner: string) => {
+        const trimmedInner = inner.trim();
+        return trimmedInner ? `${prev} *${trimmedInner}*` : _m;
+      });
+    out.push(cleaned);
   }
   return out;
 }
@@ -391,8 +422,9 @@ export function normalizeDisplayMarkdown(content: string): string {
   const hasSimple = /={2,}[ \t]+={2,}/.test(content);
   const hasDoctest = /^[ \t]*>>>(?:[ \t]|$)/m.test(content);
   const hasDoubleQuoted = content.includes('""');
+  const hasSpacedEmphasis = /\S[ \t]+\*[ \t]+[^\n*]*[\u3000-\u9fff]/.test(content);
   const hasCjkNewline = /[\u3000-\u9fff]\r?\n[\u3000-\u9fff]/.test(content);
-  if (!hasGrid && !hasSimple && !hasDoctest && !hasDoubleQuoted && !hasCjkNewline) {
+  if (!hasGrid && !hasSimple && !hasDoctest && !hasDoubleQuoted && !hasSpacedEmphasis && !hasCjkNewline) {
     return content;
   }
 
@@ -401,6 +433,6 @@ export function normalizeDisplayMarkdown(content: string): string {
   if (hasSimple) lines = convertRstSimpleTables(lines);
   if (hasDoctest) lines = convertPythonDoctestBlocks(lines);
   if (hasCjkNewline) lines = unwrapCjkProseLines(lines);
-  if (hasDoubleQuoted) lines = cleanSphinxInlineLiterals(lines);
+  if (hasDoubleQuoted || hasSpacedEmphasis) lines = cleanSphinxInlineLiterals(lines);
   return lines.join("\n");
 }
