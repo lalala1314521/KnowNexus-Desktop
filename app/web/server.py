@@ -185,7 +185,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="学习脉络智能体 WebUI",
-        version="0.3.0",
+        version="0.3.1",
         description="本地学习脉络可视化与管理界面",
         lifespan=lifespan,
     )

@@ -36,7 +36,7 @@ from app.web.sidecar import trigger_shutdown_callback
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 GITHUB_REPO = "lalala1314521/KnowNexus-Desktop"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"

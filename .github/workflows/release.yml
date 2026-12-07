@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.3.1)"
         required: false
-        default: "v0.3.0"
+        default: "v0.3.1"
 
 permissions:
   contents: write
@@ -47,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           uv sync --frozen
-          uv run python -m unittest tests.test_doc_parser_and_models tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
+          uv run python -m unittest tests.test_ask_reasoning_telemetry tests.test_search tests.test_doc_parser_and_models tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 
       - name: Install frontend dependencies & verify budgets
         working-directory: frontend
@@ -90,23 +90,23 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **资料库目录树分组 & 检索筛选统一**：资料库新增「按时间 / 按目录」一键切换，批量导入的文件夹自动按相对目录层级折叠归组并支持「本目录联读」；修复 Vault 文件夹导入文档按 `TXT`/`MD`/`PDF`/`DOCX` 格式筛选不命中的问题，同步对齐模糊文件名与一级标题筛选。
-          - **精准文件名/模糊统一检索 & 搜索降噪**：重做后端统一检索引擎，支持完整文件名（含扩展名）、路径片段、正文一级标题与有序模糊子序列（如 `icfg` → `init_config.txt`），文件名命中权重严格高于正文偶发命中；全文检索页与 `Ctrl+K` 命令面板全面精简超长本地路径、提炼可读标题并新增「相关度 / 名称 / 最近更新」排序。
-          - **探索首页星环流转、3D 实体卡纸微倾 & 昼夜水彩氛围**：首页浮空卡重构为宽幅椭圆星环缓缓流转，卡片按阅读进度与内容丰富度动态匹配 S/M/L 尺寸、标题放大更醒目、悬停自动停驻并呈现 GPU 3D 实体卡纸微倾与纸面流光；顶部水彩背景随清晨/午后/黄昏/深夜本地时间柔和变化；搜索栏升级支持范围筛选、命中计数、最近搜索回填与丝滑弹出动效。
-          - **藏书票动态落印 & 水彩海报长图一键导出**：学习记录里程碑升级为可 3D 微倾交互的水彩藏书票卡，阅读器新增「已读落印」阻尼弹簧盖章与墨晕扩散动效；周报页与空间白板均支持零依赖 2× 高清 PNG 水彩海报一键导出。
-          - **深度研读三件套（关联雷达 + 双文档对照 + 引力连线）**：新增「库内关联雷达」自动发现共享关键词的相关资料，支持一键进入「双文档左右对照精读」或拉入白板；拖拽划词至阅读器右侧边缘停顿即可自动唤醒空间白板，并配有实时流动的原文 ↔ 白板贝塞尔引力连线；同步修复任意页面生效的全局「视图 → 专注模式」。
-          - **极速全局灵感胶囊 & 知识星图时光回放增强**：全局灵感胶囊支持单行回车秒存隐身、剪贴板一键粘贴与设置页自由切换 `Ctrl+Shift+N` / `Alt+Space` / `Ctrl+Alt+N`；概念星图时光回放新增 `0.5x / 1x / 2x` 倍速、镜头自动跟随、日期里程碑字幕，并在未提取概念前自动呈现「资料收录星云预览」。
+          - **AI 伴读无缝停靠 + 完整推理与上下文遥测体系**：将流式问答运行态与取消控制提升至全局 Store，浮窗吸附到右侧分屏时正在生成或已生成的回答、轨迹与思考链完整保留且不再被浮空工具坞遮挡；新增 **四档思考强度（关闭 / 轻度 / 标准 / 深度）**、结构化多步**工具调用轨迹**（策略规划、原文分块检索、批注检索、脉络检索、联网检索）、可折叠**模型思考链**（适配 DeepSeek / Anthropic / Moonshot 与 `<think>` 标签模型，不兼容中转站自动降级）及输入栏**上下文窗口环形仪表与 Token 构成明细**；同步修复旧版/残缺本地会话引发的 `#/ask` 异常。
+          - **彻底修复雷达拉入白板与白板双击卡片卡死 + 错误边界兜底**：重构空间白板 React Flow 选择态与事件回调，修复选中卡片后双击触发的状态振荡假死与雷达拉入白板白屏问题，并引入应用级与面板级错误边界（ErrorBoundary）保障界面永不整页卡死。
+          - **藏书票自动落印闭环 &「我的藏书票印册」**：阅读器精读至文末自动触发水彩墨晕「已读落印」盖章并支持记录一句读后感，持久化同步至资料库封面朱砂「已落印」徽章与专属筛选栏；学习周报新增里程碑自动落印与「我的藏书票印册」，支持改感言与单枚高清 PNG 导出。
+          - **水彩海报预览弹窗 & 桌面端原生「另存为」**：周报长图、空间白板海报与藏书票导出升级为统一高清预览弹窗，支持一键复制图片、Tauri 桌面端原生系统「另存为」选择保存路径、保存后显示完整文件路径并一键「打开所在文件夹」。
+          - **双文档对照全库选择 & 概念星图回归真实空态**：解除双文档对照选择器的数量截断（提升至 500 份），支持库内关联推荐置顶、目录折叠分组与模糊搜索；移除概念星图在无概念时的伪造蛇形占位预览，回归清爽真实的空态引导。
+          - **全新演示截图与双语文档刷新**：同步更新 README 与图文功能导览（新增 AI 伴读工作台与藏书票印册实景展示）。
 
           ---
 
           ### English Highlights
 
-          - **Library Folder Grouping & Unified Format/Fuzzy Filtering**: Added a **Date / Folder** grouping toggle in Library with collapsible directory sections and one-click folder AI study; fixed real file-extension filtering (`TXT`/`MD`/`PDF`/`DOCX`) for vault-imported folders and aligned fuzzy filename + heading search across the Library bar.
-          - **Exact Filename & Fuzzy Unified Search + Clean Path Badges**: Upgraded `/api/v1/search` to rank exact filenames (with extension), paths, promoted H1 headings, and ordered fuzzy subsequences above incidental body hits; shortened verbose absolute disk paths across SearchPage, Home live search, and the Command Palette, and added relevance/title/date sorting.
-          - **Organic Orbital Ring, 3D Card Tilt & Daypart Watercolor Sky**: Rebuilt the Explore Home orbit ring with serene elliptical drift, natural layered overlap, dynamic S/M/L sizing, bolder headlines, GPU 3D perspective tilt + subtle paper sheen, time-of-day watercolor sky washes (dawn/day/dusk/night), and an upgraded search dock with scope chips and silky spring-glide reveal animations.
-          - **Interactive Ex-Libris Stamps & High-DPI Watercolor Poster Export**: Upgraded Learning Report milestones into 3D watercolor Ex-Libris stamp cards with damped-spring impact & ink-bloom animations (plus an in-reader **Stamp as Read** action); added zero-dependency 2x HiDPI PNG watercolor poster export for both Weekly Reports and Spatial Whiteboards.
-          - **Related Sources Radar, Dual-Document Compare & Bézier Tether**: Added local cross-document Related Radar (`GET /api/v1/sources/{id}/related`), side-by-side Dual-Document Compare mode (`?compare=`), right-edge drag-hover auto-wake for the Spatial Whiteboard, animated SVG Bézier gravitational tether arcs between reader excerpts and whiteboard cards, and app-wide Focus Mode (`View → Focus Mode`).
-          - **Global Inspiration Capsule & Cinematic Galaxy Timelapse**: Upgraded Quick Capture into a watercolor single-line capsule (Enter to save & hide, clipboard paste, switchable `Ctrl+Shift+N` / `Alt+Space` / `Ctrl+Alt+N` global shortcut in Settings) and enhanced Galaxy Timelapse with `0.5x / 1x / 2x` speed, auto-follow camera, date captions, and a Source-Import Nebula preview when concepts are not yet extracted.
+          - **Seamless Float ↔ Dock AI Companion + Reasoning Effort, Tool Trace, Reasoning Chain & Context Gauge**: Hoisted live ask streaming state and abort control into Zustand so docking or undocking the reader AI island never loses in-flight or completed responses (with clean right-gutter clearance for the floating dock). Added 4-tier **Reasoning Effort** (`Off / Low / Medium / High`), structured multi-step **Tool-Call Trace**, collapsible **Model Reasoning Chain** (supporting DeepSeek, Anthropic, Moonshot & `<think>` models with automatic relay fallback), and a live **Context Window Ring Gauge** with token breakdown; hardened `#/ask` against malformed legacy session turns.
+          - **Fixed Radar-to-Board & Whiteboard Double-Click Freezes + Error Boundaries**: Stabilized React Flow node selection and memoized all canvas handlers so double-clicking an already-selected card smoothly centers without freezing; fixed Radar-to-Board transitions and added app-level and panel-level `ErrorBoundary` fallbacks.
+          - **Automatic Ex-Libris Stamping & Collectible Ex-Libris Album**: Reaching the end of a document triggers an automatic watercolor Ex-Libris stamp with an optional 1-line reflection bar, persisted to Library cover badges, the **Stamped** filter, automatic Report milestone stamps, and the **Ex-Libris Album** with individual PNG export.
+          - **Unified Poster Preview Dialog & Native OS Save As**: Weekly Reports, Spatial Boards, and Ex-Libris PNG exports now open a live preview modal with clipboard copy, native Tauri **Save As** path picker, exact saved-path confirmation, and one-click **Open Folder**.
+          - **Full-Library Dual-Document Compare & Honest Galaxy Empty State**: Removed the 14-item truncation from the compare picker (up to 500 sources with Radar recommendations, collapsible folder groups, and fuzzy filtering) and replaced the synthetic placeholder nebula in Concept Galaxy with a clean empty state and source quick-jump chips.
+          - **Refreshed Documentation & Showcase Screenshots**: Updated bilingual README and Feature Showcase with freshly captured synthetic screenshots including the new AI Companion Workbench and Ex-Libris Album views.
           '@
           $notes = $notes.Replace("__TAG__", $tag)
           $notes | Set-Content -Path release_notes.md -Encoding utf8
