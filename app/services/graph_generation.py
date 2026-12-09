@@ -542,11 +542,13 @@ def _generation_pipeline_fingerprint() -> str | None:
             repair_instruction,
             mermaid_parser.parse_graph_structure,
         )
+        from app.services.generation_postprocess import callable_implementation_identity
+
         code_hashes = {}
         for function in functions:
             identity = f"{function.__module__}.{function.__qualname__}"
             code_hashes[identity] = hashlib.sha256(
-                inspect.getsource(function).encode("utf-8")
+                callable_implementation_identity(function).encode("utf-8")
             ).hexdigest()
         policy = {
             "schema_version": "graph-generation-pipeline/v1",

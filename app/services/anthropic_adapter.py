@@ -242,6 +242,22 @@ class AnthropicCompatibleChat:
         self._tools = tools or []
         self.reasoning_effort = reasoning_effort
 
+    def generation_cache_identity(self) -> dict[str, Any]:
+        """Return a non-secret model identity for generation caching & postprocess receipts."""
+        options: dict[str, Any] = {
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "timeout": self.timeout,
+        }
+        if self.reasoning_effort:
+            options["reasoning_effort"] = self.reasoning_effort
+        return {
+            "provider": "anthropic_compatible",
+            "model": self.model,
+            "endpoint": self.messages_url,
+            "options": options,
+        }
+
     def bind_tools(self, tools: list[Any], **_kwargs: Any) -> AnthropicCompatibleChat:
         return AnthropicCompatibleChat(
             model=self.model,

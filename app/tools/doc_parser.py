@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
 _CODE_LANG_BY_SUFFIX: dict[str, str] = {
     ".py": "python",
@@ -618,14 +619,121 @@ def _normalize_rst_headings(text: str) -> str:
     return "\n".join(out)
 
 
-def parse_document(file_path: str) -> dict:
+def _ingest_local_markdown_images(
+    md_text: str,
+    md_path: Path,
+    *,
+    asset_base_dir: Path | str | None = None,
+    asset_root: Path | str | None = None,
+) -> str:
+    """将本地 Markdown 中引用的相对图片安全沉淀至本地附件库，避免离线破图。
+
+    当指定 ``asset_root``（如 Vault 根目录）时，所有相对图片解析严格限制在 ``asset_root``
+    内部，禁止通过 ``..`` 或符号链接逃逸出根目录。
+    """
+    if not md_text or ("![" not in md_text and "<img" not in md_text.lower()):
+        return md_text
+    try:
+        from app.web.routers.workspace import _store_image_attachment
+    except Exception:
+        return md_text
+
+    base_dir = (
+        Path(asset_base_dir).expanduser().resolve()
+        if asset_base_dir is not None
+        else md_path.parent.resolve()
+    )
+    if asset_root is not None:
+        resolved_root = Path(asset_root).expanduser().resolve()
+        if base_dir != resolved_root and resolved_root not in base_dir.parents:
+            return md_text
+        allowed_roots = [resolved_root]
+    else:
+        allowed_roots = [base_dir]
+        if base_dir.parent != base_dir:
+            allowed_roots.append(base_dir.parent.resolve())
+    cache: dict[str, str] = {}
+
+    def _resolve_local_image(raw_src: str) -> str | None:
+        cleaned = (raw_src or "").strip().strip("<>")
+        if not cleaned or cleaned.startswith(("http://", "https://", "data:", "blob:", "/api/v1/", "#")):
+            return None
+        if cleaned in cache:
+            return cache[cleaned]
+        rel_raw = cleaned.split("?", 1)[0].split("#", 1)[0]
+        if not rel_raw:
+            return None
+        candidates_rel = [rel_raw]
+        unquoted = unquote(rel_raw)
+        if unquoted != rel_raw:
+            candidates_rel.append(unquoted)
+
+        for rel in candidates_rel:
+            norm_rel = rel.replace("\\", "/")
+            if not norm_rel or norm_rel.startswith("/") or Path(norm_rel).is_absolute():
+                continue
+            first_part = norm_rel.split("/", 1)[0]
+            if ":" in first_part:
+                continue
+            if asset_root is None and norm_rel.count("..") > 1:
+                continue
+            try:
+                raw_target = base_dir / norm_rel
+                if raw_target.is_symlink():
+                    continue
+                candidate = raw_target.resolve()
+                if not any(candidate == root or root in candidate.parents for root in allowed_roots):
+                    continue
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                if candidate.stat().st_size > 15 * 1024 * 1024:
+                    continue
+                raw = candidate.read_bytes()
+                stored = _store_image_attachment(raw, filename=candidate.name)
+                url = str(stored.get("url") or "")
+                if url:
+                    cache[cleaned] = url
+                    return url
+            except Exception:
+                continue
+        return None
+
+    img_md_re = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(\s+\"[^\"]*\")?\)")
+
+    def _replace_md(match: re.Match[str]) -> str:
+        resolved = _resolve_local_image(match.group(2))
+        if not resolved:
+            return match.group(0)
+        return f"![{match.group(1)}]({resolved}{match.group(3) or ''})"
+
+    return img_md_re.sub(_replace_md, md_text)
+
+
+def parse_document(
+    file_path: str,
+    *,
+    asset_base_dir: Path | str | None = None,
+    asset_root: Path | str | None = None,
+    display_name: str | None = None,
+) -> dict:
     """解析文档，返回 title, content, file_type。"""
     fp = Path(file_path)
     if not fp.exists():
         return {"title": "", "content": "", "file_type": "", "error": f"文件不存在: {file_path}"}
 
     suffix = fp.suffix.lower()
-    title = fp.stem
+    effective_display_name = (
+        Path(display_name.strip()).name
+        if isinstance(display_name, str) and display_name.strip()
+        else ""
+    )
+    title = (Path(effective_display_name).stem or effective_display_name) if effective_display_name else fp.stem
+
+    def _finalize_title(result: dict) -> dict:
+        if effective_display_name and (not result.get("title") or result.get("title") == fp.stem):
+            result["title"] = title
+        return result
+
     magic_error = _validate_magic(fp, suffix)
     if magic_error:
         return {
@@ -636,7 +744,15 @@ def parse_document(file_path: str) -> dict:
         }
     try:
         if suffix in (".md", ".markdown"):
-            content = _normalize_whitespace(_read_text_with_fallback(fp))
+            raw_md = _read_text_with_fallback(fp)
+            content = _normalize_whitespace(
+                _ingest_local_markdown_images(
+                    raw_md,
+                    fp,
+                    asset_base_dir=asset_base_dir,
+                    asset_root=asset_root,
+                )
+            )
             return {"title": title, "content": content, "file_type": suffix}
 
         if suffix in (".txt", ".rst"):
@@ -653,12 +769,13 @@ def parse_document(file_path: str) -> dict:
             return {"title": title, "content": content, "file_type": suffix}
 
         if suffix in (".html", ".htm"):
-            return _parse_html(fp)
+            return _finalize_title(_parse_html(fp))
 
         if suffix in _CODE_LANG_BY_SUFFIX:
             lang = _CODE_LANG_BY_SUFFIX[suffix]
             code = _read_text_with_fallback(fp).replace("\r\n", "\n").rstrip()
-            content = f"# {fp.name}\n\n```{lang}\n{code}\n```"
+            heading_name = effective_display_name or fp.name
+            content = f"# {heading_name}\n\n```{lang}\n{code}\n```"
             return {"title": title, "content": content, "file_type": suffix}
 
         if suffix in (".srt", ".vtt"):
@@ -666,13 +783,13 @@ def parse_document(file_path: str) -> dict:
             return {"title": title, "content": content, "file_type": suffix}
 
         if suffix == ".pdf":
-            return _parse_pdf(fp)
+            return _finalize_title(_parse_pdf(fp))
 
         if suffix == ".docx":
-            return _parse_docx(fp)
+            return _finalize_title(_parse_docx(fp))
 
         if suffix == ".ipynb":
-            return _parse_ipynb(fp)
+            return _finalize_title(_parse_ipynb(fp))
 
         try:
             content = _normalize_whitespace(_read_text_with_fallback(fp))
@@ -1571,6 +1688,17 @@ def _parse_html_with_stdlib(html: str, default_title: str) -> tuple[str, str]:
                 self.in_link = True
                 self.link_href = (attr_map.get("href") or "").strip()
                 self.link_buf = []
+            elif t == "img":
+                img_src = (
+                    attr_map.get("src")
+                    or attr_map.get("data-src")
+                    or attr_map.get("data-original")
+                    or ""
+                ).strip()
+                if img_src and not img_src.lower().startswith("javascript:"):
+                    img_alt = (attr_map.get("alt") or "图片").strip().replace("]", "")
+                    self._flush_block()
+                    self.blocks.append(f"![{img_alt}]({img_src})")
 
         def handle_endtag(self, tag: str) -> None:
             t = tag.lower()
@@ -1676,6 +1804,7 @@ def _parse_html(fp: Path) -> dict:
             output_format="markdown",
             include_tables=True,
             include_links=True,
+            include_images=True,
             include_formatting=True,
         )
         if isinstance(extracted, str):

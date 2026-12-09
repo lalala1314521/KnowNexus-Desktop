@@ -113,6 +113,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const splitRatio = useUiStore((s) => s.splitRatio);
   const setSplitRatio = useUiStore((s) => s.setSplitRatio);
+  const commitSplitRatio = useUiStore((s) => s.commitSplitRatio);
   const resetSplitRatio = useUiStore((s) => s.resetSplitRatio);
   const zenMode = useUiStore((s) => s.zenMode);
   const setZenMode = useUiStore((s) => s.setZenMode);
@@ -191,6 +192,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     kind: "drag" | "hover";
   } | null>(null);
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const lastDragPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const leftDocPaneRef = useRef<HTMLDivElement>(null);
   const edgeWakeTimerRef = useRef<number | null>(null);
 
   const { data: relatedSources = [], isLoading: relatedLoading } = useRelatedSourcesQuery(
@@ -268,21 +271,62 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     }
   }, []);
 
+  const resolveLiveDragOrigin = useCallback(
+    (fallback?: { x: number; y: number } | null): { x: number; y: number } | null => {
+      const leftRect = leftDocPaneRef.current?.getBoundingClientRect() ?? null;
+      const clampToLeftPane = (x: number, y: number): { x: number; y: number } => {
+        if (!leftRect || leftRect.width <= 0 || leftRect.height <= 0) return { x, y };
+        return {
+          x: Math.max(leftRect.left + 16, Math.min(leftRect.right - 6, x)),
+          y: Math.max(leftRect.top + 32, Math.min(leftRect.bottom - 32, y)),
+        };
+      };
+
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && sel.toString().trim()) {
+        const rangeRect = sel.getRangeAt(0).getBoundingClientRect();
+        if (
+          (rangeRect.width > 0 || rangeRect.height > 0) &&
+          rangeRect.bottom >= 0 &&
+          rangeRect.top <= window.innerHeight
+        ) {
+          return clampToLeftPane(rangeRect.right, rangeRect.top + rangeRect.height / 2);
+        }
+      }
+
+      if (fallback) {
+        return clampToLeftPane(fallback.x, fallback.y);
+      }
+      if (leftRect && leftRect.width > 0) {
+        return {
+          x: leftRect.right - 10,
+          y: leftRect.top + Math.min(220, leftRect.height * 0.4),
+        };
+      }
+      return null;
+    },
+    [],
+  );
+
   useEffect(() => {
     const handleGlobalDragEnd = () => {
       clearEdgeWakeTimer();
       dragOriginRef.current = null;
+      lastDragPointerRef.current = null;
       setDraggingExcerpt(false);
       setEdgeWakeHovering(false);
       setTetherLine((cur) => (cur?.kind === "drag" ? null : cur));
     };
     const handleGlobalDragOver = (event: globalThis.DragEvent) => {
-      const origin = dragOriginRef.current;
-      if (!origin) return;
+      if (!dragOriginRef.current) return;
       if (event.clientX === 0 && event.clientY === 0) return;
+      lastDragPointerRef.current = { x: event.clientX, y: event.clientY };
+      const liveOrigin = resolveLiveDragOrigin(dragOriginRef.current);
+      if (!liveOrigin) return;
+      dragOriginRef.current = liveOrigin;
       setTetherLine({
-        x1: origin.x,
-        y1: origin.y,
+        x1: liveOrigin.x,
+        y1: liveOrigin.y,
         x2: event.clientX,
         y2: event.clientY,
         kind: "drag",
@@ -297,7 +341,62 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       window.removeEventListener("drop", handleGlobalDragEnd);
       window.removeEventListener("dragover", handleGlobalDragOver);
     };
-  }, [clearEdgeWakeTimer]);
+  }, [clearEdgeWakeTimer, resolveLiveDragOrigin]);
+
+  // When the whiteboard wakes up mid-drag, the left reader pane shrinks/shifts left;
+  // re-anchor the drag tether tail immediately so it stays inside the reading pane.
+  useEffect(() => {
+    if (!dragOriginRef.current) return;
+    const raf = window.requestAnimationFrame(() => {
+      const nextOrigin = resolveLiveDragOrigin(dragOriginRef.current);
+      if (!nextOrigin) return;
+      dragOriginRef.current = nextOrigin;
+      const ptr = lastDragPointerRef.current;
+      if (ptr) {
+        setTetherLine((cur) =>
+          cur?.kind === "drag"
+            ? { x1: nextOrigin.x, y1: nextOrigin.y, x2: ptr.x, y2: ptr.y, kind: "drag" }
+            : cur,
+        );
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [parallelBoardOpen, splitRatio, resolveLiveDragOrigin]);
+
+  // Safety guard: clear hover tether on board close, source switch, or any pointer exit/interaction.
+  useEffect(() => {
+    if (!parallelBoardOpen) {
+      setTetherLine((cur) => (cur?.kind === "hover" ? null : cur));
+    }
+  }, [parallelBoardOpen, docTarget?.sourceId]);
+
+  useEffect(() => {
+    if (tetherLine?.kind !== "hover") return;
+    const clearHover = () => setTetherLine((cur) => (cur?.kind === "hover" ? null : cur));
+    const onPointerMove = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest(".react-flow__node")) {
+        clearHover();
+      }
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") clearHover();
+    };
+    window.addEventListener("pointerdown", clearHover, true);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("wheel", clearHover, { passive: true, capture: true });
+    window.addEventListener("scroll", clearHover, { passive: true, capture: true });
+    window.addEventListener("blur", clearHover);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", clearHover, true);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("wheel", clearHover, true);
+      window.removeEventListener("scroll", clearHover, true);
+      window.removeEventListener("blur", clearHover);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [tetherLine?.kind]);
   const { data: graphsList = [] } = useGraphsQuery();
   const matchedSourceGraph = useMemo(
     () =>
@@ -335,6 +434,12 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const handleSendExcerptToParallelBoard = useCallback(
     (anchor: BoardSourceAnchor) => {
+      clearEdgeWakeTimer();
+      dragOriginRef.current = null;
+      lastDragPointerRef.current = null;
+      setDraggingExcerpt(false);
+      setEdgeWakeHovering(false);
+      setTetherLine(null);
       setCompareSourceId(null);
       if (params.has("compare")) {
         const next = new URLSearchParams(params);
@@ -347,28 +452,37 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       setParallelBoardOpen(true);
       setPendingBoardExcerpt({ nonce: Date.now() + Math.random(), anchor });
     },
-    [params, setParams, closeIsland],
+    [params, setParams, closeIsland, clearEdgeWakeTimer],
   );
 
   const handleHoverBoardSourceAnchor = useCallback(
     (info: { anchor: BoardSourceAnchor; x: number; y: number } | null) => {
-      if (!info || !stageRef.current) {
+      const leftPane = leftDocPaneRef.current;
+      if (!info || !leftPane) {
         setTetherLine((cur) => (cur?.kind === "hover" ? null : cur));
         return;
       }
-      // Locate matching highlighted mark in the left document pane, or fall back to its right-edge midpoint
-      const stageRect = stageRef.current.getBoundingClientRect();
-      let x1 = stageRect.left + stageRect.width * 0.45;
-      let y1 = Math.max(stageRect.top + 80, Math.min(stageRect.bottom - 80, info.y));
+      // Only draw tether when the excerpt belongs to the currently open left document
+      if (info.anchor.sourceId && docTarget?.sourceId && info.anchor.sourceId !== docTarget.sourceId) {
+        setTetherLine((cur) => (cur?.kind === "hover" ? null : cur));
+        return;
+      }
+      const leftRect = leftPane.getBoundingClientRect();
+      if (leftRect.width <= 0 || info.x <= leftRect.right) {
+        setTetherLine((cur) => (cur?.kind === "hover" ? null : cur));
+        return;
+      }
+      let x1 = leftRect.right - 10;
+      let y1 = Math.max(leftRect.top + 64, Math.min(leftRect.bottom - 64, info.y));
       const quoteNeedle = (info.anchor.quote || "").trim().slice(0, 24);
       if (quoteNeedle) {
-        const marks = stageRef.current.querySelectorAll<HTMLElement>("mark[data-v2-hl], mark[data-v2-cite]");
+        const marks = leftPane.querySelectorAll<HTMLElement>("mark[data-v2-hl], mark[data-v2-cite]");
         for (const m of marks) {
           if ((m.textContent || "").includes(quoteNeedle)) {
             const r = m.getBoundingClientRect();
-            if (r.width > 0 && r.bottom >= stageRect.top && r.top <= stageRect.bottom) {
-              x1 = r.right;
-              y1 = r.top + r.height / 2;
+            if (r.width > 0 && r.bottom >= leftRect.top && r.top <= leftRect.bottom) {
+              x1 = Math.min(leftRect.right - 6, r.right);
+              y1 = Math.max(leftRect.top + 32, Math.min(leftRect.bottom - 32, r.top + r.height / 2));
               break;
             }
           }
@@ -376,7 +490,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       }
       setTetherLine({ x1, y1, x2: info.x, y2: info.y, kind: "hover" });
     },
-    [],
+    [docTarget?.sourceId],
   );
 
   const handleJumpFromParallelBoard = useCallback(
@@ -642,24 +756,44 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     }
   };
 
+  const splitDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      splitDragCleanupRef.current?.();
+      splitDragCleanupRef.current = null;
+    };
+  }, []);
+
   const handleSplitPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     const container = stageRef.current;
     if (!container) return;
     event.preventDefault();
+    splitDragCleanupRef.current?.();
     setDraggingSplit(true);
+    let dirty = false;
     const onMove = (e: PointerEvent) => {
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0) return;
       const pct = ((e.clientX - rect.left) / rect.width) * 100;
-      setSplitRatio(pct);
+      dirty = true;
+      setSplitRatio(pct, { persist: false });
     };
-    const onUp = () => {
+    const cleanup = () => {
       setDraggingSplit(false);
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      if (splitDragCleanupRef.current === cleanup) splitDragCleanupRef.current = null;
+      if (dirty) {
+        dirty = false;
+        commitSplitRatio();
+      }
     };
+    splitDragCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   };
 
   const handleAskSelection = useCallback(
@@ -944,16 +1078,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           const hasSelectionText = Boolean(sel?.toString().trim());
           const hasExcerptHandle = Boolean(target?.closest("[data-excerpt-drag='true']"));
           if (hasSelectionText || hasExcerptHandle) {
-            let ox = e.clientX;
-            let oy = e.clientY;
-            if (sel && sel.rangeCount > 0) {
-              const rect = sel.getRangeAt(0).getBoundingClientRect();
-              if (rect.width > 0 || rect.height > 0) {
-                ox = rect.right;
-                oy = rect.top + rect.height / 2;
-              }
-            }
-            dragOriginRef.current = { x: ox, y: oy };
+            const origin = resolveLiveDragOrigin({ x: e.clientX, y: e.clientY });
+            dragOriginRef.current = origin ?? { x: e.clientX, y: e.clientY };
+            lastDragPointerRef.current = { x: e.clientX, y: e.clientY };
             if (!parallelBoardOpen) {
               setDraggingExcerpt(true);
             }
@@ -981,6 +1108,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           {/* Main Borderless Reading Canvas */}
           {docTarget ? (
             <div
+              ref={leftDocPaneRef}
               style={
                 dockedPluginId || parallelBoardOpen || compareSourceId
                   ? ({ "--split-w": `${splitRatio}%` } as React.CSSProperties)

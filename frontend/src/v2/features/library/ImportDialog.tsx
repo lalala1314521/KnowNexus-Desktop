@@ -181,6 +181,7 @@ export function ImportDialog() {
   const [files, setFiles] = useState<File[]>([]);
   const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
   const [batchResult, setBatchResult] = useState<BatchFileReport | null>(null);
+  const [pasteTitle, setPasteTitle] = useState("");
   const [pasteText, setPasteText] = useState("");
   const [urlText, setUrlText] = useState("");
   const [videoUrl, setVideoUrl] = useState("");
@@ -244,6 +245,7 @@ export function ImportDialog() {
     setFiles([]);
     setBatchProgress(null);
     setBatchResult(null);
+    setPasteTitle("");
     setPasteText("");
     setUrlText("");
     setVideoUrl("");
@@ -426,9 +428,15 @@ export function ImportDialog() {
       tab === "file" && singleFile
         ? { file: singleFile }
         : tab === "paste"
-          ? { text: pasteText.trim() }
+          ? {
+              text: pasteText.trim(),
+              ...(pasteTitle.trim() ? { title: pasteTitle.trim() } : {}),
+            }
           : tab === "video" && videoPreview
-            ? { text: `# ${videoPreview.title}\n\n来源：${videoUrl.trim()}\n\n${videoPreview.content}` }
+            ? {
+                text: `# ${videoPreview.title}\n\n来源：${videoUrl.trim()}\n\n${videoPreview.content}`,
+                title: videoPreview.title,
+              }
             : { url: urlText.trim() };
 
     const draftTitle =
@@ -438,7 +446,9 @@ export function ImportDialog() {
           ? urlText.trim().replace(/^https?:\/\//, "").slice(0, 48)
           : tab === "video" && videoPreview
             ? videoPreview.title
-            : pasteText.trim().split(/\r?\n/)[0].slice(0, 42) || "粘贴文本";
+            : pasteTitle.trim() ||
+              pasteText.trim().split(/\r?\n/)[0].replace(/^#+\s*/, "").slice(0, 42) ||
+              "粘贴文本";
 
     const taskId = `import-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -722,21 +732,37 @@ export function ImportDialog() {
               ) : null}
             </div>
           ) : tab === "paste" ? (
-            <div>
-              <FieldLabel htmlFor="import-paste" hint={`${pasteText.length} 字`}>
-                粘贴文章、笔记或摘录
-              </FieldLabel>
-              <Textarea
-                id="import-paste"
-                rows={7}
-                placeholder="在此粘贴正文内容，支持 Markdown 标题结构…"
-                value={pasteText}
-                onChange={(e) => {
-                  setPasteText(e.target.value);
-                  setError("");
-                }}
-                autoFocus
-              />
+            <div className="space-y-3">
+              <div>
+                <FieldLabel htmlFor="import-paste-title" hint="可选">
+                  资料标题
+                </FieldLabel>
+                <Input
+                  id="import-paste-title"
+                  placeholder="留空将自动从正文首行提炼标题"
+                  value={pasteTitle}
+                  onChange={(e) => {
+                    setPasteTitle(e.target.value);
+                    setError("");
+                  }}
+                />
+              </div>
+              <div>
+                <FieldLabel htmlFor="import-paste" hint={`${pasteText.length} 字`}>
+                  粘贴文章、笔记或摘录
+                </FieldLabel>
+                <Textarea
+                  id="import-paste"
+                  rows={6}
+                  placeholder="在此粘贴正文内容，支持 Markdown 标题结构…"
+                  value={pasteText}
+                  onChange={(e) => {
+                    setPasteText(e.target.value);
+                    setError("");
+                  }}
+                  autoFocus
+                />
+              </div>
             </div>
           ) : tab === "url" ? (
             <div>

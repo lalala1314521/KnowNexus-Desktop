@@ -800,100 +800,162 @@ function applyHighlights(
 ): void {
   if (items.length === 0) return;
 
+  // Walk the DOM ONCE per pass (O(L)) instead of re-walking per highlight (O(H*L)).
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const segments: Array<{ node: Text; text: string; block: HTMLElement | null }> = [];
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    const parentEl = current.parentElement;
+    if (
+      parentEl &&
+      !parentEl.closest(`mark[data-v2-hl], ${SKIP_WALKER_SELECTOR}`) &&
+      !isInterBlockWhitespaceNode(current, root)
+    ) {
+      const val = current.nodeValue ?? "";
+      if (val.length > 0) {
+        segments.push({ node: current, text: val, block: nearestBlockAncestor(current, root) });
+      }
+    }
+    current = walker.nextNode() as Text | null;
+  }
+  if (segments.length === 0) return;
+
+  const chars: string[] = [];
+  const posMap: Array<{ node: Text; offset: number } | null> = [];
+  let prevWasSpace = false;
+  let prevBlock: HTMLElement | null = null;
+
+  for (const seg of segments) {
+    if (prevBlock && seg.block !== prevBlock && chars.length > 0 && !prevWasSpace) {
+      chars.push(" ");
+      posMap.push(null);
+      prevWasSpace = true;
+    }
+    prevBlock = seg.block;
+    for (let i = 0; i < seg.text.length; i += 1) {
+      const ch = seg.text[i];
+      const isSpace = /\s/.test(ch);
+      if (isSpace) {
+        if (chars.length === 0 || prevWasSpace) continue;
+        chars.push(" ");
+        posMap.push({ node: seg.node, offset: i });
+        prevWasSpace = true;
+      } else {
+        chars.push(ch);
+        posMap.push({ node: seg.node, offset: i });
+        prevWasSpace = false;
+      }
+    }
+  }
+  const flat = chars.join("");
+
+  // Lazily build the whitespace-stripped index at most once if needed.
+  let compactFlat: string | null = null;
+  let compactMap: Array<{ node: Text; offset: number }> | null = null;
+  const ensureCompactIndex = () => {
+    if (compactFlat !== null && compactMap !== null) return;
+    const compactChars: string[] = [];
+    const nextMap: Array<{ node: Text; offset: number }> = [];
+    for (let i = 0; i < chars.length; i += 1) {
+      const pos = posMap[i];
+      if (chars[i] !== " " && pos !== null) {
+        compactChars.push(chars[i]);
+        nextMap.push(pos);
+      }
+    }
+    compactFlat = compactChars.join("");
+    compactMap = nextMap;
+  };
+
+  type PlannedWrap = {
+    start: number;
+    end: number;
+    item: DocumentAnnotation;
+    style: HighlightStyle;
+  };
+  const wrapsByNode = new Map<Text, PlannedWrap[]>();
+  const usedFlatMask = new Uint8Array(chars.length);
+
+  const findUnusedMatch = (
+    haystack: string,
+    needle: string,
+    checkFlatIdx?: (idx: number) => boolean,
+  ): number => {
+    let from = 0;
+    while (from <= haystack.length - needle.length) {
+      const hit = haystack.indexOf(needle, from);
+      if (hit < 0) return -1;
+      if (!checkFlatIdx || checkFlatIdx(hit)) return hit;
+      from = hit + 1;
+    }
+    return -1;
+  };
+
+  const recordPerNode = (
+    perNode: Map<Text, { start: number; end: number }>,
+    item: DocumentAnnotation,
+    style: HighlightStyle,
+  ) => {
+    for (const [textNode, span] of perNode.entries()) {
+      const list = wrapsByNode.get(textNode);
+      const planned: PlannedWrap = { start: span.start, end: span.end, item, style };
+      if (list) list.push(planned);
+      else wrapsByNode.set(textNode, [planned]);
+    }
+  };
+
   for (const item of items) {
     const needle = item.quote.replace(/\s+/g, " ").trim();
     if (needle.length < 2) continue;
 
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    const segments: Array<{ node: Text; text: string; block: HTMLElement | null }> = [];
-    let current = walker.nextNode() as Text | null;
-    while (current) {
-      const parentEl = current.parentElement;
-      if (
-        parentEl &&
-        !parentEl.closest(`mark[data-v2-hl], ${SKIP_WALKER_SELECTOR}`) &&
-        !isInterBlockWhitespaceNode(current, root)
-      ) {
-        const val = current.nodeValue ?? "";
-        if (val.length > 0) {
-          segments.push({ node: current, text: val, block: nearestBlockAncestor(current, root) });
-        }
-      }
-      current = walker.nextNode() as Text | null;
-    }
-    if (segments.length === 0) continue;
-
-    const chars: string[] = [];
-    const posMap: Array<{ node: Text; offset: number } | null> = [];
-    let prevWasSpace = false;
-    let prevBlock: HTMLElement | null = null;
-
-    for (const seg of segments) {
-      if (prevBlock && seg.block !== prevBlock && chars.length > 0 && !prevWasSpace) {
-        chars.push(" ");
-        posMap.push(null);
-        prevWasSpace = true;
-      }
-      prevBlock = seg.block;
-      for (let i = 0; i < seg.text.length; i += 1) {
-        const ch = seg.text[i];
-        const isSpace = /\s/.test(ch);
-        if (isSpace) {
-          if (chars.length === 0 || prevWasSpace) continue;
-          chars.push(" ");
-          posMap.push({ node: seg.node, offset: i });
-          prevWasSpace = true;
-        } else {
-          chars.push(ch);
-          posMap.push({ node: seg.node, offset: i });
-          prevWasSpace = false;
-        }
-      }
-    }
-    const flat = chars.join("");
-    const matchStart = flat.indexOf(needle);
     const style = getAnnotationStyle(extensionsById, item.id);
-
-    if (matchStart < 0) {
-      const compactNeedle = needle.replace(/\s+/g, "");
-      if (compactNeedle.length >= 2) {
-        const compactChars: string[] = [];
-        const compactMap: Array<{ node: Text; offset: number }> = [];
-        for (let i = 0; i < chars.length; i += 1) {
-          const pos = posMap[i];
-          if (chars[i] !== " " && pos !== null) {
-            compactChars.push(chars[i]);
-            compactMap.push(pos);
-          }
-        }
-        const compactFlat = compactChars.join("");
-        const cStart = compactFlat.indexOf(compactNeedle);
-        if (cStart >= 0) {
-          const perNode = new Map<Text, { start: number; end: number }>();
-          for (let k = cStart; k < cStart + compactNeedle.length; k += 1) {
-            const p = compactMap[k];
-            const entry = perNode.get(p.node);
-            if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
-            else entry.end = Math.max(entry.end, p.offset + 1);
-          }
-          for (const [textNode, span] of perNode.entries()) {
-            wrapTextNodeSlice(textNode, span.start, span.end, item, style, root);
-          }
-        }
+    const matchStart = findUnusedMatch(flat, needle, (hit) => {
+      for (let k = hit; k < hit + needle.length; k += 1) {
+        if (usedFlatMask[k]) return false;
       }
+      return true;
+    });
+
+    if (matchStart >= 0) {
+      const perNode = new Map<Text, { start: number; end: number }>();
+      for (let k = matchStart; k < matchStart + needle.length; k += 1) {
+        usedFlatMask[k] = 1;
+        const p = posMap[k];
+        if (!p) continue;
+        const entry = perNode.get(p.node);
+        if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
+        else entry.end = Math.max(entry.end, p.offset + 1);
+      }
+      recordPerNode(perNode, item, style);
       continue;
     }
 
-    const perNode = new Map<Text, { start: number; end: number }>();
-    for (let k = matchStart; k < matchStart + needle.length; k += 1) {
-      const p = posMap[k];
-      if (!p) continue;
-      const entry = perNode.get(p.node);
-      if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
-      else entry.end = Math.max(entry.end, p.offset + 1);
+    const compactNeedle = needle.replace(/\s+/g, "");
+    if (compactNeedle.length >= 2) {
+      ensureCompactIndex();
+      const cStart = compactFlat!.indexOf(compactNeedle);
+      if (cStart >= 0) {
+        const perNode = new Map<Text, { start: number; end: number }>();
+        for (let k = cStart; k < cStart + compactNeedle.length; k += 1) {
+          const p = compactMap![k];
+          const entry = perNode.get(p.node);
+          if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
+          else entry.end = Math.max(entry.end, p.offset + 1);
+        }
+        recordPerNode(perNode, item, style);
+      }
     }
-    for (const [textNode, span] of perNode.entries()) {
-      wrapTextNodeSlice(textNode, span.start, span.end, item, style, root);
+  }
+
+  // Wrap each Text node's spans right-to-left (descending `start`) so earlier
+  // character offsets remain valid after `surroundContents` splits the node.
+  for (const [textNode, spans] of wrapsByNode.entries()) {
+    spans.sort((a, b) => b.start - a.start);
+    let lastWrappedStart = Number.POSITIVE_INFINITY;
+    for (const span of spans) {
+      if (span.end > lastWrappedStart) continue;
+      wrapTextNodeSlice(textNode, span.start, span.end, span.item, span.style, root);
+      lastWrappedStart = span.start;
     }
   }
 }
@@ -1031,7 +1093,18 @@ export function DocumentPane({
     key: "",
     state: "idle",
   });
-  const [scrollProgress, setScrollProgress] = useState(0);
+  const progressWrapRef = useRef<HTMLDivElement>(null);
+  const progressBarRef = useRef<HTMLDivElement>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const updateProgressBarDom = useCallback((pct: number) => {
+    const clamped = Math.min(100, Math.max(0, pct));
+    if (progressBarRef.current) {
+      progressBarRef.current.style.width = `${clamped}%`;
+    }
+    if (progressWrapRef.current) {
+      progressWrapRef.current.setAttribute("aria-valuenow", String(Math.round(clamped)));
+    }
+  }, []);
   const [selectionPopup, setSelectionPopup] = useState<SelectionPopup | null>(null);
   const [markdownRenderEpoch, setMarkdownRenderEpoch] = useState(0);
   const [renderedMathKey, setRenderedMathKey] = useState("");
@@ -1227,7 +1300,7 @@ export function DocumentPane({
   }, [activeRange, renderMode, squeezeMode, pdfMode, locatorKey]);
 
   useEffect(() => {
-    setScrollProgress(0);
+    updateProgressBarDom(0);
     setSelectionPopup(null);
     setMarkPopover(null);
     setSqueezeMode(false);
@@ -1236,7 +1309,7 @@ export function DocumentPane({
     setFallbackRawKey("");
     setCiteMatch({ key: "", state: "idle" });
     lastScrolledLocatorKeyRef.current = "";
-  }, [sourceId, activeVersionId]);
+  }, [sourceId, activeVersionId, updateProgressBarDom]);
 
   useEffect(() => {
     if (squeezeMode && annotations.length === 0) setSqueezeMode(false);
@@ -1336,14 +1409,19 @@ export function DocumentPane({
     mathPending,
   ]);
 
+  const annotationsCountRef = useRef(annotations.length);
+  annotationsCountRef.current = annotations.length;
+  const textLengthRef = useRef(0);
+  textLengthRef.current = text.trim().length;
+
   const triggerExLibrisStamp = useCallback(
     (autoTriggered: boolean) => {
       const cleanName = cleanDisplayTitle(title, "未命名资料");
       const saved = stampExLibris({
         sourceId,
         title: cleanName,
-        reflection: currentExLibris?.reflection ?? "",
-        annotationCount: annotations.length,
+        reflection: useUiStore.getState().exLibrisBySource[sourceId]?.reflection ?? "",
+        annotationCount: annotationsCountRef.current,
       });
       setReflectionDraft(saved.reflection);
       setReflectionInteracting(false);
@@ -1369,8 +1447,11 @@ export function DocumentPane({
         });
       }
     },
-    [sourceId, title, currentExLibris?.reflection, annotations.length, stampExLibris, pushToast, navigate],
+    [sourceId, title, stampExLibris, pushToast, navigate],
   );
+
+  const triggerExLibrisStampRef = useRef(triggerExLibrisStamp);
+  triggerExLibrisStampRef.current = triggerExLibrisStamp;
 
   const handleStampButtonClick = () => {
     if (isStamped) {
@@ -1381,7 +1462,8 @@ export function DocumentPane({
     triggerExLibrisStamp(false);
   };
 
-  // Track active reading dwell time & auto-stamp short non-scrollable documents after focused reading
+  // Track active reading dwell time & auto-stamp short non-scrollable documents after focused reading.
+  // Reads annotations count and callback via refs so creating highlights never resets the dwell timer.
   useEffect(() => {
     dwellSecondsRef.current = 0;
     autoStampedDocRef.current = "";
@@ -1396,13 +1478,13 @@ export function DocumentPane({
         el &&
         !useUiStore.getState().exLibrisBySource[sourceId] &&
         autoStampedDocRef.current !== sourceId &&
-        text.trim().length >= 80
+        textLengthRef.current >= 80
       ) {
         const maxScroll = el.scrollHeight - el.clientHeight;
         const pct = maxScroll <= 10 ? 100 : (el.scrollTop / maxScroll) * 100;
         if ((maxScroll <= 10 && dwellSecondsRef.current >= 18) || (pct >= 96 && dwellSecondsRef.current >= 15)) {
           autoStampedDocRef.current = sourceId;
-          triggerExLibrisStamp(true);
+          triggerExLibrisStampRef.current(true);
         }
       }
     }, 1000);
@@ -1411,7 +1493,16 @@ export function DocumentPane({
       if (stampTimerRef.current !== null) window.clearTimeout(stampTimerRef.current);
       if (reflectionDismissTimerRef.current !== null) window.clearTimeout(reflectionDismissTimerRef.current);
     };
-  }, [sourceId, activeVersionId, editingContent, text, triggerExLibrisStamp]);
+  }, [sourceId, activeVersionId, editingContent]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Gently auto-dismiss the bottom reflection prompt after 9s if user hasn't started typing
   useEffect(() => {
@@ -1433,28 +1524,32 @@ export function DocumentPane({
   }, [reflectionCardOpen, reflectionInteracting]);
 
   const handleScroll = useCallback(() => {
-    const el = scrollWrapRef.current;
-    if (!el) return;
-    const maxScroll = el.scrollHeight - el.clientHeight;
-    if (maxScroll <= 10) {
-      setScrollProgress(0);
-    } else {
-      const pct = Math.min(100, Math.max(0, (el.scrollTop / maxScroll) * 100));
-      setScrollProgress(pct);
-      setSourceReadingProgress(sourceId, pct);
-      if (
-        pct >= 96 &&
-        dwellSecondsRef.current >= 15 &&
-        !useUiStore.getState().exLibrisBySource[sourceId] &&
-        autoStampedDocRef.current !== sourceId
-      ) {
-        autoStampedDocRef.current = sourceId;
-        triggerExLibrisStamp(true);
+    setSelectionPopup((prev) => (prev ? null : prev));
+    setMarkPopover((prev) => (prev ? null : prev));
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollWrapRef.current;
+      if (!el) return;
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      if (maxScroll <= 10) {
+        updateProgressBarDom(0);
+      } else {
+        const pct = Math.min(100, Math.max(0, (el.scrollTop / maxScroll) * 100));
+        updateProgressBarDom(pct);
+        setSourceReadingProgress(sourceId, pct);
+        if (
+          pct >= 96 &&
+          dwellSecondsRef.current >= 15 &&
+          !useUiStore.getState().exLibrisBySource[sourceId] &&
+          autoStampedDocRef.current !== sourceId
+        ) {
+          autoStampedDocRef.current = sourceId;
+          triggerExLibrisStampRef.current(true);
+        }
       }
-    }
-    setSelectionPopup(null);
-    setMarkPopover(null);
-  }, [sourceId, setSourceReadingProgress, triggerExLibrisStamp]);
+    });
+  }, [sourceId, setSourceReadingProgress, updateProgressBarDom]);
 
   const handleSelectionCheck = useCallback(() => {
     if (squeezeMode || pdfMode) return;
@@ -2071,16 +2166,18 @@ export function DocumentPane({
 
       {/* Ultra-fine Reading Progress Hairline */}
       <div
+        ref={progressWrapRef}
         role="progressbar"
         aria-label="阅读进度"
-        aria-valuenow={Math.round(scrollProgress)}
+        aria-valuenow={0}
         aria-valuemin={0}
         aria-valuemax={100}
         className="h-0.5 w-full bg-transparent shrink-0 overflow-hidden"
       >
         <div
+          ref={progressBarRef}
           className="h-full bg-[var(--accent)] transition-all duration-150 ease-out"
-          style={{ width: `${scrollProgress}%` }}
+          style={{ width: "0%" }}
         />
       </div>
 
@@ -2231,7 +2328,15 @@ export function DocumentPane({
                   }
                   className={cn("max-w-3xl mx-auto", readerFont === "serif" && "reader-serif")}
                 >
-                  <MarkdownView content={editDraft} headingStyle={readerHeadingStyle} />
+                  <MarkdownView
+                    content={editDraft}
+                    sourceUrl={
+                      detail?.source_name && /^https?:\/\//i.test(detail.source_name)
+                        ? detail.source_name
+                        : null
+                    }
+                    headingStyle={readerHeadingStyle}
+                  />
                 </div>
               </div>
             ) : null}
@@ -2700,6 +2805,11 @@ export function DocumentPane({
                 <MarkdownView
                   key={docContentKey}
                   content={text}
+                  sourceUrl={
+                    detail?.source_name && /^https?:\/\//i.test(detail.source_name)
+                      ? detail.source_name
+                      : null
+                  }
                   headingStyle={readerHeadingStyle}
                   onObjectClick={handleObjectClick}
                   onRendered={handleMarkdownRendered}

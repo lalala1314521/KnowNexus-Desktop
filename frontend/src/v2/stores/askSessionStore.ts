@@ -190,7 +190,8 @@ function scheduleAskSessionSync(session: V2AskSession): void {
   const threadId = session.threadId;
   const timer = setTimeout(() => {
     sessionSyncTimers.delete(threadId);
-    const latest = useAskSessionStore.getState().sessions[threadId] ?? session;
+    const latest = useAskSessionStore.getState().sessions[threadId];
+    if (!latest) return;
     inFlightSyncThreads.add(threadId);
     void api
       .workspaceUpsertAskSession(latest.threadId, {
@@ -210,6 +211,52 @@ function scheduleAskSessionSync(session: V2AskSession): void {
       });
   }, 350);
   sessionSyncTimers.set(threadId, timer);
+}
+
+export function mergeHydratedAskSessions(
+  serverSessions: Record<string, V2AskSession>,
+  currentSessions: Record<string, V2AskSession>,
+  runtimeByThread: Record<string, V2AskRuntime>,
+  pendingSyncIds: ReadonlySet<string>,
+): Record<string, V2AskSession> {
+  const merged: Record<string, V2AskSession> = {};
+  for (const [threadId, srv] of Object.entries(serverSessions)) {
+    merged[threadId] = {
+      ...srv,
+      turns: sanitizeAskTurns(srv.turns),
+      draft: typeof srv.draft === "string" ? srv.draft : "",
+    };
+  }
+
+  for (const [threadId, localSession] of Object.entries(currentSessions)) {
+    const cleanLocal: V2AskSession = {
+      ...localSession,
+      turns: sanitizeAskTurns(localSession.turns),
+      draft: typeof localSession.draft === "string" ? localSession.draft : "",
+    };
+    const remoteSession = merged[threadId];
+    const hasPendingSync = pendingSyncIds.has(threadId);
+    const isRunning =
+      runtimeByThread[threadId]?.status === "running" ||
+      runtimeByThread[threadId]?.status === "cancelling";
+
+    if (!remoteSession) {
+      // Do not resurrect sessions that were deleted remotely; keep only active
+      // local runs or freshly created/edited sessions that have not synced yet.
+      if (hasPendingSync || isRunning) {
+        merged[threadId] = cleanLocal;
+      }
+      continue;
+    }
+
+    const localHasMoreTurns = cleanLocal.turns.length > remoteSession.turns.length;
+    const localIsNewer = cleanLocal.updatedAt > remoteSession.updatedAt;
+    if (hasPendingSync || isRunning || localHasMoreTurns || localIsNewer) {
+      merged[threadId] = cleanLocal;
+    }
+  }
+
+  return merged;
 }
 
 export function sessionDisplayTitle(session: V2AskSession): string {
@@ -340,6 +387,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
     updater: (cur: V2AskRuntime) => V2AskRuntime,
   ) => {
     set((state) => {
+      if (!state.sessions[threadId]) return state;
       const cur = state.runtimeByThread[threadId] ?? IDLE_ASK_RUNTIME;
       return {
         runtimeByThread: {
@@ -422,39 +470,23 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
     hydrateFromWorkspace: (serverSessions) => {
       const current = get().sessions;
       const runtimeByThread = get().runtimeByThread;
-      const merged: Record<string, V2AskSession> = {};
-      for (const [threadId, srv] of Object.entries(serverSessions)) {
-        merged[threadId] = {
-          ...srv,
-          turns: sanitizeAskTurns(srv.turns),
-          draft: typeof srv.draft === "string" ? srv.draft : "",
-        };
-      }
-
-      for (const [threadId, localSession] of Object.entries(current)) {
-        const cleanLocal: V2AskSession = {
-          ...localSession,
-          turns: sanitizeAskTurns(localSession.turns),
-          draft: typeof localSession.draft === "string" ? localSession.draft : "",
-        };
-        const remoteSession = merged[threadId];
-        const hasPendingSync =
-          sessionSyncTimers.has(threadId) || inFlightSyncThreads.has(threadId);
-        const isRunning =
-          runtimeByThread[threadId]?.status === "running" ||
-          runtimeByThread[threadId]?.status === "cancelling";
-        const localHasMoreTurns =
-          !remoteSession || cleanLocal.turns.length > remoteSession.turns.length;
-        const localIsNewer =
-          !remoteSession || cleanLocal.updatedAt > remoteSession.updatedAt;
-
-        if (hasPendingSync || isRunning || localHasMoreTurns || localIsNewer) {
-          merged[threadId] = cleanLocal;
-        }
+      const pendingSyncIds = new Set<string>([
+        ...sessionSyncTimers.keys(),
+        ...inFlightSyncThreads.values(),
+      ]);
+      const merged = mergeHydratedAskSessions(
+        serverSessions,
+        current,
+        runtimeByThread,
+        pendingSyncIds,
+      );
+      const nextRuntime: Record<string, V2AskRuntime> = {};
+      for (const [threadId, rt] of Object.entries(runtimeByThread)) {
+        if (merged[threadId]) nextRuntime[threadId] = rt;
       }
 
       persistSessions(merged);
-      set({ sessions: merged });
+      set({ sessions: merged, runtimeByThread: nextRuntime });
     },
 
     clearRuntimeError: (threadId) => {
@@ -618,7 +650,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
           }));
         }
 
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !get().sessions[threadId]) return;
         if (!finalResult) throw new Error("未收到有效回答结果");
 
         const assistantTurn = makeAssistantTurn(finalResult, threadId, {
@@ -628,6 +660,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
           contextUsage: latestContextUsage,
           elapsedMs: latestElapsedMs,
         });
+        if (!get().sessions[threadId]) return;
         get().updateSession(threadId, (cur) => ({
           ...cur,
           turns: [...cur.turns, assistantTurn],
@@ -635,6 +668,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         }));
         setThreadRuntime(threadId, () => IDLE_ASK_RUNTIME);
       } catch (err) {
+        if (!get().sessions[threadId]) return;
         if (controller.signal.aborted) {
           if (runRecord.userCancelled) {
             setThreadRuntime(threadId, (cur) => ({

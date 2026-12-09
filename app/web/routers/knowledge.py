@@ -8,7 +8,7 @@ import uuid
 
 from fastapi import APIRouter, Query
 
-from app.services.jobs import cancel_job, ensure_job_active, get_job, start_job
+from app.services.jobs import cancel_job, ensure_job_active, get_job, start_job, update_job_fields
 from app.services.knowledge import answer_question, clear_ask_thread
 from app.memory.repos.source_scope_repo import (
     ScopeError,
@@ -267,6 +267,7 @@ def ask_knowledge(payload: AskRequest):
             payload.question,
             use_database=payload.use_database,
             web_fallback=payload.web_search_enabled,
+            force_web_search=payload.web_search_enabled,
             thread_id=thread_id,
             source_version_ids=source_version_ids,
             source_scope_id=source_scope_id,
@@ -340,11 +341,14 @@ def ask_knowledge_async(payload: AskRequest):
             event["ms"] = int((time.time() - started) * 1000)
             trace.append(event)
             if job is not None:
-                job["trace"] = list(trace)
-                job["total_tokens"] = sum(int(e.get("tokens") or 0) for e in trace)
-                job["elapsed_ms"] = int((time.time() - started) * 1000)
-                job["stage"] = str(event.get("text") or "知识问答")[:48]
-                job["progress"] = min(85, 10 + len(trace) * 14)
+                update_job_fields(
+                    job,
+                    trace=list(trace),
+                    total_tokens=sum(int(e.get("tokens") or 0) for e in trace),
+                    elapsed_ms=int((time.time() - started) * 1000),
+                    stage=str(event.get("text") or "知识问答")[:48],
+                    progress=min(85, 10 + len(trace) * 14),
+                )
 
         def on_reasoning(delta: str) -> None:
             check_active()
@@ -352,10 +356,13 @@ def ask_knowledge_async(payload: AskRequest):
                 return
             partial_reasoning_chunks.append(delta)
             if job is not None:
-                job["partial_reasoning"] = "".join(partial_reasoning_chunks)
-                job["stage"] = "模型深度思考推理中…"
-                job["elapsed_ms"] = int((time.time() - started) * 1000)
-                job["progress"] = max(int(job.get("progress") or 0), 74)
+                update_job_fields(
+                    job,
+                    partial_reasoning="".join(partial_reasoning_chunks),
+                    stage="模型深度思考推理中…",
+                    elapsed_ms=int((time.time() - started) * 1000),
+                    progress=max(int(job.get("progress") or 0), 74),
+                )
 
         def on_token(delta: str) -> None:
             check_active()
@@ -363,19 +370,23 @@ def ask_knowledge_async(payload: AskRequest):
                 return
             partial_chunks.append(delta)
             if job is not None:
-                job["partial_answer"] = "".join(partial_chunks)
-                job["stage"] = "正在流式输出回答…"
-                job["elapsed_ms"] = int((time.time() - started) * 1000)
-                job["progress"] = max(int(job.get("progress") or 0), 86)
+                update_job_fields(
+                    job,
+                    partial_answer="".join(partial_chunks),
+                    stage="正在流式输出回答…",
+                    elapsed_ms=int((time.time() - started) * 1000),
+                    progress=max(int(job.get("progress") or 0), 86),
+                )
 
         def on_context(usage: dict) -> None:
             if job is not None:
-                job["context_usage"] = usage
+                update_job_fields(job, context_usage=usage)
 
         result = answer_question(
             payload.question,
             use_database=payload.use_database,
             web_fallback=payload.web_search_enabled,
+            force_web_search=payload.web_search_enabled,
             thread_id=payload.thread_id or f"ask-{uuid.uuid4().hex}",
             on_event=on_event,
             source_version_ids=source_version_ids,

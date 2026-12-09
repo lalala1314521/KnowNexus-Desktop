@@ -4,8 +4,9 @@ use crate::files::{
 use crate::preferences::{AppPreferences, CloseAction, PreferencesState};
 use crate::shortcut::{GlobalShortcutStatus, ShortcutRegistryState};
 use crate::sidecar::{
-    is_path_inside, migrate_data_dir_non_destructive, port_from_base_url, sidecar_http_json,
-    swap_data_dir_with_staging, SidecarConnection, SidecarManager, SidecarStatus,
+    are_paths_mutually_nested, is_path_inside, migrate_data_dir_non_destructive,
+    port_from_base_url, sidecar_http_json, swap_data_dir_with_staging, SidecarConnection,
+    SidecarManager, SidecarStatus, StorageDirOverrides,
 };
 use crate::window::{
     hide_quick_capture_window, open_detached_window, validate_safe_route, MAIN_WINDOW_LABEL,
@@ -22,6 +23,107 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+
+static STORAGE_SWITCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct StorageSwitchGuard;
+
+impl StorageSwitchGuard {
+    fn try_acquire() -> Result<Self, String> {
+        if STORAGE_SWITCH_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+            return Err("正在切换存储目录，请等待当前操作完成".to_string());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for StorageSwitchGuard {
+    fn drop(&mut self) {
+        STORAGE_SWITCH_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+const COLD_START_SPLASH_SCRIPT: &str = r#"(function(){
+  try {
+    if (document.getElementById('kn-boot-splash')) return;
+    var root = document.getElementById('root');
+    if (root && root.childElementCount > 0) return;
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark'
+      || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    var bg = dark ? '#141519' : '#f5f4f0';
+    var fg = dark ? '#eceef2' : '#1f232b';
+    var muted = dark ? '#8892a8' : '#5c667a';
+    var ring = dark ? 'rgba(255,255,255,0.12)' : 'rgba(31,35,43,0.12)';
+    var accent = dark ? '#8b9cff' : '#4f62d8';
+    var style = document.createElement('style');
+    style.id = 'kn-boot-splash-style';
+    style.textContent = '@keyframes knBootSpin{to{transform:rotate(360deg)}}';
+    (document.head || document.documentElement).appendChild(style);
+    var el = document.createElement('div');
+    el.id = 'kn-boot-splash';
+    el.setAttribute('data-tauri-drag-region', '');
+    el.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:'
+      + bg + ';color:' + fg + ';font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;user-select:none;transition:opacity .18s ease;';
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', '关闭窗口');
+    closeBtn.textContent = '×';
+    closeBtn.style.cssText = 'position:fixed;top:10px;right:12px;width:30px;height:30px;border:none;border-radius:8px;background:transparent;color:'
+      + muted + ';font-size:18px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;';
+    closeBtn.addEventListener('click', function(){
+      try {
+        var cur = window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow && window.__TAURI__.window.getCurrentWindow();
+        if (cur && cur.close) cur.close();
+      } catch (_) {}
+    });
+    var spinner = document.createElement('div');
+    spinner.style.cssText = 'width:26px;height:26px;border-radius:9999px;border:2.5px solid '
+      + ring + ';border-top-color:' + accent + ';animation:knBootSpin .8s linear infinite;pointer-events:none;';
+    var title = document.createElement('div');
+    title.textContent = '脉络 KnowNexus';
+    title.style.cssText = 'font-size:15px;font-weight:600;letter-spacing:.02em;pointer-events:none;';
+    var sub = document.createElement('div');
+    sub.textContent = '正在启动本地知识引擎，请稍候…';
+    sub.style.cssText = 'font-size:12px;color:' + muted + ';pointer-events:none;';
+    el.appendChild(closeBtn);
+    el.appendChild(spinner);
+    el.appendChild(title);
+    el.appendChild(sub);
+    (document.body || document.documentElement).appendChild(el);
+    var removeSplash = function(){
+      var s = document.getElementById('kn-boot-splash');
+      if (s && s.parentNode) s.parentNode.removeChild(s);
+      var st = document.getElementById('kn-boot-splash-style');
+      if (st && st.parentNode) st.parentNode.removeChild(st);
+    };
+    if (root && typeof MutationObserver !== 'undefined') {
+      var obs = new MutationObserver(function(){
+        if (root.childElementCount > 0) {
+          obs.disconnect();
+          removeSplash();
+        }
+      });
+      obs.observe(root, { childList: true });
+    }
+  } catch (_) {}
+})();"#;
+
+const COLD_START_SPLASH_CLEANUP_SCRIPT: &str = r#"(function(){
+  try {
+    var removeSplash = function(){
+      var s = document.getElementById('kn-boot-splash');
+      if (s && s.parentNode) s.parentNode.removeChild(s);
+      var st = document.getElementById('kn-boot-splash-style');
+      if (st && st.parentNode) st.parentNode.removeChild(st);
+    };
+    var root = document.getElementById('root');
+    if (root && root.childElementCount > 0) {
+      removeSplash();
+    } else {
+      window.setTimeout(removeSplash, 1500);
+    }
+  } catch (_) {}
+})();"#;
 
 /// Session-scoped allowlist of files explicitly written by the user through the native Save dialog,
 /// enabling safe "Reveal in File Manager" without exposing arbitrary host paths.
@@ -174,8 +276,20 @@ struct StateSyncPayload {
 }
 
 #[tauri::command]
-pub fn get_sidecar_connection(state: State<'_, Arc<SidecarManager>>) -> SidecarConnection {
-    state.connection()
+pub async fn get_sidecar_connection(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<SidecarManager>>,
+) -> Result<SidecarConnection, String> {
+    if state.is_startup_pending() {
+        let _ = window.eval(COLD_START_SPLASH_SCRIPT);
+        let manager = state.inner().clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            manager.wait_for_startup(Duration::from_secs(45));
+        })
+        .await;
+        let _ = window.eval(COLD_START_SPLASH_CLEANUP_SCRIPT);
+    }
+    Ok(state.connection())
 }
 
 #[tauri::command]
@@ -253,6 +367,38 @@ fn validate_custom_dir_input(raw: &str, label: &str) -> Result<PathBuf, String> 
     Ok(path.canonicalize().unwrap_or(path))
 }
 
+pub(crate) fn validate_storage_dir_relations(
+    old_data_dir: Option<&Path>,
+    target_data_dir: Option<&Path>,
+    target_backup_dir: Option<&Path>,
+) -> Result<(), String> {
+    if let (Some(backup), Some(data)) = (target_backup_dir, target_data_dir) {
+        if is_path_inside(backup, data) || is_path_inside(data, backup) {
+            return Err("备份目录与数据目录不能相同或相互嵌套，以免恢复时覆盖备份历史".to_string());
+        }
+    }
+    if let (Some(old_d), Some(new_d)) = (old_data_dir, target_data_dir) {
+        if are_paths_mutually_nested(old_d, new_d) {
+            return Err(
+                "目标数据目录不能与当前数据目录相互嵌套（不能位于当前目录内部或包含当前目录）"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_migration_target_data_dir(
+    parsed_data: &Option<Option<String>>,
+    default_data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    match parsed_data {
+        Some(Some(d)) => Some(PathBuf::from(d)),
+        Some(None) => default_data_dir.map(Path::to_path_buf),
+        None => None,
+    }
+}
+
 #[tauri::command]
 pub async fn set_storage_directories(
     app: AppHandle,
@@ -263,10 +409,33 @@ pub async fn set_storage_directories(
     log_dir: Option<String>,
     migrate_existing: Option<bool>,
 ) -> Result<StorageDirectoriesResult, String> {
-    let old_conn = sidecar.connection();
-    let old_data_dir = old_conn.data_dir.as_deref().map(PathBuf::from);
+    if sidecar.is_restoring() {
+        return Err("正在执行备份恢复，请等待完成后再切换存储目录".to_string());
+    }
+    let _switch_guard = StorageSwitchGuard::try_acquire()?;
 
-    // Empty string resets to default (None); omitted (None) leaves unchanged.
+    let old_prefs = prefs.snapshot();
+    let old_conn = sidecar.connection();
+    let default_data_dir = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .or_else(|| app.path().app_local_data_dir().ok());
+    let old_data_dir = old_conn
+        .data_dir
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            old_prefs
+                .custom_data_dir
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| default_data_dir.clone());
+
+    // Empty string resets to default (Some(None)); omitted (None) leaves unchanged.
     let parsed_data = match data_dir {
         None => None,
         Some(raw) if raw.trim().is_empty() => Some(None),
@@ -295,45 +464,122 @@ pub async fn set_storage_directories(
         }
     };
 
-    // Guard: backup_dir must never reside inside data_dir.
-    let target_data_for_check = match &parsed_data {
-        Some(Some(d)) => Some(PathBuf::from(d)),
-        Some(None) => app.path().app_data_dir().ok(),
-        None => old_data_dir.clone(),
-    };
-    if let (Some(Some(b)), Some(d)) = (&parsed_backup, &target_data_for_check) {
-        if is_path_inside(Path::new(b), d) {
-            return Err("备份目录不能位于数据目录内部，以免恢复时覆盖备份历史".to_string());
+    if matches!(parsed_data, Some(None)) {
+        let Some(ref def_dir) = default_data_dir else {
+            return Err("无法解析系统默认应用数据目录，无法恢复默认目录".to_string());
+        };
+        if !crate::is_dir_writable(def_dir) {
+            return Err(format!(
+                "默认应用数据目录不可写，无法恢复默认目录: {}",
+                def_dir.display()
+            ));
         }
     }
 
-    let next_prefs = prefs.set_storage_directories(
-        parsed_data.clone(),
-        parsed_backup,
-        parsed_log,
+    let next_overrides = StorageDirOverrides {
+        custom_data_dir: match &parsed_data {
+            Some(v) => v.clone(),
+            None => old_prefs.custom_data_dir.clone(),
+        },
+        custom_backup_dir: match &parsed_backup {
+            Some(v) => v.clone(),
+            None => old_prefs.custom_backup_dir.clone(),
+        },
+        custom_log_dir: match &parsed_log {
+            Some(v) => v.clone(),
+            None => old_prefs.custom_log_dir.clone(),
+        },
+    };
+
+    let effective_target_data = next_overrides
+        .custom_data_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| default_data_dir.clone());
+    let effective_target_backup = next_overrides
+        .custom_backup_dir
+        .as_deref()
+        .map(PathBuf::from);
+
+    // Guard against mutually nested source/target data directories and backup/data overlap
+    // BEFORE stopping Sidecar or mutating any files.
+    validate_storage_dir_relations(
+        old_data_dir.as_deref(),
+        effective_target_data.as_deref(),
+        effective_target_backup.as_deref(),
     )?;
 
     let should_migrate = migrate_existing.unwrap_or(true);
-    let target_new_data = match &parsed_data {
-        Some(Some(d)) => Some(PathBuf::from(d)),
-        _ => None,
-    };
+    let target_new_data =
+        resolve_migration_target_data_dir(&parsed_data, default_data_dir.as_deref());
 
+    // Transactionally stop Sidecar, migrate data, and verify Sidecar comes up cleanly on the
+    // candidate directories BEFORE persisting `preferences.json`. On any failure, roll back and
+    // restart Sidecar on the original untouched preferences.
     let manager = sidecar.inner().clone();
     let app_handle = app.clone();
+    let candidate_overrides = next_overrides.clone();
     let (connection, migrated) = tauri::async_runtime::spawn_blocking(move || {
         manager.shutdown();
-        let mut did_migrate = false;
-        if should_migrate {
-            if let (Some(old_d), Some(new_d)) = (old_data_dir.as_deref(), target_new_data.as_deref()) {
-                did_migrate = migrate_data_dir_non_destructive(old_d, new_d)?;
+
+        let migrate_res = if should_migrate {
+            if let (Some(old_d), Some(new_d)) =
+                (old_data_dir.as_deref(), target_new_data.as_deref())
+            {
+                migrate_data_dir_non_destructive(old_d, new_d)
+            } else {
+                Ok(false)
+            }
+        } else {
+            Ok(false)
+        };
+
+        let did_migrate = match migrate_res {
+            Ok(m) => m,
+            Err(migrate_err) => {
+                let rollback_note = match manager.start(&app_handle) {
+                    Ok(_) => "，已自动恢复原目录服务".to_string(),
+                    Err(rb_err) => format!("，且回滚重启原目录服务失败: {rb_err}"),
+                };
+                return Err(format!("数据目录迁移失败: {migrate_err}{rollback_note}"));
+            }
+        };
+
+        match manager.start_with_storage_dirs(&app_handle, Some(&candidate_overrides)) {
+            Ok(conn) => Ok::<(SidecarConnection, bool), String>((conn, did_migrate)),
+            Err(start_err) => {
+                manager.shutdown();
+                let rollback_note = match manager.start(&app_handle) {
+                    Ok(_) => "，已回滚并恢复原目录服务".to_string(),
+                    Err(rb_err) => format!("，且回滚重启原目录服务失败: {rb_err}"),
+                };
+                Err(format!(
+                    "新目录启动本地服务失败: {start_err}{rollback_note}"
+                ))
             }
         }
-        let conn = manager.start(&app_handle)?;
-        Ok::<(SidecarConnection, bool), String>((conn, did_migrate))
     })
     .await
     .map_err(|err| format!("切换目录任务异常中止: {err}"))??;
+
+    let next_prefs = match prefs.set_storage_directories(parsed_data, parsed_backup, parsed_log) {
+        Ok(saved) => saved,
+        Err(save_err) => {
+            let rb_manager = sidecar.inner().clone();
+            let rb_app = app.clone();
+            let rollback_note = match tauri::async_runtime::spawn_blocking(move || {
+                rb_manager.shutdown();
+                rb_manager.start(&rb_app)
+            })
+            .await
+            {
+                Ok(Ok(_)) => "，已回滚恢复原目录服务".to_string(),
+                Ok(Err(rb_err)) => format!("，且回滚重启原目录服务失败: {rb_err}"),
+                Err(join_err) => format!("，且回滚任务异常: {join_err}"),
+            };
+            return Err(format!("保存存储目录偏好失败: {save_err}{rollback_note}"));
+        }
+    };
 
     Ok(StorageDirectoriesResult {
         connection,
@@ -503,6 +749,18 @@ pub fn restore_backup(
         poll_stop.store(true, Ordering::SeqCst);
         let _ = poller.join();
 
+        let fail_prepare = |err_msg: String| {
+            manager.abort_restore(Some(app.clone()));
+            let _ = app.emit(
+                "knownexus://restore-finished",
+                RestoreFinishedPayload {
+                    ok: false,
+                    pre_restore_path: None,
+                    error: Some(err_msg),
+                },
+            );
+        };
+
         let staging_path = match prepare_res {
             Ok((200, body)) => {
                 match serde_json::from_str::<serde_json::Value>(&body) {
@@ -514,15 +772,7 @@ pub fn restore_backup(
                         {
                             Some(path) if !path.trim().is_empty() => PathBuf::from(path),
                             _ => {
-                                manager.end_restore();
-                                let _ = app.emit(
-                                    "knownexus://restore-finished",
-                                    RestoreFinishedPayload {
-                                        ok: false,
-                                        pre_restore_path: None,
-                                        error: Some("恢复准备未返回有效的暂存目录路径".to_string()),
-                                    },
-                                );
+                                fail_prepare("恢复准备未返回有效的暂存目录路径".to_string());
                                 return;
                             }
                         }
@@ -534,27 +784,11 @@ pub fn restore_backup(
                             .and_then(|m| m.as_str())
                             .unwrap_or("备份校验或恢复准备失败")
                             .to_string();
-                        manager.end_restore();
-                        let _ = app.emit(
-                            "knownexus://restore-finished",
-                            RestoreFinishedPayload {
-                                ok: false,
-                                pre_restore_path: None,
-                                error: Some(msg),
-                            },
-                        );
+                        fail_prepare(msg);
                         return;
                     }
                     Err(err) => {
-                        manager.end_restore();
-                        let _ = app.emit(
-                            "knownexus://restore-finished",
-                            RestoreFinishedPayload {
-                                ok: false,
-                                pre_restore_path: None,
-                                error: Some(format!("无法解析恢复准备响应: {err}")),
-                            },
-                        );
+                        fail_prepare(format!("无法解析恢复准备响应: {err}"));
                         return;
                     }
                 }
@@ -569,27 +803,11 @@ pub fn restore_backup(
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| format!("恢复准备失败 (HTTP {status})"));
-                manager.end_restore();
-                let _ = app.emit(
-                    "knownexus://restore-finished",
-                    RestoreFinishedPayload {
-                        ok: false,
-                        pre_restore_path: None,
-                        error: Some(msg),
-                    },
-                );
+                fail_prepare(msg);
                 return;
             }
             Err(err) => {
-                manager.end_restore();
-                let _ = app.emit(
-                    "knownexus://restore-finished",
-                    RestoreFinishedPayload {
-                        ok: false,
-                        pre_restore_path: None,
-                        error: Some(err),
-                    },
-                );
+                fail_prepare(err);
                 return;
             }
         };
@@ -1055,10 +1273,66 @@ pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> Result<String, Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_base64_bytes, sanitize_export_filename, strip_windows_verbatim_prefix,
-        validate_exported_reveal_target, validate_reveal_target, ExportedFilesAllowlist,
+        decode_base64_bytes, resolve_migration_target_data_dir, sanitize_export_filename,
+        strip_windows_verbatim_prefix, validate_exported_reveal_target, validate_reveal_target,
+        validate_storage_dir_relations, ExportedFilesAllowlist,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn validates_storage_dir_nesting_and_backup_isolation() {
+        let root = std::env::temp_dir().join(format!("kn-storage-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_a = root.join("data");
+        let data_sub = data_a.join("child");
+        let data_b = root.join("data_new");
+        let backups = root.join("backups");
+        let backups_inside_data = data_b.join("backups");
+        std::fs::create_dir_all(&data_a).unwrap();
+        std::fs::create_dir_all(&data_b).unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
+
+        // Reject target inside source and source inside target.
+        assert!(validate_storage_dir_relations(Some(&data_a), Some(&data_sub), None).is_err());
+        assert!(validate_storage_dir_relations(Some(&data_sub), Some(&data_a), None).is_err());
+        assert!(validate_storage_dir_relations(Some(&data_a), Some(&root), None).is_err());
+
+        // Reject backup inside data, data inside backup, and identical backup/data.
+        assert!(
+            validate_storage_dir_relations(Some(&data_a), Some(&data_b), Some(&backups_inside_data))
+                .is_err()
+        );
+        assert!(validate_storage_dir_relations(Some(&data_a), Some(&data_b), Some(&root)).is_err());
+        assert!(
+            validate_storage_dir_relations(Some(&data_a), Some(&data_b), Some(&data_b)).is_err()
+        );
+
+        // Allow identical old/new data dir (no-op) and disjoint data + backup directories.
+        assert!(validate_storage_dir_relations(Some(&data_a), Some(&data_a), Some(&backups)).is_ok());
+        assert!(validate_storage_dir_relations(Some(&data_a), Some(&data_b), Some(&backups)).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_default_app_data_dir_for_reset_migration() {
+        let default_dir = PathBuf::from(r"C:\Users\demo\AppData\Roaming\com.knownexus.desktop");
+        assert_eq!(
+            resolve_migration_target_data_dir(&Some(None), Some(default_dir.as_path())),
+            Some(default_dir.clone())
+        );
+        assert_eq!(
+            resolve_migration_target_data_dir(
+                &Some(Some(r"D:\KnowNexusData".to_string())),
+                Some(default_dir.as_path()),
+            ),
+            Some(PathBuf::from(r"D:\KnowNexusData"))
+        );
+        assert_eq!(
+            resolve_migration_target_data_dir(&None, Some(default_dir.as_path())),
+            None
+        );
+    }
 
     #[test]
     fn decodes_base64_and_sanitizes_export_filenames() {

@@ -1,7 +1,8 @@
 """FastAPI 应用与启动入口。"""
 
-import sys
 import logging
+import sys
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -182,10 +183,16 @@ def create_app() -> FastAPI:
                 domain_refresh_jobs.stop_runtime(timeout_seconds=5.0)
             except Exception:
                 logger.exception("领域刷新runtime未能在应用关闭期限内停止")
+            try:
+                from app.web import dependencies
+
+                dependencies.close_graph_runtime()
+            except Exception:
+                logger.exception("关闭 LangGraph SqliteSaver 连接失败")
 
     app = FastAPI(
         title="学习脉络智能体 WebUI",
-        version="0.3.1",
+        version="0.3.2",
         description="本地学习脉络可视化与管理界面",
         lifespan=lifespan,
     )
@@ -213,9 +220,21 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception):
+        error_id = uuid.uuid4().hex[:8]
+        logger.exception(
+            "Unhandled API error [%s] %s %s",
+            error_id,
+            request.method,
+            request.url.path,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
         return JSONResponse(
             status_code=500,
-            content={"ok": False, "data": None, "error": str(exc)},
+            content={
+                "ok": False,
+                "data": None,
+                "error": f"服务器内部错误，请查看日志（错误编号：{error_id}）",
+            },
         )
 
     app.include_router(router, prefix="/api/v1")

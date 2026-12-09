@@ -166,14 +166,15 @@ def tool_web_search(query: str) -> str:
     Args:
         query: 搜索关键词（简洁、聚焦主题）
     """
-    from app.tools.web_search import search_web
+    from app.tools.web_search import is_web_search_error, search_web
 
     results = search_web(query)
-    if not results or results[0].get("title") == "搜索失败":
+    if not results or is_web_search_error(results):
         return "联网搜索失败，请稍后重试或直接基于已有知识回答。"
     lines = []
     for r in results[:5]:
-        lines.append(f"- {r['title']}: {r['content'][:200]}")
+        url = f" ({r['url']})" if r.get("url") else ""
+        lines.append(f"- {r['title']}{url}: {r['content'][:220]}")
     return "\n".join(lines) if lines else "未找到相关结果。"
 
 

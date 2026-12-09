@@ -214,7 +214,13 @@ def reparse_source_version(source_id: str, version_id: str):
 
     from app.tools.doc_parser import parse_document
 
-    parsed = parse_document(str(path))
+    original_display_name = (
+        version.get("original_filename")
+        or source.get("source_name")
+        or source.get("title")
+        or ""
+    )
+    parsed = parse_document(str(path), display_name=original_display_name)
     if parsed.get("error"):
         raise ApiError(f"重新解析失败：{parsed['error']}", status=422)
     new_content = (parsed.get("content") or "").strip()
@@ -434,7 +440,7 @@ def import_staged_source(payload: ImportStagedRequest):
         from app.tools.doc_parser import parse_document
 
         try:
-            parsed = parse_document(str(resolved_candidate))
+            parsed = parse_document(str(resolved_candidate), display_name=display_name)
         except Exception as exc:
             parsed = {"title": display_name, "content": ""}
             parse_error = str(exc)
@@ -463,9 +469,15 @@ def import_staged_source(payload: ImportStagedRequest):
     version_id = persisted_version["id"]
     index_state = None
     if persisted_version.get("parse_status") == "ready":
-        from app.services.source_index import ensure_source_index
+        from app.services.source_index import ensure_source_index, get_source_index_status
 
-        index_state = ensure_source_index(version_id)
+        index_state = get_source_index_status(version_id)
+        if not (
+            index_state.get("parse_status") == "ready"
+            and index_state.get("status") == "ready"
+            and index_state.get("active_matches_current")
+        ):
+            index_state = ensure_source_index(version_id)
 
     return ok({
         "source_id": saved["source"]["id"],

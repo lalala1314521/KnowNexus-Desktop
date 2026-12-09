@@ -213,6 +213,8 @@ interface NodeAttrs {
   degree: number;
   mentions: number;
   masteryTier: MasteryTier;
+  color: string;
+  surfaceColor: string;
   masteryDotColor: string;
   borderColor: string;
   borderSize: number;
@@ -253,7 +255,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       getNodeDisplayData: Sigma["getNodeDisplayData"];
       setNodeState: (node: string, state: Partial<{ status: NodeStatus; isHighlighted: boolean }>) => void;
       setEdgeState: (edge: string, state: Partial<{ status: EdgeStatus }>) => void;
-      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean; labelLimit: number }>) => void;
+      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean; labelLimit: number; isDark: boolean }>) => void;
+      refresh: (opts?: { skipIndexation?: boolean }) => void;
       kill: () => void;
     } | null>(null);
     const overlayRef = useRef<{ setColor: (color: string) => void } | null>(null);
@@ -270,7 +273,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
     const background = dark ? "#15171c" : "#f5f4f0";
     const surface = dark ? "#1b1d23" : "#ffffff";
     const textColor = dark ? "#f2f0ea" : "#17181c";
-    const pathEdgeColor = dark ? "#60a5fa" : "#1d4ed8";
+    const darkRef = useRef(dark);
+    darkRef.current = dark;
+    const textColorRef = useRef(textColor);
+    textColorRef.current = textColor;
 
     const conceptMap = useMemo(() => {
       const m = new Map<string, Concept>();
@@ -278,8 +284,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       return m;
     }, [data.concepts]);
 
-    // Build Graphology graph + Louvain / domain modularityClass + ForceAtlas2 physics layout
-    const { graph, communities, conceptCommunityMap, minScore, maxScore, graphSpan } = useMemo(() => {
+    // Build Graphology graph + Louvain / domain modularityClass + ForceAtlas2 physics layout.
+    // Depends ONLY on [data] so toggling dark/light theme never re-runs ForceAtlas2 or destroys WebGL.
+    const { graph, rawCommunities, minScore, maxScore, graphSpan } = useMemo(() => {
       const g = new Graph<NodeAttrs, EdgeAttrs>({ type: "directed", multi: false });
       const concepts = data.concepts;
       const links = data.links;
@@ -297,6 +304,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         domainNameMap.set(d.id, d.name);
       });
 
+      const initialDark = darkRef.current;
+      const initialPalette = initialDark ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE;
+      const initialSurface = initialDark ? "#1b1d23" : "#ffffff";
+
       // Deterministic golden-spiral seed positions
       const goldenAngle = Math.PI * (3 - Math.sqrt(5));
       concepts.forEach((c, idx) => {
@@ -304,7 +315,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         const theta = idx * goldenAngle + hashSeed(c.id) * 0.45;
         const domName = c.domain_id ? domainNameMap.get(c.domain_id) : undefined;
         const tier = classifyMastery(c.mastery);
-        const border = masteryBorderSpec(tier, dark, surface);
+        const border = masteryBorderSpec(tier, initialDark, initialSurface);
         const hasRealMastery =
           Boolean(c.mastery?.mastery && c.mastery.mastery !== "unseen") ||
           (typeof c.mastery?.retrievability === "number" && Number.isFinite(c.mastery.retrievability)) ||
@@ -334,6 +345,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           degree: 0,
           mentions: c.mention_count ?? 1,
           masteryTier: tier,
+          color: initialPalette[0],
+          surfaceColor: initialSurface,
           masteryDotColor: border.dotColor,
           borderColor: border.borderColor,
           borderSize: border.borderSize,
@@ -361,7 +374,13 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       }
 
       // Assign communities (backend domains or Louvain modularity detection)
-      const communitySummaries: CommunitySummary[] = [];
+      const communitySeeds: Array<{
+        id: string;
+        label: string;
+        paletteIdx: number;
+        count: number;
+        source: "domain" | "louvain";
+      }> = [];
       if (useBackendDomains) {
         const counts = new Map<string, number>();
         g.forEachNode((id, attrs) => {
@@ -369,15 +388,16 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           const modIdx = domainIndexMap.get(domId) ?? 5;
           g.setNodeAttribute(id, "communityId", domId);
           g.setNodeAttribute(id, "modularityClass", modIdx);
+          g.setNodeAttribute(id, "color", initialPalette[modIdx % 6]);
           counts.set(domId, (counts.get(domId) ?? 0) + 1);
         });
         domains.forEach((d, idx) => {
           const count = counts.get(d.id) ?? 0;
           if (count > 0) {
-            communitySummaries.push({
+            communitySeeds.push({
               id: d.id,
               label: d.name,
-              color: palette[idx % 6],
+              paletteIdx: idx % 6,
               count,
               source: "domain",
             });
@@ -385,10 +405,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         });
         const unassignedCount = counts.get("unassigned") ?? 0;
         if (unassignedCount > 0) {
-          communitySummaries.push({
+          communitySeeds.push({
             id: "unassigned",
             label: "未归类概念",
-            color: palette[5],
+            paletteIdx: 5,
             count: unassignedCount,
             source: "domain",
           });
@@ -408,8 +428,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         g.forEachNode((id, attrs) => {
           const clusterIdx = communityMap[id] ?? 0;
           const cid = `louvain-${clusterIdx}`;
+          const modIdx = clusterIdx % 6;
           g.setNodeAttribute(id, "communityId", cid);
-          g.setNodeAttribute(id, "modularityClass", clusterIdx % 6);
+          g.setNodeAttribute(id, "modularityClass", modIdx);
+          g.setNodeAttribute(id, "color", initialPalette[modIdx]);
           counts.set(cid, (counts.get(cid) ?? 0) + 1);
 
           const score = g.degree(id) * 2 + attrs.mentions;
@@ -423,10 +445,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         sortedClusters.forEach(([cid, count], idx) => {
           const clusterNum = Number.parseInt(cid.replace("louvain-", ""), 10) || idx;
           const anchor = topLabelByCluster.get(cid)?.label;
-          communitySummaries.push({
+          communitySeeds.push({
             id: cid,
             label: anchor ? `${anchor} 社区` : `社区 ${idx + 1}`,
-            color: palette[clusterNum % 6],
+            paletteIdx: clusterNum % 6,
             count,
             source: "louvain",
           });
@@ -435,8 +457,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
 
       // Seed nodes around community centers before ForceAtlas2 for organic Gephi-like islands
       const clusterIndexMap = new Map<string, number>();
-      communitySummaries.forEach((c, idx) => clusterIndexMap.set(c.id, idx));
-      const clusterTotal = Math.max(1, communitySummaries.length);
+      communitySeeds.forEach((c, idx) => clusterIndexMap.set(c.id, idx));
+      const clusterTotal = Math.max(1, communitySeeds.length);
 
       g.forEachNode((id, attrs) => {
         const cIdx = clusterIndexMap.get(attrs.communityId) ?? 0;
@@ -511,27 +533,36 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           ? Math.max(20, maxX - minX, maxY - minY)
           : 100;
 
+      return {
+        graph: g,
+        rawCommunities: communitySeeds,
+        minScore: sMin,
+        maxScore: sMax,
+        graphSpan: span,
+      };
+    }, [data]);
+
+    const { communities, conceptCommunityMap } = useMemo(() => {
+      const summaries: CommunitySummary[] = rawCommunities.map((c) => ({
+        id: c.id,
+        label: c.label,
+        color: palette[c.paletteIdx % 6],
+        count: c.count,
+        source: c.source,
+      }));
       const communityById = new Map<string, CommunitySummary>();
-      for (const comm of communitySummaries) {
+      for (const comm of summaries) {
         communityById.set(comm.id, comm);
       }
       const nodeCommunityMap: Record<string, { id: string; label: string; color: string }> = {};
-      g.forEachNode((id, attrs) => {
+      graph.forEachNode((id, attrs) => {
         const comm = communityById.get(attrs.communityId);
         if (comm) {
           nodeCommunityMap[id] = { id: comm.id, label: comm.label, color: comm.color };
         }
       });
-
-      return {
-        graph: g,
-        communities: communitySummaries,
-        conceptCommunityMap: nodeCommunityMap,
-        minScore: sMin,
-        maxScore: sMax,
-        graphSpan: span,
-      };
-    }, [data, dark, palette, surface]);
+      return { communities: summaries, conceptCommunityMap: nodeCommunityMap };
+    }, [rawCommunities, graph, palette]);
 
     useEffect(() => {
       onCommunitiesChange?.(communities);
@@ -555,10 +586,11 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       function drawConceptMeta({ attributes }: LabelAttachmentContext): LabelAttachmentContent | null {
         const meta = String(attributes.metaText || "").trim();
         if (!meta) return null;
+        const activeTextColor = textColorRef.current;
         const dotColor =
           typeof attributes.masteryDotColor === "string" && attributes.masteryDotColor
             ? attributes.masteryDotColor
-            : textColor;
+            : activeTextColor;
         const fontSize = 11;
         let width = meta.length * 10 + 22;
         if (measureCtx) {
@@ -569,7 +601,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           type: "svg",
           svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="19">
             <circle cx="6" cy="9.5" r="3" fill="${escapeXml(dotColor)}" />
-            <text x="14" y="13" font-family='${FONT_FAMILY}' font-size="${fontSize}" fill="${textColor}" opacity="0.82">${escapeXml(meta)}</text>
+            <text x="14" y="13" font-family='${FONT_FAMILY}' font-size="${fontSize}" fill="${activeTextColor}" opacity="0.82">${escapeXml(meta)}</text>
           </svg>`,
         };
       }
@@ -592,6 +624,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           customGraphState: {
             hasActiveSubgraph: false,
             labelLimit: resolveZoomLabelLimit(graph.order, 1),
+            isDark: darkRef.current,
           },
           primitives: {
             depthLayers: [
@@ -605,8 +638,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             nodes: {
               shapes: [sdfDiamond()],
               variables: {
-                borderColor: { type: "color", default: surface },
+                borderColor: { type: "color", default: "#ffffff" },
                 borderSize: { type: "number", default: 0.11 },
+                surfaceColor: { type: "color", default: "#ffffff" },
               },
               layers: [
                 layerFill(),
@@ -614,10 +648,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                   borders: [
                     {
                       size: { attribute: "borderSize", default: 0.11 },
-                      color: { attribute: "borderColor", default: surface },
+                      color: { attribute: "borderColor", default: "#ffffff" },
                       mode: "relative",
                     },
-                    { size: 0.07, color: surface, mode: "relative" },
+                    { size: 0.07, color: { attribute: "surfaceColor", default: "#ffffff" }, mode: "relative" },
                     { size: 0, fill: true, color: { attribute: "color" } },
                   ],
                 }),
@@ -634,25 +668,22 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           },
           styles: {
             stage: {
-              background,
+              background: "transparent",
             },
             nodes: [
               DEPTHLESS_STYLES.nodes,
               {
-                color: {
-                  attribute: "modularityClass",
-                  dict: palette,
-                },
+                color: { attribute: "color" },
                 labelFont: FONT_FAMILY,
                 labelSize: 12,
-                labelColor: textColor,
-                backdropColor: surface,
-                backdropBorderColor: dark ? "#3b352c" : "#ded5c4",
+                labelColor: "#17181c",
+                backdropColor: "#ffffff",
+                backdropBorderColor: "#ded5c4",
                 backdropBorderWidth: 1,
                 backdropCornerRadius: 10,
-                backdropShadowColor: dark ? "rgba(0, 0, 0, 0.42)" : "rgba(42, 32, 18, 0.12)",
+                backdropShadowColor: "rgba(42, 32, 18, 0.12)",
                 backdropLabelPadding: 10,
-                labelBackgroundColor: `${surface}cc`,
+                labelBackgroundColor: "#ffffffcc",
                 labelBackgroundPadding: 3,
                 size: {
                   attribute: "score",
@@ -660,6 +691,16 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                   max: nodeSizeMax,
                   minValue: minScore,
                   maxValue: maxScore,
+                },
+              },
+              {
+                when: (_attributes, _state, { isDark }) => Boolean(isDark),
+                then: {
+                  labelColor: "#f2f0ea",
+                  backdropColor: "#1b1d23",
+                  backdropBorderColor: "#3b352c",
+                  backdropShadowColor: "rgba(0, 0, 0, 0.42)",
+                  labelBackgroundColor: "#1b1d23cc",
                 },
               },
               {
@@ -705,12 +746,16 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                 path: "straight",
                 parallelPath: "curved",
                 selfLoopPath: "loop",
-                opacity: dark ? 0.36 : 0.3,
+                opacity: 0.3,
                 size: edgeBaseWidth,
                 color: {
                   attribute: "edgeKind",
                   dict: EDGE_PALETTE,
                 },
+              },
+              {
+                when: (_attributes, _state, { isDark }) => Boolean(isDark),
+                then: { opacity: 0.36 },
               },
               {
                 matchData: "edgeKind",
@@ -727,9 +772,13 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                     depth: "activeEdges",
                     opacity: 1,
                     size: edgeActiveWidth * 1.35,
-                    color: pathEdgeColor,
+                    color: "#1d4ed8",
                   },
                 },
+              },
+              {
+                when: (_attributes, { status }, { isDark }) => status === "path" && Boolean(isDark),
+                then: { color: "#60a5fa" },
               },
             ],
           },
@@ -756,7 +805,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       }
 
       // Bind official GPU color overlay layer between normal graph and active subgraph
-      const overlay = createColorLayerProgram({ color: `${background}00` });
+      const initialBg = darkRef.current ? "#15171c" : "#f5f4f0";
+      const overlay = createColorLayerProgram({ color: `${initialBg}00` });
       bindWebGLLayer("overlay", instance, overlay);
 
       sigmaRef.current = instance;
@@ -850,7 +900,27 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         sigmaRef.current = null;
         overlayRef.current = null;
       };
-    }, [graph, dark, background, surface, textColor, pathEdgeColor, palette, minScore, maxScore, graphSpan, conceptMap]);
+    }, [graph, minScore, maxScore, graphSpan, conceptMap]);
+
+    // Hot-swap theme colors on existing nodes & renderer without destroying WebGL or re-running ForceAtlas2
+    useEffect(() => {
+      graph.forEachNode((id, attrs) => {
+        const border = masteryBorderSpec(attrs.masteryTier, dark, surface);
+        const nextColor = palette[attrs.modularityClass % 6];
+        if (attrs.color !== nextColor) graph.setNodeAttribute(id, "color", nextColor);
+        if (attrs.surfaceColor !== surface) graph.setNodeAttribute(id, "surfaceColor", surface);
+        if (attrs.borderColor !== border.borderColor) graph.setNodeAttribute(id, "borderColor", border.borderColor);
+        if (attrs.borderSize !== border.borderSize) graph.setNodeAttribute(id, "borderSize", border.borderSize);
+        if (attrs.masteryDotColor !== border.dotColor) {
+          graph.setNodeAttribute(id, "masteryDotColor", border.dotColor);
+        }
+      });
+      const renderer = sigmaRef.current;
+      if (renderer) {
+        renderer.setGraphState({ isDark: dark });
+        renderer.refresh({ skipIndexation: true });
+      }
+    }, [graph, dark, palette, surface]);
 
     // Sync declarative GPU node/edge/graph state & overlay veil whenever focus, filter, search, ego, timelapse, or path changes
     useEffect(() => {
@@ -946,7 +1016,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             !hasDomainFilter ||
             attrs.communityId === domainFilter ||
             attrs.domainId === domainFilter;
-          const matchSearch = !hasSearch || attrs.label.toLowerCase().includes(needle);
+          const matchSearch =
+            !hasSearch || (attrs.fullLabel || attrs.label).toLowerCase().includes(needle);
           const matchEdge = !hasEdgeFilter || edgeNodes.has(n);
           const isActive = matchDom && matchSearch && matchEdge;
           if (isActive) activeNodes.add(n);

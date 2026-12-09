@@ -193,17 +193,19 @@ export default function LibraryPage() {
     setQuery(queryParam);
   }, [queryParam]);
 
-  const handleQueryChange = useCallback(
-    (nextValue: string) => {
-      setQuery(nextValue);
-      lastUrlQueryRef.current = nextValue;
-      updateParams((next) => {
-        if (nextValue.trim()) next.set("q", nextValue);
-        else next.delete("q");
-      });
-    },
-    [updateParams],
-  );
+  // Debounce syncing typed query back into URL params to avoid router thrash on every keystroke
+  useEffect(() => {
+    if (debouncedQuery === lastUrlQueryRef.current.trim()) return;
+    lastUrlQueryRef.current = debouncedQuery;
+    updateParams((next) => {
+      if (debouncedQuery) next.set("q", debouncedQuery);
+      else next.delete("q");
+    });
+  }, [debouncedQuery, updateParams]);
+
+  const handleQueryChange = useCallback((nextValue: string) => {
+    setQuery(nextValue);
+  }, []);
 
   const setActiveSpace = useCallback(
     (tab: LibrarySpaceTab) => {

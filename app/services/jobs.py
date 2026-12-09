@@ -179,6 +179,14 @@ def begin_generation_commit(job: dict | None = None) -> None:
         target["progress"] = max(int(target.get("progress") or 0), 90)
 
 
+def update_job_fields(job: dict | None, **fields: object) -> None:
+    """Thread-safely update non-structural runtime fields on an active job dict."""
+    if job is None or not fields:
+        return
+    with _state_lock(job):
+        job.update(fields)
+
+
 def record_persisted_graph_id(graph_id: str, job: dict | None = None) -> None:
     """Remember a committed identity for this process; repo mapping is authoritative."""
 
@@ -317,6 +325,9 @@ def _new_memory_job(
         "result": None,
         "error": None,
         "trace": [],
+        "partial_answer": "",
+        "partial_reasoning": "",
+        "context_usage": None,
         "total_tokens": 0,
         "elapsed_ms": 0,
         "cancel_requested": False,

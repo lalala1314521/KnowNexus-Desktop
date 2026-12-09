@@ -1,6 +1,8 @@
 """/api/v1 图谱域路由：生成、解析、脉络图/节点/链接/分块 CRUD。"""
 
+import inspect
 import json
+import re
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -35,6 +37,7 @@ from app.services.jobs import (
     start_persisted_job,
     start_job,
 )
+from app.tools.doc_parser import SUPPORTED_DOCUMENT_EXTENSIONS
 from app.tools.safety import is_internal_url
 from app.web.dependencies import ensure_database, get_graph as get_graph_runner
 from app.web.routers.common import ApiError, ok
@@ -61,6 +64,9 @@ from app.services.source_storage import persist_source
 router = APIRouter()
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_PASTED_TEXT_BYTES = 10 * 1024 * 1024
+_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]+\)")
+_HR_LINE_RE = re.compile(r"^\s*(?:[-*_=\u2500\u2501]{3,})\s*$")
 
 
 def _public_pending_fields(result: dict, *, failed: bool = False) -> dict:
@@ -137,14 +143,15 @@ def _stage_label(node_name: str) -> str:
 
 def _validate_upload(filename: str, raw: bytes) -> str | None:
     suffix = Path(filename or "").suffix.lower()
+    if not suffix:
+        return "无法识别文件类型"
+    if suffix not in SUPPORTED_DOCUMENT_EXTENSIONS:
+        return f"不支持的文件格式: {suffix}"
     if suffix == ".pdf" and not raw.startswith(b"%PDF-"):
         return "文件内容不是有效的 PDF"
     if suffix == ".docx" and not raw.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         return "文件内容不是有效的 DOCX"
-    text_suffixes = {
-        ".txt", ".rst", ".md", ".markdown", ".ipynb", ".py", ".js", ".ts", ".tsx", ".jsx",
-        ".html", ".htm", ".json", ".yaml", ".yml", ".srt", ".vtt", ".css", ".sql",
-    }
+    text_suffixes = SUPPORTED_DOCUMENT_EXTENSIONS - {".pdf", ".docx"}
     if suffix in text_suffixes:
         has_utf16_bom = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
         if not has_utf16_bom and b"\x00" in raw:
@@ -164,6 +171,80 @@ def _validate_upload(filename: str, raw: bytes) -> str | None:
             except Exception:
                 return "IPYNB 文件 JSON 解析失败"
     return None
+
+
+def _clean_title_fragment(raw: str) -> str:
+    cleaned = _MD_LINK_RE.sub(lambda m: m.group(1), raw or "")
+    cleaned = re.sub(r"^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)、]\s+)+", "", cleaned)
+    cleaned = re.sub(r"[#*>`~]+", "", cleaned)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _derive_pasted_text_title(text: str, explicit_title: str | None = None) -> str:
+    """为粘贴文本解析标题：优先使用用户传入的非空 title（截断 80 字），否则从正文提炼（截断 48 字）。"""
+    if explicit_title is not None:
+        cleaned_explicit = re.sub(r"[\x00-\x1f\x7f]+", " ", explicit_title)
+        cleaned_explicit = re.sub(r"\s+", " ", cleaned_explicit).strip()
+        if cleaned_explicit:
+            return cleaned_explicit[:80]
+
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    start_idx = 0
+    # 跳过可选 YAML Frontmatter，并在其中查找显式 title 字段
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, min(len(lines), 32)):
+            stripped = lines[idx].strip()
+            if stripped == "---":
+                start_idx = idx + 1
+                break
+            if stripped.lower().startswith("title:"):
+                fm_val = stripped.split(":", 1)[1].strip().strip("\"'")
+                fm_clean = _clean_title_fragment(fm_val)
+                if fm_clean:
+                    return fm_clean[:48].rstrip()
+
+    in_fence = False
+    for raw_line in lines[start_idx:]:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence or _HR_LINE_RE.match(stripped):
+            continue
+        heading_match = re.match(r"^#{1,6}\s+(.+)$", stripped)
+        if heading_match:
+            candidate = _clean_title_fragment(heading_match.group(1))
+        else:
+            candidate = _clean_title_fragment(stripped)
+        if candidate:
+            return candidate[:48].rstrip()
+
+    return "粘贴文本"
+
+
+def _call_parse_document(path: Path, *, display_name: str = "") -> dict:
+    from app.tools.doc_parser import parse_document
+
+    kwargs = {"display_name": display_name} if display_name else {}
+    side_effect = getattr(parse_document, "side_effect", None)
+    inspect_target = side_effect if callable(side_effect) else parse_document
+    if kwargs:
+        try:
+            sig = inspect.signature(inspect_target)
+            accepts_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            )
+            if not accepts_var_kw:
+                kwargs = {key: value for key, value in kwargs.items() if key in sig.parameters}
+        except (TypeError, ValueError):
+            kwargs = {}
+    if kwargs:
+        return parse_document(str(path), **kwargs)
+    return parse_document(str(path))
 
 
 def _summarize_graph(row: dict) -> dict:
@@ -205,7 +286,15 @@ def _validate_source_reference(source_id: str | None, source_version_id: str | N
 
 
 def _ensure_source_index(version_id: str) -> dict:
-    from app.services.source_index import ensure_source_index
+    from app.services.source_index import ensure_source_index, get_source_index_status
+
+    status = get_source_index_status(version_id)
+    if (
+        status.get("parse_status") == "ready"
+        and status.get("status") == "ready"
+        and status.get("active_matches_current")
+    ):
+        return status
     return ensure_source_index(version_id)
 
 
@@ -654,6 +743,7 @@ async def parse_source(
     file: UploadFile | None = File(default=None),
     url: str | None = Form(default=None),
     text: str | None = Form(default=None),
+    title: str | None = Form(default=None),
     persist: bool = Form(default=True),
 ):
     ensure_database()
@@ -665,6 +755,8 @@ async def parse_source(
         suffix = Path(file.filename or "").suffix.lower()
         if not suffix:
             raise ApiError("无法识别文件类型")
+        if suffix not in SUPPORTED_DOCUMENT_EXTENSIONS:
+            raise ApiError(f"不支持的文件格式: {suffix}", status=400)
         invalid = _validate_upload(file.filename or "", raw)
         if invalid:
             raise ApiError(invalid)
@@ -673,17 +765,17 @@ async def parse_source(
         temp_path = target / f"{uuid.uuid4().hex}{suffix}"
         saved = None
         parse_error = ""
+        upload_name = file.filename or ""
         try:
             temp_path.write_bytes(raw)
 
             def _parse_temp() -> dict:
-                from app.tools.doc_parser import parse_document
-                return parse_document(str(temp_path))
+                return _call_parse_document(temp_path, display_name=upload_name)
 
             try:
                 parsed = await run_in_threadpool(_parse_temp)
             except Exception as exc:
-                parsed = {"title": file.filename or "", "content": ""}
+                parsed = {"title": upload_name, "content": ""}
                 parse_error = str(exc)
         finally:
             temp_path.unlink(missing_ok=True)
@@ -691,18 +783,18 @@ async def parse_source(
         content = parsed.get("content", "") if not parse_error else ""
         # 解析器从临时文件名取 stem 作为 title，上传路径必须改回用户文件名，
         # 否则资料来源标题会变成随机 uuid。
-        upload_name = file.filename or ""
         parsed_title = str(parsed.get("title") or "").strip()
         if not parsed_title or parsed_title == temp_path.stem:
             parsed_title = Path(upload_name).stem or upload_name
         if persist:
-            saved = persist_source(
+            saved = await run_in_threadpool(
+                persist_source,
                 source_type=suffix.lstrip(".").upper(),
                 source_name=upload_name,
                 title=parsed_title,
                 content=content,
                 raw=raw,
-                original_filename=file.filename or "",
+                original_filename=upload_name,
                 mime_type=file.content_type or "",
                 parse_status="failed" if parse_error else "ready",
                 parse_error=parse_error,
@@ -753,20 +845,42 @@ async def parse_source(
             "preview": await run_in_threadpool(_preview2),
         }
         if persist:
-            saved = persist_source(source_type="URL", source_name=url, title=parsed.get("title") or url, content=parsed["content"])
+            saved = await run_in_threadpool(
+                persist_source,
+                source_type="URL",
+                source_name=url,
+                title=parsed.get("title") or url,
+                content=parsed["content"],
+            )
             version_id = saved["version"]["id"]
             index_state = await run_in_threadpool(_ensure_source_index, version_id)
             response.update({"source_id": saved["source"]["id"], "version_id": version_id, "version": saved["version"]["version_number"], "deduplicated": saved["deduplicated"], "index_state": index_state})
         return ok(response)
     if text is not None:
-        from app.services.chunking import estimate_long_text
+        if not text.strip():
+            raise ApiError("粘贴内容不能为空", status=400)
+        if len(text.encode("utf-8")) > MAX_PASTED_TEXT_BYTES:
+            raise ApiError("粘贴内容超过 10MB 限制", status=400)
+
+        resolved_title = _derive_pasted_text_title(text, title)
+
+        def _preview_text() -> dict:
+            from app.services.chunking import estimate_long_text
+            return estimate_long_text(text)
+
         response = {
-            "source_name": "",
+            "source_name": resolved_title,
             "content": text,
-            "preview": estimate_long_text(text),
+            "preview": await run_in_threadpool(_preview_text),
         }
         if persist:
-            saved = persist_source(source_type="TEXT", source_name="", title="粘贴文本", content=text)
+            saved = await run_in_threadpool(
+                persist_source,
+                source_type="TEXT",
+                source_name="",
+                title=resolved_title,
+                content=text,
+            )
             version_id = saved["version"]["id"]
             index_state = await run_in_threadpool(_ensure_source_index, version_id)
             response.update({"source_id": saved["source"]["id"], "version_id": version_id, "version": saved["version"]["version_number"], "deduplicated": saved["deduplicated"], "index_state": index_state})

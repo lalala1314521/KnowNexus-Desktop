@@ -30,6 +30,7 @@ from app.services.llm import (
     infer_model_context_window,
     invoke_cancellable,
     invoke_safe,
+    llm_concurrency,
 )
 
 logger = get_logger("services.knowledge")
@@ -774,11 +775,11 @@ def build_knowledge_context(
 
 
 def _web_retrieval(query: str, fetch_top: int = 1) -> tuple[list[str], list[dict]]:
-    """联网检索（Tavily），并尽力抓取前几条权威来源的正文。"""
-    from app.tools.web_search import search_web
+    """联网检索（优先 Tavily，自动回退免 Key 公开搜索），并尽力抓取前几条来源的正文。"""
+    from app.tools.web_search import is_web_search_error, search_web
 
     results = search_web(query)
-    if not results or results[0].get("title") == "搜索失败":
+    if not results or is_web_search_error(results):
         return [], []
     parts: list[str] = []
     sources: list[dict] = []
@@ -798,7 +799,7 @@ def _web_retrieval(query: str, fetch_top: int = 1) -> tuple[list[str], list[dict
             source["snippet"] = snippet
         sources.append(source)
 
-    # 尽力抓取最权威的前几条页面正文，丰富上下文
+    # 尽力抓取前几条页面正文补充细节；附加在摘要之后，避免正文截断时把所有摘要挤出预算。
     fetched = 0
     for r in ranked_results:
         if fetched >= fetch_top:
@@ -814,10 +815,10 @@ def _web_retrieval(query: str, fetch_top: int = 1) -> tuple[list[str], list[dict
             continue
         if page.get("error") or not page.get("content"):
             continue
-        text = page["content"][:4000]
+        text = page["content"][:3200]
         title = page.get("title") or r.get("title", "")
         part = f"[网页正文 · {title}]({url})\n{text}"
-        parts.insert(0, part)
+        parts.append(part)
         source = next((item for item in sources if item.get("url") == url), None)
         if source is not None:
             if not source.get("context_excerpt"):
@@ -914,6 +915,7 @@ def answer_question(
     reasoning_effort: str | None = None,
     on_reasoning: Callable[[str], None] | None = None,
     on_context: Callable[[dict], None] | None = None,
+    force_web_search: bool = False,
 ) -> dict:
     """混合 RAG 问答：知识库检索 → 覆盖率不足时联网兜底 → LLM 综合回答。
 
@@ -1183,14 +1185,15 @@ def answer_question(
 
     coverage = sum(len(p) for p in parts)
     web_used = False
-    if web_fallback and coverage < _KB_COVERAGE_THRESHOLD and config.TAVILY_API_KEY:
+    should_web_search = bool(force_web_search or (web_fallback and coverage < _KB_COVERAGE_THRESHOLD))
+    if should_web_search:
         checkpoint()
-        query = knowledge_query(question)
+        query = knowledge_query(question) or question.strip()
         web_started = time.perf_counter()
         emit({
             "type": "action",
             "tool_name": "web_search",
-            "text": "知识库覆盖不足，调用联网搜索补充",
+            "text": "已开启联网检索，正在搜索公开网页补充最新信息" if force_web_search else "知识库覆盖不足，调用联网搜索补充",
             "detail": f"关键词：{query}",
             "tool_args": {"query": query},
             "tokens": 0,
@@ -1214,6 +1217,22 @@ def answer_question(
                 if source.get("context_excerpt")
                 and source["context_excerpt"] in delivered_web_context
             ]
+            # 若首段过长被截断导致零来源匹配，则逐段挑出可完整落入预算的联网片段
+            if not delivered_web_sources and remaining_chars > 80:
+                packed_parts: list[str] = []
+                used_chars = 0
+                for part in web_parts:
+                    sep_len = 1 if packed_parts else 0
+                    if used_chars + sep_len + len(part) <= remaining_chars:
+                        packed_parts.append(part)
+                        used_chars += sep_len + len(part)
+                if packed_parts:
+                    delivered_web_context = "\n".join(packed_parts)
+                    delivered_web_sources = [
+                        source for source in web_sources
+                        if source.get("context_excerpt")
+                        and source["context_excerpt"] in delivered_web_context
+                    ]
             if delivered_web_context.strip() and delivered_web_sources:
                 web_used = True
                 sources.extend(delivered_web_sources)
@@ -1233,7 +1252,18 @@ def answer_question(
                 "tokens": estimate_tokens(delivered_web_context),
             })
             if web_used:
-                logger.info("知识问答联网兜底触发，覆盖率 %d chars", coverage)
+                logger.info("知识问答联网检索完成（force=%s），覆盖率 %d chars", force_web_search, coverage)
+        else:
+            emit({
+                "type": "tool",
+                "tool_name": "web_search",
+                "text": "联网搜索未命中可用结果",
+                "detail": "公开搜索暂未返回可引用的网页片段，将继续基于现有知识回答" if remaining_chars > 0 else "本地上下文已达上限，未能注入联网结果",
+                "items": [],
+                "hits": 0,
+                "duration_ms": web_duration_ms,
+                "tokens": 0,
+            })
 
     context = "\n\n".join(parts)
     active_provider, active_model = _active_model_descriptor()
@@ -1354,7 +1384,19 @@ def answer_question(
             "tokens": final_completion_tokens,
         })
 
-    turn_count = _remember_ask_turn(history_key, question, answer)
+    llm_error_reason = str(llm_meta.get("llm_error") or "").strip()
+    if llm_error_reason:
+        emit({
+            "type": "tool",
+            "tool_name": "synthesize_answer",
+            "text": "模型调用失败，已返回本地证据降级视图",
+            "detail": llm_error_reason,
+            "duration_ms": llm_duration_ms,
+            "tokens": 0,
+        })
+        turn_count = history_turns
+    else:
+        turn_count = _remember_ask_turn(history_key, question, answer)
     return {
         "question": question,
         "answer": answer,
@@ -1374,10 +1416,34 @@ def answer_question(
     }
 
 
-def local_answer(question: str, context: str) -> str:
-    """DeepSeek 不可用时的本地降级回答。"""
+def _summarize_llm_error(exc: Exception) -> str:
+    """将常见模型接口异常归纳为清晰、脱敏的用户可读诊断。"""
+    status = getattr(exc, "status_code", None)
+    raw = " ".join(str(exc or "").split())
+    lower = raw.lower()
+    if status == 401 or "401" in lower or "unauthorized" in lower or "invalid api key" in lower or "authentication" in lower:
+        return "模型鉴权失败（HTTP 401）：请检查设置页中当前模型的 API Key 是否有效。"
+    if status == 403 or "403" in lower or "forbidden" in lower:
+        return "模型拒绝访问（HTTP 403）：请检查账号权限、余额或端点配置。"
+    if status == 404 or "404" in lower or "model_not_found" in lower or "does not exist" in lower:
+        return "模型名称或接口地址不存在（HTTP 404）：请在设置页核对模型 ID 与 Base URL。"
+    if status == 429 or "429" in lower or "rate limit" in lower or "quota" in lower or "insufficient_quota" in lower:
+        return "模型触发限流或配额不足（HTTP 429）：请稍后重试或切换备用模型。"
+    if "timeout" in lower or "timed out" in lower:
+        return "模型请求超时：请检查网络连接/代理状态或稍后重试。"
+    if "connect" in lower or "dns" in lower or "ssl" in lower or "proxy" in lower:
+        return "无法连接到模型服务端点：请检查网络、代理设置或 Base URL。"
+    # 脱敏潜在密钥片段后保留简短诊断
+    sanitized = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", raw)
+    return f"模型调用异常（{type(exc).__name__}）：{sanitized[:180]}" if sanitized else f"模型调用异常（{type(exc).__name__}）"
+
+
+def local_answer(question: str, context: str, *, error_reason: str = "") -> str:
+    """模型未配置或调用失败时的本地降级回答。"""
+    reason_banner = f"> **调用诊断**：{error_reason}\n\n" if error_reason else ""
     if not context.strip():
         return (
+            f"{reason_banner}"
             "## 直接回答\n"
             "现有知识库未直接覆盖这个问题，当前也无法联网或调用模型，因此不能可靠地下结论。\n\n"
             "## 理解路径\n"
@@ -1387,6 +1453,7 @@ def local_answer(question: str, context: str) -> str:
             "当前没有可引用的知识库片段。"
         )
     return (
+        f"{reason_banner}"
         "## 直接回答\n"
         "当前无法调用模型，本次只返回检索到的原文证据，未完成跨资料综合；不能据此给出超出原文的比较、因果或总体优劣结论。\n\n"
         "## 理解路径\n"
@@ -1575,37 +1642,38 @@ def ask_llm(
         if (on_token is not None or on_reasoning is not None) and hasattr(llm, "stream"):
             parser = ThinkTagStreamParser()
             try:
-                for chunk in llm.stream(messages):
-                    if check_active is not None:
-                        check_active()
-                    native_reason = _chunk_reasoning(chunk)
-                    if native_reason:
-                        reason_parts.append(native_reason)
-                        if on_reasoning is not None:
-                            on_reasoning(native_reason)
-                    raw_delta = _chunk_text(chunk)
-                    if raw_delta:
-                        ans_delta, tag_reason = parser.feed(raw_delta)
-                        if tag_reason:
-                            reason_parts.append(tag_reason)
+                with llm_concurrency(check_active=check_active):
+                    for chunk in llm.stream(messages):
+                        if check_active is not None:
+                            check_active()
+                        native_reason = _chunk_reasoning(chunk)
+                        if native_reason:
+                            reason_parts.append(native_reason)
                             if on_reasoning is not None:
-                                on_reasoning(tag_reason)
-                        if ans_delta:
-                            answer_parts.append(ans_delta)
-                            if on_token is not None:
-                                on_token(ans_delta)
-                    chunk_usage = _extract_usage_dict(chunk)
-                    if chunk_usage:
-                        usage_acc = chunk_usage
-                ans_tail, tag_reason_tail = parser.flush()
-                if tag_reason_tail:
-                    reason_parts.append(tag_reason_tail)
-                    if on_reasoning is not None:
-                        on_reasoning(tag_reason_tail)
-                if ans_tail:
-                    answer_parts.append(ans_tail)
-                    if on_token is not None:
-                        on_token(ans_tail)
+                                on_reasoning(native_reason)
+                        raw_delta = _chunk_text(chunk)
+                        if raw_delta:
+                            ans_delta, tag_reason = parser.feed(raw_delta)
+                            if tag_reason:
+                                reason_parts.append(tag_reason)
+                                if on_reasoning is not None:
+                                    on_reasoning(tag_reason)
+                            if ans_delta:
+                                answer_parts.append(ans_delta)
+                                if on_token is not None:
+                                    on_token(ans_delta)
+                        chunk_usage = _extract_usage_dict(chunk)
+                        if chunk_usage:
+                            usage_acc = chunk_usage
+                    ans_tail, tag_reason_tail = parser.flush()
+                    if tag_reason_tail:
+                        reason_parts.append(tag_reason_tail)
+                        if on_reasoning is not None:
+                            on_reasoning(tag_reason_tail)
+                    if ans_tail:
+                        answer_parts.append(ans_tail)
+                        if on_token is not None:
+                            on_token(ans_tail)
                 if answer_parts or reason_parts:
                     return "".join(answer_parts).lstrip("\n"), "".join(reason_parts).strip(), usage_acc
             except Exception as stream_exc:
@@ -1663,4 +1731,7 @@ def ask_llm(
         if check_active is not None:
             check_active()
         logger.exception("知识问答 LLM 调用失败: %s", exc)
-        return local_answer(question, context)
+        err_reason = _summarize_llm_error(exc)
+        if meta_out is not None:
+            meta_out["llm_error"] = err_reason
+        return local_answer(question, context, error_reason=err_reason)

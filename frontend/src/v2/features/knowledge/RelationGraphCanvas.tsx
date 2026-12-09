@@ -10,6 +10,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import {
+  applyNodeChanges,
   Background,
   MarkerType,
   MiniMap,
@@ -375,6 +376,7 @@ export type RelationGraphCanvasProps = {
   selectedEdgeId: string | null;
   focusNodeId?: string | null;
   pendingExcerpt?: PendingBoardExcerpt | null;
+  compact?: boolean;
   onSelectNode: (id: string | null) => void;
   onSelectEdge: (id: string | null) => void;
   onRequestAddNode?: () => void;
@@ -390,6 +392,7 @@ function RelationGraphCanvasInner({
   selectedEdgeId,
   focusNodeId,
   pendingExcerpt,
+  compact = false,
   onSelectNode,
   onSelectEdge,
   onRequestAddNode,
@@ -450,9 +453,9 @@ function RelationGraphCanvasInner({
   const redo = useBoardStore((s) => s.redo);
 
   const [positions, setPositions] = useState<Map<string, { x: number; y: number }>>(new Map());
-  const [liveDragPositions, setLiveDragPositions] = useState<Record<string, { x: number; y: number }>>({});
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [layoutReady, setLayoutReady] = useState(false);
+  const [isNarrowCanvas, setIsNarrowCanvas] = useState(compact);
   const [cluePresetIdx, setCluePresetIdx] = useState(0);
   const [selectedCustomEdgeId, setSelectedCustomEdgeId] = useState<string | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -477,7 +480,6 @@ function RelationGraphCanvasInner({
 
   useEffect(() => {
     setSelectedCustomEdgeId(null);
-    setLiveDragPositions({});
     setSelectedIds(new Set());
     setEditingNoteId(null);
     lastFocusedRef.current = null;
@@ -766,12 +768,32 @@ function RelationGraphCanvasInner({
     [graphId, pinnedNoteMap, overlay.stacks, attachNoteToStack, setBatchPositions],
   );
 
+  useEffect(() => {
+    if (compact) {
+      setIsNarrowCanvas(true);
+      return;
+    }
+    const el = wrapperRef.current;
+    if (!el || typeof ResizeObserver === "undefined") {
+      setIsNarrowCanvas(false);
+      return;
+    }
+    const check = (width: number) => setIsNarrowCanvas(width > 0 && width < 680);
+    check(el.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
+      check(width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [compact, layoutReady]);
+
   const nodeBoxMap = useMemo(() => {
     const map = new Map<string, BoxItem & { parentId?: string | null; isPinned?: boolean }>();
     nodes.forEach((n, index) => {
       const meta = overlay.node_meta[n.id];
       const savedPos = overlay.positions[n.id];
-      const pos = liveDragPositions[n.id] ?? savedPos ?? positions.get(n.id) ?? {
+      const pos = savedPos ?? positions.get(n.id) ?? {
         x: (index % 4) * 276,
         y: Math.floor(index / 4) * 140,
       };
@@ -789,11 +811,10 @@ function RelationGraphCanvasInner({
     for (const pn of overlay.pinnedNotes) {
       if (stackedNoteIds.has(pn.id)) continue;
       const meta = overlay.node_meta[pn.id];
-      const pos = liveDragPositions[pn.id] ?? { x: pn.x, y: pn.y };
       map.set(pn.id, {
         id: pn.id,
-        x: pos.x,
-        y: pos.y,
+        x: pn.x,
+        y: pn.y,
         width: pn.width ?? (pn.kind === "excerpt" ? 268 : 228),
         height: pn.kind === "excerpt" ? 124 : 92,
         locked: meta?.locked === true,
@@ -802,7 +823,7 @@ function RelationGraphCanvasInner({
       });
     }
     return map;
-  }, [nodes, overlay.node_meta, overlay.positions, overlay.pinnedNotes, stackedNoteIds, liveDragPositions, positions]);
+  }, [nodes, overlay.node_meta, overlay.positions, overlay.pinnedNotes, stackedNoteIds, positions]);
 
   const getNodeAbsoluteCenter = useCallback(
     (id: string) => {
@@ -824,12 +845,12 @@ function RelationGraphCanvasInner({
     void setCenter(center.x, center.y, { zoom: 1.05, duration: motionDuration(320) });
   }, [focusNodeId, layoutReady, getNodeAbsoluteCenter, setCenter]);
 
-  const rfNodes: Node[] = useMemo(() => {
+  const baseRfNodes: Node[] = useMemo(() => {
     // 1. Legacy Stage Zones
     const stageNodes: Node[] = overlay.stages.map((st) => ({
       id: st.id,
       className: "v2-stage-rf-node",
-      position: liveDragPositions[st.id] ?? { x: st.x, y: st.y },
+      position: { x: st.x, y: st.y },
       zIndex: -8,
       selected: selectedIds.has(st.id),
       selectable: true,
@@ -870,7 +891,7 @@ function RelationGraphCanvasInner({
     const dividerNodes: Node[] = overlay.dividers.map((div) => ({
       id: div.id,
       type: "boardDivider",
-      position: liveDragPositions[div.id] ?? { x: -120, y: div.y },
+      position: { x: -120, y: div.y },
       zIndex: -5,
       selected: selectedIds.has(div.id),
       connectable: false,
@@ -885,7 +906,7 @@ function RelationGraphCanvasInner({
     const groupNodes: Node[] = overlay.groups.map((grp) => ({
       id: grp.id,
       type: "boardGroup",
-      position: liveDragPositions[grp.id] ?? { x: grp.x, y: grp.y },
+      position: { x: grp.x, y: grp.y },
       zIndex: -3,
       selected: selectedIds.has(grp.id),
       connectable: false,
@@ -913,7 +934,7 @@ function RelationGraphCanvasInner({
       return {
         id: stack.id,
         type: "boardStack",
-        position: liveDragPositions[stack.id] ?? { x: stack.x, y: stack.y },
+        position: { x: stack.x, y: stack.y },
         zIndex: 1,
         selected: selectedIds.has(stack.id),
         data: {
@@ -941,7 +962,7 @@ function RelationGraphCanvasInner({
       const hidden = Boolean(parentId && collapsedGroupIds.has(parentId));
       const locked = meta?.locked === true;
       const savedPos = overlay.positions[n.id];
-      const pos = liveDragPositions[n.id] ?? savedPos ?? positions.get(n.id) ?? {
+      const pos = savedPos ?? positions.get(n.id) ?? {
         x: (index % 4) * 276,
         y: Math.floor(index / 4) * 140,
       };
@@ -987,7 +1008,7 @@ function RelationGraphCanvasInner({
         return {
           id: pn.id,
           type: "spatialCard",
-          position: liveDragPositions[pn.id] ?? { x: pn.x, y: pn.y },
+          position: { x: pn.x, y: pn.y },
           parentId,
           extent: parentId ? "parent" : undefined,
           hidden,
@@ -1018,7 +1039,6 @@ function RelationGraphCanvasInner({
     overlay.node_meta,
     overlay.positions,
     overlay.pinnedNotes,
-    liveDragPositions,
     selectedIds,
     childCountByGroup,
     handleGroupRename,
@@ -1052,13 +1072,45 @@ function RelationGraphCanvasInner({
     pushToast,
   ]);
 
+  const [rfNodesState, setRfNodesState] = useState<Node[]>(baseRfNodes);
+
+  useEffect(() => {
+    setRfNodesState((prev) => {
+      if (prev.length === 0) return baseRfNodes;
+      const prevById = new Map(prev.map((n) => [n.id, n]));
+      return baseRfNodes.map((nextNode) => {
+        const old = prevById.get(nextNode.id);
+        return old?.measured ? { ...nextNode, measured: old.measured } : nextNode;
+      });
+    });
+  }, [baseRfNodes]);
+
+  const validNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const st of overlay.stages) ids.add(st.id);
+    for (const div of overlay.dividers) ids.add(div.id);
+    for (const grp of overlay.groups) ids.add(grp.id);
+    for (const st of overlay.stacks) ids.add(st.id);
+    for (const n of nodes) ids.add(n.id);
+    for (const pn of overlay.pinnedNotes) {
+      if (!stackedNoteIds.has(pn.id)) ids.add(pn.id);
+    }
+    return ids;
+  }, [
+    overlay.stages,
+    overlay.dividers,
+    overlay.groups,
+    overlay.stacks,
+    nodes,
+    overlay.pinnedNotes,
+    stackedNoteIds,
+  ]);
+
   const reduceMotion = prefersReducedMotion();
 
   const rfEdges: Edge[] = useMemo(() => {
-    const validIds = new Set(rfNodes.map((n) => n.id));
-
     const knowledgeEdges: Edge[] = edges
-      .filter((e) => validIds.has(e.from) && validIds.has(e.to))
+      .filter((e) => validNodeIds.has(e.from) && validNodeIds.has(e.to))
       .map((e) => {
         const isSelected = selectedEdgeId === e.id;
         const isIncident =
@@ -1113,7 +1165,7 @@ function RelationGraphCanvasInner({
       });
 
     const userClueEdges: Edge[] = overlay.customEdges
-      .filter((ce) => validIds.has(ce.from) && validIds.has(ce.to))
+      .filter((ce) => validNodeIds.has(ce.from) && validNodeIds.has(ce.to))
       .map((ce) => {
         const isSelected = selectedCustomEdgeId === ce.id;
         const directed = ce.directed !== false;
@@ -1151,7 +1203,7 @@ function RelationGraphCanvasInner({
 
     return [...knowledgeEdges, ...userClueEdges];
   }, [
-    rfNodes,
+    validNodeIds,
     edges,
     overlay.customEdges,
     selectedEdgeId,
@@ -1528,23 +1580,17 @@ function RelationGraphCanvasInner({
   );
 
   const handleNodesChange = useCallback((changes: NodeChange[]) => {
-    let hasPositionChange = false;
+    const incrementalChanges: NodeChange[] = [];
     let hasSelectChange = false;
     for (const change of changes) {
-      if (change.type === "position" && change.position) hasPositionChange = true;
-      else if (change.type === "select") hasSelectChange = true;
+      if (change.type === "position" || change.type === "dimensions") {
+        incrementalChanges.push(change);
+      } else if (change.type === "select") {
+        hasSelectChange = true;
+      }
     }
-    if (hasPositionChange) {
-      setLiveDragPositions((prev) => {
-        let next = prev;
-        for (const change of changes) {
-          if (change.type === "position" && change.position) {
-            if (next === prev) next = { ...prev };
-            next[change.id] = change.position;
-          }
-        }
-        return next;
-      });
+    if (incrementalChanges.length > 0) {
+      setRfNodesState((prev) => applyNodeChanges(incrementalChanges, prev));
     }
     if (hasSelectChange) {
       setSelectedIds((prev) => {
@@ -1597,6 +1643,12 @@ function RelationGraphCanvasInner({
 
   const handleNodeMouseLeave = useCallback(() => {
     onHoverSourceAnchorRef.current?.(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      onHoverSourceAnchorRef.current?.(null);
+    };
   }, []);
 
   const handleNodeClick = useCallback((_event: ReactMouseEvent, node: Node) => {
@@ -1653,6 +1705,7 @@ function RelationGraphCanvasInner({
   );
 
   const handlePaneClick = useCallback(() => {
+    onHoverSourceAnchorRef.current?.(null);
     setSelectedCustomEdgeId(null);
     setSelectedIds((prev) => (prev.size === 0 ? prev : new Set()));
     if (selectedNodeIdRef.current !== null) onSelectNodeRef.current(null);
@@ -1674,12 +1727,6 @@ function RelationGraphCanvasInner({
         });
         if (targetStack) {
           attachNoteToStack(graphId, draggedNode.id, targetStack.id);
-          setLiveDragPositions((prev) => {
-            if (!(draggedNode.id in prev)) return prev;
-            const next = { ...prev };
-            delete next[draggedNode.id];
-            return next;
-          });
           pushToast({ kind: "info", title: `已叠入卡片栈「${targetStack.title}」` });
           return;
         }
@@ -1711,12 +1758,6 @@ function RelationGraphCanvasInner({
             rel,
             draggedNode.id.startsWith("pnote-"),
           );
-          setLiveDragPositions((prev) => {
-            if (!(draggedNode.id in prev)) return prev;
-            const next = { ...prev };
-            delete next[draggedNode.id];
-            return next;
-          });
           pushToast({ kind: "info", title: `已将卡片归入分组「${targetGroup.title}」` });
           return;
         }
@@ -1750,17 +1791,6 @@ function RelationGraphCanvasInner({
         groupPositions,
         pinnedNotePositions,
         stackPositions,
-      });
-
-      setLiveDragPositions((prev) => {
-        let next = prev;
-        for (const n of movedList) {
-          if (n.id in next) {
-            if (next === prev) next = { ...prev };
-            delete next[n.id];
-          }
-        }
-        return next;
       });
     },
     [
@@ -1872,25 +1902,36 @@ function RelationGraphCanvasInner({
         onDragOver={handleCanvasDragOver}
         onDragLeave={handleCanvasDragLeave}
         onDrop={handleCanvasDrop}
+        onMouseLeave={handleNodeMouseLeave}
         className={cn("relative h-full w-full bg-[var(--bg-app)]", dropActive && "v2-board-drop-active")}
       >
         {/* Top Compact Clue Preset Bar */}
-        <div className="v2-glass-bar v2-board-clue-bar">
-          <span className="text-[var(--ink-muted)] hidden sm:inline">双击空白建卡 · 拖右上角圆点连线</span>
-          <span className="h-3.5 w-px bg-[var(--border-default)] hidden sm:inline-block" />
+        <div
+          className={cn(
+            "v2-glass-bar v2-board-clue-bar",
+            isNarrowCanvas && "flex-nowrap whitespace-nowrap",
+          )}
+        >
+          {!isNarrowCanvas ? (
+            <>
+              <span className="text-[var(--ink-muted)] hidden sm:inline">双击空白建卡 · 拖右上角圆点连线</span>
+              <span className="h-3.5 w-px bg-[var(--border-default)] hidden sm:inline-block" />
+            </>
+          ) : null}
           {CLUE_EDGE_PRESETS.map((preset, idx) => (
             <button
               key={preset.label}
               type="button"
+              title={isNarrowCanvas ? `连线预设：${preset.label}（双击空白建卡 · 拖右上角圆点连线）` : undefined}
               onClick={() => setCluePresetIdx(idx)}
-              className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs transition-colors"
+              className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs whitespace-nowrap shrink-0 transition-colors"
               style={{
                 backgroundColor: cluePresetIdx === idx ? `${preset.color}1f` : "transparent",
                 color: cluePresetIdx === idx ? preset.color : "var(--ink-secondary)",
                 fontWeight: cluePresetIdx === idx ? 600 : 400,
               }}
             >
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: preset.color }} />
+              <span className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: preset.color }} />
               {preset.label}
             </button>
           ))}
@@ -2268,7 +2309,7 @@ function RelationGraphCanvasInner({
                   onClick={() =>
                     void setCenter(sec.x, sec.y, { zoom: 0.95, duration: motionDuration(280) })
                   }
-                  className="h-3 w-3 rounded-full transition-transform hover:scale-125"
+                  className="h-3 w-3 rounded-full transition-transform hover:scale-110"
                   style={{ backgroundColor: sec.color }}
                 />
               </SimpleTooltip>
@@ -2488,7 +2529,7 @@ function RelationGraphCanvasInner({
         ) : null}
 
         <ReactFlow
-          nodes={rfNodes}
+          nodes={rfNodesState}
           edges={rfEdges}
           nodeTypes={NODE_TYPES}
           fitView
@@ -2510,7 +2551,9 @@ function RelationGraphCanvasInner({
           onConnectStart={handleConnectStart}
           onConnect={handleConnect}
           onConnectEnd={handleConnectEnd}
+          onNodeDragStart={handleNodeMouseLeave}
           onNodeDragStop={handleNodeDragStop}
+          onMoveStart={handleNodeMouseLeave}
           onNodesDelete={handleNodesDelete}
           onEdgesDelete={handleEdgesDelete}
           onNodeMouseEnter={handleNodeMouseEnter}

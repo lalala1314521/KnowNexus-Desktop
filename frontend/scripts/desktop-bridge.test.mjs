@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(here, "..");
@@ -58,7 +59,13 @@ test("boardStore and notesExtensionStore guard 409 single-flight concurrency and
   const hydratorSrc = read("frontend/src/v2/lib/workspaceHydrator.ts");
   assert.match(hydratorSrc, /isTemporaryAnnotationId/);
   assert.match(hydratorSrc, /refreshSeq/);
-  assert.match(hydratorSrc, /missingLocalNotes/);
+  assert.match(hydratorSrc, /isServerWorkspaceEmpty/);
+  assert.match(hydratorSrc, /shouldRecoverLocalWorkspace/);
+  assert.doesNotMatch(
+    hydratorSrc,
+    /missingLocalNotes/,
+    "must not re-POST individually deleted rows into a populated remote DB",
+  );
   assert.match(hydratorSrc, /localNotesExist && !serverNotesExist/);
 });
 
@@ -144,4 +151,440 @@ test("frameless native desktop shell removes browser tabs/status bar and wires B
 
   const windowRs = read("src-tauri/src/window.rs");
   assert.match(windowRs, /fnv1a_32_hex/);
+});
+
+async function loadTsModule(relPath, extraStubs = {}) {
+  const entryPath = path.join(repoRoot, relPath);
+  const result = await esbuild.build({
+    entryPoints: [entryPath],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    target: "es2022",
+    jsx: "automatic",
+    plugins: [
+      {
+        name: "test-stubs",
+        setup(build) {
+          build.onResolve({ filter: /\.css$/ }, (args) => ({
+            path: args.path,
+            namespace: "empty-css",
+          }));
+          build.onLoad({ filter: /.*/, namespace: "empty-css" }, () => ({
+            contents: "",
+            loader: "js",
+          }));
+          for (const [spec, code] of Object.entries(extraStubs)) {
+            const re = new RegExp(`^${spec.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+            build.onResolve({ filter: re }, () => ({ path: spec, namespace: "inline-stub" }));
+          }
+          build.onLoad({ filter: /.*/, namespace: "inline-stub" }, (args) => ({
+            contents: extraStubs[args.path],
+            loader: "js",
+          }));
+        },
+      },
+    ],
+  });
+  const code = result.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+  return import(dataUrl);
+}
+
+function createMemoryStorage() {
+  const store = new Map();
+  let setCount = 0;
+  return {
+    get setCount() {
+      return setCount;
+    },
+    resetCount() {
+      setCount = 0;
+    },
+    getItem(key) {
+      return store.has(key) ? store.get(key) : null;
+    },
+    setItem(key, value) {
+      setCount += 1;
+      store.set(String(key), String(value));
+    },
+    removeItem(key) {
+      store.delete(String(key));
+    },
+    clear() {
+      store.clear();
+    },
+  };
+}
+
+function withMockBrowserGlobals(fn) {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const storage = createMemoryStorage();
+  const mockWin = {
+    localStorage: storage,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  };
+  globalThis.window = mockWin;
+  globalThis.document = {
+    documentElement: {
+      dataset: {},
+      setAttribute() {},
+      removeAttribute() {},
+    },
+    querySelector: () => null,
+  };
+  return Promise.resolve()
+    .then(() => fn({ storage, mockWin }))
+    .finally(() => {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+      globalThis.fetch = prevFetch;
+    });
+}
+
+test("Audit #9 & #24: islandStore normalizes zIndex into [30..34] and defers localStorage writes during drag", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
+    const mod = await loadTsModule("frontend/src/v2/stores/islandStore.ts", {
+      "../../api": "export const api = { workspaceUpsertWindowLayout: () => Promise.resolve({}) };",
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync: () => {} } };",
+    });
+
+    const { ISLAND_Z_MIN, ISLAND_Z_MAX, normalizeIslandZIndices, useIslandStore } = mod;
+    assert.equal(ISLAND_Z_MIN, 30);
+    assert.equal(ISLAND_Z_MAX, 34);
+
+    // Corrupted legacy zIndex values (including > 50 that used to cover modals) clamp into [30..34]
+    const corrupted = {
+      ask: { id: "ask", mode: "floating", x: 100, y: 100, width: 400, height: 500, zIndex: 999 },
+      notes: { id: "notes", mode: "floating", x: 120, y: 120, width: 400, height: 500, zIndex: 88 },
+      radar: { id: "radar", mode: "closed", x: 140, y: 140, width: 390, height: 500, zIndex: -5 },
+      typography: { id: "typography", mode: "closed", x: 160, y: 160, width: 340, height: 440, zIndex: 70 },
+      toc: { id: "toc", mode: "closed", x: 40, y: 88, width: 280, height: 460, zIndex: 55 },
+    };
+    const normalized = normalizeIslandZIndices(corrupted);
+    const zValues = Object.values(normalized).map((i) => i.zIndex).sort((a, b) => a - b);
+    assert.deepEqual(zValues, [30, 31, 32, 33, 34]);
+    assert.equal(normalized.ask.zIndex, 34);
+    assert.equal(normalized.notes.zIndex, 33);
+    assert.equal(normalized.radar.zIndex, 30);
+
+    // Repeatedly focusing islands 60 times must never exceed zIndex 34
+    const ids = ["ask", "notes", "radar", "typography", "toc"];
+    for (let i = 0; i < 60; i += 1) {
+      useIslandStore.getState().bringToFront(ids[i % ids.length]);
+    }
+    const afterLoop = Object.values(useIslandStore.getState().islands).map((it) => it.zIndex);
+    assert.ok(afterLoop.every((z) => z >= 30 && z <= 34), `zIndex escaped [30..34]: ${afterLoop}`);
+    assert.equal(useIslandStore.getState().islands.toc.zIndex, 34);
+
+    // Drag moves with persist:false must NOT touch localStorage until commitIslandLayout()
+    storage.resetCount();
+    useIslandStore.getState().moveIsland("ask", 210, 140, { persist: false });
+    useIslandStore.getState().moveIsland("ask", 240, 160, { persist: false });
+    useIslandStore.getState().resizeIsland("ask", 480, 600, { persist: false });
+    assert.equal(storage.setCount, 0, "drag/resize frames must not write localStorage");
+    assert.equal(useIslandStore.getState().islands.ask.x, 240);
+    assert.equal(useIslandStore.getState().islands.ask.width, 480);
+    useIslandStore.getState().commitIslandLayout();
+    assert.equal(storage.setCount, 1, "commitIslandLayout should persist once on pointerup");
+  });
+});
+
+test("Audit #8: cross-window deletions do not resurrect in askSessionStore, workspaceHydrator, or uiStore", async () => {
+  await withMockBrowserGlobals(async () => {
+    const askMod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+      "../../api":
+        "export const api = { workspaceUpsertAskSession: () => Promise.resolve({}), workspaceDeleteAskSession: () => Promise.resolve({ deleted: true }), cancelAskRequest: () => Promise.resolve({}) }; export const createAskRequestId = () => 'req-1';",
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync: () => {} } };",
+    });
+
+    const baseScope = { kind: "all", label: "全部资料", sourceIds: [], sourceVersionIds: [], sourceScopeId: null };
+    const mkSession = (threadId, updatedAt, turns = []) => ({
+      threadId,
+      scope: baseScope,
+      turns,
+      draft: "",
+      webEnabled: false,
+      reasoningEffort: "medium",
+      updatedAt,
+    });
+
+    const merged = askMod.mergeHydratedAskSessions(
+      { "t-keep": mkSession("t-keep", "2026-12-08T10:00:00Z") },
+      {
+        "t-keep": mkSession("t-keep", "2026-12-08T09:00:00Z"),
+        "t-deleted-remote": mkSession("t-deleted-remote", "2026-12-08T11:00:00Z"),
+        "t-running-local": mkSession("t-running-local", "2026-12-08T11:00:00Z"),
+        "t-pending-sync": mkSession("t-pending-sync", "2026-12-08T11:00:00Z"),
+      },
+      {
+        "t-running-local": { ...askMod.IDLE_ASK_RUNTIME, status: "running" },
+      },
+      new Set(["t-pending-sync"]),
+    );
+
+    assert.ok(merged["t-keep"], "server-present session stays");
+    assert.equal(merged["t-deleted-remote"], undefined, "remotely deleted idle session must NOT resurrect");
+    assert.ok(merged["t-running-local"], "actively running local session is preserved");
+    assert.ok(merged["t-pending-sync"], "unsynced new local session is preserved");
+
+    const hydratorMod = await loadTsModule("frontend/src/v2/lib/workspaceHydrator.ts", {
+      "../../api": "export const api = {};",
+      "./desktopBridge": "export const desktopBridge = { window: { onStateSync: () => () => {} } };",
+      "../stores/askSessionStore":
+        "export const normalizeReasoningEffort = (x) => x; export const sanitizeAskTurns = (x) => x || []; export const sessionDisplayTitle = () => ''; export const useAskSessionStore = { getState: () => ({ sessions: {}, hydrateFromWorkspace: () => {} }) };",
+      "../stores/boardStore":
+        "export const normalizeBoardOverlay = (x) => x; export const useBoardStore = { getState: () => ({ byGraph: {}, hydrateFromWorkspace: () => {} }) };",
+      "../stores/islandStore":
+        "export const ISLAND_LAYOUT_KEY = 'reader-islands'; export const useIslandStore = { getState: () => ({ islands: {}, hydrateFromWorkspace: () => {} }) };",
+      "../stores/notesExtensionStore":
+        "export const decodeRelationLabel = () => ({ kind: 'supports' }); export const isTemporaryAnnotationId = () => false; export const useNotesExtensionStore = { getState: () => ({ standaloneNotes: [], extensionsById: {}, links: [], hydrateFromWorkspace: () => {} }) };",
+      "../stores/uiStore":
+        "export const DESKTOP_PREFS_LAYOUT_KEY = 'desktop-prefs'; export const useUiStore = { getState: () => ({ collections: [], exportPrefsPayload: () => ({}), hydrateCollectionsFromWorkspace: () => {}, hydratePrefsFromWorkspace: () => {} }) };",
+    });
+
+    const emptySnap = {
+      spaces: [],
+      standalone_notes: [],
+      annotation_extensions: {},
+      note_links: [],
+      board_overlays: {},
+      window_layouts: {},
+      ask_ui_sessions: [],
+    };
+    const populatedSnap = {
+      ...emptySnap,
+      window_layouts: { "desktop-prefs": { payload: { theme: "light" } } },
+    };
+    const localWithNote = {
+      standalone_notes: [{ id: "note-1", title: "Old", content: "Body" }],
+    };
+
+    assert.equal(hydratorMod.isServerWorkspaceEmpty(emptySnap), true);
+    assert.equal(hydratorMod.isServerWorkspaceEmpty(populatedSnap), false);
+    assert.equal(hydratorMod.shouldRecoverLocalWorkspace(emptySnap, localWithNote), true);
+    assert.equal(
+      hydratorMod.shouldRecoverLocalWorkspace(populatedSnap, localWithNote),
+      false,
+      "must NOT re-migrate deleted local notes into an already populated remote DB",
+    );
+    assert.equal(hydratorMod.shouldRecoverLocalWorkspace(emptySnap, {}), false);
+
+    // uiStore exLibrisBySource adopts server truth (deletions propagate when no local sync pending)
+    const uiMod = await loadTsModule("frontend/src/v2/stores/uiStore.ts", {
+      "../../api": "export const api = { workspaceUpsertWindowLayout: () => Promise.resolve({}) };",
+      "../lib/desktopBridge":
+        "export const desktopBridge = { window: { emitStateSync: () => {} }, app: { setCloseAction: async () => true } };",
+    });
+    uiMod.useUiStore.setState({
+      exLibrisBySource: {
+        "src-keep": { sourceId: "src-keep", title: "Keep", stampedAt: "2026-12-08T10:00:00Z", reflection: "", annotationCount: 0, paletteIndex: 0 },
+        "src-deleted": { sourceId: "src-deleted", title: "Deleted", stampedAt: "2026-12-08T10:00:00Z", reflection: "", annotationCount: 0, paletteIndex: 1 },
+      },
+    });
+    uiMod.useUiStore.getState().hydratePrefsFromWorkspace({
+      exLibrisBySource: {
+        "src-keep": { sourceId: "src-keep", title: "Keep", stampedAt: "2026-12-08T10:00:00Z", reflection: "done", annotationCount: 2, paletteIndex: 0 },
+      },
+    });
+    const nextEx = uiMod.useUiStore.getState().exLibrisBySource;
+    assert.ok(nextEx["src-keep"]);
+    assert.equal(nextEx["src-deleted"], undefined, "deleted exLibris stamp must not linger after server sync");
+  });
+});
+
+test("Audit #10: notesExtensionStore returns honest Promise<boolean> and protects dirty edits from hydration", async () => {
+  await withMockBrowserGlobals(async () => {
+    let updateMode = "ok";
+    let createCalls = 0;
+    globalThis.__testNotesMock = {
+      workspaceUpdateNote: async () => {
+        if (updateMode === "fail") throw new Error("network down");
+        if (updateMode === "404") {
+          const err = new Error("not found");
+          err.status = 404;
+          throw err;
+        }
+        return {};
+      },
+      workspaceCreateNote: async () => {
+        createCalls += 1;
+        return {};
+      },
+    };
+
+    const notesMod = await loadTsModule("frontend/src/v2/stores/notesExtensionStore.ts", {
+      "../../api": `
+        export class ApiHttpError extends Error {
+          constructor(msg, status) { super(msg); this.status = status; }
+        }
+        export const api = {
+          workspaceUpdateNote: (...args) => globalThis.__testNotesMock.workspaceUpdateNote(...args).catch((e) => {
+            if (e && e.status === 404) throw new ApiHttpError(e.message, 404);
+            throw e;
+          }),
+          workspaceCreateNote: (...args) => globalThis.__testNotesMock.workspaceCreateNote(...args),
+          workspaceDeleteNote: async () => ({ deleted: true }),
+          workspaceCreateNoteLink: async () => ({ id: "srv-link-1" }),
+          workspaceDeleteNoteLink: async () => ({ deleted: true }),
+        };
+      `,
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync: () => {} } };",
+      "./annotationStore": "export const registerAnnotationIdReconciler = () => {};",
+    });
+
+    const store = notesMod.useNotesExtensionStore;
+    const created = store.getState().addStandaloneNote({ title: "Draft", body: "Initial" });
+
+    updateMode = "ok";
+    assert.equal(await store.getState().updateStandaloneNote(created.id, { body: "Saved v1" }), true);
+
+    updateMode = "fail";
+    assert.equal(await store.getState().updateStandaloneNote(created.id, { body: "Failed v2" }), false);
+
+    updateMode = "404";
+    const beforeCreate = createCalls;
+    assert.equal(await store.getState().updateStandaloneNote(created.id, { body: "Recovered v3" }), true);
+    assert.equal(createCalls, beforeCreate + 1, "404 recovery should recreate missing note on server");
+
+    // Dirty note must NOT be clobbered by cross-window hydration
+    store.getState().setStandaloneNoteDirty(created.id, true);
+    store.getState().hydrateFromWorkspace({
+      extensionsById: {},
+      standaloneNotes: [{ ...created, body: "Stale server text" }],
+      links: [],
+    });
+    assert.equal(
+      store.getState().standaloneNotes.find((n) => n.id === created.id)?.body,
+      "Recovered v3",
+      "dirty note being edited must not be overwritten by hydration",
+    );
+    store.getState().setStandaloneNoteDirty(created.id, false);
+    delete globalThis.__testNotesMock;
+  });
+});
+
+test("Audit #7 & #11-fe: api.ts enforces tiered long timeouts and sends optional title in parseSource FormData", async () => {
+  await withMockBrowserGlobals(async () => {
+    const captured = [];
+    globalThis.fetch = async (url, init) => {
+      captured.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, data: { content: "hello", preview: {}, source_name: "Custom Title" } }),
+      };
+    };
+
+    const apiMod = await loadTsModule("frontend/src/api.ts");
+    assert.equal(apiMod.API_TIMEOUT_LONG_MS, 180_000);
+    assert.equal(apiMod.API_TIMEOUT_GALAXY_REFRESH_MS, 210_000);
+    assert.equal(apiMod.API_TIMEOUT_VAULT_IMPORT_MS, 300_000);
+
+    await apiMod.api.parseSource({ text: "# Heading\nBody", title: "  Custom Title  " });
+    assert.equal(captured.length, 1);
+    assert.ok(captured[0].init.body instanceof FormData);
+    assert.equal(captured[0].init.body.get("text"), "# Heading\nBody");
+    assert.equal(captured[0].init.body.get("title"), "Custom Title");
+  });
+});
+
+test("Audit #6, #10, #18 & #19: recursive tag filter, stable job key, WCAG AA muted ink, and fullLabel search", async () => {
+  await withMockBrowserGlobals(async () => {
+    const sidebarMod = await loadTsModule("frontend/src/v2/components/desktop/DesktopSidebar.tsx", {
+      "../../api/queries": "export const useLibraryOverviewQuery=()=>({}); export const useSourcesQuery=()=>({}); export const useTrashQuery=()=>({});",
+      "../../lib/desktopBridge": "export const desktopBridge={}; export const isMacPlatform=()=>false; export const isTauriDesktop=()=>false;",
+      "../../stores/annotationStore": "export const getAllAnnotations=()=>[]; export const useAnnotationStore=()=>({});",
+      "../../stores/contextMenuStore": "export const useContextMenuStore=()=>({});",
+      "../../stores/notesExtensionStore": "export const useNotesExtensionStore=()=>({});",
+      "../../stores/taskStore": "export const useTaskStore=()=>({});",
+      "../../stores/uiStore": "export const COLLECTION_COLORS=[]; export const useUiStore=()=>({});",
+      "../ui/BrandMark": "export const BrandMark=()=>null;",
+      "../ui/Dialog": "export const Dialog=()=>null; export const DialogContent=()=>null;",
+      "../ui/Input": "export const FieldLabel=()=>null; export const Input=()=>null;",
+      "../ui/Button": "export const Button=()=>null;",
+      "../ui/ThemeToggleIcon": "export const ThemeSwitch=()=>null; export const ThemeToggleIcon=()=>null;",
+      "../ui/Tooltip": "export const SimpleTooltip=()=>null; export const TooltipProvider=()=>null;",
+      "../ui/AssociativeGlyph": "export const AssociativeGlyph=()=>null;",
+      "../../lib/noteSyntax": "export const extractNoteTags=()=>[];",
+      "../../lib/cn": "export const cn=(...a)=>a.filter(Boolean).join(' ');",
+      "../../lib/tagTree": "export const buildNestedTagTree=()=>[]; export const normalizeTagPath=(s)=>s;",
+    });
+
+    const tree = [
+      {
+        segment: "ai",
+        fullPath: "ai",
+        count: 5,
+        children: [
+          { segment: "attention", fullPath: "ai/attention", count: 3, children: [] },
+          { segment: "rlhf", fullPath: "ai/rlhf", count: 2, children: [] },
+        ],
+      },
+      {
+        segment: "math",
+        fullPath: "math",
+        count: 2,
+        children: [{ segment: "linear", fullPath: "math/linear", count: 2, children: [] }],
+      },
+    ];
+    const matchedSub = sidebarMod.filterTagTree(tree, "attention");
+    assert.equal(matchedSub.length, 1);
+    assert.equal(matchedSub[0].fullPath, "ai");
+    assert.deepEqual(
+      matchedSub[0].children.map((c) => c.fullPath),
+      ["ai/attention"],
+    );
+    assert.equal(sidebarMod.filterTagTree(tree, "ai")[0].children.length, 2);
+    assert.deepEqual(sidebarMod.filterTagTree(tree, "no-such-tag"), []);
+
+    // Audit #10: TaskTray buildActiveJobIdsKey ignores progress/stage churn and array order
+    const taskTrayMod = await loadTsModule("frontend/src/v2/app/TaskTray.tsx", {
+      "../../api": "export const api={};",
+      "../api/queries": "export const useInvalidateWorkspace=()=>()=>{};",
+      "../components/ui/Button": "export const Button=()=>null;",
+      "../components/ui/MicroMotion": "export const AnimatedCheck=()=>null;",
+      "../lib/desktopBridge": "export const desktopBridge={}; export const isDetachedWindow=()=>false; export const isMacPlatform=()=>false;",
+      "../stores/taskStore": "export const useTaskStore=()=>({});",
+      "../stores/uiStore": "export const useUiStore=()=>({});",
+    });
+    const keyA = taskTrayMod.buildActiveJobIdsKey([
+      { id: "t2", status: "generating", jobId: "job-2" },
+      { id: "t1", status: "generating", jobId: "job-1" },
+      { id: "t3", status: "done", jobId: "job-3" },
+    ]);
+    const keyB = taskTrayMod.buildActiveJobIdsKey([
+      { id: "t1", status: "generating", jobId: "job-1" },
+      { id: "t2", status: "generating", jobId: "job-2" },
+    ]);
+    assert.equal(keyA, keyB, "activeJobIdsKey must be stable across ordering and non-generating tasks");
+    assert.equal(keyA, "t1:job-1|t2:job-2");
+    assert.equal(taskTrayMod.buildActiveJobIdsKey([{ id: "t1", status: "done", jobId: "job-1" }]), "");
+  });
+
+  const taskTraySrc = read("frontend/src/v2/app/TaskTray.tsx");
+  assert.match(taskTraySrc, /const sidebarHidden = detached \|\| zenMode;/);
+  assert.match(taskTraySrc, /\[activeJobIdsKey,/);
+
+  // Audit #6 & #19 CSS: no hover:brightness-95 filter bloat & WCAG AA --ink-muted
+  const nodesSrc = read("frontend/src/v2/features/knowledge/SpatialBoardNodes.tsx");
+  assert.doesNotMatch(nodesSrc, /hover:brightness-95/);
+  const globalsSrc = read("frontend/src/v2/styles/globals.css");
+  assert.match(globalsSrc, /--ink-muted:\s*#5c667a/i);
+  assert.match(globalsSrc, /--ink-muted:\s*#8892a8/i);
+
+  // Audit #18: GalaxySigmaCanvas layout depends only on [data] & search matches fullLabel
+  const galaxySrc = read("frontend/src/v2/features/galaxy/GalaxySigmaCanvas.tsx");
+  assert.match(galaxySrc, /\}, \[data\]\);/);
+  assert.match(galaxySrc, /\(attrs\.fullLabel \|\| attrs\.label\)\.toLowerCase\(\)\.includes\(needle\)/);
 });

@@ -127,8 +127,20 @@ pub(crate) fn resolve_repo_root() -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn has_quit_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| {
+        let trimmed = arg.as_ref().trim();
+        trimmed.eq_ignore_ascii_case("--quit") || trimmed.eq_ignore_ascii_case("/quit")
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let quit_requested = has_quit_flag(std::env::args().skip(1));
     let sidecar_manager = Arc::new(SidecarManager::disconnected());
     let sidecar_for_setup = Arc::clone(&sidecar_manager);
     let sidecar_for_exit = Arc::clone(&sidecar_manager);
@@ -139,8 +151,12 @@ pub fn run() {
         .manage(PendingOpenQueue::empty())
         .manage(commands::ExportedFilesAllowlist::new())
         .plugin(tauri_plugin_single_instance::init(|app_handle, args, _cwd| {
-            window::focus_main_window(app_handle);
             let forwarded: Vec<String> = args.into_iter().skip(1).collect();
+            if has_quit_flag(&forwarded) {
+                commands::quit_app(app_handle.clone());
+                return;
+            }
+            window::focus_main_window(app_handle);
             files::handle_external_args(app_handle, forwarded);
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -209,14 +225,21 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            if quit_requested {
+                // Launched with `--quit`/`/quit` when no existing instance was running:
+                // return immediately without spawning Sidecar, tray, or windows.
+                return Ok(());
+            }
             let boot_started = Instant::now();
             app.manage(PreferencesState::load(app.handle()));
             app.manage(WindowStateStore::load(app.handle()));
             app.manage(RecentFilesStore::load(app.handle()));
             let handle = app.handle();
-            if let Err(err) = sidecar_for_setup.start(handle) {
-                eprintln!("[KnowNexus] Sidecar 启动告警: {err}");
-            }
+
+            // Mark initial Sidecar boot pending before creating the main window so early IPC
+            // calls see `"starting"` and wait cleanly while displaying immediate window feedback.
+            sidecar_for_setup.prepare_async_startup();
+
             if let Err(err) = menu::setup_app_menu(handle) {
                 eprintln!("[KnowNexus] 应用菜单初始化告警: {err}");
             }
@@ -228,16 +251,33 @@ pub fn run() {
                 sidecar_for_setup.shutdown();
                 std::io::Error::other(err)
             })?;
+
+            // Start Python Sidecar asynchronously so the main window renders immediately even
+            // when antivirus cold-scans the bundled PyInstaller executable.
             let startup_args: Vec<String> = std::env::args().skip(1).collect();
-            files::handle_external_args(handle, startup_args);
+            let bg_handle = handle.clone();
+            let bg_sidecar = Arc::clone(&sidecar_for_setup);
+            std::thread::spawn(move || {
+                if let Err(err) = bg_sidecar.start_initial(&bg_handle) {
+                    eprintln!("[KnowNexus] Sidecar 启动告警: {err}");
+                }
+                bg_sidecar.finish_async_startup();
+                files::handle_external_args(&bg_handle, startup_args);
+            });
+
             eprintln!(
-                "[KnowNexus] 桌面壳初始化完成，耗时 {} ms",
+                "[KnowNexus] 主窗口已就绪（Sidecar 后台启动中），窗口初始化耗时 {} ms",
                 boot_started.elapsed().as_millis()
             );
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("Failed to initialize KnowNexus Tauri application");
+
+    if quit_requested {
+        app.cleanup_before_exit();
+        return;
+    }
 
     app.run(move |app_handle, event| {
         if let RunEvent::Exit = event {
@@ -251,7 +291,19 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::atomic_write_bytes;
+    use super::{atomic_write_bytes, has_quit_flag};
+
+    #[test]
+    fn detects_quit_cli_flags_case_insensitively() {
+        assert!(has_quit_flag(["--quit"]));
+        assert!(has_quit_flag(["/quit"]));
+        assert!(has_quit_flag(["  --QUIT  "]));
+        assert!(has_quit_flag(["--foo", "/QUIT", "doc.pdf"]));
+        assert!(!has_quit_flag(["--quiet"]));
+        assert!(!has_quit_flag(["quit.md"]));
+        assert!(!has_quit_flag(["--quit-now"]));
+        assert!(!has_quit_flag(Vec::<String>::new()));
+    }
 
     #[test]
     fn atomic_write_bytes_overwrites_cleanly_and_preserves_target_on_failure() {

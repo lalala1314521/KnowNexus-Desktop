@@ -5,6 +5,22 @@ import socket
 from urllib.parse import urlparse
 
 
+_FAKE_IP_TUN_NET = ipaddress.ip_network("198.18.0.0/15")
+_INTERNAL_TLDS = (".local", ".localhost", ".internal", ".lan", ".home", ".arpa")
+
+
+def _is_tun_fake_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, host: str) -> bool:
+    """桌面端 TUN 代理（Clash / Mihomo / Sing-box）常将公网域名映射到 198.18.0.0/15 虚拟地址。
+    仅对含公开后缀的域名放行该段，字面 IP 与所有内网/回环/元数据段仍严格禁止。
+    """
+    return (
+        isinstance(ip, ipaddress.IPv4Address)
+        and ip in _FAKE_IP_TUN_NET
+        and "." in host
+        and not host.endswith(_INTERNAL_TLDS)
+    )
+
+
 def is_internal_url(url: str) -> bool:
     """拒绝非 HTTP(S)、凭据 URL、内网字面地址及解析到非公网 IP 的主机。"""
     try:
@@ -16,7 +32,7 @@ def is_internal_url(url: str) -> bool:
     if (parsed.scheme.lower() not in {"http", "https"} or not host
             or parsed.username is not None or parsed.password is not None):
         return True
-    if host.endswith((".local", ".localhost")) or host == "localhost":
+    if host.endswith(_INTERNAL_TLDS) or host == "localhost":
         return True
     try:
         ip = ipaddress.ip_address(host)
@@ -36,7 +52,8 @@ def is_internal_url(url: str) -> bool:
         return True
     for address in addresses:
         try:
-            if not ipaddress.ip_address(address[4][0]).is_global:
+            resolved_ip = ipaddress.ip_address(address[4][0])
+            if not resolved_ip.is_global and not _is_tun_fake_ip(resolved_ip, host):
                 return True
         except ValueError:
             return True

@@ -298,7 +298,7 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
 
   return (
     <div
-      className="v2-spatial-card group relative select-none text-left leading-snug px-3 py-2.5 pr-7 transition-shadow"
+      className="v2-spatial-card group relative select-none text-left leading-snug px-3 py-2.5 pr-7 transition-all"
       style={cardStyle}
     >
       <span
@@ -398,7 +398,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
   return (
     <div
       className={cn(
-        "v2-spatial-card group relative rounded-xl border px-3 py-2.5 pr-7 text-left transition-shadow",
+        "v2-spatial-card group relative rounded-xl border px-3 py-2.5 pr-7 text-left transition-all",
         isExcerpt && "v2-excerpt-card",
       )}
       style={{
@@ -481,7 +481,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
               onJumpToAnchor?.(note.sourceAnchor!);
             }}
             title="点击回跳原文并高亮此摘录"
-            className="nodrag nopan inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[11px] font-medium transition-colors hover:brightness-95"
+            className="nodrag nopan inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[11px] font-medium transition-opacity hover:opacity-90"
             style={{ backgroundColor: `${note.color}20`, color: note.color }}
           >
             <FileText className="h-3 w-3 shrink-0" />
@@ -651,7 +651,7 @@ export const BoardStackNode = memo(function BoardStackNode({ data, selected }: N
 
   return (
     <div
-      className="v2-board-stack relative rounded-2xl border overflow-visible transition-shadow"
+      className="v2-board-stack relative rounded-2xl border overflow-visible transition-all"
       style={{
         width: stack.width,
         backgroundColor: "var(--bg-surface)",

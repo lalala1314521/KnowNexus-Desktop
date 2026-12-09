@@ -6,7 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, File, UploadFile
+from fastapi import APIRouter, File, Query, Response, UploadFile
 from fastapi.responses import FileResponse
 
 from app.config import config
@@ -442,4 +442,30 @@ def workspace_get_attachment(attachment_id: str):
         target,
         media_type=_IMAGE_MIME_BY_EXT.get(ext, "application/octet-stream"),
         headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@router.get("/workspace/image-proxy")
+def workspace_proxy_remote_image(url: str = Query(..., min_length=8, max_length=2048)):
+    """SSRF 安全的远程图片代理（供 Markdown/网页资料在防盗链或离线缓存前加载图片）。"""
+    from app.tools.web_fetcher import fetch_remote_image
+
+    try:
+        raw, mime = fetch_remote_image(url.strip())
+    except ValueError as exc:
+        raise ApiError(str(exc), status=400) from None
+    except Exception as exc:
+        raise ApiError(f"无法加载远程图片：{exc}", status=502) from None
+
+    headers = {
+        "Cache-Control": "private, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if mime.lower().startswith("image/svg+xml"):
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers=headers,
     )

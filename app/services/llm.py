@@ -150,7 +150,12 @@ def build_llm(
     if provider == "openai_compatible":
         from app.services.model_profiles import normalize_endpoint_url
 
-        normalized_url = normalize_endpoint_url(provider, endpoint_url) or endpoint_url
+        normalized_url = (
+            normalize_endpoint_url(provider, endpoint_url)
+            or endpoint_url
+            or getattr(config, "OPENAI_COMPATIBLE_BASE_URL", None)
+            or "https://api.openai.com/v1"
+        )
         is_deepseek_endpoint = (
             "deepseek" in str(normalized_url or "").lower()
             or "deepseek" in str(selected_model or "").lower()

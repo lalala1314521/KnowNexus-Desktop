@@ -17,6 +17,40 @@ export type IslandWindowState = {
 
 const STORAGE_KEY = "nexus-v2-islands";
 export const ISLAND_LAYOUT_KEY = "reader-islands";
+export const ISLAND_Z_MIN = 30;
+export const ISLAND_Z_MAX = 34;
+
+const ISLAND_IDS: ReadonlyArray<IslandPluginId> = ["toc", "typography", "radar", "notes", "ask"];
+
+/**
+ * Re-pack all island z-indices into the bounded range [30..34] while preserving
+ * their relative stacking order (and optionally promoting `topId` to the front).
+ * Guarantees floating islands never exceed z-50 modals or CommandPalette.
+ */
+export function normalizeIslandZIndices(
+  islands: Record<IslandPluginId, IslandWindowState>,
+  topId?: IslandPluginId,
+): Record<IslandPluginId, IslandWindowState> {
+  const ordered = [...ISLAND_IDS].sort((a, b) => {
+    if (topId) {
+      if (a === topId) return 1;
+      if (b === topId) return -1;
+    }
+    const za = Number.isFinite(islands[a]?.zIndex) ? islands[a].zIndex : ISLAND_Z_MIN;
+    const zb = Number.isFinite(islands[b]?.zIndex) ? islands[b].zIndex : ISLAND_Z_MIN;
+    if (za !== zb) return za - zb;
+    return ISLAND_IDS.indexOf(a) - ISLAND_IDS.indexOf(b);
+  });
+
+  const next = { ...islands };
+  ordered.forEach((key, idx) => {
+    const zIndex = Math.min(ISLAND_Z_MAX, ISLAND_Z_MIN + idx);
+    if (next[key].zIndex !== zIndex) {
+      next[key] = { ...next[key], zIndex };
+    }
+  });
+  return next;
+}
 
 function defaultIslands(): Record<IslandPluginId, IslandWindowState> {
   return {
@@ -91,10 +125,10 @@ function parseIslandsRecord(raw: unknown): Record<IslandPluginId, IslandWindowSt
         typeof item.height === "number" && Number.isFinite(item.height)
           ? Math.min(820, Math.max(280, item.height))
           : base[key].height,
-      zIndex: typeof item.zIndex === "number" ? item.zIndex : base[key].zIndex,
+      zIndex: typeof item.zIndex === "number" && Number.isFinite(item.zIndex) ? item.zIndex : base[key].zIndex,
     };
   }
-  return base;
+  return normalizeIslandZIndices(base);
 }
 
 function loadIslands(): Record<IslandPluginId, IslandWindowState> {
@@ -137,37 +171,43 @@ type IslandStoreState = {
   closeIsland: (id: IslandPluginId) => void;
   toggleIsland: (id: IslandPluginId, preferredMode?: Exclude<IslandDisplayMode, "closed">) => void;
   setIslandMode: (id: IslandPluginId, mode: IslandDisplayMode) => void;
-  moveIsland: (id: IslandPluginId, x: number, y: number) => void;
-  resizeIsland: (id: IslandPluginId, width: number, height: number) => void;
+  moveIsland: (id: IslandPluginId, x: number, y: number, options?: { persist?: boolean }) => void;
+  resizeIsland: (
+    id: IslandPluginId,
+    width: number,
+    height: number,
+    options?: { persist?: boolean },
+  ) => void;
+  commitIslandLayout: () => void;
   bringToFront: (id: IslandPluginId) => void;
   resetLayout: () => void;
   hydrateFromWorkspace: (payload: Record<string, unknown>) => void;
 };
 
 const initial = loadIslands();
-const initialMaxZ = Math.max(32, ...Object.values(initial).map((i) => i.zIndex));
 
 export const useIslandStore = create<IslandStoreState>((set, get) => ({
   islands: initial,
-  nextZ: initialMaxZ + 1,
+  nextZ: ISLAND_Z_MAX,
 
   openIsland: (id, preferredMode) => {
-    const { islands, nextZ } = get();
+    const { islands } = get();
     const cur = islands[id];
     const mode: IslandDisplayMode =
       preferredMode ?? (cur.mode === "closed" ? "floating" : cur.mode);
 
-    const nextIslands: Record<IslandPluginId, IslandWindowState> = { ...islands };
+    const draft: Record<IslandPluginId, IslandWindowState> = { ...islands };
     if (mode === "docked-right") {
-      for (const key of Object.keys(nextIslands) as IslandPluginId[]) {
-        if (key !== id && nextIslands[key].mode === "docked-right") {
-          nextIslands[key] = { ...nextIslands[key], mode: "closed" };
+      for (const key of Object.keys(draft) as IslandPluginId[]) {
+        if (key !== id && draft[key].mode === "docked-right") {
+          draft[key] = { ...draft[key], mode: "closed" };
         }
       }
     }
-    nextIslands[id] = { ...cur, mode, zIndex: nextZ };
+    draft[id] = { ...cur, mode };
+    const nextIslands = normalizeIslandZIndices(draft, id);
     saveIslands(nextIslands);
-    set({ islands: nextIslands, nextZ: nextZ + 1 });
+    set({ islands: nextIslands, nextZ: ISLAND_Z_MAX });
   },
 
   closeIsland: (id) => {
@@ -195,7 +235,7 @@ export const useIslandStore = create<IslandStoreState>((set, get) => ({
     }
   },
 
-  moveIsland: (id, x, y) => {
+  moveIsland: (id, x, y, options) => {
     const { islands } = get();
     const nextIslands = {
       ...islands,
@@ -205,11 +245,13 @@ export const useIslandStore = create<IslandStoreState>((set, get) => ({
         y: Math.round(y),
       },
     };
-    saveIslands(nextIslands);
     set({ islands: nextIslands });
+    if (options?.persist !== false) {
+      saveIslands(nextIslands);
+    }
   },
 
-  resizeIsland: (id, width, height) => {
+  resizeIsland: (id, width, height, options) => {
     const { islands } = get();
     const nextIslands = {
       ...islands,
@@ -219,29 +261,37 @@ export const useIslandStore = create<IslandStoreState>((set, get) => ({
         height: Math.round(Math.min(820, Math.max(280, height))),
       },
     };
-    saveIslands(nextIslands);
     set({ islands: nextIslands });
+    if (options?.persist !== false) {
+      saveIslands(nextIslands);
+    }
+  },
+
+  commitIslandLayout: () => {
+    saveIslands(get().islands);
   },
 
   bringToFront: (id) => {
-    const { islands, nextZ } = get();
-    if (islands[id].zIndex >= nextZ - 1) return;
-    const nextIslands = { ...islands, [id]: { ...islands[id], zIndex: nextZ } };
+    const { islands } = get();
+    const alreadyTop =
+      islands[id].zIndex === ISLAND_Z_MAX &&
+      ISLAND_IDS.every((other) => other === id || islands[other].zIndex < ISLAND_Z_MAX);
+    if (alreadyTop) return;
+    const nextIslands = normalizeIslandZIndices(islands, id);
     saveIslands(nextIslands);
-    set({ islands: nextIslands, nextZ: nextZ + 1 });
+    set({ islands: nextIslands, nextZ: ISLAND_Z_MAX });
   },
 
   resetLayout: () => {
-    const fresh = defaultIslands();
+    const fresh = normalizeIslandZIndices(defaultIslands());
     saveIslands(fresh);
-    set({ islands: fresh, nextZ: 34 });
+    set({ islands: fresh, nextZ: ISLAND_Z_MAX });
   },
 
   hydrateFromWorkspace: (payload) => {
     if (islandSyncTimer) return;
     const parsed = parseIslandsRecord(payload);
-    const maxZ = Math.max(32, ...Object.values(parsed).map((i) => i.zIndex));
     saveIslands(parsed, false);
-    set({ islands: parsed, nextZ: maxZ + 1 });
+    set({ islands: parsed, nextZ: ISLAND_Z_MAX });
   },
 }));

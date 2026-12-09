@@ -18,7 +18,7 @@ import stat
 import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from app.config import PROJECT_ROOT, config
@@ -31,6 +31,124 @@ BACKUP_DIR_ENV = "KNOWNEXUS_BACKUP_DIR"
 BACKUP_LABEL_MAX_LENGTH = 120
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _BACKUP_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_NOTE_ATTACHMENTS_DIR_NAME = "note_attachments"
+
+
+def _is_safe_attachment_relpath(relpath: str) -> bool:
+    """校验笔记附件相对路径，阻断 zip-slip、绝对路径、反斜杠、驱动器前缀与隐藏文件。"""
+    if not isinstance(relpath, str) or not relpath:
+        return False
+    if "\x00" in relpath or "\\" in relpath or relpath.startswith("/"):
+        return False
+    if PurePosixPath(relpath).is_absolute() or Path(relpath).is_absolute():
+        return False
+    parts = relpath.split("/")
+    for part in parts:
+        if not part or part in {".", ".."} or part.startswith(".") or ":" in part:
+            return False
+    return True
+
+
+def _safe_child_path(root: Path, relpath: str) -> Path:
+    """在根目录内安全解析相对路径并确保无路径穿越与符号链接逃逸。"""
+    if not _is_safe_attachment_relpath(relpath):
+        raise BackupError(f"笔记附件路径不安全：{relpath}")
+    resolved_root = root.resolve()
+    current = root
+    for part in relpath.split("/"):
+        current = current / part
+        if current.exists() and is_link_like(current):
+            raise BackupError(f"笔记附件路径包含符号链接：{relpath}")
+    resolved_target = current.resolve()
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise BackupError(f"笔记附件路径越界：{relpath}")
+    return current
+
+
+def _scan_note_attachments(attachments_dir: Path) -> dict[str, dict]:
+    """扫描数据目录下的 note_attachments/ 并计算全部普通文件的 SHA-256 与大小。"""
+    if not attachments_dir.exists():
+        return {}
+    if is_link_like(attachments_dir) or not attachments_dir.is_dir():
+        raise BackupError("笔记附件目录不能是符号链接或非目录")
+    records: dict[str, dict] = {}
+    for current, dirnames, filenames in os.walk(attachments_dir, followlinks=False):
+        current_path = Path(current)
+        for dirname in list(dirnames):
+            sub_dir = current_path / dirname
+            if is_link_like(sub_dir):
+                raise BackupError(f"笔记附件目录含有符号链接：{dirname}")
+            if dirname.startswith("."):
+                dirnames.remove(dirname)
+        for filename in sorted(filenames):
+            if filename.startswith(".") and filename.endswith(".tmp"):
+                continue
+            file_path = current_path / filename
+            if is_link_like(file_path) or not file_path.is_file():
+                raise BackupError(f"笔记附件目录含有符号链接或非普通文件：{filename}")
+            rel_posix = file_path.relative_to(attachments_dir).as_posix()
+            if not _is_safe_attachment_relpath(rel_posix):
+                raise BackupError(f"笔记附件路径不安全：{rel_posix}")
+            records[rel_posix] = {
+                "sha256": _hash_file(file_path),
+                "size": file_path.stat().st_size,
+            }
+    return records
+
+
+def _parse_manifest_attachments(manifest: dict) -> dict[str, dict] | None:
+    """解析清单中的 note_attachments；旧版不含该字段时返回 None 以保持向后兼容。"""
+    if _NOTE_ATTACHMENTS_DIR_NAME not in manifest:
+        return None
+    raw_items = manifest.get(_NOTE_ATTACHMENTS_DIR_NAME)
+    if not isinstance(raw_items, list):
+        raise BackupError("备份清单的笔记附件列表格式无效")
+    attachments: dict[str, dict] = {}
+    for item in raw_items:
+        if not isinstance(item, dict):
+            raise BackupError("备份清单含有无效的笔记附件项")
+        name = item.get("name")
+        digest = item.get("sha256")
+        size = item.get("size")
+        if (
+            not isinstance(name, str)
+            or not _is_safe_attachment_relpath(name)
+            or name in attachments
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+            or type(size) is not int
+            or size < 0
+        ):
+            raise BackupError("备份清单含有无效或重复的笔记附件项")
+        attachments[name] = {"sha256": digest, "size": size}
+    return attachments
+
+
+def _copy_preserved_attachments(existing_dir: Path, staging_root: Path) -> None:
+    """恢复旧版不含 note_attachments 字段的备份时，安全保留现有数据目录中的笔记附件。"""
+    if not existing_dir.is_dir() or is_link_like(existing_dir):
+        return
+    staged_attachments = staging_root / _NOTE_ATTACHMENTS_DIR_NAME
+    staged_attachments.mkdir(exist_ok=True)
+    for current, dirnames, filenames in os.walk(existing_dir, followlinks=False):
+        current_path = Path(current)
+        dirnames[:] = [
+            name for name in dirnames
+            if not name.startswith(".") and not is_link_like(current_path / name)
+        ]
+        for filename in sorted(filenames):
+            if filename.startswith("."):
+                continue
+            src_file = current_path / filename
+            if is_link_like(src_file) or not src_file.is_file():
+                continue
+            rel_posix = src_file.relative_to(existing_dir).as_posix()
+            if not _is_safe_attachment_relpath(rel_posix):
+                continue
+            dst_file = _safe_child_path(staged_attachments, rel_posix)
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_file, dst_file)
 
 
 class BackupError(ValueError):
@@ -182,10 +300,15 @@ def create_backup(
 
     target = Path(destination).expanduser().resolve()
     object_dir = database.parent / "source_objects"
+    attachments_dir = database.parent / _NOTE_ATTACHMENTS_DIR_NAME
     if target.exists():
         raise BackupError("备份目标已存在；请指定一个全新的目录")
-    if target == database.parent or target.is_relative_to(object_dir.resolve()):
-        raise BackupError("备份目标不能位于数据库目录或原件对象目录内")
+    if (
+        target == database.parent
+        or target.is_relative_to(object_dir.resolve())
+        or target.is_relative_to(attachments_dir.resolve())
+    ):
+        raise BackupError("备份目标不能位于数据库目录、原件对象目录或附件目录内")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     stage = target.with_name(f".{target.name}.staging-{uuid4().hex}")
@@ -235,6 +358,19 @@ def create_backup(
                 raise BackupError(f"备份中的原件对象校验失败：{key}")
             copied_objects.append({"key": key, **record})
 
+        stored_attachments = _scan_note_attachments(attachments_dir)
+        copied_attachments: list[dict] = []
+        attachments_snapshot = stage / _NOTE_ATTACHMENTS_DIR_NAME
+        attachments_snapshot.mkdir()
+        for rel_name, record in sorted(stored_attachments.items()):
+            original = _safe_child_path(attachments_dir, rel_name)
+            copied = _safe_child_path(attachments_snapshot, rel_name)
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, copied)
+            if copied.stat().st_size != record["size"] or _hash_file(copied) != record["sha256"]:
+                raise BackupError(f"备份中的笔记附件校验失败：{rel_name}")
+            copied_attachments.append({"name": rel_name, **record})
+
         manifest = {
             "schema_version": BACKUP_SCHEMA_VERSION,
             "created_at": created_at,
@@ -242,6 +378,7 @@ def create_backup(
             "database_name": database.name,
             "database_sha256": _hash_file(db_snapshot),
             "objects": copied_objects,
+            _NOTE_ATTACHMENTS_DIR_NAME: copied_attachments,
         }
         (stage / MANIFEST_NAME).write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -255,6 +392,7 @@ def create_backup(
         "path": str(target),
         "database": database.name,
         "object_count": len(stored_objects),
+        "attachment_count": len(copied_attachments),
         "database_sha256": manifest["database_sha256"],
         "created_at": created_at,
         "label": normalized_label,
@@ -296,6 +434,7 @@ def _read_manifest(backup: Path) -> tuple[dict, Path, Path]:
                 or not isinstance(size, int) or size < 0):
             raise BackupError("备份清单含有无效或重复的对象项")
         seen.add(key)
+    _parse_manifest_attachments(manifest)
     return manifest, backup / database_name, backup / "source_objects"
 
 
@@ -338,6 +477,7 @@ def verify_backup(backup_path: str | Path) -> dict:
         "errors": errors,
         "checked_files": 0,
         "object_count": 0,
+        "attachment_count": 0,
         "database_bytes": 0,
         "created_at": None,
         "manifest_sha256": None,
@@ -348,7 +488,9 @@ def verify_backup(backup_path: str | Path) -> dict:
         errors.append(str(exc))
         return report
 
+    manifest_attachments = _parse_manifest_attachments(manifest)
     report["object_count"] = len(manifest["objects"])
+    report["attachment_count"] = len(manifest_attachments) if manifest_attachments is not None else 0
     created_at = manifest.get("created_at")
     if isinstance(created_at, str) and created_at.strip():
         report["created_at"] = created_at.strip()
@@ -404,6 +546,63 @@ def verify_backup(backup_path: str | Path) -> dict:
                     errors.append(f"备份原件对象大小与清单不一致：{key}")
                 if digest != record["sha256"]:
                     errors.append(f"备份原件对象散列与清单不一致：{key}")
+
+    if manifest_attachments is not None:
+        attachments_dir = backup / _NOTE_ATTACHMENTS_DIR_NAME
+        if manifest_attachments:
+            if is_link_like(attachments_dir) or not attachments_dir.is_dir():
+                errors.append("备份缺少笔记附件目录")
+            else:
+                actual_attachments: set[str] = set()
+                for current, dirnames, filenames in os.walk(attachments_dir, followlinks=False):
+                    current_path = Path(current)
+                    for dirname in list(dirnames):
+                        sub_dir = current_path / dirname
+                        if is_link_like(sub_dir):
+                            errors.append(f"备份笔记附件目录含有符号链接：{dirname}")
+                            dirnames.remove(dirname)
+                    for filename in sorted(filenames):
+                        file_path = current_path / filename
+                        rel_posix = file_path.relative_to(attachments_dir).as_posix()
+                        if is_link_like(file_path) or not file_path.is_file():
+                            errors.append(f"备份笔记附件含有符号链接或非普通文件：{rel_posix}")
+                            continue
+                        actual_attachments.add(rel_posix)
+                for extra in sorted(actual_attachments - set(manifest_attachments)):
+                    errors.append(f"备份笔记附件目录含有清单未列出的文件：{extra}")
+                for rel_name, record in sorted(manifest_attachments.items()):
+                    try:
+                        path = _safe_child_path(attachments_dir, rel_name)
+                    except BackupError as exc:
+                        errors.append(str(exc))
+                        continue
+                    if is_link_like(path) or not path.is_file():
+                        errors.append(f"备份笔记附件缺失或不是普通文件：{rel_name}")
+                        continue
+                    try:
+                        size = path.stat().st_size
+                        digest = _hash_file(path)
+                    except OSError as exc:
+                        errors.append(f"备份笔记附件无法读取：{rel_name}（{exc}）")
+                        continue
+                    report["checked_files"] += 1
+                    if size != record["size"]:
+                        errors.append(f"备份笔记附件大小与清单不一致：{rel_name}")
+                    if digest != record["sha256"]:
+                        errors.append(f"备份笔记附件散列与清单不一致：{rel_name}")
+        elif attachments_dir.exists():
+            if is_link_like(attachments_dir) or not attachments_dir.is_dir():
+                errors.append("备份笔记附件目录无效")
+            else:
+                for current, dirnames, filenames in os.walk(attachments_dir, followlinks=False):
+                    current_path = Path(current)
+                    for dirname in list(dirnames):
+                        if is_link_like(current_path / dirname):
+                            errors.append(f"备份笔记附件目录含有符号链接：{dirname}")
+                            dirnames.remove(dirname)
+                    for filename in sorted(filenames):
+                        rel_posix = (current_path / filename).relative_to(attachments_dir).as_posix()
+                        errors.append(f"备份笔记附件目录含有清单未列出的文件：{rel_posix}")
 
     if database_hash_matches:
         # 数据库引用与清单一致性属于恢复前置条件；数据库散列不可信时不再叠加判断。
@@ -561,6 +760,20 @@ def restore_backup(backup_path: str | Path, destination: str | Path) -> dict:
         if path.stat().st_size != record["size"] or _hash_file(path) != record["sha256"]:
             raise BackupError(f"备份原件对象校验失败：{key}")
 
+    manifest_attachments = _parse_manifest_attachments(manifest)
+    source_attachments = backup / _NOTE_ATTACHMENTS_DIR_NAME
+    if manifest_attachments is not None:
+        if not source_attachments.is_dir() or is_link_like(source_attachments):
+            if manifest_attachments:
+                raise BackupError("备份缺少笔记附件目录")
+        else:
+            actual_attachments = _scan_note_attachments(source_attachments)
+            if set(actual_attachments) != set(manifest_attachments):
+                raise BackupError("备份笔记附件文件与清单不一致")
+            for rel_name, record in manifest_attachments.items():
+                if actual_attachments.get(rel_name) != record:
+                    raise BackupError(f"备份笔记附件校验失败：{rel_name}")
+
     target.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
     try:
@@ -570,6 +783,16 @@ def restore_backup(backup_path: str | Path, destination: str | Path) -> dict:
         object_target.mkdir()
         for key in manifest_objects:
             shutil.copyfile(source_objects / key, object_target / key)
+        if manifest_attachments is not None:
+            attachments_target = stage / _NOTE_ATTACHMENTS_DIR_NAME
+            attachments_target.mkdir()
+            for rel_name, record in sorted(manifest_attachments.items()):
+                src_att = _safe_child_path(source_attachments, rel_name)
+                dst_att = _safe_child_path(attachments_target, rel_name)
+                dst_att.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_att, dst_att)
+                if dst_att.stat().st_size != record["size"] or _hash_file(dst_att) != record["sha256"]:
+                    raise BackupError(f"恢复后的笔记附件校验失败：{rel_name}")
         _sqlite_check(db_path)
         if _database_objects(db_path) != references:
             raise BackupError("恢复后的数据库资料对象索引不一致")
@@ -582,6 +805,7 @@ def restore_backup(backup_path: str | Path, destination: str | Path) -> dict:
         "path": str(target),
         "database_path": str(target / manifest["database_name"]),
         "object_count": len(manifest_objects),
+        "attachment_count": len(manifest_attachments) if manifest_attachments is not None else 0,
         "database_sha256": manifest["database_sha256"],
     }
 
@@ -615,9 +839,22 @@ def prepare_restore_staging(
         item["key"]: {"sha256": item["sha256"], "size": item["size"]}
         for item in manifest["objects"]
     }
+    manifest_attachments = _parse_manifest_attachments(manifest)
+    source_attachments = backup / _NOTE_ATTACHMENTS_DIR_NAME
     db_size = source_db.stat().st_size
-    total_bytes = db_size + sum(item["size"] for item in manifest_objects.values())
-    required_bytes = int(total_bytes * 1.2) + 4 * 1024 * 1024
+    attachment_bytes = (
+        sum(item["size"] for item in manifest_attachments.values())
+        if manifest_attachments is not None
+        else 0
+    )
+    existing_attachments = target_data_dir / _NOTE_ATTACHMENTS_DIR_NAME
+    preserved_attachment_bytes = (
+        _directory_size(existing_attachments)
+        if manifest_attachments is None and existing_attachments.is_dir() and not is_link_like(existing_attachments)
+        else 0
+    )
+    total_bytes = db_size + sum(item["size"] for item in manifest_objects.values()) + attachment_bytes
+    required_bytes = int((total_bytes + preserved_attachment_bytes) * 1.2) + 4 * 1024 * 1024
 
     parent.mkdir(parents=True, exist_ok=True)
     free_bytes = shutil.disk_usage(parent).free
@@ -632,6 +869,7 @@ def prepare_restore_staging(
 
     bytes_done = 0
     files_copied = 0
+    total_files = 1 + len(manifest_objects) + (len(manifest_attachments) if manifest_attachments is not None else 0)
     try:
         _emit("staging", bytes_done, total_bytes, "正在复制数据库快照到暂存目录…")
         staged_db = staging / manifest["database_name"]
@@ -642,7 +880,7 @@ def prepare_restore_staging(
         staged_objects = staging / "source_objects"
         staged_objects.mkdir()
         for key, record in manifest_objects.items():
-            _emit("staging", bytes_done, total_bytes, f"正在复制原件对象 ({files_copied}/{len(manifest_objects) + 1})…")
+            _emit("staging", bytes_done, total_bytes, f"正在复制原件对象 ({files_copied}/{total_files})…")
             src_obj = source_objects / key
             dst_obj = staged_objects / key
             shutil.copyfile(src_obj, dst_obj)
@@ -650,6 +888,23 @@ def prepare_restore_staging(
                 raise BackupError(f"暂存原件校验失败：{key}")
             bytes_done += record["size"]
             files_copied += 1
+
+        if manifest_attachments is not None:
+            staged_attachments = staging / _NOTE_ATTACHMENTS_DIR_NAME
+            staged_attachments.mkdir()
+            for rel_name, record in sorted(manifest_attachments.items()):
+                _emit("staging", bytes_done, total_bytes, f"正在复制笔记附件 ({files_copied}/{total_files})…")
+                src_att = _safe_child_path(source_attachments, rel_name)
+                dst_att = _safe_child_path(staged_attachments, rel_name)
+                dst_att.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_att, dst_att)
+                if dst_att.stat().st_size != record["size"] or _hash_file(dst_att) != record["sha256"]:
+                    raise BackupError(f"暂存笔记附件校验失败：{rel_name}")
+                bytes_done += record["size"]
+                files_copied += 1
+        else:
+            # 向后兼容旧版不含 note_attachments 字段的备份包：保留现有数据目录中的笔记图片附件。
+            _copy_preserved_attachments(existing_attachments, staging)
 
         # Preserve local vault encryption key so restored model_profiles remain decryptable.
         existing_secrets = target_data_dir / "secrets"
@@ -675,6 +930,7 @@ def prepare_restore_staging(
         "bytes": bytes_done,
         "files": files_copied,
         "database_name": manifest["database_name"],
+        "attachment_count": len(manifest_attachments) if manifest_attachments is not None else 0,
     }
 
 

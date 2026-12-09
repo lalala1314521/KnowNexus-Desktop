@@ -276,7 +276,8 @@ type UiState = {
     lineHeight: number;
     width: ReaderWidth;
   }) => void;
-  setSplitRatio: (ratio: number) => void;
+  setSplitRatio: (ratio: number, options?: { persist?: boolean }) => void;
+  commitSplitRatio: () => void;
   resetSplitRatio: () => void;
   setZenMode: (zen: boolean) => void;
   toggleZenMode: () => void;
@@ -337,14 +338,20 @@ export const useUiStore = create<UiState>((set, get) => {
     };
   };
 
+  let prefsSyncInFlight = false;
+
   const schedulePrefsSync = () => {
     if (prefsSyncTimer) clearTimeout(prefsSyncTimer);
     prefsSyncTimer = setTimeout(() => {
       prefsSyncTimer = null;
+      prefsSyncInFlight = true;
       void api
         .workspaceUpsertWindowLayout(DESKTOP_PREFS_LAYOUT_KEY, serializePrefs())
         .then(() => desktopBridge.window.emitStateSync("layouts", DESKTOP_PREFS_LAYOUT_KEY))
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          prefsSyncInFlight = false;
+        });
     }, 350);
   };
 
@@ -490,10 +497,18 @@ export const useUiStore = create<UiState>((set, get) => {
       schedulePrefsSync();
     },
 
-    setSplitRatio: (ratio) => {
+    setSplitRatio: (ratio, options) => {
       const clamped = Math.round(Math.min(72, Math.max(32, ratio)));
-      writeStorage(SPLIT_RATIO_KEY, String(clamped));
       set({ splitRatio: clamped });
+      if (options?.persist !== false) {
+        writeStorage(SPLIT_RATIO_KEY, String(clamped));
+        schedulePrefsSync();
+      }
+    },
+
+    commitSplitRatio: () => {
+      const clamped = Math.round(Math.min(72, Math.max(32, get().splitRatio)));
+      writeStorage(SPLIT_RATIO_KEY, String(clamped));
       schedulePrefsSync();
     },
 
@@ -785,7 +800,7 @@ export const useUiStore = create<UiState>((set, get) => {
     exportPrefsPayload: () => serializePrefs(),
 
     hydratePrefsFromWorkspace: (payload) => {
-      if (prefsSyncTimer || !payload || typeof payload !== "object") return;
+      if (prefsSyncTimer || prefsSyncInFlight || !payload || typeof payload !== "object") return;
       const patch: Partial<UiState> = {};
       if (payload.theme === "light" || payload.theme === "dark" || payload.theme === "system") {
         writeStorage(THEME_KEY, payload.theme);
@@ -868,16 +883,13 @@ export const useUiStore = create<UiState>((set, get) => {
         !Array.isArray(payload.exLibrisBySource)
       ) {
         const incoming = payload.exLibrisBySource as Record<string, ExLibrisEntry>;
-        const mergedEx: Record<string, ExLibrisEntry> = { ...get().exLibrisBySource };
+        const nextEx: Record<string, ExLibrisEntry> = {};
         for (const [sid, entry] of Object.entries(incoming)) {
           if (!entry || typeof entry !== "object") continue;
-          const prev = mergedEx[sid];
-          if (!prev || (entry.stampedAt && (!prev.stampedAt || entry.stampedAt >= prev.stampedAt))) {
-            mergedEx[sid] = entry;
-          }
+          nextEx[sid] = entry;
         }
-        writeStorage(EXLIBRIS_KEY, JSON.stringify(mergedEx));
-        patch.exLibrisBySource = mergedEx;
+        writeStorage(EXLIBRIS_KEY, JSON.stringify(nextEx));
+        patch.exLibrisBySource = nextEx;
       }
       if (Array.isArray(payload.seenMilestoneIds)) {
         const incoming = payload.seenMilestoneIds.filter((x): x is string => typeof x === "string");

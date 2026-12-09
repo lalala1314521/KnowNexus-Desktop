@@ -63,6 +63,16 @@ function formatDuration(ms: number): string {
   return `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`;
 }
 
+export function buildActiveJobIdsKey(
+  tasks: ReadonlyArray<Pick<BackgroundTask, "id" | "status" | "jobId">>,
+): string {
+  return tasks
+    .filter((t) => t.status === "generating" && Boolean(t.jobId))
+    .map((t) => `${t.id}:${t.jobId ?? ""}`)
+    .sort()
+    .join("|");
+}
+
 /**
  * Native Desktop Activity Center:
  * - Zero layout shift: never pushes `<main>` content downward.
@@ -96,12 +106,24 @@ export function TaskTray() {
   const detached = isDetachedWindow();
   const isWorkspaceRoute =
     location.pathname.startsWith("/sources/") || location.pathname === "/ask";
-  const sidebarHidden = detached || (zenMode && isWorkspaceRoute);
+  // AppShell hides DesktopSidebar whenever detached OR zenMode is active on any route.
+  const sidebarHidden = detached || zenMode;
+  const zenHasBottomRightExitPill = zenMode && !detached && !isWorkspaceRoute;
 
-  const activeJobs = useMemo(
-    () => tasks.filter((t) => t.status === "generating" && Boolean(t.jobId)),
-    [tasks],
+  const [isDesktopViewport, setIsDesktopViewport] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 768 : true,
   );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    const update = () => setIsDesktopViewport(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  const activeJobIdsKey = useMemo(() => buildActiveJobIdsKey(tasks), [tasks]);
   const runningTasks = useMemo(
     () => tasks.filter((t) => t.status === "parsing" || t.status === "generating"),
     [tasks],
@@ -164,24 +186,33 @@ export function TaskTray() {
   }, [displayMode, setDisplayMode]);
 
   useEffect(() => {
-    if (activeJobs.length === 0) return;
+    if (!activeJobIdsKey) return;
 
     const pollOnce = () => {
-      for (const task of activeJobs) {
+      const currentJobs = useTaskStore
+        .getState()
+        .tasks.filter((t) => t.status === "generating" && Boolean(t.jobId));
+      for (const task of currentJobs) {
         if (!task.jobId || pollingRef.current.has(task.id)) continue;
         pollingRef.current.add(task.id);
+        const taskId = task.id;
+        const jobId = task.jobId;
         void api
-          .job(task.jobId)
+          .job(jobId)
           .then((snap) => {
+            const latestTask =
+              useTaskStore.getState().tasks.find((t) => t.id === taskId) ?? task;
             const st = (snap.status || "").toLowerCase();
-            const trace = Array.isArray(snap.trace) ? snap.trace : task.trace;
+            const trace = Array.isArray(snap.trace) ? snap.trace : latestTask.trace;
             const totalTokens =
-              snap.total_tokens ?? snap.metrics?.provider_tokens?.total_tokens ?? task.totalTokens;
-            const elapsedMs = snap.elapsed_ms ?? task.elapsedMs;
+              snap.total_tokens ??
+              snap.metrics?.provider_tokens?.total_tokens ??
+              latestTask.totalTokens;
+            const elapsedMs = snap.elapsed_ms ?? latestTask.elapsedMs;
 
             if (st === "completed" || st === "done" || st === "succeeded") {
               const graphId = snap.result?.id || snap.persisted_graph_id || undefined;
-              updateTask(task.id, {
+              updateTask(taskId, {
                 status: "done",
                 stage: "脉络生成完成",
                 progress: 100,
@@ -193,7 +224,7 @@ export function TaskTray() {
               invalidateWorkspace();
               pushToast({
                 kind: "success",
-                title: `「${task.title}」脉络已生成`,
+                title: `「${latestTask.title}」脉络已生成`,
                 action: graphId
                   ? {
                       label: "查看脉络",
@@ -202,9 +233,9 @@ export function TaskTray() {
                   : undefined,
               });
             } else if (st === "cancelled" || st === "canceled") {
-              updateTask(task.id, { status: "cancelled", stage: "已取消", trace, elapsedMs });
+              updateTask(taskId, { status: "cancelled", stage: "已取消", trace, elapsedMs });
             } else if (st === "failed" || st === "error" || st === "timeout") {
-              updateTask(task.id, {
+              updateTask(taskId, {
                 status: "error",
                 stage: st === "timeout" ? "任务超时" : "生成失败",
                 error: snap.error || "生成任务失败",
@@ -213,9 +244,9 @@ export function TaskTray() {
                 elapsedMs,
               });
             } else {
-              updateTask(task.id, {
+              updateTask(taskId, {
                 stage: snap.stage || "正在提取脉络…",
-                progress: typeof snap.progress === "number" ? snap.progress : task.progress,
+                progress: typeof snap.progress === "number" ? snap.progress : latestTask.progress,
                 trace,
                 totalTokens,
                 elapsedMs,
@@ -226,7 +257,7 @@ export function TaskTray() {
             // Keep polling quietly on transient network hiccups.
           })
           .finally(() => {
-            pollingRef.current.delete(task.id);
+            pollingRef.current.delete(taskId);
           });
       }
     };
@@ -234,7 +265,7 @@ export function TaskTray() {
     pollOnce();
     const timer = window.setInterval(pollOnce, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [activeJobs, invalidateWorkspace, navigate, pushToast, updateTask]);
+  }, [activeJobIdsKey, invalidateWorkspace, navigate, pushToast, updateTask]);
 
   if (tasks.length === 0) return null;
 
@@ -311,7 +342,8 @@ export function TaskTray() {
       <div
         data-task-dock="desktop-popover"
         className={cn(
-          "fixed bottom-4 right-4 z-40",
+          "fixed bottom-4 z-40",
+          zenHasBottomRightExitPill ? "left-4" : "right-4",
           !sidebarHidden && "md:hidden",
         )}
       >
@@ -342,15 +374,21 @@ export function TaskTray() {
     );
   }
 
+  const anchorToSidebar = !sidebarHidden && isDesktopViewport;
+
   return (
     <section
       ref={popoverRef}
       aria-label="后台任务中心"
       data-task-dock="desktop-popover"
-      style={sidebarHidden ? undefined : { left: sidebarOffsetPx }}
+      style={
+        anchorToSidebar
+          ? { left: `min(${sidebarOffsetPx}px, max(12px, calc(100vw - 368px)))` }
+          : undefined
+      }
       className={cn(
         "fixed z-40 bottom-3 w-[356px] max-w-[calc(100vw-24px)] rounded-2xl v2-glass-surface v2-popover-content overflow-hidden",
-        sidebarHidden ? "right-4" : "right-3 md:right-auto",
+        anchorToSidebar ? "right-auto" : zenHasBottomRightExitPill ? "left-4" : "right-3",
       )}
     >
       {/* Header */}
@@ -463,7 +501,7 @@ export function TaskTray() {
                   completed
                     ? "bg-[var(--ok-soft)] border-transparent text-[var(--ok)] font-medium"
                     : current
-                      ? "bg-[var(--accent-soft)] border-[var(--accent)]/30 text-[var(--accent)] font-medium"
+                      ? "bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)] font-medium"
                       : failedHere
                         ? "bg-[var(--danger-soft)] border-transparent text-[var(--danger)] font-medium"
                         : "bg-[var(--bg-subtle)] border-transparent text-[var(--ink-muted)]",

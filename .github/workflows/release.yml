@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.1)"
+        description: "Release tag (e.g. v0.3.2)"
         required: false
-        default: "v0.3.1"
+        default: "v0.3.2"
 
 permissions:
   contents: write
@@ -47,7 +47,8 @@ jobs:
         shell: pwsh
         run: |
           uv sync --frozen
-          uv run python -m unittest tests.test_ask_reasoning_telemetry tests.test_search tests.test_doc_parser_and_models tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
+          uv run python -m unittest tests.test_generation_postprocess -v
+          uv run python -m unittest tests.test_generation_frozen_and_web_search tests.test_audit_backend_fixes tests.test_web_fetcher_and_images tests.test_ask_reasoning_telemetry tests.test_search tests.test_doc_parser_and_models tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 
       - name: Install frontend dependencies & verify budgets
         working-directory: frontend
@@ -68,7 +69,9 @@ jobs:
 
       - name: Build Windows NSIS & MSI Release installers
         shell: pwsh
-        run: npx --yes @tauri-apps/cli@2 build --bundles nsis,msi
+        # Pin @tauri-apps/cli to an exact 2.x release (matching tauri-utils 2.10.x in src-tauri/Cargo.lock)
+        # so floating @2 upgrades cannot silently alter NSIS templates or Restart Manager behavior.
+        run: npx --yes @tauri-apps/cli@2.10.0 build --bundles nsis,msi
 
       - name: Prepare bilingual release notes
         shell: pwsh
@@ -90,23 +93,23 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **AI 伴读无缝停靠 + 完整推理与上下文遥测体系**：将流式问答运行态与取消控制提升至全局 Store，浮窗吸附到右侧分屏时正在生成或已生成的回答、轨迹与思考链完整保留且不再被浮空工具坞遮挡；新增 **四档思考强度（关闭 / 轻度 / 标准 / 深度）**、结构化多步**工具调用轨迹**（策略规划、原文分块检索、批注检索、脉络检索、联网检索）、可折叠**模型思考链**（适配 DeepSeek / Anthropic / Moonshot 与 `<think>` 标签模型，不兼容中转站自动降级）及输入栏**上下文窗口环形仪表与 Token 构成明细**；同步修复旧版/残缺本地会话引发的 `#/ask` 异常。
-          - **彻底修复雷达拉入白板与白板双击卡片卡死 + 错误边界兜底**：重构空间白板 React Flow 选择态与事件回调，修复选中卡片后双击触发的状态振荡假死与雷达拉入白板白屏问题，并引入应用级与面板级错误边界（ErrorBoundary）保障界面永不整页卡死。
-          - **藏书票自动落印闭环 &「我的藏书票印册」**：阅读器精读至文末自动触发水彩墨晕「已读落印」盖章并支持记录一句读后感，持久化同步至资料库封面朱砂「已落印」徽章与专属筛选栏；学习周报新增里程碑自动落印与「我的藏书票印册」，支持改感言与单枚高清 PNG 导出。
-          - **水彩海报预览弹窗 & 桌面端原生「另存为」**：周报长图、空间白板海报与藏书票导出升级为统一高清预览弹窗，支持一键复制图片、Tauri 桌面端原生系统「另存为」选择保存路径、保存后显示完整文件路径并一键「打开所在文件夹」。
-          - **双文档对照全库选择 & 概念星图回归真实空态**：解除双文档对照选择器的数量截断（提升至 500 份），支持库内关联推荐置顶、目录折叠分组与模糊搜索；移除概念星图在无概念时的伪造蛇形占位预览，回归清爽真实的空态引导。
-          - **全新演示截图与双语文档刷新**：同步更新 README 与图文功能导览（新增 AI 伴读工作台与藏书票印册实景展示）。
+          - **彻底修复打包版生成线索 84% 失败（`阶段实现源码身份不可验证`）**：为后处理与生成缓存身份校验引入字节码/类结构确定性指纹回退，解决 PyInstaller 独立桌面端无 `.py` 源文件导致生成脉络失败的问题；同时补齐 `AnthropicCompatibleChat` 与默认 `openai_compatible` 端点的模型指纹支持。
+          - **联网搜索开箱即用 + AI 伴读显式联网检索**：新增多级联网引擎（配置 Tavily Key 时优先 Tavily，免 Key 自动回退 Bing RSS 与 Wikipedia API）；AI 伴读开启 `🌐 联网` 后不再受 300 字本地覆盖率与 Tavily Key 限制，始终触发公开联网检索并输出完整工具链轨迹；模型调用异常返回清晰脱敏诊断且不污染会话记忆。
+          - **网页抓取解压、TUN 代理与全链路图片渲染**：修复网页下载双重解压导致的 `Error -3 while decompressing data` 与 TUN Fake-IP（`198.18.0.0/15`）误判拦截；桌面端 CSP 与 `/api/v1/workspace/image-proxy`（含 LRU 缓存、耗时上限与 SVG 沙箱）全链路打通网页图片、HTML `<img>`/`<Frame>`、本地与 Vault 相对路径图片渲染。
+          - **白板连线与交互体验打磨**：修复库内关联雷达「拉入白板」后残留虚线与白板收起时拖拽引力连线位置偏移；重构白板节点拖拽增量更新与窄并行栏单行工具条；学习时间胶囊热力图修复底部悬停抖动，新增连续打卡、月/周标签、高亮峰值日、随机漫游与实时心情条。
+          - **Windows 安装/升级防卡死与数据安全加固**：新增 `--quit` 单实例优雅退出与 NSIS `PREINSTALL`/`PREUNINSTALL` 钩子并锁定 `@tauri-apps/cli@2.10.0`；冷启动即时显示主窗口与连接态提示；联合备份纳入 `note_attachments/` 笔记图片；SQLite `init_db()` 单次化缓存消除读路径写锁；存储目录切换支持先迁移再落盘与失败回滚；恢复准备失败自动回滚 Sidecar 看门狗状态。
+          - **全栈性能与一致性优化**：释放 Entry CSS 预算至 `54.6 KiB / 60 KiB`，分级放宽长耗时接口超时，修复跨窗删除回魂、浮空岛层级泄漏、TaskTray 轮询风暴与笔记保存回执，支持粘贴导入自动提炼标题、概念星图暗色热切换零重算与完整标签高亮搜索、侧栏嵌套标签递归筛选。
 
           ---
 
           ### English Highlights
 
-          - **Seamless Float ↔ Dock AI Companion + Reasoning Effort, Tool Trace, Reasoning Chain & Context Gauge**: Hoisted live ask streaming state and abort control into Zustand so docking or undocking the reader AI island never loses in-flight or completed responses (with clean right-gutter clearance for the floating dock). Added 4-tier **Reasoning Effort** (`Off / Low / Medium / High`), structured multi-step **Tool-Call Trace**, collapsible **Model Reasoning Chain** (supporting DeepSeek, Anthropic, Moonshot & `<think>` models with automatic relay fallback), and a live **Context Window Ring Gauge** with token breakdown; hardened `#/ask` against malformed legacy session turns.
-          - **Fixed Radar-to-Board & Whiteboard Double-Click Freezes + Error Boundaries**: Stabilized React Flow node selection and memoized all canvas handlers so double-clicking an already-selected card smoothly centers without freezing; fixed Radar-to-Board transitions and added app-level and panel-level `ErrorBoundary` fallbacks.
-          - **Automatic Ex-Libris Stamping & Collectible Ex-Libris Album**: Reaching the end of a document triggers an automatic watercolor Ex-Libris stamp with an optional 1-line reflection bar, persisted to Library cover badges, the **Stamped** filter, automatic Report milestone stamps, and the **Ex-Libris Album** with individual PNG export.
-          - **Unified Poster Preview Dialog & Native OS Save As**: Weekly Reports, Spatial Boards, and Ex-Libris PNG exports now open a live preview modal with clipboard copy, native Tauri **Save As** path picker, exact saved-path confirmation, and one-click **Open Folder**.
-          - **Full-Library Dual-Document Compare & Honest Galaxy Empty State**: Removed the 14-item truncation from the compare picker (up to 500 sources with Radar recommendations, collapsible folder groups, and fuzzy filtering) and replaced the synthetic placeholder nebula in Concept Galaxy with a clean empty state and source quick-jump chips.
-          - **Refreshed Documentation & Showcase Screenshots**: Updated bilingual README and Feature Showcase with freshly captured synthetic screenshots including the new AI Companion Workbench and Ex-Libris Album views.
+          - **Fixed Packaged Clue/Graph Generation Failure at 84% (`阶段实现源码身份不可验证`)**: Added deterministic bytecode & class-structure implementation identity fallback for post-processing and pipeline cache fingerprints when running from PyInstaller frozen bundles without `.py` source files, and added `model_fingerprint()` support for `AnthropicCompatibleChat` and default `openai_compatible` endpoints.
+          - **Zero-Config Web Search & Explicit AI Companion Web Lookup**: Upgraded `web_search` to a multi-tier engine (Tavily when configured, automatic keyless Bing RSS + Wikipedia API fallback); toggling **Web Search** in AI Companion now runs reliably even when local document coverage is high, reports clear tool traces, and surfaces sanitized LLM error diagnostics without polluting thread history.
+          - **Web Fetcher Decompression, TUN Proxy & End-to-End Image Rendering**: Fixed double-decompression (`Error -3`) and TUN Fake-IP (`198.18.0.0/15`) false blocks for public domains; enabled remote/local/Vault Markdown and HTML `<img>` rendering via updated Tauri CSP and a hardened `/api/v1/workspace/image-proxy` with LRU cache, time budget, and SVG CSP sandbox.
+          - **Whiteboard Tether Fixes & Interactive Learning Heatmap**: Fixed lingering dashed tethers after Radar-to-Board and collapsed-board drag tail misalignment; upgraded whiteboard dragging to incremental node updates with a compact narrow-pane toolbar; eliminated bottom-row heatmap scrollbar jitter and added streaks, month/weekday headers, peak sparkle, random wander, and live mood feedback.
+          - **Windows Installer/Upgrade Reliability & Data Safety**: Pinned `@tauri-apps/cli@2.10.0`, added `--quit` single-instance shutdown + NSIS `PREINSTALL`/`PREUNINSTALL` hooks, instant cold-start window feedback, `note_attachments/` inclusion in joint backups, per-path memoized SQLite `init_db()`, atomic storage-directory migration with rollback, and `abort_restore()` watchdog recovery.
+          - **Full-Stack Performance & Consistency Audit (24 Fixes)**: Reclaimed Entry CSS headroom down to `54.6 KiB / 60 KiB`, added tiered API timeouts, fixed cross-window deletion resurrection, floating-island z-index clamping, TaskTray polling storms, honest async note save feedback, automatic paste-import title extraction, WebGL-preserving Galaxy theme hot-swaps with full-label search, and recursive nested tag filtering.
           '@
           $notes = $notes.Replace("__TAG__", $tag)
           $notes | Set-Content -Path release_notes.md -Encoding utf8

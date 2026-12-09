@@ -1,5 +1,6 @@
 """Batch import a local directory of supported documents (PDF, DOCX, Markdown, TXT, HTML, code, etc.)."""
 
+import inspect
 import mimetypes
 import os
 from pathlib import Path
@@ -85,6 +86,29 @@ def _discover_supported_files(root: Path) -> list[Path]:
     return discovered
 
 
+def _call_parse_document(snapshot: Path, *, original_path: Path, vault_root: Path) -> dict:
+    """Invoke ``parse_document`` with vault asset context while staying compatible with 1-arg test doubles."""
+    kwargs = {
+        "asset_base_dir": original_path.parent,
+        "asset_root": vault_root,
+        "display_name": original_path.name,
+    }
+    side_effect = getattr(parse_document, "side_effect", None)
+    inspect_target = side_effect if callable(side_effect) else parse_document
+    try:
+        sig = inspect.signature(inspect_target)
+        accepts_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )
+        if not accepts_var_kw:
+            kwargs = {key: value for key, value in kwargs.items() if key in sig.parameters}
+    except (TypeError, ValueError):
+        kwargs = {}
+    if kwargs:
+        return parse_document(str(snapshot), **kwargs)
+    return parse_document(str(snapshot))
+
+
 def import_vault(
     vault_path: str,
     limit: int | None = None,
@@ -118,7 +142,11 @@ def import_vault(
                 with TemporaryDirectory(prefix="lca-vault-parse-") as temporary:
                     snapshot = Path(temporary) / path.name
                     snapshot.write_bytes(raw)
-                    parsed = parse_document(str(snapshot))
+                    parsed = _call_parse_document(
+                        snapshot,
+                        original_path=path,
+                        vault_root=root,
+                    )
                 if parsed.get("error"):
                     errors.append(f"{path.name}: {parsed['error']}")
                     continue
@@ -140,8 +168,15 @@ def import_vault(
                     if stored.get("deduplicated"):
                         duplicate_skipped += 1
                         continue
-                    from app.services.source_index import ensure_source_index
-                    ensure_source_index(run_version_id)
+                    from app.services.source_index import ensure_source_index, get_source_index_status
+
+                    idx_status = get_source_index_status(run_version_id)
+                    if not (
+                        idx_status.get("parse_status") == "ready"
+                        and idx_status.get("status") == "ready"
+                        and idx_status.get("active_matches_current")
+                    ):
+                        ensure_source_index(run_version_id)
                     imported += 1
                     continue
 

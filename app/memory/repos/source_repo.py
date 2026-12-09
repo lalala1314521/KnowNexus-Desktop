@@ -2,11 +2,18 @@
 
 import hashlib
 import json
+import logging
 import re
 import uuid
 from datetime import datetime
+from pathlib import Path
 
+from app.config import config
 from app.memory.database import get_connection
+from app.memory.repos import source_index_repo
+
+logger = logging.getLogger(__name__)
+_SAFE_OBJECT_KEY_RE = re.compile(r"^[0-9a-f]{64}(?:\.[a-z0-9]{1,10})?$")
 
 
 def _source(data: dict) -> dict:
@@ -501,16 +508,118 @@ def restore_archived_source(source_id: str) -> bool:
         conn.close()
 
 
-def purge_archived_source(source_id: str) -> bool:
-    """Permanently delete an archived source and its workspace references."""
+def _collect_unreferenced_object_keys(conn, candidate_keys: set[str]) -> set[str]:
+    """Return candidate object_keys that have zero remaining references in source_versions."""
+    orphans: set[str] = set()
+    for key in candidate_keys:
+        clean_key = (key or "").strip()
+        if not clean_key:
+            continue
+        still_used = conn.execute(
+            "SELECT 1 FROM source_versions WHERE object_key = ? LIMIT 1",
+            (clean_key,),
+        ).fetchone()
+        if still_used is None:
+            orphans.add(clean_key)
+    return orphans
+
+
+def _delete_orphan_source_objects(object_keys: set[str]) -> int:
+    """Safely remove unreferenced source_objects/ files strictly within the managed object dir."""
+    if not object_keys:
+        return 0
+    object_dir = Path(config.DATABASE_PATH).expanduser().resolve().parent / "source_objects"
+    if not object_dir.is_dir() or object_dir.is_symlink():
+        return 0
+    try:
+        resolved_dir = object_dir.resolve()
+    except OSError:
+        return 0
+
+    removed = 0
+    for key in sorted(object_keys):
+        if (
+            not isinstance(key, str)
+            or key in {".", ".."}
+            or Path(key).name != key
+            or not _SAFE_OBJECT_KEY_RE.fullmatch(key)
+        ):
+            continue
+        # Re-check after commit in case a concurrent import re-referenced the same content hash.
+        if source_object_is_referenced(key):
+            continue
+        candidate = object_dir / key
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        try:
+            resolved_candidate = candidate.resolve()
+            if resolved_candidate.parent != resolved_dir:
+                continue
+            resolved_candidate.unlink(missing_ok=True)
+            removed += 1
+        except OSError as exc:
+            logger.warning("清理孤立资料原件失败 (%s): %s", key, exc)
+    return removed
+
+
+def delete_source_version(version_id: str) -> bool:
+    """Permanently delete a single source_version, its FTS5 entries, and any unreferenced original."""
+    orphan_keys: set[str] = set()
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, object_key FROM source_versions WHERE id = ?",
+            (version_id,),
+        ).fetchone()
+        if not row:
+            conn.commit()
+            return False
+        candidate_keys = {str(row["object_key"])} if row["object_key"] else set()
+        source_index_repo.delete_fts_for_versions(conn, [version_id])
+        cursor = conn.execute(
+            "DELETE FROM source_versions WHERE id = ?",
+            (version_id,),
+        )
+        if cursor.rowcount > 0 and candidate_keys:
+            orphan_keys = _collect_unreferenced_object_keys(conn, candidate_keys)
+        conn.commit()
+        deleted = cursor.rowcount > 0
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    if deleted and orphan_keys:
+        _delete_orphan_source_objects(orphan_keys)
+    return deleted
+
+
+def purge_archived_source(source_id: str) -> bool:
+    """Permanently delete an archived source, its FTS5 index rows, and unreferenced originals."""
+    orphan_keys: set[str] = set()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT id FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
             (source_id,),
         ).fetchone()
         if not row:
+            conn.commit()
             return False
+        version_rows = conn.execute(
+            "SELECT id, object_key FROM source_versions WHERE source_id = ?",
+            (source_id,),
+        ).fetchall()
+        version_ids = [str(item["id"]) for item in version_rows]
+        candidate_keys = {
+            str(item["object_key"])
+            for item in version_rows
+            if item["object_key"]
+        }
         conn.execute(
             "DELETE FROM space_items WHERE item_type = 'source' AND item_id = ?",
             (source_id,),
@@ -519,19 +628,32 @@ def purge_archived_source(source_id: str) -> bool:
             "DELETE FROM note_links WHERE (from_type = 'source' AND from_id = ?) OR (to_type = 'source' AND to_id = ?)",
             (source_id, source_id),
         )
+        source_index_repo.delete_fts_for_versions(conn, version_ids)
         cursor = conn.execute(
             "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
             (source_id,),
         )
+        if cursor.rowcount > 0 and candidate_keys:
+            orphan_keys = _collect_unreferenced_object_keys(conn, candidate_keys)
         conn.commit()
-        return cursor.rowcount > 0
+        deleted = cursor.rowcount > 0
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
+    if deleted and orphan_keys:
+        _delete_orphan_source_objects(orphan_keys)
+    return deleted
+
 
 def purge_expired_archived_sources(cutoff_iso: str) -> int:
+    orphan_keys: set[str] = set()
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
             """SELECT id FROM source_documents
                WHERE archived_at IS NOT NULL
@@ -539,6 +661,21 @@ def purge_expired_archived_sources(cutoff_iso: str) -> int:
             (cutoff_iso,),
         ).fetchall()
         ids = [str(row["id"]) for row in rows]
+        if not ids:
+            conn.commit()
+            return 0
+        all_version_ids: list[str] = []
+        candidate_keys: set[str] = set()
+        for sid in ids:
+            version_rows = conn.execute(
+                "SELECT id, object_key FROM source_versions WHERE source_id = ?",
+                (sid,),
+            ).fetchall()
+            for item in version_rows:
+                all_version_ids.append(str(item["id"]))
+                if item["object_key"]:
+                    candidate_keys.add(str(item["object_key"]))
+        source_index_repo.delete_fts_for_versions(conn, all_version_ids)
         for sid in ids:
             conn.execute(
                 "DELETE FROM space_items WHERE item_type = 'source' AND item_id = ?",
@@ -552,10 +689,19 @@ def purge_expired_archived_sources(cutoff_iso: str) -> int:
                 "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
                 (sid,),
             )
+        if candidate_keys:
+            orphan_keys = _collect_unreferenced_object_keys(conn, candidate_keys)
         conn.commit()
-        return len(ids)
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
+
+    if orphan_keys:
+        _delete_orphan_source_objects(orphan_keys)
+    return len(ids)
 
 
 def update_source_title(source_id: str, title: str) -> dict | None:

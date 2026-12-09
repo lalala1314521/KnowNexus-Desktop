@@ -8,9 +8,11 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import httpx
@@ -26,17 +28,18 @@ from app.config import (
     resolve_log_dir,
 )
 from app.logging_config import setup_logging
-from app.memory import repository
+from app.memory import database, repository
 from app.memory.database import get_connection, init_db
 from app.services import domain_refresh_jobs, jobs, source_storage
 from app.services.source_backup import BACKUP_DIR_ENV, is_link_like, resolve_backup_dir
+from app.web import dependencies
 from app.web.routers.common import ApiError, ok
 from app.web.sidecar import trigger_shutdown_callback
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 GITHUB_REPO = "lalala1314521/KnowNexus-Desktop"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -179,8 +182,18 @@ def _validate_custom_directory(raw: str | None, *, label: str) -> Path | None:
     return candidate.resolve()
 
 
-def _copy_data_dir_non_destructive(old_dir: Path, new_dir: Path) -> bool:
-    """将已有数据库、原件、附件与密钥复制到新数据目录（若目标已有数据库则不覆盖）。"""
+def _ignore_symlink_entries(directory: str, names: list[str]) -> set[str]:
+    base = Path(directory)
+    return {name for name in names if is_link_like(base / name)}
+
+
+def _copy_data_dir_non_destructive(
+    old_dir: Path,
+    new_dir: Path,
+    *,
+    source_db_path: Path | None = None,
+) -> bool:
+    """安全将已有 SQLite 数据库（经由 sqlite3.Connection.backup）及原件/附件/密钥迁移到新目录。"""
     old_resolved = old_dir.resolve()
     new_resolved = new_dir.resolve()
     if old_resolved == new_resolved or not old_resolved.is_dir():
@@ -190,16 +203,40 @@ def _copy_data_dir_non_destructive(old_dir: Path, new_dir: Path) -> bool:
         return False
 
     copied = False
-    for name in ("learning_agent.db", "learning_agent.db-wal", "learning_agent.db-shm"):
-        src = old_resolved / name
-        if src.is_file() and not is_link_like(src):
-            shutil.copy2(src, new_resolved / name)
-            copied = True
+    src_db = (
+        source_db_path.expanduser().resolve()
+        if source_db_path is not None
+        else old_resolved / "learning_agent.db"
+    )
+    if src_db.is_file() and not is_link_like(src_db):
+        tmp_db = new_resolved / f".learning_agent.db.migrate-{uuid.uuid4().hex}"
+        src_conn = sqlite3.connect(str(src_db), timeout=15.0)
+        dst_conn = sqlite3.connect(str(tmp_db), timeout=15.0)
+        try:
+            src_conn.execute("PRAGMA busy_timeout=15000")
+            src_conn.backup(dst_conn)
+        except Exception:
+            dst_conn.close()
+            src_conn.close()
+            tmp_db.unlink(missing_ok=True)
+            raise
+        else:
+            dst_conn.close()
+            src_conn.close()
+        os.replace(tmp_db, target_db)
+        copied = True
+
     for folder in ("source_objects", "note_attachments", "secrets"):
         src_folder = old_resolved / folder
         if src_folder.is_dir() and not is_link_like(src_folder):
             dst_folder = new_resolved / folder
-            shutil.copytree(src_folder, dst_folder, dirs_exist_ok=True, symlinks=False)
+            shutil.copytree(
+                src_folder,
+                dst_folder,
+                dirs_exist_ok=True,
+                symlinks=False,
+                ignore=_ignore_symlink_entries,
+            )
             copied = True
     return copied
 
@@ -278,12 +315,17 @@ def update_storage_paths(payload: StoragePathsUpdateRequest):
 
     migrated = False
     if payload.data_dir is not None:
-        old_db_dir = Path(config.DATABASE_PATH).expanduser().resolve().parent
+        old_db_path = Path(config.DATABASE_PATH).expanduser().resolve()
+        old_db_dir = old_db_path.parent
         if new_data_dir is not None:
             if payload.migrate_existing and old_db_dir != new_data_dir:
                 try:
-                    migrated = _copy_data_dir_non_destructive(old_db_dir, new_data_dir)
-                except OSError as exc:
+                    migrated = _copy_data_dir_non_destructive(
+                        old_db_dir,
+                        new_data_dir,
+                        source_db_path=old_db_path,
+                    )
+                except (OSError, sqlite3.Error) as exc:
                     raise ApiError(f"迁移现有数据目录失败：{exc}", status=500) from None
             os.environ["KNOWNEXUS_DATA_DIR"] = str(new_data_dir)
             config.KNOWNEXUS_DATA_DIR = str(new_data_dir)
@@ -294,6 +336,8 @@ def update_storage_paths(payload: StoragePathsUpdateRequest):
             os.environ.pop("DATABASE_PATH", None)
             config.KNOWNEXUS_DATA_DIR = ""
             config.DATABASE_PATH = str(resolve_database_path())
+        dependencies.close_graph_runtime()
+        database.reset_init_cache()
         init_db()
 
     if payload.backup_dir is not None:
@@ -401,6 +445,11 @@ def system_shutdown():
     except Exception:
         logger.exception("Sidecar shutdown: domain_refresh_jobs stop failed")
         domain_stopped = False
+
+    try:
+        dependencies.close_graph_runtime()
+    except Exception:
+        logger.exception("Sidecar shutdown: close_graph_runtime failed")
 
     wal_checkpointed = False
     try:

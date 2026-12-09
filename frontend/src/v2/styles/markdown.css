@@ -251,3 +251,17 @@
 .prose-compact ul,
 .prose-compact ol { margin: 0.35em 0; }
 .prose-compact li { margin: 0.15em 0; }
+
+/* Graceful fallback card when an image URL is broken or relative without a base URL */
+.v2-md-img-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  width: 100%;
+  max-width: 560px;
+  margin: 0.75rem 0;
+  padding: 0.65rem 0.85rem;
+  border-radius: 12px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-subtle);
+}

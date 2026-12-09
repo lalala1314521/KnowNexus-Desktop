@@ -363,7 +363,7 @@ export default function SettingsPage() {
       document.body.appendChild(anchor);
       anchor.click();
       document.body.removeChild(anchor);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
       pushToast({ kind: "success", title: "已导出本地工作台状态包" });
     } catch (err) {
       pushToast({ kind: "error", title: "导出失败", description: errorMessage(err) });
@@ -831,7 +831,7 @@ export default function SettingsPage() {
           ...(dirDialogKind === "data" ? { dataDir: nextPath } : {}),
           ...(dirDialogKind === "backup" ? { backupDir: nextPath } : {}),
           ...(dirDialogKind === "logs" ? { logDir: nextPath } : {}),
-          migrateExisting: dirDialogKind === "data" ? dirMigrateExisting && !resetToDefault : false,
+          migrateExisting: dirDialogKind === "data" ? dirMigrateExisting : false,
         });
         if (res.connection.apiBaseUrl || res.connection.authToken) {
           configureApiConnection({
@@ -855,7 +855,7 @@ export default function SettingsPage() {
           ...(dirDialogKind === "data" ? { data_dir: nextPath } : {}),
           ...(dirDialogKind === "backup" ? { backup_dir: nextPath } : {}),
           ...(dirDialogKind === "logs" ? { log_dir: nextPath } : {}),
-          migrate_existing: dirDialogKind === "data" ? dirMigrateExisting && !resetToDefault : false,
+          migrate_existing: dirDialogKind === "data" ? dirMigrateExisting : false,
         });
         await qc.invalidateQueries({ queryKey: ["systemInfo"] });
         await qc.invalidateQueries({ queryKey: ["systemBackups"] });

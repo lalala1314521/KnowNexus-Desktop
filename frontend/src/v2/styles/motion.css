@@ -11,8 +11,6 @@
   --ease-out-crisp: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring-gentle: cubic-bezier(0.22, 1.12, 0.36, 1);
-  --ease-spring: var(--ease-spring-gentle);
-  --ease-out-expo: var(--ease-out-crisp);
   --ease-silk: cubic-bezier(0.22, 1, 0.36, 1);
   --m-on: 1;
   --sheet-o: 1;
@@ -37,8 +35,6 @@
 }
 @keyframes v2-toast-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 @keyframes v2-shimmer { 0% { transform: translateX(-100%); } 100% { transform: translateX(220%); } }
-@keyframes v2-pulse-ring { 0% { transform: scale(0.95); opacity: 0.65; } 70%, 100% { transform: scale(1.6); opacity: 0; } }
-@keyframes v2-contrail-flow { from { background-position: 0 0; } to { background-position: -24px 0; } }
 @keyframes v2-check-draw { 0% { stroke-dasharray: 24; stroke-dashoffset: 24; opacity: 0.4; } 100% { stroke-dasharray: 24; stroke-dashoffset: 0; opacity: 1; } }
 @keyframes v2-star-twinkle { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.76); } }
 
@@ -104,9 +100,7 @@
 
 /* Countdown & preserved micro-interaction utilities */
 .v2-toast-countdown { transform-origin: left; animation: v2-toast-countdown var(--toast-duration, 4200ms) linear forwards; }
-.v2-ease-spring { transition-timing-function: var(--ease-spring); }
 .v2-ease-silk { transition-timing-function: var(--ease-silk); }
-.v2-contrail-track { background-image: repeating-linear-gradient(90deg, var(--accent) 0 5px, transparent 5px 12px); background-size: 24px 100%; animation: v2-contrail-flow 0.9s linear infinite; }
 .v2-check-draw { stroke-dasharray: 24; stroke-dashoffset: 0; animation: v2-check-draw 380ms var(--ease-silk) both; }
 .v2-star-twinkle { transform-origin: center; animation: v2-star-twinkle 2.6s ease-in-out infinite; }
 .v2-star-twinkle-delay { transform-origin: center; animation: v2-star-twinkle 3.2s ease-in-out 0.9s infinite; }

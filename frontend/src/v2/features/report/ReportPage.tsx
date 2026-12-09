@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   AlertCircle,
@@ -14,6 +14,7 @@ import {
   Loader2,
   Pencil,
   RefreshCw,
+  Sparkles,
   Stamp,
   Trash2,
 } from "lucide-react";
@@ -149,8 +150,12 @@ export default function ReportPage() {
 
   const [range, setRange] = useState<DayRange>(7);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [hoveredDate, setHoveredDate] = useState<string | null>(null);
+  const [poppingDate, setPoppingDate] = useState<string | null>(null);
   const [chartMode, setChartMode] = useState<"auto" | "reading" | "knowledge">("auto");
   const [stampingId, setStampingId] = useState<string | null>(null);
+  const stampTimerRef = useRef<number | null>(null);
+  const popTimerRef = useRef<number | null>(null);
   const [exportingPoster, setExportingPoster] = useState(false);
   const [previewPoster, setPreviewPoster] = useState<RenderedPoster | null>(null);
   const [editingExId, setEditingExId] = useState<string | null>(null);
@@ -175,7 +180,21 @@ export default function ReportPage() {
     }
   }, [location.hash, isLoading]);
 
-  // Auto-trigger damped-spring stamp animation for newly unlocked milestones once
+  useEffect(() => {
+    return () => {
+      if (stampTimerRef.current !== null) {
+        window.clearTimeout(stampTimerRef.current);
+        stampTimerRef.current = null;
+      }
+      if (popTimerRef.current !== null) {
+        window.clearTimeout(popTimerRef.current);
+        popTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Auto-trigger damped-spring stamp animation for newly unlocked milestones once.
+  // Managed via ref so updating `seenMilestoneIds` never cancels the animation timer.
   useEffect(() => {
     const newlyUnlocked = achievements.filter(
       (a) => a.unlocked && !seenMilestoneIds.includes(a.id),
@@ -184,8 +203,12 @@ export default function ReportPage() {
     markMilestonesSeen(newlyUnlocked.map((a) => a.id));
     const first = newlyUnlocked[0];
     setStampingId(first.id);
-    const timer = window.setTimeout(() => {
+    if (stampTimerRef.current !== null) {
+      window.clearTimeout(stampTimerRef.current);
+    }
+    stampTimerRef.current = window.setTimeout(() => {
       setStampingId((cur) => (cur === first.id ? null : cur));
+      stampTimerRef.current = null;
     }, 900);
     pushToast({
       kind: "success",
@@ -193,15 +216,19 @@ export default function ReportPage() {
       description: "已自动收藏至你的阶段里程碑藏书票。",
       timeoutMs: 5500,
     });
-    return () => window.clearTimeout(timer);
   }, [achievements, seenMilestoneIds, markMilestonesSeen, pushToast]);
 
   const handleStampReplay = (id: string) => {
     setStampingId(null);
+    if (stampTimerRef.current !== null) {
+      window.clearTimeout(stampTimerRef.current);
+      stampTimerRef.current = null;
+    }
     window.requestAnimationFrame(() => {
       setStampingId(id);
-      window.setTimeout(() => {
+      stampTimerRef.current = window.setTimeout(() => {
         setStampingId((cur) => (cur === id ? null : cur));
+        stampTimerRef.current = null;
       }, 720);
     });
   };
@@ -336,6 +363,86 @@ export default function ReportPage() {
   }, [report?.activity, graphs, sources]);
 
   const focusedDate = selectedDate ?? heatmap.latestActiveDate;
+  const todayDateKey = useMemo(() => toLocalDateKey(new Date().toISOString()) || "", []);
+
+  const heatmapMeta = useMemo(() => {
+    const colCount = Math.max(13, Math.ceil(heatmap.cells.length / 7));
+    const cellByDate = new Map(heatmap.cells.map((c) => [c.date, c]));
+    const activeCells = heatmap.cells.filter((c) => c.count > 0);
+    let peakCell: (typeof heatmap.cells)[number] | null = null;
+    for (const c of activeCells) {
+      if (!peakCell || c.count > peakCell.count) peakCell = c;
+    }
+    const monthLabels: string[] = [];
+    let lastMonth = "";
+    for (let col = 0; col < colCount; col += 1) {
+      const firstCell = heatmap.cells[col * 7];
+      if (!firstCell) {
+        monthLabels.push("");
+        continue;
+      }
+      const m = firstCell.date.slice(5, 7);
+      if (m && m !== lastMonth) {
+        lastMonth = m;
+        monthLabels.push(`${Number(m)}月`);
+      } else {
+        monthLabels.push("");
+      }
+    }
+    const weekdayNames = ["日", "一", "二", "三", "四", "五", "六"];
+    const rowWeekdays = Array.from({ length: 7 }, (_, rowIdx) => {
+      const sample = heatmap.cells[rowIdx];
+      if (!sample || rowIdx % 2 !== 0) return "";
+      const dt = new Date(`${sample.date}T00:00:00`);
+      return Number.isNaN(dt.getTime()) ? "" : weekdayNames[dt.getDay()];
+    });
+    return {
+      colCount,
+      cellByDate,
+      activeCells,
+      peakDate: peakCell?.date ?? null,
+      monthLabels,
+      rowWeekdays,
+    };
+  }, [heatmap.cells]);
+
+  const triggerCellPop = (dateKey: string) => {
+    setSelectedDate(dateKey);
+    setPoppingDate(dateKey);
+    if (popTimerRef.current !== null) {
+      window.clearTimeout(popTimerRef.current);
+    }
+    popTimerRef.current = window.setTimeout(() => {
+      setPoppingDate((cur) => (cur === dateKey ? null : cur));
+      popTimerRef.current = null;
+    }, 360);
+  };
+
+  const handleWanderRandomDay = () => {
+    const pool = heatmapMeta.activeCells;
+    if (pool.length === 0) return;
+    const candidates = pool.length > 1 ? pool.filter((c) => c.date !== focusedDate) : pool;
+    const pick = candidates[Math.floor(Math.random() * candidates.length)] ?? pool[0];
+    if (pick) triggerCellPop(pick.date);
+  };
+
+  const previewDate = hoveredDate ?? focusedDate;
+  const previewMood = useMemo(() => {
+    if (!previewDate) return null;
+    const cell = heatmapMeta.cellByDate.get(previewDate);
+    const level = cell?.level ?? 0;
+    const count = cell?.count ?? 0;
+    const isPeak = heatmapMeta.peakDate !== null && heatmapMeta.peakDate === previewDate;
+    const moodMap = [
+      { emoji: "🌙", label: "静谧蓄力", hint: "留白休息日" },
+      { emoji: "🌱", label: "悄然萌芽", hint: "轻度收录或阅读" },
+      { emoji: "📘", label: "稳步沉淀", hint: "持续推进知识脉络" },
+      { emoji: "🔥", label: "深度心流", hint: "高密度研读与输出" },
+      { emoji: "✨", label: "灵感爆发", hint: "超级高产知识日" },
+    ];
+    const mood = moodMap[Math.min(4, Math.max(0, level))];
+    return { date: previewDate, count, isPeak, ...mood };
+  }, [previewDate, heatmapMeta]);
 
   const dayFootprint = useMemo(() => {
     if (!focusedDate) return null;
@@ -550,7 +657,24 @@ export default function ReportPage() {
                       点击任意一天的小方块，回看当日导入的资料、专注时长与生成的知识脉络
                     </p>
                   </div>
-                  <div className="flex items-center gap-3 text-xs text-[var(--ink-muted)] tabular-nums">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)] tabular-nums">
+                    {heatmap.streak > 0 ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--warm-soft)] text-[var(--warm)] font-medium">
+                        <Flame className="h-3 w-3" />
+                        连续 {heatmap.streak} 天
+                      </span>
+                    ) : null}
+                    {heatmapMeta.activeCells.length > 1 ? (
+                      <button
+                        type="button"
+                        onClick={handleWanderRandomDay}
+                        title="随机抽选一个有学习足迹的日子重温"
+                        className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        随机漫游
+                      </button>
+                    ) : null}
                     <span>活跃 {heatmap.activeDays} / 91 天</span>
                     <div className="hidden sm:flex items-center gap-1">
                       <span>少</span>
@@ -577,48 +701,95 @@ export default function ReportPage() {
                   </div>
                 </div>
 
-                {/* Responsive full-width 13-week x 7-day capsule grid */}
-                <div className="w-full overflow-x-auto pb-1">
-                  <div
-                    className="grid gap-1.5"
-                    style={{
-                      minWidth: 320,
-                      gridTemplateRows: "repeat(7, minmax(14px, 1fr))",
-                      gridTemplateColumns: `repeat(${Math.max(13, Math.ceil(heatmap.cells.length / 7))}, minmax(14px, 1fr))`,
-                      gridAutoFlow: "column",
-                    }}
-                  >
-                    {heatmap.cells.map((cell) => {
-                      const active = focusedDate === cell.date;
-                      return (
-                        <button
-                          key={cell.date}
-                          type="button"
-                          aria-pressed={active}
-                          aria-label={`${cell.date}，${cell.count} 项记录`}
-                          title={`${cell.date} · ${cell.count > 0 ? `${cell.count} 项学习记录` : "无记录"}`}
-                          onClick={() => setSelectedDate(cell.date)}
-                          className={cn(
-                            "v2-report-cell",
-                            active && "ring-2 ring-[var(--warm)] ring-offset-1",
-                          )}
-                          style={{
-                            backgroundColor:
-                              cell.level === 0
-                                ? "var(--bg-surface)"
-                                : cell.level === 1
-                                  ? "color-mix(in srgb, var(--accent) 26%, var(--bg-surface))"
-                                  : cell.level === 2
-                                    ? "color-mix(in srgb, var(--accent) 50%, var(--bg-surface))"
-                                    : cell.level === 3
-                                      ? "color-mix(in srgb, var(--accent) 76%, var(--bg-surface))"
-                                      : "var(--accent)",
-                          }}
-                        />
-                      );
-                    })}
+                {/* Responsive full-width 13-week x 7-day capsule grid (padded & overflow-y hidden to eliminate hover scrollbar jitter) */}
+                <div className="v2-heatmap-scroll" onMouseLeave={() => setHoveredDate(null)}>
+                  <div className="v2-heatmap-frame">
+                    <div
+                      className="v2-heatmap-months"
+                      style={{
+                        gridTemplateColumns: `repeat(${heatmapMeta.colCount}, minmax(14px, 1fr))`,
+                      }}
+                    >
+                      {heatmapMeta.monthLabels.map((lbl, idx) => (
+                        <span key={idx} className="truncate">
+                          {lbl}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="v2-heatmap-weekdays" aria-hidden="true">
+                      {heatmapMeta.rowWeekdays.map((wd, idx) => (
+                        <span key={idx}>{wd}</span>
+                      ))}
+                    </div>
+                    <div
+                      className="grid gap-1.5"
+                      style={{
+                        gridTemplateRows: "repeat(7, minmax(14px, 1fr))",
+                        gridTemplateColumns: `repeat(${heatmapMeta.colCount}, minmax(14px, 1fr))`,
+                        gridAutoFlow: "column",
+                      }}
+                    >
+                      {heatmap.cells.map((cell) => {
+                        const active = focusedDate === cell.date;
+                        const isPeak = heatmapMeta.peakDate === cell.date && cell.count > 0;
+                        const isToday = todayDateKey === cell.date;
+                        return (
+                          <button
+                            key={cell.date}
+                            type="button"
+                            data-active={active ? "true" : "false"}
+                            data-peak={isPeak ? "true" : "false"}
+                            data-today={isToday ? "true" : "false"}
+                            data-pop={poppingDate === cell.date ? "true" : "false"}
+                            aria-pressed={active}
+                            aria-label={`${cell.date}，${cell.count} 项记录`}
+                            title={`${cell.date} · ${cell.count > 0 ? `${cell.count} 项学习记录${isPeak ? " · 90天高光日" : ""}` : "无记录"}`}
+                            onMouseEnter={() => setHoveredDate(cell.date)}
+                            onFocus={() => setHoveredDate(cell.date)}
+                            onClick={() => triggerCellPop(cell.date)}
+                            className="v2-report-cell"
+                            style={{
+                              backgroundColor:
+                                cell.level === 0
+                                  ? "var(--bg-surface)"
+                                  : cell.level === 1
+                                    ? "color-mix(in srgb, var(--accent) 26%, var(--bg-surface))"
+                                    : cell.level === 2
+                                      ? "color-mix(in srgb, var(--accent) 50%, var(--bg-surface))"
+                                      : cell.level === 3
+                                        ? "color-mix(in srgb, var(--accent) 76%, var(--bg-surface))"
+                                        : "var(--accent)",
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
+
+                {/* Live Hover / Focus Mood Bar (fixed height, zero layout shift) */}
+                {previewMood ? (
+                  <div className="v2-heatmap-mood-bar">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span aria-hidden="true">{previewMood.emoji}</span>
+                      <span className="font-medium text-[var(--ink-primary)] shrink-0">
+                        {previewMood.label}
+                      </span>
+                      <span className="text-[var(--ink-muted)] truncate">
+                        {previewMood.date} · {previewMood.count > 0 ? `${previewMood.count} 项学习足迹` : previewMood.hint}
+                      </span>
+                    </div>
+                    {previewMood.isPeak ? (
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--warm-soft)] text-[var(--warm)] font-medium shrink-0">
+                        ★ 90天高光日
+                      </span>
+                    ) : (
+                      <span className="text-[var(--ink-muted)] shrink-0 hidden sm:inline">
+                        {hoveredDate ? "点击锁定查看" : "悬停方格探索"}
+                      </span>
+                    )}
+                  </div>
+                ) : null}
 
                 {/* Selected Day Footprint Detail */}
                 {dayFootprint ? (

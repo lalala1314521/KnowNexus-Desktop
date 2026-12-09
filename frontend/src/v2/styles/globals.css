@@ -4,7 +4,7 @@
 @source not "../api";
 @source not "../lib";
 @source not "../styles";
-@source not inline("container sepia filter blur resize table transform");
+@source not inline("container sepia filter blur resize table transform invisible static ring transition visible outline");
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 :root {
@@ -19,10 +19,9 @@
   --bg-active: rgba(15, 23, 42, 0.075);
   --border-default: rgba(15, 23, 42, 0.055);
   --border-strong: rgba(15, 23, 42, 0.11);
-  --surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
   --ink-primary: #14171f;
   --ink-secondary: #4e5668;
-  --ink-muted: #768096;
+  --ink-muted: #5c667a;
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.085);
@@ -39,10 +38,6 @@
   --danger-soft: rgba(220, 38, 38, 0.09);
   --mark-bg: rgba(250, 204, 21, 0.32);
   --mark-border: #eab308;
-  --bear-rail: #1c2029;
-  --bear-rail-ink: #f1f4f9;
-  --bear-rail-muted: #929bad;
-  --bear-rail-active: rgba(255, 255, 255, 0.11);
   --glass-bg: rgba(255, 255, 255, 0.86);
   --glass-island-bg: rgba(255, 255, 255, 0.94);
   --glass-border: rgba(15, 23, 42, 0.065);
@@ -65,10 +60,9 @@
   --bg-active: rgba(255, 255, 255, 0.095);
   --border-default: rgba(255, 255, 255, 0.065);
   --border-strong: rgba(255, 255, 255, 0.125);
-  --surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --ink-primary: #f3f5f9;
   --ink-secondary: #a1a9ba;
-  --ink-muted: #727b8f;
+  --ink-muted: #8892a8;
   --accent: #3b82f6;
   --accent-hover: #60a5fa;
   --accent-soft: rgba(59, 130, 246, 0.16);
@@ -85,10 +79,6 @@
   --danger-soft: rgba(248, 113, 113, 0.14);
   --mark-bg: rgba(250, 204, 21, 0.22);
   --mark-border: #fbbf24;
-  --bear-rail: #0b0d11;
-  --bear-rail-ink: #f3f5f9;
-  --bear-rail-muted: #7e879c;
-  --bear-rail-active: var(--accent-soft);
   --glass-bg: rgba(17, 19, 24, 0.86);
   --glass-island-bg: rgba(23, 26, 34, 0.94);
   --glass-border: rgba(255, 255, 255, 0.08);
@@ -189,11 +179,6 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
 }
 
-.v2-elevated {
-  background-color: var(--bg-elevated);
-  box-shadow: var(--surface-highlight);
-}
-
 /* Subtle custom scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -233,49 +218,6 @@
   color: var(--ink-muted);
 }
 
-/* Restrained Theme Toggle Pill Surfaces */
-.v2-sky-day {
-  background: var(--bg-subtle);
-  border-color: var(--border-strong);
-}
-.v2-sky-night {
-  background: #222631;
-  border-color: rgba(255, 255, 255, 0.14);
-}
-.v2-orb-sun {
-  background: #f59e0b;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.16);
-}
-.v2-orb-moon {
-  background: #334155;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
-}
-
-.v2-shimmer-bar,
-.v2-skeleton {
-  position: relative;
-  overflow: hidden;
-}
-.v2-shimmer-bar::after,
-.v2-skeleton::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-}
-.v2-shimmer-bar::after {
-  width: 45%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.42), transparent);
-  animation: v2-shimmer 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-}
-.v2-pulse-ring::before {
-  content: "";
-  position: absolute;
-  inset: -3px;
-  border-radius: 9999px;
-  border: 2px solid var(--accent);
-  animation: v2-pulse-ring 1.8s cubic-bezier(0.2, 0.6, 0.4, 1) infinite;
-}
-
 /* Crisp Royal-Slate Brand Emblem */
 .v2-brand-emblem {
   color: #ffffff;
@@ -307,10 +249,15 @@
 }
 
 .v2-skeleton {
+  position: relative;
+  overflow: hidden;
   background-color: var(--bg-subtle);
   border-radius: 8px;
 }
 .v2-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
   width: 55%;
   background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.24), transparent);
   animation: v2-shimmer 1.5s ease-in-out infinite;

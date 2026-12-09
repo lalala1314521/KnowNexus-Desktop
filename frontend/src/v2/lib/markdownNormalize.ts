@@ -506,8 +506,59 @@ function cleanSphinxInlineLiterals(lines: string[]): string[] {
   return out;
 }
 
+const HTML_IMG_TAG_RE = /<img\b([^>]*?)\/?>/gi;
+const HTML_FRAME_OPEN_RE = /^[ \t]*<\/?Frame\b[^>]*>[ \t]*$/i;
+
+function extractHtmlAttr(attrs: string, name: string): string {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
+  const m = attrs.match(re);
+  return (m?.[1] ?? m?.[2] ?? m?.[3] ?? "").trim();
+}
+
+function convertHtmlImageTags(lines: string[]): string[] {
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    if (HTML_FRAME_OPEN_RE.test(line)) {
+      continue;
+    }
+    if (!line.toLowerCase().includes("<img")) {
+      out.push(line);
+      continue;
+    }
+    const replaced = line.replace(HTML_IMG_TAG_RE, (full, attrs: string) => {
+      const rawSrc =
+        extractHtmlAttr(attrs, "src") ||
+        extractHtmlAttr(attrs, "data-src") ||
+        extractHtmlAttr(attrs, "data-original");
+      if (!rawSrc || /^javascript:/i.test(rawSrc)) return full;
+      const src = rawSrc
+        .replace(/&amp;/g, "&")
+        .replace(/\\&/g, "&")
+        .replace(/\s+/g, "%20");
+      const alt = (extractHtmlAttr(attrs, "alt") || extractHtmlAttr(attrs, "title") || "图片")
+        .replace(/[\[\]]/g, "");
+      const dest = /[()]/.test(src) ? `<${src}>` : src;
+      return `![${alt}](${dest})`;
+    });
+    out.push(replaced);
+  }
+  return out;
+}
+
 export function normalizeDisplayMarkdown(content: string): string {
   if (!content) return content;
+  const hasHtmlImg = /<img\b[^>]*\bsrc\s*=/i.test(content);
   const hasGrid = content.includes("+--") || content.includes("|==");
   const hasSimple = /={2,}[ \t]+={2,}/.test(content);
   const hasDoctest = /^[ \t]*>>>(?:[ \t]|$)/m.test(content);
@@ -520,6 +571,7 @@ export function normalizeDisplayMarkdown(content: string): string {
       content,
     );
   if (
+    !hasHtmlImg &&
     !hasGrid &&
     !hasSimple &&
     !hasDoctest &&
@@ -533,6 +585,7 @@ export function normalizeDisplayMarkdown(content: string): string {
   }
 
   let lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  if (hasHtmlImg) lines = convertHtmlImageTags(lines);
   if (hasGrid) lines = convertRstGridTables(lines);
   if (hasSimple) lines = convertRstSimpleTables(lines);
   if (hasDoctest) lines = convertPythonDoctestBlocks(lines);

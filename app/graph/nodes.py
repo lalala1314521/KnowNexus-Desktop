@@ -185,8 +185,10 @@ def web_search_node(state: AgentState) -> dict:
             logger.warning("搜索关键词提炼失败: %s", exc)
     if not query:
         return {"supplementary_info": ""}
+    from app.tools.web_search import is_web_search_error
+
     results = search_web(query)
-    if not results or results[0].get("title") == "搜索失败":
+    if not results or is_web_search_error(results):
         return {"supplementary_info": ""}
     info = "\n".join(
         f"- {r['title']}: {r['content'][:300]}" for r in results[:3]

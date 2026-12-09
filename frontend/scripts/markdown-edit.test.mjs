@@ -255,3 +255,21 @@ test("formatCompactSourcePath, groupSourcesByFolder, and matchesFuzzySourceQuery
   assert.equal(matchesFuzzySourceQuery(sampleSources[1], "初始化配置"), true);
   assert.equal(matchesFuzzySourceQuery(sampleSources[0], "init_config.txt"), false);
 });
+
+test("normalizeDisplayMarkdown converts HTML <img> tags and <Frame> wrappers while preserving code fences", () => {
+  const input = [
+    "<Frame>",
+    '  <img src="https://mintcdn.com/img/checkpoints.jpg?fit=max&amp;q=85" alt="Checkpoints" />',
+    '  <img src="data:image/svg+xml,%3Csvg width=\'10\' height=\'10\'/%3E" alt="Inline SVG" />',
+    "</Frame>",
+    "```html",
+    '<img src="https://example.com/keep-raw.png" alt="Raw" />',
+    "```",
+  ].join("\n");
+
+  const out = normalizeDisplayMarkdown(input);
+  assert.match(out, /!\[Checkpoints\]\(https:\/\/mintcdn\.com\/img\/checkpoints\.jpg\?fit=max&q=85\)/);
+  assert.match(out, /!\[Inline SVG\]\(data:image\/svg\+xml,%3Csvg%20width='10'%20height='10'\/%3E\)/);
+  assert.doesNotMatch(out, /<Frame>/);
+  assert.match(out, /<img src="https:\/\/example\.com\/keep-raw\.png" alt="Raw" \/>/);
+});

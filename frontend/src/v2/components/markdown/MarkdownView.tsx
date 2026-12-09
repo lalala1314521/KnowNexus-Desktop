@@ -4,6 +4,7 @@ import {
   cloneElement,
   isValidElement,
   lazy,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -23,8 +24,10 @@ import {
   ExternalLink,
   FileText,
   Flame,
+  ImageOff,
   Info,
   Lightbulb,
+  RotateCcw,
   Sparkles,
   StickyNote,
 } from "lucide-react";
@@ -52,6 +55,7 @@ export type MarkdownCitation = {
 
 export type MarkdownViewProps = {
   content: string;
+  sourceUrl?: string | null;
   className?: string;
   headingStyle?: ReaderHeadingStyle;
   citations?: MarkdownCitation[];
@@ -109,60 +113,271 @@ function MarkdownLink({ href, children, ...props }: ComponentPropsWithoutRef<"a"
 
 const ATTACHMENT_URL_RE = /^\/api\/v1\/workspace\/attachments\/([0-9a-f]{64}\.(?:png|jpg|jpeg|webp|gif))$/;
 const attachmentBlobCache = new Map<string, string>();
+const remoteImageBlobCache = new Map<string, string>();
+const MAX_ATTACHMENT_BLOB_CACHE = 64;
+const MAX_REMOTE_IMAGE_CACHE = 80;
 
-function MarkdownImage({ src, alt, className, ...props }: ComponentPropsWithoutRef<"img">) {
-  const attachmentMatch = src ? ATTACHMENT_URL_RE.exec(src) : null;
-  const attachmentId = attachmentMatch?.[1] ?? null;
-  const [resolvedSrc, setResolvedSrc] = useState<string | null>(() => {
-    if (!attachmentId) return src ?? null;
-    return attachmentBlobCache.get(attachmentId) ?? null;
+function getLruBlobUrl(cache: Map<string, string>, key: string): string | undefined {
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    // Refresh recency for true LRU eviction order.
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+
+function setLruBlobUrl(
+  cache: Map<string, string>,
+  key: string,
+  objectUrl: string,
+  maxEntries: number,
+): void {
+  const existing = cache.get(key);
+  if (existing) {
+    if (existing !== objectUrl) URL.revokeObjectURL(existing);
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldestUrl = cache.get(oldestKey);
+      if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, objectUrl);
+}
+
+function cacheAttachmentBlob(key: string, objectUrl: string): void {
+  setLruBlobUrl(attachmentBlobCache, key, objectUrl, MAX_ATTACHMENT_BLOB_CACHE);
+}
+
+function cacheRemoteImageBlob(key: string, objectUrl: string): void {
+  setLruBlobUrl(remoteImageBlobCache, key, objectUrl, MAX_REMOTE_IMAGE_CACHE);
+}
+
+function normalizeImageSource(
+  rawSrc?: string,
+  sourceUrl?: string | null,
+): {
+  kind: "attachment" | "inline" | "remote" | "unresolved-relative" | "invalid";
+  resolved: string | null;
+  attachmentId: string | null;
+} {
+  const cleaned = (rawSrc || "")
+    .trim()
+    .replace(/&amp;/g, "&")
+    .replace(/\\&/g, "&");
+  if (!cleaned || /^javascript:/i.test(cleaned)) {
+    return { kind: "invalid", resolved: null, attachmentId: null };
+  }
+  const attachmentMatch = ATTACHMENT_URL_RE.exec(cleaned);
+  if (attachmentMatch?.[1]) {
+    return { kind: "attachment", resolved: cleaned, attachmentId: attachmentMatch[1] };
+  }
+  if (/^(?:data:|blob:)/i.test(cleaned)) {
+    return { kind: "inline", resolved: cleaned, attachmentId: null };
+  }
+  if (/^https?:\/\//i.test(cleaned)) {
+    return { kind: "remote", resolved: cleaned, attachmentId: null };
+  }
+  if (cleaned.startsWith("//")) {
+    return { kind: "remote", resolved: `https:${cleaned}`, attachmentId: null };
+  }
+  if (sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
+    try {
+      const abs = new URL(cleaned, sourceUrl).toString();
+      if (/^https?:\/\//i.test(abs)) {
+        return { kind: "remote", resolved: abs, attachmentId: null };
+      }
+    } catch {
+      // Fall through to unresolved-relative
+    }
+  }
+  return { kind: "unresolved-relative", resolved: cleaned, attachmentId: null };
+}
+
+function MarkdownImage({
+  src,
+  alt,
+  className,
+  sourceUrl,
+  ...props
+}: ComponentPropsWithoutRef<"img"> & { sourceUrl?: string | null }) {
+  const normalized = useMemo(() => normalizeImageSource(src, sourceUrl), [src, sourceUrl]);
+  const [phase, setPhase] = useState<"direct" | "proxying" | "proxied" | "failed">(() => {
+    if (normalized.kind === "attachment") {
+      return normalized.attachmentId && attachmentBlobCache.has(normalized.attachmentId)
+        ? "proxied"
+        : "proxying";
+    }
+    if (normalized.kind === "remote" && normalized.resolved && remoteImageBlobCache.has(normalized.resolved)) {
+      return "proxied";
+    }
+    if (normalized.kind === "unresolved-relative" || normalized.kind === "invalid") {
+      return "failed";
+    }
+    return "direct";
   });
-  const [failed, setFailed] = useState(false);
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(() => {
+    if (normalized.kind === "attachment" && normalized.attachmentId) {
+      return attachmentBlobCache.get(normalized.attachmentId) ?? null;
+    }
+    if (normalized.kind === "remote" && normalized.resolved) {
+      return remoteImageBlobCache.get(normalized.resolved) ?? normalized.resolved;
+    }
+    return normalized.resolved;
+  });
+  const [retrySeq, setRetrySeq] = useState(0);
+  const proxyAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!attachmentId) {
-      setResolvedSrc(src ?? null);
-      setFailed(false);
-      return;
-    }
-    const cached = attachmentBlobCache.get(attachmentId);
-    if (cached) {
-      setResolvedSrc(cached);
-      setFailed(false);
-      return;
-    }
-    const controller = new AbortController();
-    setFailed(false);
-    void api
-      .fetchWorkspaceAttachmentBlob(attachmentId, controller.signal)
-      .then((blob) => {
-        const objectUrl = URL.createObjectURL(blob);
-        attachmentBlobCache.set(attachmentId, objectUrl);
-        setResolvedSrc(objectUrl);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
-      });
-    return () => controller.abort();
-  }, [attachmentId, src]);
+    proxyAbortRef.current?.abort();
+    proxyAbortRef.current = null;
 
-  if (attachmentId && failed) {
+    if (normalized.kind === "unresolved-relative" || normalized.kind === "invalid") {
+      setResolvedSrc(null);
+      setPhase("failed");
+      return;
+    }
+    if (normalized.kind === "inline") {
+      setResolvedSrc(normalized.resolved);
+      setPhase("direct");
+      return;
+    }
+    if (normalized.kind === "attachment" && normalized.attachmentId) {
+      const cached = getLruBlobUrl(attachmentBlobCache, normalized.attachmentId);
+      if (cached) {
+        setResolvedSrc(cached);
+        setPhase("proxied");
+        return;
+      }
+      const controller = new AbortController();
+      setPhase("proxying");
+      void api
+        .fetchWorkspaceAttachmentBlob(normalized.attachmentId, controller.signal)
+        .then((blob) => {
+          if (controller.signal.aborted) return;
+          const objectUrl = URL.createObjectURL(blob);
+          cacheAttachmentBlob(normalized.attachmentId!, objectUrl);
+          setResolvedSrc(objectUrl);
+          setPhase("proxied");
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setPhase("failed");
+        });
+      return () => {
+        controller.abort();
+      };
+    }
+    if (normalized.kind === "remote" && normalized.resolved) {
+      const cached = getLruBlobUrl(remoteImageBlobCache, normalized.resolved);
+      if (cached) {
+        setResolvedSrc(cached);
+        setPhase("proxied");
+        return;
+      }
+      setResolvedSrc(normalized.resolved);
+      setPhase("direct");
+    }
+    return () => {
+      proxyAbortRef.current?.abort();
+      proxyAbortRef.current = null;
+    };
+  }, [normalized, retrySeq]);
+
+  const handleImgError = useCallback(() => {
+    if (normalized.kind === "remote" && normalized.resolved && phase === "direct") {
+      const remoteUrl = normalized.resolved;
+      const cached = getLruBlobUrl(remoteImageBlobCache, remoteUrl);
+      if (cached) {
+        setResolvedSrc(cached);
+        setPhase("proxied");
+        return;
+      }
+      proxyAbortRef.current?.abort();
+      const controller = new AbortController();
+      proxyAbortRef.current = controller;
+      setPhase("proxying");
+      void api
+        .fetchProxiedImageBlob(remoteUrl, controller.signal)
+        .then((blob) => {
+          if (controller.signal.aborted) return;
+          const objectUrl = URL.createObjectURL(blob);
+          cacheRemoteImageBlob(remoteUrl, objectUrl);
+          setResolvedSrc(objectUrl);
+          setPhase("proxied");
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setPhase("failed");
+        })
+        .finally(() => {
+          if (proxyAbortRef.current === controller) {
+            proxyAbortRef.current = null;
+          }
+        });
+      return;
+    }
+    setPhase("failed");
+  }, [normalized, phase]);
+
+  if (phase === "proxying" && !resolvedSrc) {
     return (
-      <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-muted)]">
-        图片附件暂时无法加载（{alt || attachmentId.slice(0, 8)}）
+      <span className="inline-block my-3 h-28 w-44 rounded-xl bg-[var(--bg-subtle)] animate-pulse" />
+    );
+  }
+
+  if (phase === "failed") {
+    const label = (alt || "").trim() || "图片";
+    const isRelative = normalized.kind === "unresolved-relative";
+    const remoteHref = normalized.kind === "remote" ? normalized.resolved : null;
+    return (
+      <span className="v2-md-img-fallback" data-v2-widget="img-fallback">
+        <ImageOff className="h-4 w-4 text-[var(--ink-muted)] shrink-0" />
+        <span className="min-w-0 flex-1">
+          <span className="block text-xs font-medium text-[var(--ink-primary)] truncate">
+            {label}
+          </span>
+          <span className="block text-[11px] text-[var(--ink-muted)] truncate">
+            {isRelative
+              ? `相对路径图片缺少原网页域名（${normalized.resolved || ""}），建议改用「网页链接」导入`
+              : normalized.kind === "attachment"
+                ? "本地图片附件暂时无法读取"
+                : "远程图片受网络或防盗链限制未能加载"}
+          </span>
+        </span>
+        {remoteHref ? (
+          <span className="inline-flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setRetrySeq((n) => n + 1)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-[11px] text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
+            >
+              <RotateCcw className="h-3 w-3" />
+              重试
+            </button>
+            <a
+              href={remoteHref}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-[11px] text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
+            >
+              <ExternalLink className="h-3 w-3" />
+              原图
+            </a>
+          </span>
+        ) : null}
       </span>
     );
   }
-  if (attachmentId && !resolvedSrc) {
-    return (
-      <span className="inline-block h-28 w-44 rounded-xl bg-[var(--bg-subtle)] animate-pulse" />
-    );
-  }
+
   return (
     <img
       src={resolvedSrc ?? undefined}
       alt={alt ?? ""}
       loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={handleImgError}
       className={cn(
         "my-3 max-w-full max-h-[480px] rounded-xl border border-[var(--border-default)] object-contain bg-[var(--bg-subtle)]",
         className,
@@ -577,8 +792,9 @@ function decorateChildren(
   return node;
 }
 
-export function MarkdownView({
+export const MarkdownView = memo(function MarkdownView({
   content,
+  sourceUrl,
   className,
   headingStyle = "modern",
   citations,
@@ -615,7 +831,7 @@ export function MarkdownView({
   const components = useMemo<Components>(
     () => ({
       a: MarkdownLink,
-      img: MarkdownImage,
+      img: (imgProps) => <MarkdownImage {...imgProps} sourceUrl={sourceUrl} />,
       pre: CodeBlockFrame,
       p: ({ children, ...props }) => <p {...props}>{renderChildren(children)}</p>,
       li: ({ children, ...props }) => <li {...props}>{renderChildren(children)}</li>,
@@ -666,7 +882,7 @@ export function MarkdownView({
         </div>
       ),
     }),
-    [renderChildren],
+    [renderChildren, sourceUrl],
   );
 
   const headingClass =
@@ -697,4 +913,4 @@ export function MarkdownView({
       )}
     </div>
   );
-}
+});

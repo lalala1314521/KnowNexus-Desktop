@@ -139,6 +139,25 @@ function hasMigratableLocalData(payload: WorkspaceMigrateLocalPayload): boolean 
   );
 }
 
+export function isServerWorkspaceEmpty(snapshot: WorkspaceSnapshot): boolean {
+  return (
+    (snapshot.spaces?.length ?? 0) === 0 &&
+    (snapshot.standalone_notes?.length ?? 0) === 0 &&
+    Object.keys(snapshot.annotation_extensions || {}).length === 0 &&
+    (snapshot.note_links?.length ?? 0) === 0 &&
+    Object.keys(snapshot.board_overlays || {}).length === 0 &&
+    (snapshot.ask_ui_sessions?.length ?? 0) === 0 &&
+    Object.keys(snapshot.window_layouts || {}).length === 0
+  );
+}
+
+export function shouldRecoverLocalWorkspace(
+  snapshot: WorkspaceSnapshot,
+  localPayload: WorkspaceMigrateLocalPayload,
+): boolean {
+  return isServerWorkspaceEmpty(snapshot) && hasMigratableLocalData(localPayload);
+}
+
 export function applyWorkspaceSnapshot(
   snapshot: WorkspaceSnapshot,
   domain: SyncDomain = "all",
@@ -334,37 +353,17 @@ export async function initWorkspaceHydration(): Promise<WorkspaceSnapshot | null
         }
       } else {
         snapshot = await api.workspaceSnapshot();
-        // Recovery: a migrated marker does not guarantee this data directory
-        // still contains the local rows (data-dir changes, resets, crashes).
-        // Re-import only rows the server does not have; INSERT OR IGNORE keeps
-        // this idempotent and never overwrites server edits.
-        const serverNoteIds = new Set(
-          (snapshot.standalone_notes || []).map((note) => note.id),
-        );
-        const serverSpaceIds = new Set((snapshot.spaces || []).map((space) => space.id));
-        const missingLocalNotes = (localPayload.standalone_notes || []).some(
-          (note) => !serverNoteIds.has(note.id),
-        );
-        const missingLocalSpaces = (localPayload.spaces || []).some(
-          (space) => !serverSpaceIds.has(space.id),
-        );
-        if (missingLocalNotes || missingLocalSpaces) {
-          const existingLayoutKeys = new Set(Object.keys(snapshot.window_layouts || {}));
-          const recoveryLayouts: Record<string, Record<string, unknown>> = {};
-          for (const [k, v] of Object.entries(localPayload.window_layouts || {})) {
-            if (!existingLayoutKeys.has(k)) {
-              recoveryLayouts[k] = v;
-            }
-          }
-          const migrated = await api.workspaceMigrateLocal({
-            ...localPayload,
-            window_layouts: recoveryLayouts,
-          });
+        // Recovery: only re-migrate local data when the remote database is
+        // completely empty (e.g. switched to a brand-new data directory or reset).
+        // Never re-POST individual rows missing from a populated remote database,
+        // otherwise items deleted in another window or prior session resurrect.
+        if (shouldRecoverLocalWorkspace(snapshot, localPayload)) {
+          const migrated = await api.workspaceMigrateLocal(localPayload);
           snapshot = migrated.snapshot;
         }
       }
 
-      applyWorkspaceSnapshot(snapshot, "all", { preserveLocalOnEmpty: true });
+      applyWorkspaceSnapshot(snapshot, "all", { preserveLocalOnEmpty: !alreadyMigrated });
 
       if (!syncUnsubscribe) {
         syncUnsubscribe = desktopBridge.window.onStateSync((ev) => {

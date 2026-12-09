@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import hashlib
 import inspect
 import json
+import math
+import types
 from collections.abc import Mapping
 from typing import Any, Callable
 
@@ -61,14 +65,167 @@ def _sha256(value: str | bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _serialize_code_const(value: Any, seen: set[int]) -> Any:
+    if isinstance(value, types.CodeType):
+        return _serialize_code_object(value, seen)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else {"nonfinite_float": repr(value)}
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, bytes):
+        return {"bytes": value.hex()}
+    if isinstance(value, tuple):
+        return {"tuple": [_serialize_code_const(item, seen) for item in value]}
+    if isinstance(value, frozenset):
+        items = [_serialize_code_const(item, seen) for item in value]
+        return {"frozenset": sorted(items, key=lambda item: _canonical(item))}
+    return {"type": f"{type(value).__module__}.{type(value).__qualname__}", "repr": repr(value)}
+
+
+def _serialize_code_object(code: types.CodeType, seen: set[int]) -> dict[str, Any]:
+    obj_id = id(code)
+    if obj_id in seen:
+        return {"recursive_code": code.co_name}
+    seen.add(obj_id)
+    try:
+        return {
+            "name": code.co_name,
+            "qualname": getattr(code, "co_qualname", code.co_name),
+            "argcount": code.co_argcount,
+            "posonlyargcount": code.co_posonlyargcount,
+            "kwonlyargcount": code.co_kwonlyargcount,
+            "nlocals": code.co_nlocals,
+            "flags": code.co_flags,
+            "code_hex": code.co_code.hex(),
+            "names": list(code.co_names),
+            "varnames": list(code.co_varnames),
+            "freevars": list(code.co_freevars),
+            "cellvars": list(code.co_cellvars),
+            "consts": [_serialize_code_const(const, seen) for const in code.co_consts],
+        }
+    finally:
+        seen.discard(obj_id)
+
+
+def _bytecode_identity_payload(value: Any, seen: set[int]) -> dict[str, Any] | None:
+    if isinstance(value, (staticmethod, classmethod)):
+        inner = _bytecode_identity_payload(value.__func__, seen)
+        return {"descriptor": type(value).__name__, "inner": inner} if inner is not None else None
+    if isinstance(value, property):
+        return {
+            "descriptor": "property",
+            "fget": _bytecode_identity_payload(value.fget, seen) if value.fget else None,
+            "fset": _bytecode_identity_payload(value.fset, seen) if value.fset else None,
+            "fdel": _bytecode_identity_payload(value.fdel, seen) if value.fdel else None,
+        }
+    if isinstance(value, functools.partial):
+        inner = _bytecode_identity_payload(value.func, seen)
+        if inner is None:
+            return None
+        return {
+            "partial": inner,
+            "args": [_serialize_code_const(arg, seen) for arg in value.args],
+            "keywords": {
+                str(k): _serialize_code_const(v, seen)
+                for k, v in sorted((value.keywords or {}).items())
+            },
+        }
+    target = value
+    if inspect.ismethod(target):
+        target = target.__func__
+    try:
+        target = inspect.unwrap(target)
+    except Exception:
+        pass
+
+    code = getattr(target, "__code__", None)
+    if isinstance(code, types.CodeType):
+        defaults = getattr(target, "__defaults__", None)
+        kwdefaults = getattr(target, "__kwdefaults__", None)
+        return {
+            "kind": "function",
+            "module": str(getattr(target, "__module__", "") or ""),
+            "qualname": str(getattr(target, "__qualname__", getattr(target, "__name__", "")) or ""),
+            "defaults": _serialize_code_const(defaults, seen) if defaults is not None else None,
+            "kwdefaults": (
+                {str(k): _serialize_code_const(v, seen) for k, v in sorted(kwdefaults.items())}
+                if isinstance(kwdefaults, dict)
+                else None
+            ),
+            "code": _serialize_code_object(code, seen),
+        }
+
+    if inspect.isclass(target):
+        obj_id = id(target)
+        if obj_id in seen:
+            return {"kind": "class_ref", "qualname": f"{target.__module__}.{target.__qualname__}"}
+        seen.add(obj_id)
+        try:
+            members: dict[str, Any] = {}
+            for name in sorted(target.__dict__.keys()):
+                if name in {"__dict__", "__weakref__", "__doc__", "__module__", "__firstlineno__", "__static_attributes__"}:
+                    continue
+                member = target.__dict__[name]
+                if isinstance(member, (types.FunctionType, staticmethod, classmethod, property, functools.partial)):
+                    member_payload = _bytecode_identity_payload(member, seen)
+                    if member_payload is not None:
+                        members[name] = member_payload
+                elif isinstance(member, (str, int, float, bool, type(None), tuple, frozenset)):
+                    members[name] = _serialize_code_const(member, seen)
+            dc_fields = []
+            if dataclasses.is_dataclass(target):
+                for field in dataclasses.fields(target):
+                    dc_fields.append({
+                        "name": field.name,
+                        "type": str(field.type),
+                        "default": repr(field.default) if field.default is not dataclasses.MISSING else "<MISSING>",
+                        "has_factory": field.default_factory is not dataclasses.MISSING,
+                        "init": field.init,
+                        "repr": field.repr,
+                        "compare": field.compare,
+                    })
+            annotations = {
+                str(k): str(v) for k, v in sorted(getattr(target, "__annotations__", {}).items())
+            }
+            if not members and not dc_fields and not annotations:
+                return None
+            return {
+                "kind": "class",
+                "module": str(getattr(target, "__module__", "") or ""),
+                "qualname": str(getattr(target, "__qualname__", target.__name__) or ""),
+                "bases": [f"{base.__module__}.{base.__qualname__}" for base in target.__bases__],
+                "annotations": annotations,
+                "dataclass_fields": dc_fields,
+                "members": members,
+            }
+        finally:
+            seen.discard(obj_id)
+
+    return None
+
+
+def callable_implementation_identity(value: Any) -> str:
+    """Return a deterministic implementation identity for a callable.
+
+    Uses exact Python source when available (source checkouts / dev mode), and
+    falls back to a deterministic bytecode/structural fingerprint when running
+    from frozen PyInstaller bundles or bytecode-only distributions where `.py`
+    source files are absent.
+    """
+    try:
+        return inspect.getsource(value)
+    except (OSError, TypeError) as exc:
+        payload = _bytecode_identity_payload(value, set())
+        if payload is not None:
+            return "bytecode:" + _canonical(payload)
+        raise PostprocessUnavailable("阶段实现源码身份不可验证") from exc
+
+
 def _source_sha256(*objects: Any) -> str:
     chunks = []
     for value in objects:
         if callable(value):
-            try:
-                chunks.append(inspect.getsource(value))
-            except (OSError, TypeError) as exc:
-                raise PostprocessUnavailable("阶段实现源码身份不可验证") from exc
+            chunks.append(callable_implementation_identity(value))
         else:
             chunks.append(str(value))
     return _sha256("\n\0".join(chunks))

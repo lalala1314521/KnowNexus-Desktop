@@ -47,6 +47,45 @@ def fts5_available(conn: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
+def delete_fts_for_versions(
+    conn: sqlite3.Connection,
+    source_version_ids: list[str] | tuple[str, ...] | set[str],
+) -> int:
+    """Delete FTS5 rows bound to the given source_version_ids inside caller's transaction."""
+    ids = [str(vid) for vid in dict.fromkeys(source_version_ids) if vid]
+    if not ids or not fts5_available(conn):
+        return 0
+    deleted = 0
+    for start in range(0, len(ids), 200):
+        batch = ids[start:start + 200]
+        placeholders = ", ".join("?" for _ in batch)
+        cursor = conn.execute(
+            f"DELETE FROM source_index_fts WHERE source_version_id IN ({placeholders})",
+            batch,
+        )
+        if cursor.rowcount and cursor.rowcount > 0:
+            deleted += int(cursor.rowcount)
+    return deleted
+
+
+def purge_version_fts(source_version_id: str) -> int:
+    """Standalone helper to remove FTS5 rows for a permanently deleted source version."""
+    if not source_version_id:
+        return 0
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        deleted = delete_fts_for_versions(conn, [source_version_id])
+        conn.commit()
+        return deleted
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def set_pending(source_version_id: str, current_content_sha256: str | None = None) -> None:
     conn = get_connection()
     try:

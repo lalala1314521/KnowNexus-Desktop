@@ -40,8 +40,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "../../../api";
-import { useGalaxyQuery, useSourcesQuery } from "../../api/queries";
+import { queryKeys, useSourcesQuery } from "../../api/queries";
 import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { InPageFindBar } from "../../components/desktop/InPageFindBar";
@@ -272,7 +273,13 @@ export default function NotesStudioPage() {
   const [params, setParams] = useSearchParams();
 
   const { data: sources = [] } = useSourcesQuery(false);
-  const { data: galaxy } = useGalaxyQuery();
+  const [galaxyRequested, setGalaxyRequested] = useState(false);
+  const { data: galaxy } = useQuery({
+    queryKey: queryKeys.galaxy(),
+    queryFn: ({ signal }) => api.galaxy(signal),
+    enabled: galaxyRequested,
+    staleTime: 30_000,
+  });
   const concepts = useMemo(() => galaxy?.concepts ?? [], [galaxy]);
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
@@ -285,6 +292,7 @@ export default function NotesStudioPage() {
   const links = useNotesExtensionStore((s) => s.links);
   const addStandaloneNote = useNotesExtensionStore((s) => s.addStandaloneNote);
   const updateStandaloneNote = useNotesExtensionStore((s) => s.updateStandaloneNote);
+  const setStandaloneNoteDirty = useNotesExtensionStore((s) => s.setStandaloneNoteDirty);
   const setAnnotationStyle = useNotesExtensionStore((s) => s.setAnnotationStyle);
   const setAnnotationTags = useNotesExtensionStore((s) => s.setAnnotationTags);
   const toggleAnnotationPinned = useNotesExtensionStore((s) => s.toggleAnnotationPinned);
@@ -559,9 +567,57 @@ export default function NotesStudioPage() {
 
   const [saveState, setSaveState] = useState<"idle" | "dirty" | "saving" | "saved" | "error">("idle");
   const [savedAt, setSavedAt] = useState("");
+  const saveSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (wikiTrigger && !galaxyRequested) {
+      setGalaxyRequested(true);
+    }
+  }, [wikiTrigger, galaxyRequested]);
 
   const formatSaveClock = () =>
     new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+
+  const commitStandaloneDraft = useCallback(
+    async (targetId: string, titleVal: string, bodyVal: string): Promise<boolean> => {
+      const seq = ++saveSeqRef.current;
+      if (mountedRef.current && draftLatestRef.current.id === targetId) {
+        setSaveState("saving");
+      }
+      const ok = await updateStandaloneNote(targetId, { title: titleVal, body: bodyVal });
+      const stillCurrent =
+        mountedRef.current &&
+        seq === saveSeqRef.current &&
+        draftLatestRef.current.id === targetId;
+      if (ok) {
+        if (!dirtyRef.current || draftLatestRef.current.id !== targetId) {
+          setStandaloneNoteDirty(targetId, false);
+        }
+        if (stillCurrent) {
+          setSaveState("saved");
+          setSavedAt(formatSaveClock());
+        }
+      } else {
+        if (draftLatestRef.current.id === targetId) {
+          dirtyRef.current = true;
+          setStandaloneNoteDirty(targetId, true);
+        }
+        if (stillCurrent) {
+          setSaveState("error");
+        }
+      }
+      return ok;
+    },
+    [updateStandaloneNote, setStandaloneNoteDirty],
+  );
 
   const flushDraftNow = useCallback(
     (targetId: string | null, titleVal: string, bodyVal: string, force = false) => {
@@ -574,17 +630,13 @@ export default function NotesStudioPage() {
       const existing = useNotesExtensionStore
         .getState()
         .standaloneNotes.find((n) => n.id === targetId);
-      if (!existing) return;
-      setSaveState("saving");
-      try {
-        updateStandaloneNote(targetId, { title: titleVal, body: bodyVal });
-        setSaveState("saved");
-        setSavedAt(formatSaveClock());
-      } catch {
-        setSaveState("error");
+      if (!existing) {
+        setStandaloneNoteDirty(targetId, false);
+        return;
       }
+      void commitStandaloneDraft(targetId, titleVal, bodyVal);
     },
-    [updateStandaloneNote],
+    [commitStandaloneDraft, setStandaloneNoteDirty],
   );
 
   useEffect(() => {
@@ -741,6 +793,7 @@ export default function NotesStudioPage() {
   const scheduleStandaloneSave = useCallback(
     (noteId: string, nextTitle: string, nextBody: string) => {
       dirtyRef.current = true;
+      setStandaloneNoteDirty(noteId, true);
       setSaveState("dirty");
       if (commitTimerRef.current !== null) {
         window.clearTimeout(commitTimerRef.current);
@@ -748,17 +801,10 @@ export default function NotesStudioPage() {
       commitTimerRef.current = window.setTimeout(() => {
         commitTimerRef.current = null;
         dirtyRef.current = false;
-        setSaveState("saving");
-        try {
-          updateStandaloneNote(noteId, { title: nextTitle, body: nextBody });
-          setSaveState("saved");
-          setSavedAt(formatSaveClock());
-        } catch {
-          setSaveState("error");
-        }
+        void commitStandaloneDraft(noteId, nextTitle, nextBody);
       }, 350);
     },
-    [updateStandaloneNote],
+    [commitStandaloneDraft, setStandaloneNoteDirty],
   );
 
   const activeTextForEditing =
@@ -2141,27 +2187,34 @@ export default function NotesStudioPage() {
                     ) : null}
 
                     {activeItem.kind === "standalone" && saveState !== "idle" ? (
-                      <span
-                        aria-live="polite"
-                        className={cn(
-                          "px-2 text-xs tabular-nums select-none",
-                          saveState === "error"
-                            ? "text-[var(--danger)]"
-                            : saveState === "dirty" || saveState === "saving"
+                      saveState === "error" ? (
+                        <button
+                          type="button"
+                          onClick={() => flushDraftNow(draftNoteId, draftTitle, draftBody, true)}
+                          className="v2-pressable h-6 px-2 rounded-full text-xs font-medium text-[var(--danger)] bg-[var(--danger-soft)] hover:opacity-90 transition-opacity"
+                          title="与本地服务同步失败，点击重试保存"
+                        >
+                          保存失败 · 重试
+                        </button>
+                      ) : (
+                        <span
+                          aria-live="polite"
+                          className={cn(
+                            "px-2 text-xs tabular-nums select-none",
+                            saveState === "dirty" || saveState === "saving"
                               ? "text-[var(--ink-muted)]"
                               : "text-[var(--ink-secondary)]",
-                        )}
-                      >
-                        {saveState === "dirty"
-                          ? "未保存"
-                          : saveState === "saving"
-                            ? "保存中…"
-                            : saveState === "error"
-                              ? "保存失败"
+                          )}
+                        >
+                          {saveState === "dirty"
+                            ? "未保存"
+                            : saveState === "saving"
+                              ? "保存中…"
                               : savedAt
                                 ? `已保存 ${savedAt}`
                                 : "已保存"}
-                      </span>
+                        </span>
+                      )
                     ) : null}
 
                     <SimpleTooltip label="在光标处插入 [[知识对象双链]]">
@@ -3077,7 +3130,7 @@ export default function NotesStudioPage() {
                           annDirtyRef.current = false;
                         }}
                         placeholder="写下针对这条原文摘录的理解、疑问或 [[双链]]…"
-                        className="ns-editor-textarea w-full p-4 rounded-2xl bg-[var(--bg-subtle)]/70 focus:bg-[var(--bg-surface)] border border-transparent focus:border-[var(--border-strong)] focus:outline-none text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                        className="ns-editor-textarea w-full p-4 rounded-2xl bg-[var(--bg-subtle)] focus:bg-[var(--bg-surface)] border border-transparent focus:border-[var(--border-strong)] focus:outline-none text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
                       />
                     </div>
 

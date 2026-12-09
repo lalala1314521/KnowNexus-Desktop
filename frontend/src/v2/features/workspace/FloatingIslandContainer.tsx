@@ -9,7 +9,12 @@ import { GripHorizontal, PanelRight, PictureInPicture2, X } from "lucide-react";
 import { Sheet, SheetContent, SheetTitle } from "../../components/ui/Sheet";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { useIslandStore, type IslandPluginId } from "../../stores/islandStore";
+import {
+  ISLAND_Z_MAX,
+  ISLAND_Z_MIN,
+  useIslandStore,
+  type IslandPluginId,
+} from "../../stores/islandStore";
 
 /**
  * Translucent Frosted-Glass Floating Plugin Island Host.
@@ -34,6 +39,7 @@ export function FloatingIslandContainer({
   const setIslandMode = useIslandStore((s) => s.setIslandMode);
   const moveIsland = useIslandStore((s) => s.moveIsland);
   const resizeIsland = useIslandStore((s) => s.resizeIsland);
+  const commitIslandLayout = useIslandStore((s) => s.commitIslandLayout);
   const bringToFront = useIslandStore((s) => s.bringToFront);
 
   const activeCleanupRef = useRef<(() => void) | null>(null);
@@ -77,19 +83,25 @@ export function FloatingIslandContainer({
     const startY = event.clientY;
     const origX = clampedLeft;
     const origY = clampedTop;
+    let dirty = false;
 
     const onMove = (e: PointerEvent) => {
       const maxX = Math.max(12, window.innerWidth - island.width - 12);
       const maxY = Math.max(64, window.innerHeight - 80);
       const nx = Math.max(12, Math.min(maxX, origX + (e.clientX - startX)));
       const ny = Math.max(64, Math.min(maxY, origY + (e.clientY - startY)));
-      moveIsland(id, nx, ny);
+      dirty = true;
+      moveIsland(id, nx, ny, { persist: false });
     };
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", cleanup);
       window.removeEventListener("pointercancel", cleanup);
       if (activeCleanupRef.current === cleanup) activeCleanupRef.current = null;
+      if (dirty) {
+        dirty = false;
+        commitIslandLayout();
+      }
     };
     activeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
@@ -108,15 +120,23 @@ export function FloatingIslandContainer({
     const startY = event.clientY;
     const origW = island.width;
     const origH = island.height;
+    let dirty = false;
 
     const onMove = (e: PointerEvent) => {
-      resizeIsland(id, origW + (e.clientX - startX), origH + (e.clientY - startY));
+      dirty = true;
+      resizeIsland(id, origW + (e.clientX - startX), origH + (e.clientY - startY), {
+        persist: false,
+      });
     };
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", cleanup);
       window.removeEventListener("pointercancel", cleanup);
       if (activeCleanupRef.current === cleanup) activeCleanupRef.current = null;
+      if (dirty) {
+        dirty = false;
+        commitIslandLayout();
+      }
     };
     activeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
@@ -216,7 +236,7 @@ export function FloatingIslandContainer({
         top: `${clampedTop}px`,
         width: `${island.width}px`,
         height: `${island.height}px`,
-        zIndex: island.zIndex,
+        zIndex: Math.min(ISLAND_Z_MAX, Math.max(ISLAND_Z_MIN, island.zIndex)),
       }}
       className={cn("v2-glass-surface v2-island-window v2-spotlight-enter")}
     >

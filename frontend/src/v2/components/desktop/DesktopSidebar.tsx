@@ -65,11 +65,30 @@ const NAV_ITEMS: readonly NavEntry[] = [
   { to: "/galaxy", label: "概念星图", icon: Compass },
 ];
 
+export function filterTagTree(nodes: TagTreeNode[], needle: string): TagTreeNode[] {
+  const result: TagTreeNode[] = [];
+  for (const node of nodes) {
+    const selfMatches =
+      node.fullPath.toLowerCase().includes(needle) ||
+      node.segment.toLowerCase().includes(needle);
+    if (selfMatches) {
+      result.push(node);
+      continue;
+    }
+    const filteredChildren = filterTagTree(node.children, needle);
+    if (filteredChildren.length > 0) {
+      result.push({ ...node, children: filteredChildren });
+    }
+  }
+  return result;
+}
+
 function SidebarTagRow({
   node,
   depth,
   activeTag,
   expanded,
+  forceExpand = false,
   onToggleExpand,
   onSelect,
 }: {
@@ -77,11 +96,12 @@ function SidebarTagRow({
   depth: number;
   activeTag: string | null;
   expanded: Record<string, boolean>;
+  forceExpand?: boolean;
   onToggleExpand: (path: string, currentOpen: boolean) => void;
   onSelect: (path: string) => void;
 }) {
   const hasChildren = node.children.length > 0;
-  const isOpen = expanded[node.fullPath] ?? depth === 0;
+  const isOpen = forceExpand || (expanded[node.fullPath] ?? depth === 0);
   const isActive = activeTag === node.fullPath;
 
   return (
@@ -123,6 +143,7 @@ function SidebarTagRow({
               depth={depth + 1}
               activeTag={activeTag}
               expanded={expanded}
+              forceExpand={forceExpand}
               onToggleExpand={onToggleExpand}
               onSelect={onSelect}
             />
@@ -268,7 +289,7 @@ export function DesktopSidebar() {
     if (!showAllTags) return tagTree.slice(0, 10);
     const needle = tagFilterInput.trim().toLowerCase();
     if (!needle) return tagTree;
-    return tagTree.filter((node) => node.fullPath.toLowerCase().includes(needle));
+    return filterTagTree(tagTree, needle);
   }, [tagTree, showAllTags, tagFilterInput]);
 
   const activeSpace = collections.find((c) => c.id === activeSpaceId) ?? null;
@@ -400,8 +421,9 @@ export function DesktopSidebar() {
   return (
     <aside
       aria-label="桌面工作区边栏"
+      style={{ transition: "width 200ms cubic-bezier(0, 0, 0.2, 1)" }}
       className={cn(
-        "hidden md:flex flex-col h-full shrink-0 border-r border-[var(--border-default)] bg-[var(--bg-app)] select-none transition-[width] duration-200 ease-out",
+        "hidden md:flex flex-col h-full shrink-0 border-r border-[var(--border-default)] bg-[var(--bg-app)] select-none",
         collapsed ? (isMac ? "w-18" : "w-15") : "w-60 xl:w-64",
       )}
     >
@@ -573,7 +595,7 @@ export function DesktopSidebar() {
                   <span
                     className={cn(
                       "text-xs tabular-nums shrink-0",
-                      active ? "text-[var(--accent)]/80" : "text-[var(--ink-muted)]",
+                      active ? "text-[var(--accent)] opacity-80" : "text-[var(--ink-muted)]",
                     )}
                   >
                     {badge}
@@ -854,6 +876,7 @@ export function DesktopSidebar() {
                   depth={0}
                   activeTag={activeTagFilter}
                   expanded={expandedTags}
+                  forceExpand={Boolean(showAllTags && tagFilterInput.trim())}
                   onToggleExpand={(path, currentOpen) =>
                     setExpandedTags((prev) => ({ ...prev, [path]: !currentOpen }))
                   }
@@ -874,7 +897,7 @@ export function DesktopSidebar() {
               className={cn(
                 "relative overflow-hidden rounded-xl border transition-colors",
                 taskDisplayMode === "expanded"
-                  ? "border-[var(--accent)]/50 bg-[var(--bg-surface)]"
+                  ? "border-[var(--accent)] bg-[var(--bg-surface)]"
                   : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]",
               )}
             >

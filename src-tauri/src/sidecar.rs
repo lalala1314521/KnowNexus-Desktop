@@ -1,13 +1,17 @@
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
+
+const SHUTDOWN_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const SHUTDOWN_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -98,6 +102,13 @@ pub struct SidecarStatus {
     pub updated_at: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StorageDirOverrides {
+    pub custom_data_dir: Option<String>,
+    pub custom_backup_dir: Option<String>,
+    pub custom_log_dir: Option<String>,
+}
+
 pub struct SidecarManager {
     lifecycle_lock: Mutex<()>,
     connection: Mutex<SidecarConnection>,
@@ -106,6 +117,7 @@ pub struct SidecarManager {
     stopping: AtomicBool,
     restoring: AtomicBool,
     monitor_generation: AtomicU64,
+    startup_gate: (Mutex<bool>, Condvar),
     #[cfg(windows)]
     job_guard: Mutex<Option<WinJobGuard>>,
 }
@@ -133,9 +145,80 @@ impl SidecarManager {
             stopping: AtomicBool::new(false),
             restoring: AtomicBool::new(false),
             monitor_generation: AtomicU64::new(0),
+            startup_gate: (Mutex::new(false), Condvar::new()),
             #[cfg(windows)]
             job_guard: Mutex::new(None),
         }
+    }
+
+    /// Mark cold-start Sidecar boot as pending before creating the main window so early
+    /// frontend IPC calls see `"starting"` and wait cleanly for initial readiness.
+    pub fn prepare_async_startup(&self) {
+        if std::env::var("KNOWNEXUS_SKIP_SIDECAR").as_deref() == Ok("1") {
+            return;
+        }
+        self.set_startup_pending();
+    }
+
+    fn set_startup_pending(&self) {
+        let mut pending = self
+            .startup_gate
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *pending = true;
+        drop(pending);
+        self.update_status(
+            "starting",
+            None,
+            None,
+            0,
+            Some("正在启动本地知识引擎…".to_string()),
+        );
+    }
+
+    pub fn finish_async_startup(&self) {
+        let mut pending = self
+            .startup_gate
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if *pending {
+            *pending = false;
+            self.startup_gate.1.notify_all();
+        }
+    }
+
+    pub fn is_startup_pending(&self) -> bool {
+        self.startup_gate
+            .0
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or(false)
+    }
+
+    pub fn wait_for_startup(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .startup_gate
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        while *guard {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next_guard, wait_res) = self
+                .startup_gate
+                .1
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|err| err.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() && *guard {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn begin_restore(&self, app: &AppHandle) -> bool {
@@ -159,7 +242,75 @@ impl SidecarManager {
         self.restoring.store(false, Ordering::SeqCst);
     }
 
-    #[cfg(test)]
+    /// Pure state transition for rolling back a failed restore preparation.
+    /// Returns `(restored_ready, Some((status_to_emit, monitor_generation_if_ready)))`.
+    fn abort_restore_state(&self) -> (bool, Option<(SidecarStatus, Option<u64>)>) {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let was_restoring = self.restoring.swap(false, Ordering::SeqCst);
+        let status_is_restoring = self
+            .status
+            .lock()
+            .map(|guard| guard.state == "restoring")
+            .unwrap_or(false);
+        if !was_restoring && !status_is_restoring {
+            return (false, None);
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            return (false, None);
+        }
+
+        let live_pid = self.child.lock().ok().and_then(|mut guard| {
+            let is_alive = matches!(guard.as_mut().map(Child::try_wait), Some(Ok(None)));
+            if is_alive {
+                guard.as_ref().map(Child::id)
+            } else {
+                guard.take();
+                None
+            }
+        });
+        let conn = self.connection();
+        let port = port_from_base_url(&conn.api_base_url);
+
+        if let Some(pid) = live_pid {
+            let ready = self.update_status("ready", Some(pid), port, 0, None);
+            let generation = self.monitor_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            return (true, Some((ready, Some(generation))));
+        }
+
+        // Sidecar process already exited during preparation: move out of `"restoring"` so
+        // the UI can offer a visible recovery action instead of spinning forever.
+        let fallback_state = if conn.api_base_url.is_empty() {
+            "disconnected"
+        } else {
+            "failed"
+        };
+        let fallback_msg = if fallback_state == "failed" {
+            Some("恢复准备失败且本地服务已停止，请点击重启服务。".to_string())
+        } else {
+            None
+        };
+        let next_status = self.update_status(fallback_state, None, None, 0, fallback_msg);
+        (false, Some((next_status, None)))
+    }
+
+    /// Roll back a failed restore preparation without leaving the manager stuck in `"restoring"`
+    /// or without a watchdog. Only restores `"ready"` and respawns `monitor_sidecar` when the
+    /// manager was in `"restoring"` and the managed Sidecar child process is still running.
+    pub fn abort_restore(self: &Arc<Self>, app_handle: Option<AppHandle>) -> bool {
+        let (restored, emitted) = self.abort_restore_state();
+        if let (Some(app), Some((status, generation))) = (app_handle, emitted) {
+            emit_status(&app, &status);
+            if let Some(gen) = generation {
+                let manager = Arc::clone(self);
+                std::thread::spawn(move || monitor_sidecar(manager, app, gen));
+            }
+        }
+        restored
+    }
+
     pub fn is_restoring(&self) -> bool {
         self.restoring.load(Ordering::SeqCst)
     }
@@ -215,11 +366,35 @@ impl SidecarManager {
 
     /// Start the Sidecar under `lifecycle_lock` and keep a watchdog on the child process.
     pub fn start(self: &Arc<Self>, app: &AppHandle) -> Result<SidecarConnection, String> {
+        self.start_with_storage_dirs(app, None)
+    }
+
+    /// Cold-start background launcher: aborts without spawning Python if the app has already
+    /// begun shutting down before the background thread acquired `lifecycle_lock`.
+    pub fn start_initial(self: &Arc<Self>, app: &AppHandle) -> Result<SidecarConnection, String> {
         let _lifecycle = self
             .lifecycle_lock
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        self.start_locked(app)
+        if self.stopping.load(Ordering::SeqCst) {
+            self.finish_async_startup();
+            return Err("应用正在退出，已取消本地服务启动".to_string());
+        }
+        self.start_locked(app, None)
+    }
+
+    /// Start the Sidecar using optional candidate storage directory overrides (so callers can
+    /// verify the new directories come up cleanly BEFORE persisting `preferences.json`).
+    pub fn start_with_storage_dirs(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        storage_overrides: Option<&StorageDirOverrides>,
+    ) -> Result<SidecarConnection, String> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        self.start_locked(app, storage_overrides)
     }
 
     /// Atomically shut down any running Sidecar and start a fresh instance under `lifecycle_lock`.
@@ -232,14 +407,20 @@ impl SidecarManager {
             return Err("正在执行备份恢复，暂不支持手动重启本地服务".to_string());
         }
         self.shutdown_locked();
-        self.start_locked(app)
+        self.start_locked(app, None)
     }
 
-    fn start_locked(self: &Arc<Self>, app: &AppHandle) -> Result<SidecarConnection, String> {
+    fn start_locked(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        storage_overrides: Option<&StorageDirOverrides>,
+    ) -> Result<SidecarConnection, String> {
         if std::env::var("KNOWNEXUS_SKIP_SIDECAR").as_deref() == Ok("1") {
+            self.finish_async_startup();
             return Ok(self.connection());
         }
         if self.restoring.load(Ordering::SeqCst) {
+            self.finish_async_startup();
             return Err("正在执行备份恢复，请稍候".to_string());
         }
 
@@ -259,15 +440,17 @@ impl SidecarManager {
         if live_child {
             let existing = self.connection();
             if !existing.api_base_url.is_empty() {
+                self.finish_async_startup();
                 return Ok(existing);
             }
             self.shutdown_locked();
         }
 
+        self.stopping.store(false, Ordering::SeqCst);
         let starting = self.update_status("starting", None, None, 0, None);
         emit_status(app, &starting);
 
-        match self.start_inner(app) {
+        let result = match self.start_inner(app, storage_overrides) {
             Ok(connection) => {
                 self.stopping.store(false, Ordering::SeqCst);
                 let port = port_from_base_url(&connection.api_base_url);
@@ -285,22 +468,30 @@ impl SidecarManager {
                 Ok(connection)
             }
             Err(err) => {
-                let failed = self.update_status("failed", None, None, 0, Some(err.clone()));
-                emit_status(app, &failed);
+                if !self.stopping.load(Ordering::SeqCst) {
+                    let failed = self.update_status("failed", None, None, 0, Some(err.clone()));
+                    emit_status(app, &failed);
+                }
                 Err(err)
             }
-        }
+        };
+        self.finish_async_startup();
+        result
     }
 
-    fn start_inner(&self, app: &AppHandle) -> Result<SidecarConnection, String> {
+    fn start_inner(
+        &self,
+        app: &AppHandle,
+        storage_overrides: Option<&StorageDirOverrides>,
+    ) -> Result<SidecarConnection, String> {
         if std::env::var("KNOWNEXUS_SKIP_SIDECAR").as_deref() == Ok("1") {
             return Ok(self.connection());
         }
 
-        let data_dir = resolve_writable_data_dir(app)?;
+        let data_dir = resolve_writable_data_dir(app, storage_overrides)?;
         recover_pending_restore_if_needed(&data_dir);
-        let backup_dir = resolve_writable_backup_dir(app, &data_dir);
-        let log_dir = resolve_writable_log_dir(app, &data_dir);
+        let backup_dir = resolve_writable_backup_dir(app, &data_dir, storage_overrides);
+        let log_dir = resolve_writable_log_dir(app, &data_dir, storage_overrides);
 
         let token = generate_hex_token();
         let mut cmd = build_sidecar_command(app, &data_dir, &backup_dir, &log_dir, &token)?;
@@ -355,21 +546,38 @@ impl SidecarManager {
             }
         });
 
-        let port = match rx.recv_timeout(Duration::from_secs(35)) {
-            Ok(Ok(p)) => p,
-            Ok(Err(err)) => {
+        let handshake_deadline = Instant::now() + Duration::from_secs(35);
+        let port = loop {
+            if self.stopping.load(Ordering::SeqCst) {
                 terminate_and_reap(&mut child);
-                return Err(err);
+                return Err("应用正在退出，已中止本地服务启动".to_string());
             }
-            Err(_) => {
+            let Some(remaining) = handshake_deadline.checked_duration_since(Instant::now()) else {
                 terminate_and_reap(&mut child);
                 return Err("等待 Python Sidecar 就绪握手超时 (35s)".to_string());
+            };
+            match rx.recv_timeout(remaining.min(Duration::from_millis(150))) {
+                Ok(Ok(p)) => break p,
+                Ok(Err(err)) => {
+                    terminate_and_reap(&mut child);
+                    return Err(err);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    terminate_and_reap(&mut child);
+                    return Err("Sidecar 在就绪握手前意外退出".to_string());
+                }
             }
         };
 
-        if let Err(err) = probe_sidecar_health(port, &token) {
+        if let Err(err) = probe_sidecar_health(port, &token, &self.stopping) {
             terminate_and_reap(&mut child);
             return Err(err);
+        }
+
+        if self.stopping.load(Ordering::SeqCst) {
+            terminate_and_reap(&mut child);
+            return Err("应用正在退出，已中止本地服务启动".to_string());
         }
 
         let conn = SidecarConnection {
@@ -397,10 +605,11 @@ impl SidecarManager {
     }
 
     pub fn shutdown(&self) {
-        // Signal stopping & invalidate watchdog generation immediately so any sleeping
-        // monitor thread aborts rather than racing to restart before we acquire the lock.
+        // Signal stopping, wake any cold-start waiters, and invalidate watchdog generation
+        // immediately so sleeping monitor threads or cold-start handshakes abort promptly.
         self.stopping.store(true, Ordering::SeqCst);
         self.monitor_generation.fetch_add(1, Ordering::SeqCst);
+        self.finish_async_startup();
         let _lifecycle = self
             .lifecycle_lock
             .lock()
@@ -411,6 +620,7 @@ impl SidecarManager {
     fn shutdown_locked(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.monitor_generation.fetch_add(1, Ordering::SeqCst);
+        self.finish_async_startup();
         // Atomically take connection & child so repeated shutdown calls (tray + Exit) are idempotent.
         let conn = match self.connection.lock() {
             Ok(mut slot) => std::mem::replace(
@@ -442,12 +652,12 @@ impl SidecarManager {
         if let Some(mut child) = child_opt {
             // Closing stdin also notifies the Python stdin EOF watchdog cleanly.
             drop(child.stdin.take());
-            let deadline = Instant::now() + Duration::from_secs(12);
+            let deadline = Instant::now() + SHUTDOWN_CHILD_WAIT_TIMEOUT;
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = child.try_wait() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(60));
             }
             if matches!(child.try_wait(), Ok(None)) {
                 terminate_and_reap(&mut child);
@@ -586,7 +796,7 @@ fn monitor_sidecar(manager: Arc<SidecarManager>, app: AppHandle, generation: u64
             return;
         }
 
-        match manager.start_inner(&app) {
+        match manager.start_inner(&app, None) {
             Ok(connection) => {
                 attempt = 0;
                 let port = port_from_base_url(&connection.api_base_url);
@@ -655,7 +865,10 @@ fn resolve_bundled_sidecar(app: &AppHandle) -> Option<PathBuf> {
     None
 }
 
-fn resolve_writable_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn resolve_writable_data_dir(
+    app: &AppHandle,
+    storage_overrides: Option<&StorageDirOverrides>,
+) -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(explicit) = std::env::var("KNOWNEXUS_DATA_DIR") {
         let trimmed = explicit.trim();
@@ -663,12 +876,16 @@ fn resolve_writable_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
             candidates.push(PathBuf::from(trimmed));
         }
     }
-    if let Some(prefs) = app.try_state::<crate::preferences::PreferencesState>() {
-        if let Some(custom) = prefs.snapshot().custom_data_dir {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
+    let custom_data = match storage_overrides {
+        Some(ov) => ov.custom_data_dir.clone(),
+        None => app
+            .try_state::<crate::preferences::PreferencesState>()
+            .and_then(|prefs| prefs.snapshot().custom_data_dir),
+    };
+    if let Some(custom) = custom_data {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
         }
     }
     if let Ok(app_data) = app.path().app_data_dir() {
@@ -700,7 +917,7 @@ fn resolve_writable_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Err("无法找到可写的应用数据目录（AppData 与本地工作区均被拒绝访问）".to_string())
 }
 
-fn resolve_venv_python(root: &std::path::Path) -> Option<PathBuf> {
+fn resolve_venv_python(root: &Path) -> Option<PathBuf> {
     let candidate = if cfg!(windows) {
         root.join(".venv").join("Scripts").join("python.exe")
     } else {
@@ -713,17 +930,79 @@ fn resolve_venv_python(root: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-fn path_is_inside(candidate: &std::path::Path, root: &std::path::Path) -> bool {
-    let norm_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let norm_cand = candidate
-        .canonicalize()
-        .unwrap_or_else(|_| candidate.to_path_buf());
+/// Normalize a path for reliable equality and containment checks even when the target path
+/// does not yet exist on disk (resolving the deepest existing ancestor, stripping Windows
+/// `\\?\` verbatim prefixes, and folding ASCII case on Windows).
+pub(crate) fn normalize_path_for_comparison(path: &Path) -> PathBuf {
+    let resolved = if let Ok(canon) = path.canonicalize() {
+        canon
+    } else {
+        let mut suffix_parts = Vec::new();
+        let mut cursor = path;
+        let base = loop {
+            if let Ok(canon) = cursor.canonicalize() {
+                break Some(canon);
+            }
+            let Some(name) = cursor.file_name() else {
+                break None;
+            };
+            suffix_parts.push(name.to_os_string());
+            match cursor.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+                _ => break None,
+            }
+        };
+        match base {
+            Some(mut b) => {
+                for part in suffix_parts.into_iter().rev() {
+                    b.push(part);
+                }
+                b
+            }
+            None => path.to_path_buf(),
+        }
+    };
+
+    let raw = resolved.to_string_lossy();
+    let stripped = if raw.starts_with(r"\\?\UNC\") {
+        raw.into_owned()
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+
+    #[cfg(windows)]
+    let normalized = stripped.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let normalized = stripped;
+
+    PathBuf::from(normalized)
+}
+
+fn path_is_inside(candidate: &Path, root: &Path) -> bool {
+    let norm_root = normalize_path_for_comparison(root);
+    let norm_cand = normalize_path_for_comparison(candidate);
     norm_cand == norm_root || norm_cand.starts_with(&norm_root)
+}
+
+/// Returns `true` when `a` and `b` denote distinct paths where one is nested inside the other.
+pub(crate) fn are_paths_mutually_nested(a: &Path, b: &Path) -> bool {
+    let norm_a = normalize_path_for_comparison(a);
+    let norm_b = normalize_path_for_comparison(b);
+    if norm_a == norm_b {
+        return false;
+    }
+    norm_a.starts_with(&norm_b) || norm_b.starts_with(&norm_a)
 }
 
 /// Resolve an independent backup directory strictly outside `data_dir` so offline
 /// restore directory swaps never displace backup history.
-pub(crate) fn resolve_writable_backup_dir(app: &AppHandle, data_dir: &std::path::Path) -> PathBuf {
+pub(crate) fn resolve_writable_backup_dir(
+    app: &AppHandle,
+    data_dir: &Path,
+    storage_overrides: Option<&StorageDirOverrides>,
+) -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(explicit) = std::env::var("KNOWNEXUS_BACKUP_DIR") {
         let trimmed = explicit.trim();
@@ -731,12 +1010,16 @@ pub(crate) fn resolve_writable_backup_dir(app: &AppHandle, data_dir: &std::path:
             candidates.push(PathBuf::from(trimmed));
         }
     }
-    if let Some(prefs) = app.try_state::<crate::preferences::PreferencesState>() {
-        if let Some(custom) = prefs.snapshot().custom_backup_dir {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
+    let custom_backup = match storage_overrides {
+        Some(ov) => ov.custom_backup_dir.clone(),
+        None => app
+            .try_state::<crate::preferences::PreferencesState>()
+            .and_then(|prefs| prefs.snapshot().custom_backup_dir),
+    };
+    if let Some(custom) = custom_backup {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
         }
     }
     if let Ok(local_data) = app.path().app_local_data_dir() {
@@ -750,7 +1033,7 @@ pub(crate) fn resolve_writable_backup_dir(app: &AppHandle, data_dir: &std::path:
     }
 
     for cand in candidates {
-        if path_is_inside(&cand, data_dir) {
+        if path_is_inside(&cand, data_dir) || path_is_inside(data_dir, &cand) {
             continue;
         }
         if crate::is_dir_writable(&cand) {
@@ -762,7 +1045,11 @@ pub(crate) fn resolve_writable_backup_dir(app: &AppHandle, data_dir: &std::path:
     std::env::temp_dir().join("knownexus-backups")
 }
 
-pub(crate) fn resolve_writable_log_dir(app: &AppHandle, data_dir: &std::path::Path) -> PathBuf {
+pub(crate) fn resolve_writable_log_dir(
+    app: &AppHandle,
+    data_dir: &Path,
+    storage_overrides: Option<&StorageDirOverrides>,
+) -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(explicit) = std::env::var("KNOWNEXUS_LOG_DIR") {
         let trimmed = explicit.trim();
@@ -770,12 +1057,16 @@ pub(crate) fn resolve_writable_log_dir(app: &AppHandle, data_dir: &std::path::Pa
             candidates.push(PathBuf::from(trimmed));
         }
     }
-    if let Some(prefs) = app.try_state::<crate::preferences::PreferencesState>() {
-        if let Some(custom) = prefs.snapshot().custom_log_dir {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
+    let custom_log = match storage_overrides {
+        Some(ov) => ov.custom_log_dir.clone(),
+        None => app
+            .try_state::<crate::preferences::PreferencesState>()
+            .and_then(|prefs| prefs.snapshot().custom_log_dir),
+    };
+    if let Some(custom) = custom_log {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
         }
     }
     candidates.push(data_dir.join("logs"));
@@ -823,14 +1114,19 @@ fn copy_dir_recursive_no_symlinks(src: &std::path::Path, dst: &std::path::Path) 
 /// Non-destructively migrate core KnowNexus files from `old_dir` to `new_dir` when
 /// switching `data_dir`. Skips migration if `new_dir/learning_agent.db` already exists.
 pub(crate) fn migrate_data_dir_non_destructive(
-    old_dir: &std::path::Path,
-    new_dir: &std::path::Path,
+    old_dir: &Path,
+    new_dir: &Path,
 ) -> Result<bool, String> {
-    let old_norm = old_dir.canonicalize().unwrap_or_else(|_| old_dir.to_path_buf());
-    let new_norm = new_dir.canonicalize().unwrap_or_else(|_| new_dir.to_path_buf());
-    if old_norm == new_norm || !old_norm.is_dir() {
+    if normalize_path_for_comparison(old_dir) == normalize_path_for_comparison(new_dir)
+        || !old_dir.is_dir()
+    {
         return Ok(false);
     }
+    if are_paths_mutually_nested(old_dir, new_dir) {
+        return Err("目标数据目录不能与当前数据目录相互嵌套".to_string());
+    }
+    let old_norm = old_dir.canonicalize().unwrap_or_else(|_| old_dir.to_path_buf());
+    let new_norm = new_dir.canonicalize().unwrap_or_else(|_| new_dir.to_path_buf());
     if new_norm.join("learning_agent.db").exists() {
         return Ok(false);
     }
@@ -1102,9 +1398,12 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
     Ok((status_code, body))
 }
 
-fn probe_sidecar_health(port: u16, token: &str) -> Result<(), String> {
+fn probe_sidecar_health(port: u16, token: &str, stopping: &AtomicBool) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     for _ in 0..20 {
+        if stopping.load(Ordering::SeqCst) {
+            return Err("应用正在退出，已中止健康检查".to_string());
+        }
         if let Ok(mut stream) = TcpStream::connect(&addr) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -1127,10 +1426,11 @@ fn probe_sidecar_health(port: u16, token: &str) -> Result<(), String> {
 }
 
 fn send_sidecar_shutdown(port: u16, token: &str) -> std::io::Result<()> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
-    // Allow up to 12s so Python finishes jobs (5s) + domain refresh (5s) + WAL checkpoint cleanly.
-    stream.set_read_timeout(Some(Duration::from_secs(12)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, SHUTDOWN_HTTP_CONNECT_TIMEOUT)?;
+    // Bound HTTP shutdown I/O tightly (2s) so total shutdown stays within ~6-8s even under AV/disk load.
+    stream.set_read_timeout(Some(SHUTDOWN_HTTP_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(SHUTDOWN_HTTP_IO_TIMEOUT))?;
     let req = format!(
         "POST /api/v1/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-KnowNexus-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
@@ -1143,10 +1443,19 @@ fn send_sidecar_shutdown(port: u16, token: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        generate_hex_token, parse_http_response, port_from_base_url,
+        are_paths_mutually_nested, generate_hex_token, is_path_inside,
+        migrate_data_dir_non_destructive, parse_http_response, port_from_base_url,
         recover_pending_restore_if_needed, swap_data_dir_with_staging, PendingRestoreMarker,
-        SidecarManager,
+        SidecarConnection, SidecarManager, SHUTDOWN_CHILD_WAIT_TIMEOUT,
+        SHUTDOWN_HTTP_CONNECT_TIMEOUT, SHUTDOWN_HTTP_IO_TIMEOUT,
     };
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
 
     #[test]
     fn generates_64_char_lowercase_hex_token() {
@@ -1170,6 +1479,163 @@ mod tests {
         assert_eq!(manager.status().state, "disconnected");
         assert!(!manager.is_restoring());
         assert!(manager.status().updated_at > 0);
+    }
+
+    #[test]
+    fn shutdown_timeout_budget_stays_within_eight_seconds() {
+        let worst_case =
+            SHUTDOWN_HTTP_CONNECT_TIMEOUT + SHUTDOWN_HTTP_IO_TIMEOUT + SHUTDOWN_CHILD_WAIT_TIMEOUT;
+        assert!(
+            worst_case <= Duration::from_secs(8),
+            "worst-case shutdown timeout {worst_case:?} exceeds 8s budget"
+        );
+        assert!(SHUTDOWN_HTTP_IO_TIMEOUT <= Duration::from_secs(2));
+        assert!(SHUTDOWN_CHILD_WAIT_TIMEOUT <= Duration::from_secs(4));
+    }
+
+    #[test]
+    fn abort_restore_handles_non_restoring_dead_child_and_live_child() {
+        let manager = Arc::new(SidecarManager::disconnected());
+
+        // 1. Not restoring -> no-op.
+        assert!(!manager.abort_restore_state().0);
+        assert_eq!(manager.status().state, "disconnected");
+
+        // 2. Restoring without a live child -> clears restoring flag and never gets stuck in "restoring".
+        manager.restoring.store(true, Ordering::SeqCst);
+        manager.update_status("restoring", None, None, 0, Some("restoring".to_string()));
+        if let Ok(mut conn) = manager.connection.lock() {
+            conn.api_base_url = "http://127.0.0.1:43210".to_string();
+        }
+        assert!(!manager.abort_restore_state().0);
+        assert!(!manager.is_restoring());
+        assert_eq!(manager.status().state, "failed");
+
+        // 3. Restoring with a live child -> rolls back cleanly to "ready" with pid, port, and new generation.
+        #[cfg(windows)]
+        let mut dummy_cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 6 127.0.0.1 >NUL"])
+                .creation_flags(super::CREATE_NO_WINDOW);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut dummy_cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        let child = dummy_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy child for abort_restore test");
+        let child_pid = child.id();
+
+        if let Ok(mut slot) = manager.child.lock() {
+            *slot = Some(child);
+        }
+        if let Ok(mut conn) = manager.connection.lock() {
+            *conn = SidecarConnection {
+                api_base_url: "http://127.0.0.1:43210".to_string(),
+                auth_token: "test-token".to_string(),
+                data_dir: None,
+                backup_dir: None,
+                log_dir: None,
+            };
+        }
+        manager.restoring.store(true, Ordering::SeqCst);
+        manager.update_status("restoring", None, None, 0, Some("restoring".to_string()));
+        let gen_before = manager.monitor_generation.load(Ordering::SeqCst);
+
+        let (restored, emitted) = manager.abort_restore_state();
+        assert!(restored);
+        assert!(matches!(emitted, Some((_, Some(gen))) if gen > gen_before));
+        assert!(!manager.is_restoring());
+        let st = manager.status();
+        assert_eq!(st.state, "ready");
+        assert_eq!(st.pid, Some(child_pid));
+        assert_eq!(st.port, Some(43210));
+        assert!(manager.monitor_generation.load(Ordering::SeqCst) > gen_before);
+
+        // Clean up the dummy child process immediately so tests stay fast.
+        if let Ok(mut slot) = manager.child.lock() {
+            if let Some(mut c) = slot.take() {
+                super::terminate_and_reap(&mut c);
+            }
+        }
+        if let Ok(mut conn) = manager.connection.lock() {
+            conn.api_base_url.clear();
+            conn.auth_token.clear();
+        }
+        manager.shutdown();
+    }
+
+    #[test]
+    fn detects_mutually_nested_paths_and_rejects_nested_migration() {
+        let root = std::env::temp_dir().join(format!("kn-nested-mig-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("data");
+        let dir_a_sub = dir_a.join("nested_sub");
+        let dir_sibling = root.join("data2");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::write(dir_a.join("learning_agent.db"), b"sqlite-stub").unwrap();
+
+        // Same path is not mutually nested.
+        assert!(!are_paths_mutually_nested(&dir_a, &dir_a));
+        // Existing parent vs non-existing child must be detected as nested in both directions.
+        assert!(are_paths_mutually_nested(&dir_a, &dir_a_sub));
+        assert!(are_paths_mutually_nested(&dir_a_sub, &dir_a));
+        assert!(is_path_inside(&dir_a_sub, &dir_a));
+        // Sibling with shared string prefix must NOT be falsely flagged.
+        assert!(!are_paths_mutually_nested(&dir_a, &dir_sibling));
+        assert!(!is_path_inside(&dir_sibling, &dir_a));
+
+        // Migration into a nested subdir or enclosing parent must fail cleanly.
+        assert!(migrate_data_dir_non_destructive(&dir_a, &dir_a_sub).is_err());
+        assert!(migrate_data_dir_non_destructive(&dir_a, &root).is_err());
+
+        // Migration to an independent sibling dir succeeds non-destructively.
+        assert_eq!(
+            migrate_data_dir_non_destructive(&dir_a, &dir_sibling).unwrap(),
+            true
+        );
+        assert!(dir_sibling.join("learning_agent.db").is_file());
+        assert!(dir_a.join("learning_agent.db").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn async_startup_gate_wakes_waiters_on_finish_and_shutdown() {
+        let manager = Arc::new(SidecarManager::disconnected());
+        manager.set_startup_pending();
+        assert!(manager.is_startup_pending());
+        assert_eq!(manager.status().state, "starting");
+
+        let m_waiter = Arc::clone(&manager);
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let settled = m_waiter.wait_for_startup(Duration::from_secs(5));
+            (settled, started.elapsed())
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        manager.finish_async_startup();
+        let (settled, elapsed) = waiter.join().unwrap();
+        assert!(settled);
+        assert!(elapsed < Duration::from_secs(2));
+        assert!(!manager.is_startup_pending());
+
+        // Shutdown must also wake any pending cold-start waiter promptly.
+        manager.set_startup_pending();
+        let m_waiter2 = Arc::clone(&manager);
+        let waiter2 = std::thread::spawn(move || m_waiter2.wait_for_startup(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(40));
+        manager.shutdown();
+        assert!(waiter2.join().unwrap());
+        assert!(!manager.is_startup_pending());
     }
 
     #[test]

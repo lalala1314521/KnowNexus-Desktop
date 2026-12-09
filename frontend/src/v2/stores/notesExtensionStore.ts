@@ -138,6 +138,10 @@ function syncAnnotationExtension(id: string, ext: AnnotationExtension): void {
     });
 }
 
+const dirtyStandaloneNoteIds = new Set<string>();
+const pendingStandaloneSaves = new Map<string, number>();
+const inFlightTempLinkIds = new Set<string>();
+
 function persistNoteLinkToServer(
   item: NoteRelationLink,
   get: () => NotesExtensionState,
@@ -146,6 +150,8 @@ function persistNoteLinkToServer(
   if (isTemporaryAnnotationId(item.fromId) || isTemporaryAnnotationId(item.toId)) {
     return;
   }
+  if (inFlightTempLinkIds.has(item.id)) return;
+  inFlightTempLinkIds.add(item.id);
   void api
     .workspaceCreateNoteLink({
       from_type: inferLinkEntityType(item.fromId),
@@ -155,8 +161,16 @@ function persistNoteLinkToServer(
       relation_label: encodeRelationLabel(item.kind, item.label),
     })
     .then((saved) => {
+      const cur = get();
+      const stillPresent = cur.links.some((l) => l.id === item.id);
+      if (!stillPresent) {
+        // The link was removed locally before POST finished; delete the server copy too.
+        if (saved.id) {
+          void api.workspaceDeleteNoteLink(saved.id).catch(() => {});
+        }
+        return;
+      }
       if (saved.id && saved.id !== item.id) {
-        const cur = get();
         const reconciled = cur.links.map((l) => (l.id === item.id ? { ...l, id: saved.id } : l));
         savePersisted({
           extensionsById: cur.extensionsById,
@@ -167,7 +181,10 @@ function persistNoteLinkToServer(
       }
       desktopBridge.window.emitStateSync("notes", saved.id);
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      inFlightTempLinkIds.delete(item.id);
+    });
 }
 
 type NotesExtensionState = PersistedExtensions & {
@@ -196,7 +213,8 @@ type NotesExtensionState = PersistedExtensions & {
   updateStandaloneNote: (
     id: string,
     patch: Partial<Pick<StandaloneNote, "title" | "body" | "color" | "tags" | "pinned">>,
-  ) => void;
+  ) => Promise<boolean>;
+  setStandaloneNoteDirty: (id: string | null, dirty: boolean) => void;
   toggleStandalonePinned: (id: string) => void;
   removeStandaloneNote: (id: string) => Promise<boolean>;
   addNoteLink: (input: {
@@ -355,10 +373,16 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       return note;
     },
 
-    updateStandaloneNote: (id, patch) => {
+    setStandaloneNoteDirty: (id, dirty) => {
+      if (!id) return;
+      if (dirty) dirtyStandaloneNoteIds.add(id);
+      else dirtyStandaloneNoteIds.delete(id);
+    },
+
+    updateStandaloneNote: async (id, patch) => {
       const { extensionsById, standaloneNotes, links } = get();
       const target = standaloneNotes.find((n) => n.id === id);
-      if (!target) return;
+      if (!target) return false;
       const mergedTitle = patch.title !== undefined ? patch.title : target.title;
       const mergedBody = patch.body !== undefined ? patch.body : target.body;
       const safeTitle =
@@ -372,38 +396,48 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       const nextNotes = standaloneNotes.map((n) => (n.id === id ? updatedNote : n));
       savePersisted({ extensionsById, standaloneNotes: nextNotes, links });
       set({ standaloneNotes: nextNotes });
-      void api
-        .workspaceUpdateNote(id, {
-          ...(patch.title !== undefined || safeTitle !== mergedTitle ? { title: safeTitle } : {}),
-          ...(patch.body !== undefined ? { content: patch.body } : {}),
-          ...(patch.color !== undefined ? { color: patch.color } : {}),
-          ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
-          ...(patch.pinned !== undefined ? { pinned: Boolean(patch.pinned) } : {}),
-        })
-        .then(() => desktopBridge.window.emitStateSync("notes", id))
-        .catch((err) => {
+
+      pendingStandaloneSaves.set(id, (pendingStandaloneSaves.get(id) ?? 0) + 1);
+      try {
+        try {
+          await api.workspaceUpdateNote(id, {
+            ...(patch.title !== undefined || safeTitle !== mergedTitle ? { title: safeTitle } : {}),
+            ...(patch.body !== undefined ? { content: patch.body } : {}),
+            ...(patch.color !== undefined ? { color: patch.color } : {}),
+            ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+            ...(patch.pinned !== undefined ? { pinned: Boolean(patch.pinned) } : {}),
+          });
+        } catch (err) {
           // Recover cleanly if a note was created while Sidecar was temporarily unavailable.
           if (err instanceof ApiHttpError && err.status === 404) {
-            void api
-              .workspaceCreateNote({
-                id: updatedNote.id,
-                title: updatedNote.title,
-                content: updatedNote.body,
-                color: updatedNote.color,
-                tags: updatedNote.tags,
-                pinned: Boolean(updatedNote.pinned),
-                source_id: updatedNote.sourceId ?? null,
-              })
-              .then(() => desktopBridge.window.emitStateSync("notes", id))
-              .catch(() => {});
+            await api.workspaceCreateNote({
+              id: updatedNote.id,
+              title: updatedNote.title,
+              content: updatedNote.body,
+              color: updatedNote.color,
+              tags: updatedNote.tags,
+              pinned: Boolean(updatedNote.pinned),
+              source_id: updatedNote.sourceId ?? null,
+            });
+          } else {
+            throw err;
           }
-        });
+        }
+        desktopBridge.window.emitStateSync("notes", id);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        const remaining = (pendingStandaloneSaves.get(id) ?? 1) - 1;
+        if (remaining <= 0) pendingStandaloneSaves.delete(id);
+        else pendingStandaloneSaves.set(id, remaining);
+      }
     },
 
     toggleStandalonePinned: (id) => {
       const target = get().standaloneNotes.find((n) => n.id === id);
       if (!target) return;
-      get().updateStandaloneNote(id, { pinned: !target.pinned });
+      void get().updateStandaloneNote(id, { pinned: !target.pinned });
     },
 
     removeStandaloneNote: async (id) => {
@@ -487,12 +521,44 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
     },
 
     hydrateFromWorkspace: (data) => {
-      savePersisted(data);
-      set({
+      const current = get();
+      const localById = new Map(current.standaloneNotes.map((n) => [n.id, n]));
+      const protectedIds = new Set<string>([
+        ...dirtyStandaloneNoteIds.values(),
+        ...pendingStandaloneSaves.keys(),
+      ]);
+      const mergedNotes = data.standaloneNotes.map((srv) =>
+        protectedIds.has(srv.id) ? (localById.get(srv.id) ?? srv) : srv,
+      );
+      const serverNoteIds = new Set(data.standaloneNotes.map((n) => n.id));
+      for (const localNote of current.standaloneNotes) {
+        if (protectedIds.has(localNote.id) && !serverNoteIds.has(localNote.id)) {
+          mergedNotes.unshift(localNote);
+        }
+      }
+
+      const mergedLinks = [...data.links];
+      for (const localLink of current.links) {
+        if (!localLink.id.startsWith("nlink-") || !inFlightTempLinkIds.has(localLink.id)) {
+          continue;
+        }
+        const duplicated = mergedLinks.some(
+          (l) =>
+            (l.fromId === localLink.fromId && l.toId === localLink.toId && l.kind === localLink.kind) ||
+            (l.fromId === localLink.toId && l.toId === localLink.fromId && l.kind === localLink.kind),
+        );
+        if (!duplicated) {
+          mergedLinks.unshift(localLink);
+        }
+      }
+
+      const nextData: PersistedExtensions = {
         extensionsById: data.extensionsById,
-        standaloneNotes: data.standaloneNotes,
-        links: data.links,
-      });
+        standaloneNotes: mergedNotes,
+        links: mergedLinks,
+      };
+      savePersisted(nextData);
+      set(nextData);
     },
   };
 });

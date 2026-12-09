@@ -48,21 +48,41 @@ function withAuthHeaders(headers?: HeadersInit, includeJson = false): Record<str
 }
 
 const API_REQUEST_TIMEOUT_MS = 30_000;
+export const API_TIMEOUT_LONG_MS = 180_000;
+export const API_TIMEOUT_GALAXY_REFRESH_MS = 210_000;
+export const API_TIMEOUT_VAULT_IMPORT_MS = 300_000;
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const includeJson = !(init?.body instanceof URLSearchParams || init?.body instanceof FormData);
+export type ApiRequestInit = RequestInit & {
+  timeoutMs?: number;
+};
+
+async function request<T>(path: string, init?: ApiRequestInit): Promise<T> {
+  const { timeoutMs = API_REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {};
+  const includeJson = !(fetchInit.body instanceof URLSearchParams || fetchInit.body instanceof FormData);
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), API_REQUEST_TIMEOUT_MS);
-  const external = init?.signal;
-  const signal =
-    external && typeof AbortSignal !== "undefined" && "any" in AbortSignal
-      ? AbortSignal.any([controller.signal, external])
-      : controller.signal;
+  let timedOut = false;
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : API_REQUEST_TIMEOUT_MS;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeoutMs);
+  const external = fetchInit.signal;
+  const onExternalAbort = () => controller.abort();
+  let signal: AbortSignal = controller.signal;
+  if (external) {
+    if (typeof AbortSignal !== "undefined" && "any" in AbortSignal) {
+      signal = AbortSignal.any([controller.signal, external]);
+    } else if (external.aborted) {
+      controller.abort();
+    } else {
+      external.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   try {
     const response = await fetch(`${apiRoot}${path}`, {
-      ...init,
+      ...fetchInit,
       signal,
-      headers: withAuthHeaders(init?.headers, includeJson),
+      headers: withAuthHeaders(fetchInit.headers, includeJson),
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok || payload.ok === false) {
@@ -73,12 +93,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     return payload.data as T;
   } catch (error) {
-    if (controller.signal.aborted) {
-      throw new ApiHttpError("本地服务响应超时（30 秒），请重启服务后重试。", 0);
+    if (timedOut) {
+      const seconds = Math.max(1, Math.round(effectiveTimeoutMs / 1000));
+      throw new ApiHttpError(`本地服务响应超时（${seconds} 秒），请稍后重试或重启服务。`, 0);
     }
     throw error;
   } finally {
     window.clearTimeout(timer);
+    if (external) {
+      external.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
@@ -437,6 +461,7 @@ export const api = {
   importVault: (path: string, limit?: number, options?: { generateGraphs?: boolean }) =>
     request<{ imported: number; duplicate_skipped: number; files_found: number; errors: string[] }>("/sources/import-vault", {
       method: "POST",
+      timeoutMs: API_TIMEOUT_VAULT_IMPORT_MS,
       body: JSON.stringify({
         path,
         ...(limit ? { limit } : {}),
@@ -456,6 +481,7 @@ export const api = {
       index_state: SourceIndexStatus | null;
     }>("/sources/import-staged", {
       method: "POST",
+      timeoutMs: API_TIMEOUT_LONG_MS,
       body: JSON.stringify({
         staged_id: stagedId,
         ...(originalName ? { original_name: originalName } : {}),
@@ -474,6 +500,7 @@ export const api = {
   },
   videoSubtitle: (url: string) => request<{ content: string; preview: Record<string, unknown>; source_name?: string }>("/sources/video-subtitle", {
     method: "POST",
+    timeoutMs: API_TIMEOUT_LONG_MS,
     body: JSON.stringify({ url }),
   }),
   source: (id: string) => request<SourceDetail>(`/sources/${encodeURIComponent(id)}`),
@@ -482,12 +509,12 @@ export const api = {
   ),
   rebuildSourceIndex: (sourceId: string, versionId: string) => request<SourceIndexStatus>(
     `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/index/rebuild`,
-    { method: "POST" },
+    { method: "POST", timeoutMs: API_TIMEOUT_LONG_MS },
   ),
   reparseSourceVersion: (sourceId: string, versionId: string) =>
     request<{ version: SourceDetail["versions"][number]; index_status: SourceIndexStatus; content_length: number }>(
       `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/reparse`,
-      { method: "POST" },
+      { method: "POST", timeoutMs: API_TIMEOUT_LONG_MS },
     ),
   updateSourceVersionContent: (sourceId: string, versionId: string, parsedContent: string) =>
     request<{ version: SourceDetail["versions"][number]; index_status: SourceIndexStatus; content_length: number }>(
@@ -543,10 +570,13 @@ export const api = {
     ),
   galaxy: (signal?: AbortSignal) => request<GalaxyData>("/galaxy", { signal }),
   galaxySnapshotTransport,
-  galaxyDomainRefresh: (timeoutSeconds = 180, signal?: AbortSignal) => request<GalaxyDomainRefreshRun>(
-    `/galaxy/domains/refresh?timeout_seconds=${Math.max(1, Math.min(1800, Math.floor(timeoutSeconds)))}`,
-    { method: "POST", signal },
-  ),
+  galaxyDomainRefresh: (timeoutSeconds = 180, signal?: AbortSignal) => {
+    const clampedSec = Math.max(1, Math.min(1800, Math.floor(timeoutSeconds)));
+    return request<GalaxyDomainRefreshRun>(
+      `/galaxy/domains/refresh?timeout_seconds=${clampedSec}`,
+      { method: "POST", signal, timeoutMs: Math.max(API_TIMEOUT_GALAXY_REFRESH_MS, (clampedSec + 30) * 1000) },
+    );
+  },
   galaxyDomainRefreshRun: (runId: string, signal?: AbortSignal) => request<GalaxyDomainRefreshRun>(
     `/galaxy/domains/refresh/${encodeURIComponent(runId)}`, { signal },
   ),
@@ -577,20 +607,22 @@ export const api = {
   parse: (text: string) => request<{ content: string; preview: Record<string, unknown>; source_name?: string; source_id?: string; version_id?: string; index_state?: SourceIndexStatus }>("/graphs/parse", {
     method: "POST",
     headers: {},
+    timeoutMs: API_TIMEOUT_LONG_MS,
     body: new URLSearchParams({ text }),
   }),
-  parseSource: (source: { file?: File; url?: string; text?: string }) => {
+  parseSource: (source: { file?: File; url?: string; text?: string; title?: string }) => {
     const form = new FormData();
     if (source.file) form.append("file", source.file);
     if (source.url) form.append("url", source.url);
     if (source.text) form.append("text", source.text);
+    if (source.title?.trim()) form.append("title", source.title.trim());
     return request<{ content: string; preview: Record<string, unknown>; source_name?: string; source_id?: string; version_id?: string; parse_status?: string; parse_error?: string; index_state?: SourceIndexStatus }>("/graphs/parse", {
-      method: "POST", headers: {}, body: form,
+      method: "POST", headers: {}, timeoutMs: API_TIMEOUT_LONG_MS, body: form,
     });
   },
   generate: (content: string, options: { webSearchEnabled?: boolean; learningGoal?: string; generationDepth?: string; sourceId?: string; sourceVersionId?: string } = {}) =>
     request<{ id: string; title?: string; nodes: unknown[] }>("/graphs/generate", {
-      method: "POST", body: JSON.stringify({ content, output_format: "both", web_search_enabled: options.webSearchEnabled ?? false, auto_link: true, learning_goal: options.learningGoal || "理解主线", generation_depth: options.generationDepth || "standard", ...(options.sourceId ? { source_id: options.sourceId } : {}), ...(options.sourceVersionId ? { source_version_id: options.sourceVersionId } : {}) }),
+      method: "POST", timeoutMs: API_TIMEOUT_LONG_MS, body: JSON.stringify({ content, output_format: "both", web_search_enabled: options.webSearchEnabled ?? false, auto_link: true, learning_goal: options.learningGoal || "理解主线", generation_depth: options.generationDepth || "standard", ...(options.sourceId ? { source_id: options.sourceId } : {}), ...(options.sourceVersionId ? { source_version_id: options.sourceVersionId } : {}) }),
     }),
   generateAsync: (content: string, options: { webSearchEnabled?: boolean; learningGoal?: string; generationDepth?: string; sourceId?: string; sourceVersionId?: string } = {}) =>
     request<{ id: string }>("/graphs/generate/async", {
@@ -619,6 +651,7 @@ export const api = {
       migrated: boolean;
     }>("/system/storage-paths", {
       method: "PUT",
+      timeoutMs: API_TIMEOUT_LONG_MS,
       body: JSON.stringify(payload),
     }),
   systemDiagnostics: () => request<SystemDiagnostics>("/system/diagnostics"),
@@ -648,6 +681,7 @@ export const api = {
   createBackup: (label?: string) =>
     request<BackupCreateResult>("/system/backup", {
       method: "POST",
+      timeoutMs: API_TIMEOUT_LONG_MS,
       body: JSON.stringify(label ? { label } : {}),
     }),
   listBackups: (signal?: AbortSignal) =>
@@ -655,7 +689,7 @@ export const api = {
   verifyBackup: (backupId: string) =>
     request<BackupVerifyResult>(
       `/system/backups/${encodeURIComponent(backupId)}/verify`,
-      { method: "POST" },
+      { method: "POST", timeoutMs: API_TIMEOUT_LONG_MS },
     ),
   restoreTrashItem: (itemType: TrashItemType, itemId: string) =>
     request<{ type: TrashItemType; id: string; restored: boolean }>(
@@ -668,17 +702,17 @@ export const api = {
       { method: "DELETE" },
     ),
   emptyTrash: () =>
-    request<{ purged: number }>("/trash?confirm=true", { method: "DELETE" }),
+    request<{ purged: number }>("/trash?confirm=true", { method: "DELETE", timeoutMs: API_TIMEOUT_LONG_MS }),
   purgeExpiredTrash: (days = 30) =>
     request<{ purged: number; days: number }>(
       `/trash/purge-expired?days=${Math.max(1, Math.min(days, 3650))}`,
-      { method: "POST" },
+      { method: "POST", timeoutMs: API_TIMEOUT_LONG_MS },
     ),
   workspaceSnapshot: () => request<WorkspaceSnapshot>("/workspace/snapshot"),
   workspaceMigrateLocal: (payload: WorkspaceMigrateLocalPayload) =>
     request<{ stats: Record<string, number>; snapshot: WorkspaceSnapshot }>(
       "/workspace/migrate-local",
-      { method: "POST", body: JSON.stringify(payload) },
+      { method: "POST", timeoutMs: API_TIMEOUT_LONG_MS, body: JSON.stringify(payload) },
     ),
   workspaceCreateSpace: (input: {
     id?: string;
@@ -837,7 +871,7 @@ export const api = {
     form.append("file", file);
     return request<{ id: string; filename: string; url: string; mime_type: string; size: number }>(
       "/workspace/attachments",
-      { method: "POST", headers: {}, body: form },
+      { method: "POST", headers: {}, timeoutMs: API_TIMEOUT_LONG_MS, body: form },
     );
   },
   fetchWorkspaceAttachmentBlob: async (attachmentId: string, signal?: AbortSignal): Promise<Blob> => {
@@ -847,6 +881,16 @@ export const api = {
     );
     if (!response.ok) {
       throw new ApiHttpError(`无法读取图片附件（${response.status}）`, response.status);
+    }
+    return response.blob();
+  },
+  fetchProxiedImageBlob: async (url: string, signal?: AbortSignal): Promise<Blob> => {
+    const response = await fetch(
+      `${apiRoot}/workspace/image-proxy?url=${encodeURIComponent(url)}`,
+      { method: "GET", headers: withAuthHeaders(), signal },
+    );
+    if (!response.ok) {
+      throw new ApiHttpError(`无法代理加载图片（${response.status}）`, response.status);
     }
     return response.blob();
   },

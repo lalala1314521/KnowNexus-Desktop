@@ -1,12 +1,76 @@
 """SQLite 数据库连接管理与初始化。"""
 
-import sqlite3
 import logging
+import os
+import sqlite3
+import threading
 from pathlib import Path
+
 from app.config import config
 from app.memory.models import CONCEPT_REVIEW_DECISIONS_DDL, DDL_STATEMENTS
 
 logger = logging.getLogger(__name__)
+
+_init_lock = threading.RLock()
+# 缓存已初始化的数据库路径及其文件标识 + schema_version，避免高频 HTTP 请求反复获取 BEGIN IMMEDIATE 写锁。
+# key: os.path.normcase(os.path.realpath(db_path))
+# value: (st_dev, st_ino, st_ctime_ns, schema_version)
+_initialized_paths: dict[str, tuple[int, int, int, int]] = {}
+
+
+def _canonical_db_path(database_path: str | Path | None = None) -> tuple[str, str]:
+    raw = str(database_path or config.DATABASE_PATH)
+    if raw == ":memory:" or raw.startswith("file:"):
+        return raw, raw
+    return raw, os.path.normcase(os.path.realpath(raw))
+
+
+def _db_file_signature(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (int(st.st_dev), int(st.st_ino), int(st.st_ctime_ns))
+
+
+def _read_schema_version(path: str) -> int | None:
+    """以纯只读方式读取 SQLite header 中的 schema_version（WAL 下不阻塞写事务）。"""
+    try:
+        probe = sqlite3.connect(path, timeout=15.0, check_same_thread=False)
+        try:
+            probe.execute("PRAGMA busy_timeout=15000")
+            row = probe.execute("PRAGMA schema_version").fetchone()
+            return int(row[0]) if row is not None else None
+        finally:
+            probe.close()
+    except sqlite3.Error:
+        return None
+
+
+def reset_init_cache(database_path: str | Path | None = None) -> None:
+    """重置 init_db() 初始化缓存；在切换数据目录、恢复备份或重建数据库后调用。"""
+    with _init_lock:
+        if database_path is None:
+            _initialized_paths.clear()
+        else:
+            _, canonical = _canonical_db_path(database_path)
+            _initialized_paths.pop(canonical, None)
+
+
+def _is_path_initialized(raw_path: str, canonical: str) -> bool:
+    if raw_path == ":memory:" or raw_path.startswith("file:"):
+        return False
+    with _init_lock:
+        cached = _initialized_paths.get(canonical)
+    if cached is None:
+        return False
+    sig = _db_file_signature(raw_path)
+    if sig is None or sig != cached[:3]:
+        return False
+    schema_version = _read_schema_version(raw_path)
+    if schema_version is None or schema_version != cached[3]:
+        return False
+    return True
 
 
 def _load_vector_extension(conn: sqlite3.Connection) -> bool:
@@ -31,89 +95,108 @@ def get_connection(database_path: str | Path | None = None) -> sqlite3.Connectio
     ``DATABASE_PATH`` while that work is still queued.
     """
     target_path = str(database_path or config.DATABASE_PATH)
-    Path(target_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(target_path, check_same_thread=False)
+    if target_path != ":memory:" and not target_path.startswith("file:"):
+        Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(target_path, timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA synchronous=NORMAL")
     _load_vector_extension(conn)
     return conn
 
 
-def init_db() -> None:
-    conn = get_connection()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        for stmt in DDL_STATEMENTS:
-            conn.execute(stmt)
-        _ensure_concept_identity_schema(conn)
-        _ensure_concept_review_decisions_schema(conn)
-        _ensure_source_index_fts(conn)
-        _ensure_model_profiles_schema(conn)
-        _ensure_column(conn, "graph_nodes", "node_type", "TEXT DEFAULT 'concept'")
-        _ensure_column(conn, "graph_nodes", "concept_id", "TEXT")
-        _ensure_column(conn, "graph_nodes", "relation_type", "TEXT DEFAULT 'related'")
-        _ensure_column(conn, "graph_nodes", "relation_status", "TEXT DEFAULT 'pending'")
-        _ensure_column(conn, "graph_nodes", "evidence", "TEXT")
-        _ensure_column(conn, "concepts", "embedding_space", "TEXT")
-        _ensure_column(conn, "concepts", "embedding_text_sha256", "TEXT")
-        _ensure_column(conn, "knowledge_graphs", "parent_graph_id", "TEXT")
-        _ensure_column(conn, "knowledge_graphs", "source_id", "TEXT")
-        _ensure_column(conn, "knowledge_graphs", "source_version_id", "TEXT")
-        _ensure_column(conn, "knowledge_graphs", "archived_at", "TIMESTAMP")
-        _ensure_column(conn, "generation_jobs", "metrics_json", "TEXT NOT NULL DEFAULT '{}'")
-        _ensure_column(conn, "source_documents", "archived_at", "TIMESTAMP")
-        _ensure_column(conn, "standalone_notes", "deleted_at", "TIMESTAMP")
-        _ensure_column(conn, "source_annotations", "deleted_at", "TIMESTAMP")
-        _ensure_column(conn, "source_annotations", "page", "INTEGER")
-        _ensure_column(conn, "source_annotations", "rects_json", "TEXT")
-        _ensure_column(conn, "spaces", "deleted_at", "TIMESTAMP")
-        conn.execute(
-            """CREATE INDEX IF NOT EXISTS idx_standalone_notes_active
-               ON standalone_notes(pinned DESC, updated_at DESC)
-               WHERE deleted_at IS NULL"""
-        )
-        conn.execute(
-            """CREATE INDEX IF NOT EXISTS idx_source_annotations_active
-               ON source_annotations(source_id, source_version_id, created_at DESC)
-               WHERE deleted_at IS NULL"""
-        )
-        conn.execute(
-            """CREATE INDEX IF NOT EXISTS idx_spaces_active
-               ON spaces(sort_order, created_at)
-               WHERE deleted_at IS NULL"""
-        )
-        _ensure_column(conn, "quiz_questions", "concept_id", "TEXT")
-        _ensure_column(conn, "review_progress", "cycle_id", "TEXT")
-        _ensure_column(conn, "review_history", "cycle_id", "TEXT")
-        _ensure_column(conn, "review_progress", "difficulty", "REAL DEFAULT 5.0")
-        _ensure_column(conn, "review_progress", "stability", "REAL DEFAULT 1.0")
-        _ensure_column(conn, "review_progress", "retrievability", "REAL DEFAULT 1.0")
-        _ensure_column(conn, "knowledge_graphs", "structure_version", "TEXT DEFAULT 'knowledge-structure/v1'")
-        _ensure_column(conn, "concept_merges", "state", "TEXT NOT NULL DEFAULT 'legacy'")
-        _ensure_column(conn, "concept_merges", "preview_sha256", "TEXT")
-        _ensure_column(conn, "concept_merges", "before_snapshot_json", "TEXT")
-        _ensure_column(conn, "concept_merges", "after_sha256", "TEXT")
-        _ensure_column(conn, "concept_merges", "undone_at", "TIMESTAMP")
-        conn.execute(
-            """UPDATE review_progress
-               SET cycle_id = lower(hex(randomblob(16)))
-               WHERE cycle_id IS NULL OR cycle_id = ''"""
-        )
-        conn.execute(
-            """CREATE UNIQUE INDEX IF NOT EXISTS idx_review_history_cycle
-               ON review_history(review_progress_id, cycle_id)
-               WHERE cycle_id IS NOT NULL"""
-        )
-        from app.memory.repos.galaxy_snapshot_repo import ensure_schema as _ensure_galaxy_snapshot_schema
+def init_db(database_path: str | Path | None = None) -> None:
+    raw_path, canonical = _canonical_db_path(database_path)
+    if _is_path_initialized(raw_path, canonical):
+        return
 
-        _ensure_galaxy_snapshot_schema(conn)
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    with _init_lock:
+        if _is_path_initialized(raw_path, canonical):
+            return
+        conn = get_connection(raw_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in DDL_STATEMENTS:
+                conn.execute(stmt)
+            _ensure_concept_identity_schema(conn)
+            _ensure_concept_review_decisions_schema(conn)
+            _ensure_source_index_fts(conn)
+            _ensure_model_profiles_schema(conn)
+            _ensure_column(conn, "graph_nodes", "node_type", "TEXT DEFAULT 'concept'")
+            _ensure_column(conn, "graph_nodes", "concept_id", "TEXT")
+            _ensure_column(conn, "graph_nodes", "relation_type", "TEXT DEFAULT 'related'")
+            _ensure_column(conn, "graph_nodes", "relation_status", "TEXT DEFAULT 'pending'")
+            _ensure_column(conn, "graph_nodes", "evidence", "TEXT")
+            _ensure_column(conn, "concepts", "embedding_space", "TEXT")
+            _ensure_column(conn, "concepts", "embedding_text_sha256", "TEXT")
+            _ensure_column(conn, "knowledge_graphs", "parent_graph_id", "TEXT")
+            _ensure_column(conn, "knowledge_graphs", "source_id", "TEXT")
+            _ensure_column(conn, "knowledge_graphs", "source_version_id", "TEXT")
+            _ensure_column(conn, "knowledge_graphs", "archived_at", "TIMESTAMP")
+            _ensure_column(conn, "generation_jobs", "metrics_json", "TEXT NOT NULL DEFAULT '{}'")
+            _ensure_column(conn, "source_documents", "archived_at", "TIMESTAMP")
+            _ensure_column(conn, "standalone_notes", "deleted_at", "TIMESTAMP")
+            _ensure_column(conn, "source_annotations", "deleted_at", "TIMESTAMP")
+            _ensure_column(conn, "source_annotations", "page", "INTEGER")
+            _ensure_column(conn, "source_annotations", "rects_json", "TEXT")
+            _ensure_column(conn, "spaces", "deleted_at", "TIMESTAMP")
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_standalone_notes_active
+                   ON standalone_notes(pinned DESC, updated_at DESC)
+                   WHERE deleted_at IS NULL"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_source_annotations_active
+                   ON source_annotations(source_id, source_version_id, created_at DESC)
+                   WHERE deleted_at IS NULL"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_spaces_active
+                   ON spaces(sort_order, created_at)
+                   WHERE deleted_at IS NULL"""
+            )
+            _ensure_column(conn, "quiz_questions", "concept_id", "TEXT")
+            _ensure_column(conn, "review_progress", "cycle_id", "TEXT")
+            _ensure_column(conn, "review_history", "cycle_id", "TEXT")
+            _ensure_column(conn, "review_progress", "difficulty", "REAL DEFAULT 5.0")
+            _ensure_column(conn, "review_progress", "stability", "REAL DEFAULT 1.0")
+            _ensure_column(conn, "review_progress", "retrievability", "REAL DEFAULT 1.0")
+            _ensure_column(conn, "knowledge_graphs", "structure_version", "TEXT DEFAULT 'knowledge-structure/v1'")
+            _ensure_column(conn, "concept_merges", "state", "TEXT NOT NULL DEFAULT 'legacy'")
+            _ensure_column(conn, "concept_merges", "preview_sha256", "TEXT")
+            _ensure_column(conn, "concept_merges", "before_snapshot_json", "TEXT")
+            _ensure_column(conn, "concept_merges", "after_sha256", "TEXT")
+            _ensure_column(conn, "concept_merges", "undone_at", "TIMESTAMP")
+            conn.execute(
+                """UPDATE review_progress
+                   SET cycle_id = lower(hex(randomblob(16)))
+                   WHERE cycle_id IS NULL OR cycle_id = ''"""
+            )
+            conn.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS idx_review_history_cycle
+                   ON review_history(review_progress_id, cycle_id)
+                   WHERE cycle_id IS NOT NULL"""
+            )
+            from app.memory.repos.galaxy_snapshot_repo import ensure_schema as _ensure_galaxy_snapshot_schema
+
+            _ensure_galaxy_snapshot_schema(conn)
+            conn.commit()
+            sv_row = conn.execute("PRAGMA schema_version").fetchone()
+            schema_version = int(sv_row[0]) if sv_row is not None else None
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            _initialized_paths.pop(canonical, None)
+            raise
+        finally:
+            conn.close()
+
+        if raw_path != ":memory:" and not raw_path.startswith("file:") and schema_version is not None:
+            sig = _db_file_signature(raw_path)
+            if sig is not None:
+                _initialized_paths[canonical] = (*sig, schema_version)
 
 
 def _ensure_concept_identity_schema(conn: sqlite3.Connection) -> None:

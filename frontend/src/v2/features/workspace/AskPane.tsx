@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   AlertCircle,
   BookOpen,
@@ -241,6 +241,200 @@ function AgentTraceAccordion({
   );
 }
 
+type AskTurnRowProps = {
+  turn: V2AskTurn;
+  turnIdx: number;
+  isRunning: boolean;
+  isEditing: boolean;
+  editingDraft: string;
+  canSaveNote: boolean;
+  isSavedNote: boolean;
+  isCopied: boolean;
+  onStartEdit: (turn: V2AskTurn) => void;
+  onChangeEditingDraft: (value: string) => void;
+  onCancelEdit: () => void;
+  onSubmitEdit: (text: string, turnIdx: number) => void;
+  onSaveAsNote: (turn: V2AskTurn, turnIdx: number) => void;
+  onCopy: (turn: V2AskTurn) => void;
+  onObjectClick: (embed: NoteObjectEmbed) => void;
+  onOpenCitation: (citation: V2Citation) => void;
+};
+
+const AskTurnRow = memo(function AskTurnRow({
+  turn,
+  turnIdx,
+  isRunning,
+  isEditing,
+  editingDraft,
+  canSaveNote,
+  isSavedNote,
+  isCopied,
+  onStartEdit,
+  onChangeEditingDraft,
+  onCancelEdit,
+  onSubmitEdit,
+  onSaveAsNote,
+  onCopy,
+  onObjectClick,
+  onOpenCitation,
+}: AskTurnRowProps) {
+  const handleCitationIndexClick = useCallback(
+    (idx: number) => {
+      const cite = turn.citations?.[idx];
+      if (cite) onOpenCitation(cite);
+    },
+    [turn.citations, onOpenCitation],
+  );
+
+  return (
+    <div className={cn(turn.role === "user" ? "flex justify-end group" : "")}>
+      {turn.role === "user" ? (
+        isEditing ? (
+          <div className="w-full max-w-[85%] rounded-2xl border border-[var(--accent)] bg-[var(--bg-surface)] p-2.5 space-y-2">
+            <textarea
+              rows={2}
+              autoFocus
+              value={editingDraft}
+              onChange={(e) => onChangeEditingDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  onCancelEdit();
+                } else if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  if (editingDraft.trim() && !isRunning) {
+                    onSubmitEdit(editingDraft, turnIdx);
+                  }
+                }
+              }}
+              className="w-full bg-transparent text-sm leading-relaxed text-[var(--ink-primary)] focus:outline-none resize-none"
+            />
+            <div className="flex items-center justify-end gap-1.5">
+              <Button size="sm" variant="ghost" className="h-7 px-2.5 text-xs" onClick={onCancelEdit}>
+                取消
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={!editingDraft.trim() || isRunning}
+                className="h-7 px-2.5 text-xs"
+                onClick={() => onSubmitEdit(editingDraft, turnIdx)}
+              >
+                重新发送
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-end gap-1.5 max-w-[85%]">
+            {!isRunning ? (
+              <button
+                type="button"
+                title="编辑此条提问并重新发送"
+                aria-label="编辑并重发此条提问"
+                onClick={() => onStartEdit(turn)}
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 h-6 w-6 rounded-full inline-flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-opacity shrink-0"
+              >
+                <Pencil className="h-3 w-3" />
+              </button>
+            ) : null}
+            <div className="rounded-2xl rounded-tr-sm bg-[var(--bg-subtle)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--ink-primary)] whitespace-pre-wrap">
+              {turn.text}
+            </div>
+          </div>
+        )
+      ) : (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="h-2 w-2 rounded-full bg-[var(--accent)] shrink-0" />
+              <span className="text-xs font-medium text-[var(--ink-secondary)]">脉络 Agent</span>
+              <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">{turn.at}</span>
+              {turn.webUsed ? <Badge variant="brand">含联网检索</Badge> : null}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {canSaveNote ? (
+                <button
+                  type="button"
+                  onClick={() => onSaveAsNote(turn, turnIdx)}
+                  className={cn(
+                    "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] transition-colors",
+                    isSavedNote
+                      ? "bg-[var(--ok-soft)] text-[var(--ok)] font-medium"
+                      : "text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  {isSavedNote ? <Check className="h-3 w-3" /> : <BookmarkPlus className="h-3 w-3" />}
+                  {isSavedNote ? "已收随记" : "收进随记"}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => onCopy(turn)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                {isCopied ? <Check className="h-3 w-3 text-[var(--ok)]" /> : <Copy className="h-3 w-3" />}
+                {isCopied ? "已复制" : "复制"}
+              </button>
+            </div>
+          </div>
+
+          {(turn.trace && turn.trace.length > 0) || turn.reasoning ? (
+            <AgentTraceAccordion
+              trace={turn.trace ?? []}
+              reasoning={turn.reasoning}
+              reasoningEffort={turn.reasoningEffort}
+              elapsedMs={turn.elapsedMs}
+            />
+          ) : null}
+
+          <MarkdownView
+            content={turn.text}
+            citations={turn.citations}
+            onObjectClick={onObjectClick}
+            onCitationClick={handleCitationIndexClick}
+          />
+
+          {turn.citations && turn.citations.length > 0 ? (
+            <div className="pt-2.5 border-t border-[var(--border-default)] space-y-2">
+              <p className="text-[11px] font-semibold text-[var(--ink-muted)]">
+                引用出处（{turn.citations.length}）· 点击定位原文
+              </p>
+              <div className="grid grid-cols-1 gap-1.5">
+                {turn.citations.map((cite, index) => (
+                  <button
+                    key={cite.id}
+                    type="button"
+                    onClick={() => onOpenCitation(cite)}
+                    className="w-full text-left p-2.5 rounded-xl bg-[var(--bg-app)] hover:bg-[var(--bg-hover)] transition-colors group"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex h-5 min-w-5 px-1 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold tabular-nums shrink-0">
+                        {index + 1}
+                      </span>
+                      <span className="text-xs font-medium text-[var(--ink-primary)] truncate flex-1 group-hover:text-[var(--accent)] transition-colors">
+                        {cleanDisplayTitle(cite.title, cite.title)}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-[11px] text-[var(--ink-muted)] shrink-0">
+                        {cite.locator}
+                      </span>
+                      {cite.external ? <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" /> : null}
+                    </div>
+                    {cite.snippet ? (
+                      <p className="mt-1.5 pl-2.5 border-l-2 border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
+                        {cite.snippet}
+                      </p>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+});
+
 export function AskPane({
   session,
   sources,
@@ -307,12 +501,92 @@ export function AskPane({
   const [savedNoteIds, setSavedNoteIds] = useState<Record<string, boolean>>({});
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [editingTurnDraft, setEditingTurnDraft] = useState("");
+  const [localDraft, setLocalDraft] = useState<string>(() => session.draft ?? "");
 
   const consumedPromptIdRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const conversationColumnRef = useRef<HTMLDivElement>(null);
   const threadScrollRef = useRef<HTMLDivElement>(null);
+  const shouldAutoScrollRef = useRef(true);
+  const draftSyncTimerRef = useRef<number | null>(null);
+  const draftStateRef = useRef({
+    threadId: session.threadId,
+    draft: session.draft ?? "",
+    dirty: false,
+  });
+
+  const flushLocalDraft = useCallback(
+    (targetThreadId: string, draftValue: string) => {
+      if (draftSyncTimerRef.current !== null) {
+        window.clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      draftStateRef.current.dirty = false;
+      updateSession(targetThreadId, (cur) =>
+        cur.draft === draftValue ? cur : { ...cur, draft: draftValue },
+      );
+    },
+    [updateSession],
+  );
+
+  // Switch threads: flush pending draft for previous thread and load new thread's draft.
+  useEffect(() => {
+    const prev = draftStateRef.current;
+    if (prev.threadId !== session.threadId) {
+      if (prev.dirty) {
+        flushLocalDraft(prev.threadId, prev.draft);
+      }
+      const nextDraft = session.draft ?? "";
+      draftStateRef.current = { threadId: session.threadId, draft: nextDraft, dirty: false };
+      setLocalDraft(nextDraft);
+      shouldAutoScrollRef.current = true;
+    } else if (!prev.dirty && (session.draft ?? "") !== prev.draft) {
+      const nextDraft = session.draft ?? "";
+      draftStateRef.current.draft = nextDraft;
+      setLocalDraft(nextDraft);
+    }
+  }, [session.threadId, session.draft, flushLocalDraft]);
+
+  useEffect(() => {
+    return () => {
+      const latest = draftStateRef.current;
+      if (latest.dirty) {
+        flushLocalDraft(latest.threadId, latest.draft);
+      } else if (draftSyncTimerRef.current !== null) {
+        window.clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+    };
+  }, [flushLocalDraft]);
+
+  const handleDraftChange = useCallback(
+    (nextDraft: string) => {
+      setLocalDraft(nextDraft);
+      const threadId = session.threadId;
+      draftStateRef.current = { threadId, draft: nextDraft, dirty: true };
+      if (draftSyncTimerRef.current !== null) {
+        window.clearTimeout(draftSyncTimerRef.current);
+      }
+      draftSyncTimerRef.current = window.setTimeout(() => {
+        draftSyncTimerRef.current = null;
+        if (draftStateRef.current.threadId === threadId) {
+          draftStateRef.current.dirty = false;
+        }
+        updateSession(threadId, (cur) =>
+          cur.draft === nextDraft ? cur : { ...cur, draft: nextDraft },
+        );
+      }, 300);
+    },
+    [session.threadId, updateSession],
+  );
+
+  const handleThreadScroll = useCallback(() => {
+    const el = threadScrollRef.current;
+    if (!el) return;
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceToBottom < 96;
+  }, []);
 
   const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
@@ -326,7 +600,7 @@ export function AskPane({
 
   useLayoutEffect(() => {
     syncTextareaHeight();
-  }, [session.draft, session.threadId, syncTextareaHeight]);
+  }, [localDraft, session.threadId, syncTextareaHeight]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -401,6 +675,7 @@ export function AskPane({
   }, [linkedGraphDetail, linkedGraph]);
 
   useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
     scrollIntoViewSafe(scrollEndRef.current, { block: "end" });
   }, [session.turns.length, runStatus, liveTrace.length, liveReasoning.length, liveAnswer]);
 
@@ -422,10 +697,7 @@ export function AskPane({
     consumedPromptIdRef.current = incomingPrompt.id;
     onConsumeIncomingPrompt?.();
     if (runStatus === "running" || runStatus === "cancelling") {
-      updateSession(session.threadId, (cur) => ({
-        ...cur,
-        draft: incomingPrompt.prompt,
-      }));
+      handleDraftChange(incomingPrompt.prompt);
       textareaRef.current?.focus();
     } else {
       void submitQuestion(incomingPrompt.prompt);
@@ -481,17 +753,25 @@ export function AskPane({
     });
   };
 
-  const submitQuestion = async (
-    rawQuestion: string,
-    isRetry = false,
-    replaceFromIndex?: number,
-  ) => {
-    const question = (rawQuestion ?? "").trim();
-    if (!question || runStatus === "running" || runStatus === "cancelling") return;
-    setEditingTurnId(null);
-    setEditingTurnDraft("");
-    await storeSubmitQuestion(session.threadId, question, { isRetry, replaceFromIndex });
-  };
+  const submitQuestion = useCallback(
+    async (rawQuestion: string, isRetry = false, replaceFromIndex?: number) => {
+      const question = (rawQuestion ?? "").trim();
+      if (!question || runStatus === "running" || runStatus === "cancelling") return;
+      if (draftSyncTimerRef.current !== null) {
+        window.clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      if (!isRetry && replaceFromIndex === undefined) {
+        draftStateRef.current = { threadId: session.threadId, draft: "", dirty: false };
+        setLocalDraft("");
+      }
+      shouldAutoScrollRef.current = true;
+      setEditingTurnId(null);
+      setEditingTurnDraft("");
+      await storeSubmitQuestion(session.threadId, question, { isRetry, replaceFromIndex });
+    },
+    [runStatus, session.threadId, storeSubmitQuestion],
+  );
 
   const handleCancel = () => {
     storeCancelQuestion(session.threadId);
@@ -529,54 +809,79 @@ export function AskPane({
     return null;
   }, [session.scope, activeDoc, sources]);
 
-  const handleSaveAsNote = (turn: V2AskTurn, turnIdx: number) => {
-    if (!noteTarget) return;
-    const prevTurn = turnIdx > 0 ? session.turns[turnIdx - 1] : null;
-    const prevQuestion = prevTurn?.role === "user" ? (prevTurn.text ?? "").trim() : "";
-    const cleanAnswer = (turn.text ?? "")
-      .replace(/\[(\d+(?:\s*[,，、]\s*\d+)*)\]/g, "")
-      .replace(/[#*`>]+/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!cleanAnswer) return;
+  const turnsRef = useRef(session.turns);
+  turnsRef.current = session.turns;
 
-    const matchingCite = turn.citations?.find(
-      (c) => c.sourceId === noteTarget.sourceId && (c.snippet ?? "").trim().length >= 8,
-    );
-    const quote = matchingCite ? (matchingCite.snippet ?? "").trim().slice(0, 260) : cleanAnswer.slice(0, 260);
-    const note = matchingCite
-      ? `AI 伴读要点：${cleanAnswer.slice(0, 500)}`
-      : prevQuestion
-        ? `提问：${prevQuestion.slice(0, 120)}${cleanAnswer.length > 260 ? `\n${cleanAnswer.slice(260, 620)}` : ""}`
-        : "来自 AI 伴读摘录";
+  const handleSaveAsNote = useCallback(
+    (turn: V2AskTurn, turnIdx: number) => {
+      if (!noteTarget) return;
+      const prevTurn = turnIdx > 0 ? turnsRef.current[turnIdx - 1] : null;
+      const prevQuestion = prevTurn?.role === "user" ? (prevTurn.text ?? "").trim() : "";
+      const cleanAnswer = (turn.text ?? "")
+        .replace(/\[(\d+(?:\s*[,，、]\s*\d+)*)\]/g, "")
+        .replace(/[#*`>]+/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!cleanAnswer) return;
 
-    addAnnotation({
-      sourceId: noteTarget.sourceId,
-      versionId: noteTarget.versionId,
-      quote,
-      note,
-      color: "emerald",
-      charStart: matchingCite?.start ?? null,
-      charEnd: matchingCite?.end ?? null,
-    });
-    setSavedNoteIds((prev) => ({ ...prev, [turn.id]: true }));
-    pushToast({ kind: "success", title: "已收入本文随记库" });
-  };
+      const matchingCite = turn.citations?.find(
+        (c) => c.sourceId === noteTarget.sourceId && (c.snippet ?? "").trim().length >= 8,
+      );
+      const quote = matchingCite ? (matchingCite.snippet ?? "").trim().slice(0, 260) : cleanAnswer.slice(0, 260);
+      const note = matchingCite
+        ? `AI 伴读要点：${cleanAnswer.slice(0, 500)}`
+        : prevQuestion
+          ? `提问：${prevQuestion.slice(0, 120)}${cleanAnswer.length > 260 ? `\n${cleanAnswer.slice(260, 620)}` : ""}`
+          : "来自 AI 伴读摘录";
 
-  const handleCopy = (turn: V2AskTurn) => {
+      addAnnotation({
+        sourceId: noteTarget.sourceId,
+        versionId: noteTarget.versionId,
+        quote,
+        note,
+        color: "emerald",
+        charStart: matchingCite?.start ?? null,
+        charEnd: matchingCite?.end ?? null,
+      });
+      setSavedNoteIds((prev) => ({ ...prev, [turn.id]: true }));
+      pushToast({ kind: "success", title: "已收入本文随记库" });
+    },
+    [noteTarget, addAnnotation, pushToast],
+  );
+
+  const handleCopy = useCallback((turn: V2AskTurn) => {
     void copyPlainText(turn.text).then((ok) => {
       if (ok) {
         setCopiedId(turn.id);
         window.setTimeout(() => setCopiedId((cur) => (cur === turn.id ? null : cur)), 1500);
       }
     });
-  };
+  }, []);
 
-  const handleObjectClick = (embed: NoteObjectEmbed) => {
-    if (embed.kind === "source") navigate(`/sources/${encodeURIComponent(embed.id)}`);
-    else if (embed.kind === "concept") navigate(`/galaxy?concept=${encodeURIComponent(embed.id)}`);
-    else navigate("/notes");
-  };
+  const handleObjectClick = useCallback(
+    (embed: NoteObjectEmbed) => {
+      if (embed.kind === "source") navigate(`/sources/${encodeURIComponent(embed.id)}`);
+      else if (embed.kind === "concept") navigate(`/galaxy?concept=${encodeURIComponent(embed.id)}`);
+      else navigate("/notes");
+    },
+    [navigate],
+  );
+
+  const handleStartEditTurn = useCallback((turn: V2AskTurn) => {
+    setEditingTurnId(turn.id);
+    setEditingTurnDraft(turn.text);
+  }, []);
+
+  const handleCancelEditTurn = useCallback(() => {
+    setEditingTurnId(null);
+  }, []);
+
+  const handleSubmitEditTurn = useCallback(
+    (text: string, turnIdx: number) => {
+      void submitQuestion(text, false, turnIdx);
+    },
+    [submitQuestion],
+  );
 
   const handleSaveThreadAsNote = () => {
     if (session.turns.length === 0) return;
@@ -622,8 +927,8 @@ export function AskPane({
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      if ((session.draft ?? "").trim() && runStatus !== "running" && runStatus !== "cancelling") {
-        void submitQuestion(session.draft ?? "");
+      if (localDraft.trim() && runStatus !== "running" && runStatus !== "cancelling") {
+        void submitQuestion(localDraft);
       }
     }
   };
@@ -838,6 +1143,7 @@ export function AskPane({
         {/* Thread Stream */}
         <div
           ref={threadScrollRef}
+          onScroll={handleThreadScroll}
           data-width-scrollport="true"
           className={cn(
             "flex-1 overflow-y-auto py-4",
@@ -917,173 +1223,25 @@ export function AskPane({
               </div>
             ) : (
               session.turns.map((turn, turnIdx) => (
-                <div key={turn.id} className={cn(turn.role === "user" ? "flex justify-end group" : "")}>
-                  {turn.role === "user" ? (
-                    editingTurnId === turn.id ? (
-                      <div className="w-full max-w-[85%] rounded-2xl border border-[var(--accent)] bg-[var(--bg-surface)] p-2.5 space-y-2">
-                        <textarea
-                          rows={2}
-                          autoFocus
-                          value={editingTurnDraft}
-                          onChange={(e) => setEditingTurnDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape") {
-                              e.preventDefault();
-                              setEditingTurnId(null);
-                            } else if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                              e.preventDefault();
-                              if (editingTurnDraft.trim() && !isRunning) {
-                                void submitQuestion(editingTurnDraft, false, turnIdx);
-                              }
-                            }
-                          }}
-                          className="w-full bg-transparent text-sm leading-relaxed text-[var(--ink-primary)] focus:outline-none resize-none"
-                        />
-                        <div className="flex items-center justify-end gap-1.5">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 px-2.5 text-xs"
-                            onClick={() => setEditingTurnId(null)}
-                          >
-                            取消
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            disabled={!editingTurnDraft.trim() || isRunning}
-                            className="h-7 px-2.5 text-xs"
-                            onClick={() => void submitQuestion(editingTurnDraft, false, turnIdx)}
-                          >
-                            重新发送
-                          </Button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex items-end gap-1.5 max-w-[85%]">
-                        {!isRunning ? (
-                          <button
-                            type="button"
-                            title="编辑此条提问并重新发送"
-                            aria-label="编辑并重发此条提问"
-                            onClick={() => {
-                              setEditingTurnId(turn.id);
-                              setEditingTurnDraft(turn.text);
-                            }}
-                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 h-6 w-6 rounded-full inline-flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-opacity shrink-0"
-                          >
-                            <Pencil className="h-3 w-3" />
-                          </button>
-                        ) : null}
-                        <div className="rounded-2xl rounded-tr-sm bg-[var(--bg-subtle)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--ink-primary)] whitespace-pre-wrap">
-                          {turn.text}
-                        </div>
-                      </div>
-                    )
-                  ) : (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="h-2 w-2 rounded-full bg-[var(--accent)] shrink-0" />
-                          <span className="text-xs font-medium text-[var(--ink-secondary)]">脉络 Agent</span>
-                          <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">{turn.at}</span>
-                          {turn.webUsed ? <Badge variant="brand">含联网检索</Badge> : null}
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          {noteTarget ? (
-                            <button
-                              type="button"
-                              onClick={() => handleSaveAsNote(turn, turnIdx)}
-                              className={cn(
-                                "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] transition-colors",
-                                savedNoteIds[turn.id]
-                                  ? "bg-[var(--ok-soft)] text-[var(--ok)] font-medium"
-                                  : "text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]",
-                              )}
-                            >
-                              {savedNoteIds[turn.id] ? (
-                                <Check className="h-3 w-3" />
-                              ) : (
-                                <BookmarkPlus className="h-3 w-3" />
-                              )}
-                              {savedNoteIds[turn.id] ? "已收随记" : "收进随记"}
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            onClick={() => handleCopy(turn)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                          >
-                            {copiedId === turn.id ? (
-                              <Check className="h-3 w-3 text-[var(--ok)]" />
-                            ) : (
-                              <Copy className="h-3 w-3" />
-                            )}
-                            {copiedId === turn.id ? "已复制" : "复制"}
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Collapsible Agent Tool-Call Chain & Model Reasoning Chain */}
-                      {(turn.trace && turn.trace.length > 0) || turn.reasoning ? (
-                        <AgentTraceAccordion
-                          trace={turn.trace ?? []}
-                          reasoning={turn.reasoning}
-                          reasoningEffort={turn.reasoningEffort}
-                          elapsedMs={turn.elapsedMs}
-                        />
-                      ) : null}
-
-                      <MarkdownView
-                        content={turn.text}
-                        citations={turn.citations}
-                        onObjectClick={handleObjectClick}
-                        onCitationClick={(idx) => {
-                          const cite = turn.citations?.[idx];
-                          if (cite) onOpenCitation(cite);
-                        }}
-                      />
-
-                      {turn.citations && turn.citations.length > 0 ? (
-                        <div className="pt-2.5 border-t border-[var(--border-default)] space-y-2">
-                          <p className="text-[11px] font-semibold text-[var(--ink-muted)]">
-                            引用出处（{turn.citations.length}）· 点击定位原文
-                          </p>
-                          <div className="grid grid-cols-1 gap-1.5">
-                            {turn.citations.map((cite, index) => (
-                              <button
-                                key={cite.id}
-                                type="button"
-                                onClick={() => onOpenCitation(cite)}
-                                className="w-full text-left p-2.5 rounded-xl bg-[var(--bg-app)] hover:bg-[var(--bg-hover)] transition-colors group"
-                              >
-                                <div className="flex items-center gap-2">
-                                  <span className="inline-flex h-5 min-w-5 px-1 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold tabular-nums shrink-0">
-                                    {index + 1}
-                                  </span>
-                                  <span className="text-xs font-medium text-[var(--ink-primary)] truncate flex-1 group-hover:text-[var(--accent)] transition-colors">
-                                    {cleanDisplayTitle(cite.title, cite.title)}
-                                  </span>
-                                  <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-[11px] text-[var(--ink-muted)] shrink-0">
-                                    {cite.locator}
-                                  </span>
-                                  {cite.external ? (
-                                    <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
-                                  ) : null}
-                                </div>
-                                {cite.snippet ? (
-                                  <p className="mt-1.5 pl-2.5 border-l-2 border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                                    {cite.snippet}
-                                  </p>
-                                ) : null}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  )}
-                </div>
+                <AskTurnRow
+                  key={turn.id}
+                  turn={turn}
+                  turnIdx={turnIdx}
+                  isRunning={isRunning}
+                  isEditing={editingTurnId === turn.id}
+                  editingDraft={editingTurnId === turn.id ? editingTurnDraft : ""}
+                  canSaveNote={Boolean(noteTarget)}
+                  isSavedNote={Boolean(savedNoteIds[turn.id])}
+                  isCopied={copiedId === turn.id}
+                  onStartEdit={handleStartEditTurn}
+                  onChangeEditingDraft={setEditingTurnDraft}
+                  onCancelEdit={handleCancelEditTurn}
+                  onSubmitEdit={handleSubmitEditTurn}
+                  onSaveAsNote={handleSaveAsNote}
+                  onCopy={handleCopy}
+                  onObjectClick={handleObjectClick}
+                  onOpenCitation={onOpenCitation}
+                />
               ))
             )}
 
@@ -1170,13 +1328,8 @@ export function AskPane({
             <textarea
               ref={textareaRef}
               rows={1}
-              value={session.draft ?? ""}
-              onChange={(e) =>
-                updateSession(session.threadId, (cur) => ({
-                  ...cur,
-                  draft: e.target.value,
-                }))
-              }
+              value={localDraft}
+              onChange={(e) => handleDraftChange(e.target.value)}
               onKeyDown={handleKeyDown}
               placeholder={`向「${cleanScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`}
               aria-label="输入提问内容"
@@ -1499,8 +1652,8 @@ export function AskPane({
                   <Button
                     size="sm"
                     variant="primary"
-                    disabled={!(session.draft ?? "").trim()}
-                    onClick={() => void submitQuestion(session.draft ?? "")}
+                    disabled={!localDraft.trim()}
+                    onClick={() => void submitQuestion(localDraft)}
                     className="h-7"
                   >
                     <SendHorizontal className="h-3.5 w-3.5" />
