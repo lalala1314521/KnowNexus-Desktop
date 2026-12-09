@@ -187,20 +187,21 @@ def _first_srcset_url(srcset: str) -> str:
     return ""
 
 
-def _resolve_img_src(tag, base_url: str) -> str:
-    raw_src = (tag.get("src") or "").strip()
+def _resolve_img_src(el, base_url: str) -> str:
+    raw_src = str(el.attrib.get("src") or "").strip()
     if not raw_src or raw_src.startswith("data:image/svg+xml") or raw_src.startswith("data:image/gif"):
         for attr in _LAZY_IMG_ATTRS:
-            cand = (tag.get(attr) or "").strip()
+            cand = str(el.attrib.get(attr) or "").strip()
             if cand:
                 raw_src = cand
                 break
     if not raw_src:
-        srcset = (tag.get("srcset") or tag.get("data-srcset") or "").strip()
+        srcset = str(el.attrib.get("srcset") or el.attrib.get("data-srcset") or "").strip()
         raw_src = _first_srcset_url(srcset)
-    if not raw_src and tag.parent and getattr(tag.parent, "name", "") == "picture":
-        for source in tag.parent.find_all("source"):
-            cand = _first_srcset_url(source.get("srcset") or source.get("data-srcset") or "")
+    parent = el.getparent() if hasattr(el, "getparent") else None
+    if not raw_src and parent is not None and str(getattr(parent, "tag", "")).lower() == "picture":
+        for source in parent.xpath(".//source"):
+            cand = _first_srcset_url(str(source.attrib.get("srcset") or source.attrib.get("data-srcset") or ""))
             if cand:
                 raw_src = cand
                 break
@@ -211,32 +212,42 @@ def _resolve_img_src(tag, base_url: str) -> str:
     return urljoin(base_url, raw_src)
 
 
+def _extract_doc_title(doc) -> str:
+    for content in doc.xpath("//meta[@property='og:title']/@content"):
+        text = str(content or "").strip()
+        if text:
+            return text
+    for text in doc.xpath("//title/text()"):
+        cleaned = str(text or "").strip()
+        if cleaned:
+            return cleaned
+    return ""
+
+
 def _preprocess_html_for_extraction(html: str, final_url: str) -> tuple[str, str]:
-    """标准化懒加载图片地址并将相对链接转为绝对 URL，同时提取标题兜底。"""
+    """标准化懒加载图片地址并将相对链接转为绝对 URL，同时提取标题兜底（基于内置 lxml.html）。"""
+    if not html or not html.strip():
+        return html, ""
     try:
-        from bs4 import BeautifulSoup
-    except ImportError:
+        from lxml import html as lxml_html
+
+        doc = lxml_html.fromstring(html)
+    except Exception:
         return html, ""
 
-    soup = BeautifulSoup(html, "html.parser")
-    fallback_title = ""
-    og_title = soup.find("meta", attrs={"property": "og:title"})
-    if og_title and og_title.get("content"):
-        fallback_title = str(og_title["content"]).strip()
-    if not fallback_title and soup.title and soup.title.string:
-        fallback_title = soup.title.string.strip()
+    fallback_title = _extract_doc_title(doc)
 
-    for img in soup.find_all("img"):
+    for img in doc.xpath("//img"):
         resolved = _resolve_img_src(img, final_url)
         if resolved:
-            img["src"] = resolved
+            img.attrib["src"] = resolved
 
-    for anchor in soup.find_all("a", href=True):
-        href = str(anchor.get("href") or "").strip()
+    for anchor in doc.xpath("//a[@href]"):
+        href = str(anchor.attrib.get("href") or "").strip()
         if href and not href.startswith(("#", "javascript:", "mailto:")):
-            anchor["href"] = urljoin(final_url, href)
+            anchor.attrib["href"] = urljoin(final_url, href)
 
-    return str(soup), fallback_title
+    return lxml_html.tostring(doc, encoding="unicode", method="html"), fallback_title
 
 
 def _absolutize_markdown_images(markdown_text: str, final_url: str) -> str:
@@ -321,20 +332,24 @@ def fetch_url(url: str) -> dict:
         extracted = _absolutize_markdown_images((markdown_text or "").strip(), final_url)
         title = (data.get("title") or fallback_title or "").strip()
 
-        # 若 trafilatura 未产出 Markdown、提取结果过短，或丢掉了正文里的所有图片，用结构化 BeautifulSoup 兜底
-        bs4_res = None
+        # 若 trafilatura 未产出 Markdown、提取结果过短，或丢掉了正文里的所有图片，用结构化 HTML 兜底
+        fallback_res = None
         if not extracted or len(extracted) < 160 or ("![" not in extracted and "<img" in prepared_html.lower()):
-            bs4_res = _extract_with_bs4(prepared_html, final_url)
-            bs4_content = bs4_res.get("content", "")
-            bs4_has_images = "![" in bs4_content
+            fallback_res = _extract_html_fallback(prepared_html, final_url)
+            fallback_content = fallback_res.get("content", "")
+            fallback_has_images = "![" in fallback_content
             if (
                 not extracted
-                or len(bs4_content) > len(extracted) * 1.2
-                or (bs4_has_images and "![" not in extracted and len(bs4_content) >= int(len(extracted) * 0.75))
+                or len(fallback_content) > len(extracted) * 1.2
+                or (
+                    fallback_has_images
+                    and "![" not in extracted
+                    and len(fallback_content) >= int(len(extracted) * 0.75)
+                )
             ):
-                if not bs4_res.get("title") and title:
-                    bs4_res["title"] = title
-                return bs4_res
+                if not fallback_res.get("title") and title:
+                    fallback_res["title"] = title
+                return fallback_res
 
         if not extracted:
             fallback_plain = (data.get("text") or "").strip()
@@ -347,64 +362,95 @@ def fetch_url(url: str) -> dict:
             "url": final_url,
         }
     except ImportError:
-        return _extract_with_bs4(prepared_html, final_url)
+        return _extract_html_fallback(prepared_html, final_url)
     except Exception as exc:
-        bs4_res = _extract_with_bs4(prepared_html, final_url)
-        if bs4_res.get("content"):
-            return bs4_res
+        fallback_res = _extract_html_fallback(prepared_html, final_url)
+        if fallback_res.get("content"):
+            return fallback_res
         return {"title": "", "content": "", "url": final_url, "error": f"无法提取网页正文：{exc}"}
 
 
-def _extract_with_bs4(html: str, final_url: str) -> dict:
-    from bs4 import BeautifulSoup
+def _has_ancestor(el, tag_name: str) -> bool:
+    parent = el.getparent()
+    while parent is not None:
+        if str(getattr(parent, "tag", "")).lower() == tag_name:
+            return True
+        parent = parent.getparent()
+    return False
 
-    soup = BeautifulSoup(html, "html.parser")
-    title = ""
-    og_title = soup.find("meta", attrs={"property": "og:title"})
-    if og_title and og_title.get("content"):
-        title = str(og_title["content"]).strip()
-    if not title and soup.title and soup.title.string:
-        title = soup.title.string.strip()
 
-    for tag in soup(["script", "style", "noscript", "nav", "footer", "aside"]):
-        tag.decompose()
+def _extract_html_fallback(html: str, final_url: str) -> dict:
+    """结构化 HTML 正文与图片提取兜底（仅依赖内置 lxml.html，不依赖 bs4）。"""
+    if not html or not html.strip():
+        return {"title": "", "content": "", "url": final_url}
+    try:
+        from lxml import html as lxml_html
 
-    root = soup.find("article") or soup.find("main") or soup.body or soup
+        doc = lxml_html.fromstring(html)
+    except Exception:
+        import html as std_html
+
+        plain = re.sub(r"<[^>]+>", " ", html)
+        plain = re.sub(r"\s+", " ", std_html.unescape(plain)).strip()
+        return {"title": "", "content": plain, "url": final_url}
+
+    title = _extract_doc_title(doc)
+
+    for tag in list(doc.xpath("//script | //style | //noscript | //nav | //footer | //aside")):
+        if tag.getparent() is not None:
+            tag.drop_tree()
+
+    root = None
+    for candidate_xpath in ("//article", "//main", "//body"):
+        found = doc.xpath(candidate_xpath)
+        if found:
+            root = found[0]
+            break
+    if root is None:
+        root = doc
+
     blocks: list[str] = []
     seen_imgs: set[str] = set()
+    target_tags = {"h1", "h2", "h3", "h4", "p", "pre", "li", "blockquote", "img"}
 
-    for el in root.find_all(["h1", "h2", "h3", "h4", "p", "pre", "li", "blockquote", "img"]):
-        # 跳过嵌套在 pre 内的子元素，避免重复
-        if el.name != "pre" and el.find_parent("pre") is not None:
+    for el in root.iter():
+        tag_name = str(getattr(el, "tag", "")).lower()
+        if tag_name not in target_tags:
             continue
-        if el.name == "img":
+        # 跳过嵌套在 pre 内的子元素，避免重复
+        if tag_name != "pre" and _has_ancestor(el, "pre"):
+            continue
+        if tag_name == "img":
             src = _resolve_img_src(el, final_url)
             if src and src not in seen_imgs:
                 seen_imgs.add(src)
-                alt = (el.get("alt") or "图片").strip().replace("]", "")
+                alt = str(el.attrib.get("alt") or "图片").strip().replace("]", "")
                 blocks.append(f"![{alt}]({src})")
             continue
-        if el.name == "pre":
-            code_text = el.get_text("\n").strip()
+        if tag_name == "pre":
+            code_text = "".join(el.itertext()).strip()
             if code_text:
                 blocks.append(f"```\n{code_text}\n```")
             continue
-        text = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+        text = re.sub(r"\s+", " ", " ".join(el.itertext())).strip()
         if not text:
             continue
-        if el.name in ("h1", "h2", "h3", "h4"):
-            blocks.append(f"{'#' * int(el.name[1])} {text}")
-        elif el.name == "li":
+        if tag_name in ("h1", "h2", "h3", "h4"):
+            blocks.append(f"{'#' * int(tag_name[1])} {text}")
+        elif tag_name == "li":
             blocks.append(f"- {text}")
-        elif el.name == "blockquote":
+        elif tag_name == "blockquote":
             blocks.append(f"> {text}")
         else:
             blocks.append(text)
 
     content = "\n\n".join(blocks).strip()
     if not content:
-        content = root.get_text(separator="\n", strip=True)
+        content = "\n".join(line.strip() for line in "".join(root.itertext()).splitlines() if line.strip())
     return {"title": title, "content": content, "url": final_url}
+
+
+_extract_with_bs4 = _extract_html_fallback
 
 
 def _detect_remote_image_mime(raw: bytes, content_type: str) -> str | None:
