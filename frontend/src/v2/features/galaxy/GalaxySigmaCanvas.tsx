@@ -7,9 +7,11 @@ import {
   useState,
 } from "react";
 import Graph from "graphology";
-import louvain from "graphology-communities-louvain";
-import forceAtlas2 from "graphology-layout-forceatlas2";
 import Sigma, { DEPTHLESS_STYLES } from "sigma";
+import {
+  assignComponentAwareGalaxyLayout,
+  consolidateGalaxyCommunities,
+} from "./galaxyLayout";
 import { layerBorder } from "@sigma/node-border";
 import { bindWebGLLayer, createColorLayerProgram } from "@sigma/layer-webgl";
 import {
@@ -42,7 +44,8 @@ export interface CommunitySummary {
   label: string;
   color: string;
   count: number;
-  source: "domain" | "louvain";
+  source: "domain" | "louvain" | "isolated";
+  isIsolatedGroup?: boolean;
 }
 
 interface GalaxySigmaCanvasProps {
@@ -115,15 +118,6 @@ function isDirectedRelation(relationType: string | undefined, directed?: boolean
   return DIRECTED_RELATIONS.has(relationType.toLowerCase());
 }
 
-function hashSeed(input: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < input.length; i += 1) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0) / 4294967295;
-}
-
 function escapeXml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
@@ -140,11 +134,11 @@ function truncateGalaxyLabel(raw: string, maxChars = 18): string {
 }
 
 function resolveZoomLabelLimit(nodeCount: number, cameraRatio: number): number {
-  if (nodeCount <= 28) return Number.POSITIVE_INFINITY;
-  if (cameraRatio >= 1.0) return Math.min(10, Math.max(4, Math.ceil(nodeCount * 0.04)));
-  if (cameraRatio >= 0.65) return 22;
-  if (cameraRatio >= 0.40) return 55;
-  if (cameraRatio >= 0.24) return 130;
+  if (nodeCount <= 36) return Number.POSITIVE_INFINITY;
+  if (cameraRatio >= 1.0) return Math.min(20, Math.max(8, Math.ceil(nodeCount * 0.08)));
+  if (cameraRatio >= 0.65) return 38;
+  if (cameraRatio >= 0.4) return 80;
+  if (cameraRatio >= 0.24) return 160;
   return Number.POSITIVE_INFINITY;
 }
 
@@ -284,23 +278,16 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       return m;
     }, [data.concepts]);
 
-    // Build Graphology graph + Louvain / domain modularityClass + ForceAtlas2 physics layout.
-    // Depends ONLY on [data] so toggling dark/light theme never re-runs ForceAtlas2 or destroys WebGL.
+    // Build Graphology graph + consolidated communities + component-aware layout.
+    // Depends ONLY on [data] so toggling dark/light theme never re-runs layout or destroys WebGL.
     const { graph, rawCommunities, minScore, maxScore, graphSpan } = useMemo(() => {
       const g = new Graph<NodeAttrs, EdgeAttrs>({ type: "directed", multi: false });
       const concepts = data.concepts;
       const links = data.links;
       const domains = data.domains;
 
-      const assignedDomains = new Set(
-        concepts.map((c) => c.domain_id).filter((d): d is string => Boolean(d)),
-      );
-      const useBackendDomains = domains.length >= 2 && assignedDomains.size >= 2;
-
-      const domainIndexMap = new Map<string, number>();
       const domainNameMap = new Map<string, string>();
-      domains.forEach((d, idx) => {
-        domainIndexMap.set(d.id, idx % 6);
+      domains.forEach((d) => {
         domainNameMap.set(d.id, d.name);
       });
 
@@ -308,12 +295,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       const initialPalette = initialDark ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE;
       const initialSurface = initialDark ? "#1b1d23" : "#ffffff";
 
-      // Deterministic golden-spiral seed positions
-      const goldenAngle = Math.PI * (3 - Math.sqrt(5));
       concepts.forEach((c, idx) => {
-        const radius = 12 + Math.sqrt(idx + 1) * 18;
-        const theta = idx * goldenAngle + hashSeed(c.id) * 0.45;
-        const domName = c.domain_id ? domainNameMap.get(c.domain_id) : undefined;
         const tier = classifyMastery(c.mastery);
         const border = masteryBorderSpec(tier, initialDark, initialSurface);
         const hasRealMastery =
@@ -329,11 +311,12 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             ? `${masteryLabel(c.mastery?.mastery)} ${retPct}%`
             : masteryLabel(c.mastery?.mastery)
           : "已收录";
-        const metaParts = [domName, masteryText, `${c.mention_count ?? 1} 次提及`].filter(Boolean);
+        const sourceTag = c.source_graph_title || (c.domain_id ? domainNameMap.get(c.domain_id) : undefined);
+        const metaParts = [sourceTag, masteryText, `${c.mention_count ?? 1} 次提及`].filter(Boolean);
 
         g.addNode(c.id, {
-          x: Math.cos(theta) * radius,
-          y: Math.sin(theta) * radius,
+          x: 0,
+          y: 0,
           score: 1,
           rank: idx,
           label: truncateGalaxyLabel(c.canonical_label, 18),
@@ -373,111 +356,37 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         });
       }
 
-      // Assign communities (backend domains or Louvain modularity detection)
-      const communitySeeds: Array<{
-        id: string;
-        label: string;
-        paletteIdx: number;
-        count: number;
-        source: "domain" | "louvain";
-      }> = [];
-      if (useBackendDomains) {
-        const counts = new Map<string, number>();
-        g.forEachNode((id, attrs) => {
-          const domId = attrs.domainId;
-          const modIdx = domainIndexMap.get(domId) ?? 5;
-          g.setNodeAttribute(id, "communityId", domId);
-          g.setNodeAttribute(id, "modularityClass", modIdx);
-          g.setNodeAttribute(id, "color", initialPalette[modIdx % 6]);
-          counts.set(domId, (counts.get(domId) ?? 0) + 1);
-        });
-        domains.forEach((d, idx) => {
-          const count = counts.get(d.id) ?? 0;
-          if (count > 0) {
-            communitySeeds.push({
-              id: d.id,
-              label: d.name,
-              paletteIdx: idx % 6,
-              count,
-              source: "domain",
-            });
-          }
-        });
-        const unassignedCount = counts.get("unassigned") ?? 0;
-        if (unassignedCount > 0) {
-          communitySeeds.push({
-            id: "unassigned",
-            label: "未归类概念",
-            paletteIdx: 5,
-            count: unassignedCount,
-            source: "domain",
-          });
-        }
-      } else if (g.order > 0) {
-        let communityMap: Record<string, number> = {};
-        if (g.size > 0) {
-          try {
-            communityMap = louvain(g, { resolution: 1.05 });
-          } catch {
-            communityMap = {};
-          }
-        }
-        const counts = new Map<string, number>();
-        const topLabelByCluster = new Map<string, { label: string; score: number }>();
+      // Consolidate communities cleanly (reject singleton-fragmented domains; cluster connected nodes + group isolated by source graph).
+      const consolidated = consolidateGalaxyCommunities(
+        g,
+        concepts.map((c) => ({
+          id: c.id,
+          label: c.canonical_label,
+          domainId: c.domain_id ?? null,
+          sourceGraphId: c.source_graph_id ?? null,
+          sourceGraphTitle: c.source_graph_title ?? null,
+          mentions: c.mention_count ?? 1,
+        })),
+        domains,
+      );
 
-        g.forEachNode((id, attrs) => {
-          const clusterIdx = communityMap[id] ?? 0;
-          const cid = `louvain-${clusterIdx}`;
-          const modIdx = clusterIdx % 6;
-          g.setNodeAttribute(id, "communityId", cid);
-          g.setNodeAttribute(id, "modularityClass", modIdx);
-          g.setNodeAttribute(id, "color", initialPalette[modIdx]);
-          counts.set(cid, (counts.get(cid) ?? 0) + 1);
-
-          const score = g.degree(id) * 2 + attrs.mentions;
-          const prev = topLabelByCluster.get(cid);
-          if (!prev || score > prev.score) {
-            topLabelByCluster.set(cid, { label: attrs.label, score });
-          }
-        });
-
-        const sortedClusters = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-        sortedClusters.forEach(([cid, count], idx) => {
-          const clusterNum = Number.parseInt(cid.replace("louvain-", ""), 10) || idx;
-          const anchor = topLabelByCluster.get(cid)?.label;
-          communitySeeds.push({
-            id: cid,
-            label: anchor ? `${anchor} 社区` : `社区 ${idx + 1}`,
-            paletteIdx: clusterNum % 6,
-            count,
-            source: "louvain",
-          });
-        });
-      }
-
-      // Seed nodes around community centers before ForceAtlas2 for organic Gephi-like islands
-      const clusterIndexMap = new Map<string, number>();
-      communitySeeds.forEach((c, idx) => clusterIndexMap.set(c.id, idx));
-      const clusterTotal = Math.max(1, communitySeeds.length);
-
-      g.forEachNode((id, attrs) => {
-        const cIdx = clusterIndexMap.get(attrs.communityId) ?? 0;
-        const angle = (cIdx / clusterTotal) * Math.PI * 2;
-        const orbit = clusterTotal > 1 ? 42 : 0;
-        const cx = Math.cos(angle) * orbit;
-        const cy = Math.sin(angle) * orbit;
-        const spread = 12 + hashSeed(id + "r") * 26;
-        const jitterA = hashSeed(id + "a") * Math.PI * 2;
-        g.setNodeAttribute(id, "x", cx + Math.cos(jitterA) * spread);
-        g.setNodeAttribute(id, "y", cy + Math.sin(jitterA) * spread);
+      g.forEachNode((id) => {
+        const cid = consolidated.nodeCommunityId[id] ?? "unassigned";
+        const modIdx = consolidated.nodePaletteIdx[id] ?? 0;
+        g.setNodeAttribute(id, "communityId", cid);
+        g.setNodeAttribute(id, "modularityClass", modIdx);
+        g.setNodeAttribute(id, "color", initialPalette[modIdx % 6]);
       });
 
-      // Compute importance score (degree + log mentions) for jewel sizing
+      // Compute importance score (prioritize connected hubs over isolated dust for crisp visual hierarchy)
       let sMin = Infinity;
       let sMax = -Infinity;
       g.forEachNode((id, attrs) => {
         const deg = g.degree(id);
-        const sc = deg * 1.4 + Math.log1p(Math.max(0, attrs.mentions)) * 2.0;
+        const sc =
+          (deg > 0 ? 3.5 : 0) +
+          deg * 1.65 +
+          Math.log1p(Math.max(0, attrs.mentions)) * 1.4;
         g.setNodeAttribute(id, "degree", deg);
         g.setNodeAttribute(id, "score", sc);
         if (sc < sMin) sMin = sc;
@@ -486,10 +395,13 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       if (!Number.isFinite(sMin)) sMin = 0;
       if (!Number.isFinite(sMax) || sMax <= sMin) sMax = sMin + 1;
 
-      // Rank nodes by structural centrality so progressive zoom LOD reveals hubs first.
+      // Rank nodes by structural centrality so progressive zoom LOD reveals connected hubs first.
       const rankedNodeIds = g.nodes().sort((a, b) => {
         const na = g.getNodeAttributes(a);
         const nb = g.getNodeAttributes(b);
+        if ((nb.degree > 0 ? 1 : 0) !== (na.degree > 0 ? 1 : 0)) {
+          return nb.degree > 0 ? 1 : -1;
+        }
         if (nb.score !== na.score) return nb.score - na.score;
         if (nb.degree !== na.degree) return nb.degree - na.degree;
         if (nb.mentions !== na.mentions) return nb.mentions - na.mentions;
@@ -499,43 +411,12 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         g.setNodeAttribute(id, "rank", rank);
       });
 
-      // Run ForceAtlas2 physics layout (calibrated for small connected constellations & large graphs)
-      if (g.order >= 2) {
-        const isSmall = g.order <= 40;
-        const iterations = g.order > 500 ? 80 : isSmall ? 180 : 140;
-        forceAtlas2.assign(g, {
-          iterations,
-          settings: {
-            gravity: isSmall ? 1.8 : 1.0,
-            scalingRatio: isSmall ? 5.5 : g.order > 100 ? 14 : 9.5,
-            barnesHutOptimize: g.order > 160,
-            strongGravityMode: isSmall,
-            slowDown: 1.4,
-            adjustSizes: isSmall,
-            outboundAttractionDistribution: true,
-          },
-        });
-      }
-
-      // Compute final graph spatial span for world-relative itemSizesReference: "positions"
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let minY = Infinity;
-      let maxY = -Infinity;
-      g.forEachNode((_id, attrs) => {
-        if (attrs.x < minX) minX = attrs.x;
-        if (attrs.x > maxX) maxX = attrs.x;
-        if (attrs.y < minY) minY = attrs.y;
-        if (attrs.y > maxY) maxY = attrs.y;
-      });
-      const span =
-        Number.isFinite(minX) && Number.isFinite(maxX)
-          ? Math.max(20, maxX - minX, maxY - minY)
-          : 100;
+      // Run component-aware ForceAtlas2 + anti-overlap relaxation + tidy outer isolated arcs.
+      const span = assignComponentAwareGalaxyLayout(g, consolidated.nodeCommunityId);
 
       return {
         graph: g,
-        rawCommunities: communitySeeds,
+        rawCommunities: consolidated.communities,
         minScore: sMin,
         maxScore: sMax,
         graphSpan: span,
@@ -549,6 +430,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         color: palette[c.paletteIdx % 6],
         count: c.count,
         source: c.source,
+        isIsolatedGroup: c.isIsolatedGroup,
       }));
       const communityById = new Map<string, CommunitySummary>();
       for (const comm of summaries) {
@@ -839,21 +721,33 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           nodesByCluster.set(attrs.communityId, list);
         });
         const labels = host.querySelectorAll<HTMLElement>("[data-cluster-wm]");
+        const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
         labels.forEach((el) => {
           const cid = el.dataset.clusterWm || "";
           const pts = nodesByCluster.get(cid);
-          if (!pts || pts.length < 2 || ratio < 0.42) {
+          if (!pts || pts.length < 4 || ratio < 0.42) {
             el.style.opacity = "0";
             return;
           }
-          let sumX = 0;
-          let maxY = -Infinity;
-          for (const p of pts) {
-            sumX += p.x;
-            if (p.y > maxY) maxY = p.y;
+          const xs = pts.map((p) => p.x).sort((a, b) => a - b);
+          const ys = pts.map((p) => p.y).sort((a, b) => a - b);
+          const medianX = xs[Math.floor(xs.length / 2)];
+          const topY = ys[Math.min(ys.length - 1, Math.floor(ys.length * 0.88))];
+          const vp = instance.graphToViewport({ x: medianX, y: topY });
+          const cx = Math.round(vp.x);
+          const cy = Math.round(vp.y - 26);
+          const halfW = Math.max(48, Math.ceil((el.offsetWidth || 100) / 2) + 8);
+          const h = Math.max(24, (el.offsetHeight || 22) + 8);
+          const box = { x1: cx - halfW, y1: cy - h, x2: cx + halfW, y2: cy };
+          const overlaps = placedBoxes.some(
+            (b) => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2),
+          );
+          if (overlaps) {
+            el.style.opacity = "0";
+            return;
           }
-          const vp = instance.graphToViewport({ x: sumX / pts.length, y: maxY });
-          el.style.transform = `translate3d(${Math.round(vp.x)}px, ${Math.round(vp.y - 26)}px, 0) translate(-50%, -100%)`;
+          placedBoxes.push(box);
+          el.style.transform = `translate3d(${cx}px, ${cy}px, 0) translate(-50%, -100%)`;
           el.style.opacity = ratio < 0.6 ? "0.48" : "0.84";
         });
       };
@@ -1119,7 +1013,15 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 overflow-hidden"
         >
-          {communities.slice(0, 10).map((comm) => (
+          {communities
+            .filter(
+              (comm) =>
+                !comm.isIsolatedGroup &&
+                !comm.id.startsWith("louvain-micro-") &&
+                comm.count >= 4,
+            )
+            .slice(0, 7)
+            .map((comm) => (
             <span
               key={comm.id}
               data-cluster-wm={comm.id}

@@ -181,9 +181,59 @@ def _query_signals(query: str) -> set[str]:
     return signals
 
 
+_OVERVIEW_QUERY_RE = re.compile(
+    r"(提炼核心|核心论点|核心内容|关键结论|总结|概括|综述|大纲|脉络|整体结构|主要内容|"
+    r"梳理.{0,12}(概念|重点|要点|框架|内容)|有哪些重点|讲了什么|说了什么|"
+    r"overview|summarize|summary|key\s+takeaways|main\s+points)",
+    re.IGNORECASE,
+)
+
+
+def _is_overview_question(query: str) -> bool:
+    text = (query or "").strip()
+    if not text:
+        return False
+    return bool(_OVERVIEW_QUERY_RE.search(text))
+
+
+def _query_signal_coverage(query: str, text: str) -> float:
+    signals = _query_signals(query)
+    if not signals:
+        return 0.0
+    lowered = (text or "").lower()
+    matched = sum(1 for signal in signals if signal in lowered)
+    return matched / len(signals)
+
+
 def _has_query_signal(query: str, text: str) -> bool:
-    lowered = text.lower()
-    return any(signal in lowered for signal in _query_signals(query))
+    return _query_signal_coverage(query, text) > 0.0
+
+
+def _prioritize_cited_sources(answer: str, sources: list[dict]) -> list[dict]:
+    """Move chunks explicitly cited via '片段#N' in the answer to the front without dropping sources."""
+    if not answer or len(sources) <= 1:
+        return sources
+    # Never reorder if the answer uses positional [1] / [2] citation markers.
+    if re.search(r"(?<!\[)\[\d+\](?!\()", answer):
+        return sources
+    mentioned_chunks = {
+        int(m.group(1))
+        for m in re.finditer(r"片段\s*#?\s*(\d+)", answer)
+    }
+    if not mentioned_chunks:
+        return sources
+    cited: list[dict] = []
+    rest: list[dict] = []
+    for src in sources:
+        loc = src.get("locator") or {}
+        c_idx = loc.get("chunk_index")
+        if c_idx is None:
+            c_idx = src.get("chunk_index")
+        if isinstance(c_idx, int) and ((c_idx + 1) in mentioned_chunks or c_idx in mentioned_chunks):
+            cited.append(src)
+        else:
+            rest.append(src)
+    return cited + rest if cited else sources
 
 
 def knowledge_query(question: str) -> str:
@@ -292,6 +342,7 @@ def build_knowledge_context_detailed(
         diagnostics["lexical_backend"] = "not_queried"
         diagnostics["candidate_counts"] = {"source_index": 0, "legacy_chunks": 0, "delivered": 0}
         return "", [], diagnostics
+    raw_query = query
     query = knowledge_query(query)
     sources: list[dict] = []
     parts: list[str] = []
@@ -471,6 +522,23 @@ def build_knowledge_context_detailed(
 
     source_index_hits = list(source_index_hits)
     legacy_hits = list(legacy_hits)
+    # For broad overview/summary questions scoped to 1-3 documents, supplement with evenly spaced
+    # structural slices (opening + major headings) so long documents aren't represented only by
+    # random deep chunks matching generic words like '方法' or '核心'.
+    if (
+        source_version_ids
+        and 1 <= len(source_version_ids) <= 3
+        and _is_overview_question(raw_query)
+    ):
+        sampler = getattr(source_index, "sample_overview_chunks", None)
+        if sampler is not None:
+            overview_hits = list(sampler(source_version_ids, limit=6) or [])
+            if overview_hits:
+                seen_ids = {str(item.get("id") or "") for item in overview_hits}
+                source_index_hits = overview_hits + [
+                    item for item in source_index_hits
+                    if str(item.get("id") or "") not in seen_ids
+                ]
     diagnostics["candidate_counts"]["source_index"] = len(source_index_hits)
     diagnostics["candidate_counts"]["legacy_chunks"] = len(legacy_hits)
     diagnostics["degraded_reasons"].extend(source_index_diagnostics.get("degraded_reasons") or [])
@@ -524,17 +592,41 @@ def build_knowledge_context_detailed(
             return ("unverified-version-content", version_id, item.get("id"), body)
         return ("graph", str(item.get("graph_id") or ""), item.get("chunk_index"), body)
 
+    exact_indexed_versions: set[str] = {
+        str(item.get("source_version_id") or "")
+        for item in source_index_hits
+        if item.get("source_version_id") and item.get("locator_status") == "exact"
+    }
+    if (
+        source_version_ids
+        and diagnostics.get("indexed_versions")
+        and int(diagnostics["indexed_versions"]) >= len(source_version_ids)
+    ):
+        exact_indexed_versions.update(str(v) for v in source_version_ids if v)
+
     merged: dict[tuple, dict] = {}
     for kind, hits in (("source_index", source_index_hits), ("legacy", legacy_hits)):
         for rank, item in enumerate(hits, start=1):
+            # Skip unverified legacy content_chunks for versions already covered by exact
+            # source_index_chunks so mid-word legacy splits never pollute citations.
+            if (
+                kind == "legacy"
+                and item.get("locator_status") != "exact"
+                and str(item.get("source_version_id") or "") in exact_indexed_versions
+            ):
+                continue
             key = candidate_key(item)
             contribution = 1.0 / (60 + rank)
-            signal_bonus = 0.002 if _has_query_signal(query, str(item.get("text") or "")) else 0.0
+            coverage_ratio = _query_signal_coverage(query, str(item.get("text") or ""))
+            signal_bonus = (0.002 + 0.008 * coverage_ratio) if coverage_ratio > 0 else 0.0
+            exact_bonus = 0.003 if item.get("locator_status") == "exact" else 0.0
+            overview_bonus = 0.006 if item.get("overview_sampled") else 0.0
+            total_delta = contribution + signal_bonus + exact_bonus + overview_bonus
             current = merged.get(key)
             if current is None:
-                merged[key] = {"kind": kind, "item": item, "score": contribution + signal_bonus}
+                merged[key] = {"kind": kind, "item": item, "score": total_delta}
             else:
-                current["score"] += contribution + signal_bonus
+                current["score"] += total_delta
                 if kind == "source_index":
                     current["kind"] = kind
                     current["item"] = item
@@ -1397,6 +1489,7 @@ def answer_question(
         turn_count = history_turns
     else:
         turn_count = _remember_ask_turn(history_key, question, answer)
+    sources = _prioritize_cited_sources(answer, sources)
     return {
         "question": question,
         "answer": answer,

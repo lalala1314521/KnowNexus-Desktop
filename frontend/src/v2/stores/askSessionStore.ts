@@ -10,7 +10,10 @@ import type {
 } from "../../types";
 import { desktopBridge } from "../lib/desktopBridge";
 import { resolveAskSessionTitle, sanitizeAskTurnRecord } from "../lib/askTelemetry";
+import { selectDefaultAskSession } from "../lib/citationPreview";
 import { errorMessage } from "../lib/format";
+
+export { selectDefaultAskSession };
 
 export type V2AskScope = {
   kind: "all" | "source" | "selected";
@@ -92,8 +95,30 @@ export const IDLE_ASK_RUNTIME: V2AskRuntime = {
 
 const STORE_KEY = "nexus-v2-ask-sessions";
 const LEGACY_KEY = "nexus-ask-sessions-v1";
+const LAST_ACTIVE_THREAD_KEY = "nexus-v2-ask-active-thread";
 const ASK_TIMEOUT_MS = 125_000;
 const ASK_POLL_MS = 180;
+
+function readLastActiveThreadId(): string | null {
+  try {
+    const val = window.localStorage.getItem(LAST_ACTIVE_THREAD_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistLastActiveThreadId(threadId: string | null): void {
+  try {
+    if (threadId && threadId.trim()) {
+      window.localStorage.setItem(LAST_ACTIVE_THREAD_KEY, threadId.trim());
+    } else {
+      window.localStorage.removeItem(LAST_ACTIVE_THREAD_KEY);
+    }
+  } catch {
+    // Ignore storage quota / private mode errors.
+  }
+}
 
 export function normalizeReasoningEffort(raw: unknown): AskReasoningEffort {
   if (raw === "off" || raw === "low" || raw === "medium" || raw === "high") return raw;
@@ -367,6 +392,8 @@ export function makeAssistantTurn(
 type AskStoreState = {
   sessions: Record<string, V2AskSession>;
   runtimeByThread: Record<string, V2AskRuntime>;
+  lastActiveThreadId: string | null;
+  setLastActiveThreadId: (threadId: string | null) => void;
   createSession: (scope: V2AskScope, initialDraft?: string) => V2AskSession;
   ensureSourceSession: (scope: V2AskScope) => V2AskSession;
   updateSession: (threadId: string, updater: (session: V2AskSession) => V2AskSession) => void;
@@ -401,6 +428,14 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
   return {
     sessions: readStoredSessions(),
     runtimeByThread: {},
+    lastActiveThreadId: readLastActiveThreadId(),
+
+    setLastActiveThreadId: (threadId) => {
+      const normalized = threadId && threadId.trim() ? threadId.trim() : null;
+      if (get().lastActiveThreadId === normalized) return;
+      persistLastActiveThreadId(normalized);
+      set({ lastActiveThreadId: normalized });
+    },
 
     createSession: (scope, initialDraft = "") => {
       const session: V2AskSession = {
@@ -454,8 +489,12 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       delete next[threadId];
       const nextRuntime = { ...get().runtimeByThread };
       delete nextRuntime[threadId];
+      const nextLastActive = get().lastActiveThreadId === threadId ? null : get().lastActiveThreadId;
+      if (nextLastActive !== get().lastActiveThreadId) {
+        persistLastActiveThreadId(nextLastActive);
+      }
       persistSessions(next);
-      set({ sessions: next, runtimeByThread: nextRuntime });
+      set({ sessions: next, runtimeByThread: nextRuntime, lastActiveThreadId: nextLastActive });
       const pending = sessionSyncTimers.get(threadId);
       if (pending) {
         clearTimeout(pending);
@@ -516,6 +555,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       const question = (rawQuestion ?? "").trim();
       const session = get().sessions[threadId];
       if (!question || !session) return;
+      get().setLastActiveThreadId(threadId);
       const existingRuntime = get().runtimeByThread[threadId];
       if (existingRuntime?.status === "running" || existingRuntime?.status === "cancelling") {
         return;

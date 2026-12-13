@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api } from "../../api";
 import type { SourceAnnotation, SourceAnnotationColor } from "../../types";
+import { desktopBridge } from "../lib/desktopBridge";
 
 export type HighlightColor = SourceAnnotationColor;
 
@@ -294,6 +295,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
               listener(tempId, created.id);
             }
           }
+          desktopBridge.window.emitStateSync("notes", sourceId);
         })
         .catch(() => {
           // Remain usable locally if offline.
@@ -335,6 +337,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
           if (!latest || latest.note === sentNote) {
             pendingNoteEdits.delete(timerKey);
           }
+          desktopBridge.window.emitStateSync("notes", sourceId);
         })
         .catch(() => {
           // Keep dirty protection until a subsequent edit or reload reconciles.
@@ -368,6 +371,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
           if (!latest || latest.color === color) {
             pendingColorEdits.delete(timerKey);
           }
+          desktopBridge.window.emitStateSync("notes", sourceId);
         })
         .catch(() => {});
     }
@@ -380,6 +384,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
       // Persist first; keep the local highlight visible when the request fails.
       try {
         await api.deleteSourceAnnotation(sourceId, id);
+        desktopBridge.window.emitStateSync("notes", sourceId);
       } catch {
         return false;
       }

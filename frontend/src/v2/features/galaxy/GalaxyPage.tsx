@@ -159,6 +159,7 @@ export default function GalaxyPage() {
 
   const canvasRef = useRef<GalaxyCanvasHandle>(null);
   const [domainFilter, setDomainFilter] = useState("all");
+  const [hideIsolated, setHideIsolated] = useState(false);
   const [edgeKindFilter, setEdgeKindFilter] = useState<"all" | "directed" | "undirected">("all");
   const [egoDepth, setEgoDepth] = useState<1 | 2>(1);
   const [timelapseActive, setTimelapseActive] = useState(false);
@@ -190,6 +191,35 @@ export default function GalaxyPage() {
   const concepts = data?.concepts ?? [];
   const links = data?.links ?? [];
   const domains = data?.domains ?? [];
+
+  const connectedConceptIds = useMemo(() => {
+    const validIds = new Set(concepts.map((c) => c.id));
+    const connected = new Set<string>();
+    for (const l of links) {
+      if (
+        l.from_concept !== l.to_concept &&
+        validIds.has(l.from_concept) &&
+        validIds.has(l.to_concept)
+      ) {
+        connected.add(l.from_concept);
+        connected.add(l.to_concept);
+      }
+    }
+    return connected;
+  }, [concepts, links]);
+
+  const connectedCount = connectedConceptIds.size;
+  const isolatedCount = Math.max(0, concepts.length - connectedCount);
+  const effectiveHideIsolated = hideIsolated && connectedCount > 0 && isolatedCount > 0;
+  const visibleConceptCount = effectiveHideIsolated ? connectedCount : concepts.length;
+  const canvasData = useMemo(() => {
+    if (!data) return null;
+    if (!effectiveHideIsolated) return data;
+    return {
+      ...data,
+      concepts: data.concepts.filter((c) => connectedConceptIds.has(c.id)),
+    };
+  }, [data, effectiveHideIsolated, connectedConceptIds]);
 
   const conceptSelectOptions = useMemo(
     () => concepts.map((c) => ({ value: c.id, label: c.canonical_label })),
@@ -288,10 +318,13 @@ export default function GalaxyPage() {
   const filteredConcepts = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return concepts.filter((c) => {
+      if (effectiveHideIsolated && !connectedConceptIds.has(c.id)) {
+        return false;
+      }
       if (domainFilter !== "all") {
-        if (domainFilter.startsWith("louvain-")) {
+        if (domainFilter.startsWith("louvain-") || domainFilter.startsWith("isolated-")) {
           const comm = conceptCommunityMap[c.id];
-          if (comm && comm.id !== domainFilter) return false;
+          if (!comm || comm.id !== domainFilter) return false;
         } else if ((c.domain_id || "unassigned") !== domainFilter) {
           return false;
         }
@@ -302,7 +335,7 @@ export default function GalaxyPage() {
         (c.summary || c.description || "").toLowerCase().includes(needle)
       );
     });
-  }, [concepts, conceptCommunityMap, domainFilter, query]);
+  }, [concepts, conceptCommunityMap, connectedConceptIds, domainFilter, effectiveHideIsolated, query]);
 
   const searchMatches = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -383,7 +416,11 @@ export default function GalaxyPage() {
         <DesktopPageHeader
           title="概念星图"
           subtitle={
-            concepts.length > 0 ? `${concepts.length} 概念 · ${links.length} 连线` : undefined
+            concepts.length > 0
+              ? effectiveHideIsolated
+                ? `已聚焦 ${connectedCount} 关联概念 · ${links.length} 连线（已折叠 ${isolatedCount} 待连线）`
+                : `${concepts.length} 概念 · ${links.length} 连线`
+              : undefined
           }
           center={
             concepts.length > 0 ? (
@@ -401,6 +438,26 @@ export default function GalaxyPage() {
           actions={
             concepts.length > 0 ? (
               <>
+                {connectedCount > 0 && isolatedCount > 0 ? (
+                  <Button
+                    size="sm"
+                    variant={effectiveHideIsolated ? "secondary" : "ghost"}
+                    onClick={() => {
+                      setHideIsolated((prev) => {
+                        const next = !prev;
+                        if (next && domainFilter.startsWith("isolated-")) {
+                          setDomainFilter("all");
+                        }
+                        return next;
+                      });
+                    }}
+                  >
+                    <Network className="h-3.5 w-3.5" />
+                    {effectiveHideIsolated
+                      ? `显示待连线 (+${isolatedCount})`
+                      : "仅看关联网络"}
+                  </Button>
+                ) : null}
                 <Popover open={pathOpen} onOpenChange={setPathOpen}>
                   <PopoverTrigger asChild>
                     <Button
@@ -713,7 +770,7 @@ export default function GalaxyPage() {
         ) : (
           <GalaxySigmaCanvas
             ref={canvasRef}
-            data={data!}
+            data={canvasData!}
             dark={resolvedTheme === "dark"}
             domainFilter={domainFilter}
             edgeKindFilter={edgeKindFilter}
@@ -788,11 +845,35 @@ export default function GalaxyPage() {
             {legendExpanded ? (
               <div className="p-3.5 space-y-3 text-xs">
                 {/* Graph Summary */}
-                <p className="text-xs leading-relaxed text-[var(--ink-secondary)] tabular-nums">
-                  共 <strong className="text-[var(--ink-primary)] font-semibold">{concepts.length}</strong> 颗概念星辰、{" "}
-                  <strong className="text-[var(--ink-primary)] font-semibold">{links.length}</strong> 条脉络连线与{" "}
-                  <strong className="text-[var(--ink-primary)] font-semibold">{communities.length}</strong> 片星域。
-                </p>
+                <div className="space-y-1">
+                  <p className="text-xs leading-relaxed text-[var(--ink-secondary)] tabular-nums">
+                    共 <strong className="text-[var(--ink-primary)] font-semibold">{visibleConceptCount}</strong> 颗概念星辰、{" "}
+                    <strong className="text-[var(--ink-primary)] font-semibold">{links.length}</strong> 条脉络连线与{" "}
+                    <strong className="text-[var(--ink-primary)] font-semibold">{communities.length}</strong> 片星域。
+                  </p>
+                  {isolatedCount > 0 && connectedCount > 0 ? (
+                    <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)] tabular-nums">
+                      <span>
+                        关联网络 {connectedCount} · 待连线 {isolatedCount}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHideIsolated((prev) => {
+                            const next = !prev;
+                            if (next && domainFilter.startsWith("isolated-")) {
+                              setDomainFilter("all");
+                            }
+                            return next;
+                          });
+                        }}
+                        className="text-[var(--accent)] hover:underline shrink-0"
+                      >
+                        {effectiveHideIsolated ? "展开全部" : "仅看关联"}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
 
                 {/* Cluster Filter Pills */}
                 <div className="pt-2.5 border-t border-[var(--border-default)] space-y-2">
@@ -838,9 +919,9 @@ export default function GalaxyPage() {
                             : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
                         )}
                       >
-                        全部 {concepts.length}
+                        全部 {visibleConceptCount}
                       </button>
-                      {communities.slice(0, 8).map((comm) => {
+                      {communities.slice(0, 10).map((comm) => {
                         const active = domainFilter === comm.id;
                         return (
                           <button

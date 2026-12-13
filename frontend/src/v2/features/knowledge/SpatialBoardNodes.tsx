@@ -4,13 +4,18 @@ import {
   ArrowUpRight,
   Bookmark,
   BookOpen,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Cog,
   Compass,
+  Expand,
   FileText,
+  Image as ImageIcon,
+  Info,
   Layers,
   Lock,
+  MoveHorizontal,
   Plus,
   Sigma,
   Sparkles,
@@ -19,7 +24,13 @@ import {
   X,
 } from "lucide-react";
 import type { GraphNode } from "../../../types";
+import { MarkdownImage } from "../../components/markdown/MarkdownView";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
+import {
+  cleanKnowledgeNodePreview,
+  extractCardTags,
+  toggleChecklistLine,
+} from "../../lib/boardOverlayUtils";
 import { cn } from "../../lib/cn";
 import {
   CARD_COLOR_PALETTE,
@@ -70,22 +81,32 @@ export type KnowledgeCardNodeData = {
   locked: boolean;
   connected: boolean;
   multiSelected: boolean;
+  customColor?: string;
+  hasLinkedSource?: boolean;
+  onRecolor?: (nodeId: string, color: string) => void;
+  onSpawnConnectedNote?: (nodeId: string) => void;
+  onInspectDetails?: (nodeId: string) => void;
+  onJumpToSource?: (nodeId: string) => void;
 };
 
 export type SpatialCardNodeData = {
   note: BoardPinnedNote;
   isDark: boolean;
+  isDimmed?: boolean;
   locked: boolean;
   connected: boolean;
   autoEdit: boolean;
+  activeTag?: string | null;
   onEditDone: (noteId: string) => void;
   onUpdate: (
     noteId: string,
-    patch: Partial<Pick<BoardPinnedNote, "title" | "body" | "color" | "heading">>,
+    patch: Partial<Pick<BoardPinnedNote, "title" | "body" | "color" | "heading" | "width">>,
   ) => void;
   onSpawnChild: (parentNote: BoardPinnedNote) => void;
   onRemove: (noteId: string) => void;
   onJumpToAnchor?: (anchor: BoardSourceAnchor) => void;
+  onPreviewImage?: (payload: { url: string; alt: string }) => void;
+  onSelectTag?: (tag: string) => void;
 };
 
 export type BoardStackNodeData = {
@@ -275,25 +296,38 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
     locked,
     connected,
     multiSelected,
+    customColor,
+    hasLinkedSource,
+    onRecolor,
+    onSpawnConnectedNote,
+    onInspectDetails,
+    onJumpToSource,
   } = data as KnowledgeCardNodeData;
 
   const highlighted = isSelected || isEndpoint;
-  const preview = (node.note || "").replace(/\s+/g, " ").trim();
+  const preview = cleanKnowledgeNodePreview(node.note);
+  const accentColor = customColor || spec.accent;
+  const paperWash = customColor
+    ? isDark
+      ? `${customColor}24`
+      : `${customColor}14`
+    : spec.softBg;
 
   const cardStyle: CSSProperties = {
     width: spec.width,
-    minHeight: spec.height,
+    minHeight: preview ? spec.height : 68,
     borderRadius: `${spec.borderRadius}px`,
-    background: spec.cardBg,
-    borderColor: highlighted ? "var(--accent)" : spec.borderColor,
+    backgroundColor: spec.cardBg,
+    backgroundImage: `linear-gradient(180deg, ${paperWash}, transparent 68%)`,
+    borderColor: highlighted ? "var(--accent)" : customColor ? `${customColor}66` : spec.borderColor,
     borderStyle: spec.accentBar === "dashed" ? "dashed" : "solid",
     borderWidth: highlighted ? 1.5 : 1,
     boxShadow: highlighted
-      ? "0 0 0 3px var(--accent-soft), 0 8px 22px rgba(15, 23, 42, 0.10)"
+      ? "0 0 0 3px var(--accent-soft), 0 10px 26px rgba(15, 23, 42, 0.12)"
       : isDark
         ? "0 4px 14px rgba(0, 0, 0, 0.36)"
-        : "0 2px 8px rgba(15, 23, 42, 0.05)",
-    opacity: isDimmed ? 0.28 : 1,
+        : "0 2px 10px rgba(15, 23, 42, 0.06)",
+    opacity: isDimmed ? 0.24 : 1,
   };
 
   return (
@@ -304,23 +338,82 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
       <span
         aria-hidden="true"
         className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full"
-        style={{ backgroundColor: highlighted ? "var(--accent)" : spec.accent }}
+        style={{ backgroundColor: highlighted ? "var(--accent)" : accentColor }}
       />
-      <ConnectorKnob connected={connected} accent={spec.accent} />
+      <ConnectorKnob connected={connected} accent={accentColor} />
 
-      <div className="flex items-center justify-between gap-2 mb-1.5">
+      {/* Compact tactile quick-action floating pill on selected concept card */}
+      {isSelected && !multiSelected ? (
+        <div
+          className="nodrag nopan v2-glass-bar absolute -top-9 left-0 z-20 inline-flex items-center gap-1 px-1.5 h-7 rounded-full shadow-sm whitespace-nowrap"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {onRecolor ? (
+            <>
+              {CARD_COLOR_PALETTE.map((c) => (
+                <button
+                  key={c.value}
+                  type="button"
+                  title={c.label}
+                  aria-label={`标记概念颜色为${c.label}`}
+                  onClick={() => onRecolor(node.id, customColor === c.value ? "" : c.value)}
+                  className={cn(
+                    "h-3.5 w-3.5 rounded-full transition-transform hover:scale-110",
+                    customColor === c.value &&
+                      "ring-2 ring-[var(--ink-primary)] ring-offset-1 ring-offset-[var(--bg-surface)]",
+                  )}
+                  style={{ backgroundColor: c.value }}
+                />
+              ))}
+              <span className="h-3.5 w-px bg-[var(--border-default)] mx-0.5" />
+            </>
+          ) : null}
+          {onSpawnConnectedNote ? (
+            <button
+              type="button"
+              title="延伸一张关联便签卡"
+              onClick={() => onSpawnConnectedNote(node.id)}
+              className="inline-flex items-center gap-0.5 px-1.5 h-5 rounded text-[11px] text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+            >
+              <Plus className="h-3 w-3" />
+              延伸
+            </button>
+          ) : null}
+          {hasLinkedSource && onJumpToSource ? (
+            <button
+              type="button"
+              title="在左侧原文分屏中跳转定位"
+              onClick={() => onJumpToSource(node.id)}
+              className="inline-flex items-center gap-0.5 px-1.5 h-5 rounded text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+            >
+              回溯
+              <ArrowUpRight className="h-3 w-3" />
+            </button>
+          ) : null}
+          {onInspectDetails ? (
+            <button
+              type="button"
+              title="查看完整说明与关联脉络"
+              onClick={() => onInspectDetails(node.id)}
+              className="inline-flex items-center gap-0.5 px-1.5 h-5 rounded text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <Info className="h-3 w-3" />
+              详情
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="flex items-center justify-between gap-2 mb-1">
         <span
           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium leading-none"
-          style={{ backgroundColor: spec.softBg, color: spec.accent }}
+          style={{ backgroundColor: customColor ? `${customColor}20` : spec.softBg, color: accentColor }}
         >
           {renderNodeIcon(spec.kind)}
           {spec.label}
         </span>
         <span className="inline-flex items-center gap-1 shrink-0">
           {locked ? <Lock className="h-3 w-3 text-[var(--ink-muted)]" aria-label="已锁定" /> : null}
-          {isSelected && !multiSelected ? (
-            <span className="text-[11px] font-medium text-[var(--accent)]">已选中</span>
-          ) : null}
         </span>
       </div>
 
@@ -340,17 +433,22 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
   const {
     note,
     isDark,
+    isDimmed = false,
     locked,
     connected,
     autoEdit,
+    activeTag,
     onEditDone,
     onUpdate,
     onSpawnChild,
     onRemove,
     onJumpToAnchor,
+    onPreviewImage,
+    onSelectTag,
   } = data as SpatialCardNodeData;
 
-  const isExcerpt = note.kind === "excerpt" || Boolean(note.sourceAnchor);
+  const isImage = note.kind === "image" || Boolean(note.imageUrl);
+  const isExcerpt = !isImage && (note.kind === "excerpt" || Boolean(note.sourceAnchor));
   const [editing, setEditing] = useState(autoEdit);
   const [draftTitle, setDraftTitle] = useState(note.title);
   const [draftBody, setDraftBody] = useState(note.body);
@@ -382,7 +480,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
     onEditDone(note.id);
     const nextTitle = draftTitle.trim();
     const nextBody = draftBody.trim();
-    if (!isExcerpt && !nextTitle && !nextBody) {
+    if (!isExcerpt && !isImage && !nextTitle && !nextBody) {
       onRemove(note.id);
       return;
     }
@@ -391,26 +489,53 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
     }
   };
 
-  const width = note.width ?? (isExcerpt ? 268 : 228);
-  const tintBg = isDark ? `${note.color}1c` : `${note.color}10`;
-  const borderColor = selected ? "var(--accent)" : `${note.color}55`;
+  const width = note.width ?? (isImage ? 288 : isExcerpt ? 268 : 232);
+  const tintBg = isDark ? `${note.color}24` : `${note.color}16`;
+  const borderColor = selected ? "var(--accent)" : `${note.color}60`;
+  const cardTags = extractCardTags(`${note.title}\n${note.body}`);
+  const bodyLines = note.body ? note.body.split(/\r?\n/) : [];
+  const hasChecklist = bodyLines.some((l) => /^\s*[-*]\s+\[[ xX]\]\s+/.test(l));
+
+  const cycleCardWidth = () => {
+    const next = width < 260 ? 304 : width < 360 ? 388 : 232;
+    onUpdate(note.id, { width: next });
+  };
+
+  const handleToggleChecklistMode = () => {
+    if (!note.body.trim()) {
+      onUpdate(note.id, { body: "- [ ] 待办事项 1\n- [ ] 待办事项 2" });
+      setEditing(true);
+      return;
+    }
+    const nextBody = note.body
+      .split(/\r?\n/)
+      .map((line) => {
+        if (!line.trim()) return line;
+        if (/^\s*[-*]\s+\[[ xX]\]\s+/.test(line)) return line;
+        return `- [ ] ${line.replace(/^\s*[-*]\s+/, "")}`;
+      })
+      .join("\n");
+    onUpdate(note.id, { body: nextBody });
+  };
 
   return (
     <div
       className={cn(
         "v2-spatial-card group relative rounded-xl border px-3 py-2.5 pr-7 text-left transition-all",
         isExcerpt && "v2-excerpt-card",
+        isImage && "v2-image-card",
       )}
       style={{
         width,
         backgroundColor: "var(--bg-surface)",
-        backgroundImage: `linear-gradient(180deg, ${tintBg}, transparent 58%)`,
+        backgroundImage: `linear-gradient(180deg, ${tintBg}, transparent 72%)`,
         borderColor,
+        opacity: isDimmed ? 0.24 : 1,
         boxShadow: selected
-          ? "0 0 0 3px var(--accent-soft), 0 8px 20px rgba(15, 23, 42, 0.10)"
+          ? "0 0 0 3px var(--accent-soft), 0 10px 24px rgba(15, 23, 42, 0.12)"
           : isDark
-            ? "0 4px 12px rgba(0, 0, 0, 0.34)"
-            : "0 2px 8px rgba(15, 23, 42, 0.05)",
+            ? "0 4px 14px rgba(0, 0, 0, 0.36)"
+            : "0 2px 10px rgba(15, 23, 42, 0.06)",
       }}
       onDoubleClick={(e) => {
         e.stopPropagation();
@@ -422,7 +547,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
       {/* Compact floating quick-action pill when selected */}
       {selected && !editing ? (
         <div
-          className="nodrag nopan v2-glass-bar absolute -top-9 left-0 z-20 inline-flex items-center gap-1 px-1.5 h-7 rounded-full shadow-sm"
+          className="nodrag nopan v2-glass-bar absolute -top-9 left-0 z-20 inline-flex items-center gap-1 px-1.5 h-7 rounded-full shadow-sm whitespace-nowrap"
           onClick={(e) => e.stopPropagation()}
         >
           {CARD_COLOR_PALETTE.map((c) => (
@@ -440,6 +565,40 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
             />
           ))}
           <span className="h-3.5 w-px bg-[var(--border-default)] mx-0.5" />
+          <button
+            type="button"
+            title="延伸一张关联子卡"
+            aria-label="延伸关联子卡"
+            onClick={() => onSpawnChild(note)}
+            className="h-5 w-5 inline-flex items-center justify-center rounded text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+          >
+            <Plus className="h-3 w-3" />
+          </button>
+          {!isImage ? (
+            <button
+              type="button"
+              title="转为可勾选待办清单"
+              aria-label="切换待办清单"
+              onClick={handleToggleChecklistMode}
+              className={cn(
+                "h-5 w-5 inline-flex items-center justify-center rounded transition-colors",
+                hasChecklist
+                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+              )}
+            >
+              <CheckSquare className="h-3 w-3" />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            title="切换卡片宽度（窄 / 标 / 宽）"
+            aria-label="切换卡片宽度"
+            onClick={cycleCardWidth}
+            className="h-5 w-5 inline-flex items-center justify-center rounded text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <MoveHorizontal className="h-3 w-3" />
+          </button>
           <button
             type="button"
             title="切换标题字阶"
@@ -468,6 +627,52 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
           >
             <Trash2 className="h-3 w-3" />
           </button>
+        </div>
+      ) : null}
+
+      {/* Rich Image Card Preview with resilient attachment/proxy loader + source anchor */}
+      {isImage && note.imageUrl ? (
+        <div className="mb-2 space-y-1.5">
+          {note.sourceAnchor ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onJumpToAnchor?.(note.sourceAnchor!);
+              }}
+              title="点击回跳原文来源"
+              className="nodrag nopan inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[11px] font-medium transition-opacity hover:opacity-90"
+              style={{ backgroundColor: `${note.color}20`, color: note.color }}
+            >
+              <ImageIcon className="h-3 w-3 shrink-0" />
+              <span className="truncate max-w-40">{note.sourceAnchor.sourceTitle}</span>
+              <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
+            </button>
+          ) : null}
+          <div className="v2-image-card-frame group/pic relative overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]">
+            <MarkdownImage
+              src={note.imageUrl}
+              alt={note.imageAlt || note.title || "白板图片"}
+              className="!my-0 w-full max-h-64 !rounded-none !border-0 object-contain"
+            />
+            {onPreviewImage ? (
+              <button
+                type="button"
+                aria-label="放大预览图片"
+                title="放大预览原图"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPreviewImage({
+                    url: note.imageUrl!,
+                    alt: note.imageAlt || note.title || "白板图片",
+                  });
+                }}
+                className="nodrag nopan opacity-0 group-hover/pic:opacity-100 focus:opacity-100 transition-opacity absolute bottom-2 right-2 h-6 w-6 rounded-full v2-glass-bar inline-flex items-center justify-center text-[var(--ink-primary)] hover:text-[var(--accent)]"
+              >
+                <Expand className="h-3 w-3" />
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
@@ -517,7 +722,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
             <input
               value={draftTitle}
               onChange={(e) => setDraftTitle(e.target.value)}
-              placeholder="标题（可选）"
+              placeholder={isImage ? "图片标题（可选）" : "标题（可选）"}
               onKeyDown={(e) => {
                 e.stopPropagation();
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -537,7 +742,11 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
             value={draftBody}
             onChange={(e) => setDraftBody(e.target.value)}
             placeholder={
-              isExcerpt ? "写下你的批注或延伸想法…" : "输入想法…（Shift+Enter 生成关联子卡）"
+              isImage
+                ? "为这张图片补充说明或 #标签…"
+                : isExcerpt
+                  ? "写下你的批注、#标签 或延伸想法…"
+                  : "输入想法、#标签 或 - [ ] 待办…（Shift+Enter 生成关联子卡）"
             }
             onKeyDown={(e) => {
               e.stopPropagation();
@@ -560,7 +769,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
             className="w-full resize-none bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] leading-relaxed focus:outline-none"
           />
           <div className="flex items-center justify-between text-[10px] text-[var(--ink-muted)] pt-0.5">
-            <span>Shift+Enter 子卡 · Esc 完成</span>
+            <span>Shift+Enter 子卡 · #标签 · Esc 完成</span>
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
@@ -595,22 +804,93 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
             </div>
           ) : null}
           {note.body ? (
-            <p
-              className={cn(
-                "whitespace-pre-wrap break-words leading-relaxed",
-                isExcerpt
-                  ? "text-xs text-[var(--ink-secondary)]"
-                  : note.heading === "h1" && !note.title
-                    ? "text-base font-semibold text-[var(--ink-primary)]"
-                    : note.heading === "h2" && !note.title
-                      ? "text-sm font-semibold text-[var(--ink-primary)]"
-                      : "text-xs text-[var(--ink-primary)]",
-              )}
-            >
-              {note.body}
-            </p>
-          ) : !isExcerpt && !note.title ? (
+            hasChecklist ? (
+              <div className="space-y-1">
+                {bodyLines.map((line, lineIdx) => {
+                  const taskMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
+                  if (!taskMatch) {
+                    return line.trim() ? (
+                      <p key={lineIdx} className="text-xs text-[var(--ink-primary)] leading-relaxed break-words">
+                        {line}
+                      </p>
+                    ) : null;
+                  }
+                  const checked = taskMatch[1].toLowerCase() === "x";
+                  return (
+                    <label
+                      key={lineIdx}
+                      onClick={(e) => e.stopPropagation()}
+                      className="nodrag nopan flex items-start gap-1.5 text-xs leading-relaxed cursor-pointer select-none"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          onUpdate(note.id, { body: toggleChecklistLine(note.body, lineIdx) })
+                        }
+                        className="mt-0.5 h-3.5 w-3.5 rounded accent-[var(--accent)] shrink-0"
+                      />
+                      <span
+                        className={cn(
+                          "break-words",
+                          checked
+                            ? "line-through text-[var(--ink-muted)]"
+                            : "text-[var(--ink-primary)]",
+                        )}
+                      >
+                        {taskMatch[2]}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <p
+                className={cn(
+                  "whitespace-pre-wrap break-words leading-relaxed",
+                  isExcerpt || isImage
+                    ? "text-xs text-[var(--ink-secondary)]"
+                    : note.heading === "h1" && !note.title
+                      ? "text-base font-semibold text-[var(--ink-primary)]"
+                      : note.heading === "h2" && !note.title
+                        ? "text-sm font-semibold text-[var(--ink-primary)]"
+                        : "text-xs text-[var(--ink-primary)]",
+                )}
+              >
+                {note.body}
+              </p>
+            )
+          ) : !isExcerpt && !isImage && !note.title ? (
             <p className="text-xs text-[var(--ink-muted)] italic">双击输入内容…</p>
+          ) : null}
+
+          {cardTags.length > 0 ? (
+            <div className="pt-1 flex flex-wrap gap-1">
+              {cardTags.map((tag) => {
+                const isActive = activeTag === tag;
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectTag?.(tag);
+                    }}
+                    className={cn(
+                      "nodrag nopan v2-card-tag-chip",
+                      isActive && "is-active",
+                    )}
+                    style={
+                      isActive
+                        ? { backgroundColor: note.color, color: "#ffffff", borderColor: note.color }
+                        : { borderColor: `${note.color}44`, color: note.color }
+                    }
+                  >
+                    #{tag}
+                  </button>
+                );
+              })}
+            </div>
           ) : null}
         </div>
       )}

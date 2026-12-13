@@ -65,6 +65,7 @@ import {
 import {
   buildAllScope,
   buildSourceScope,
+  selectDefaultAskSession,
   useAskSessionStore,
   type V2AskScope,
   type V2Citation,
@@ -108,6 +109,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const { data: sources = [] } = useSourcesQuery(false, 500);
   const sessions = useAskSessionStore((s) => s.sessions);
+  const lastActiveThreadId = useAskSessionStore((s) => s.lastActiveThreadId);
+  const setLastActiveThreadId = useAskSessionStore((s) => s.setLastActiveThreadId);
   const createSession = useAskSessionStore((s) => s.createSession);
   const ensureSourceSession = useAskSessionStore((s) => s.ensureSourceSession);
 
@@ -139,7 +142,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const snippetParam = params.get("snippet") ?? undefined;
   const compareParam = params.get("compare") ?? null;
 
-  const [activeThreadId, setActiveThreadId] = useState<string | null>(threadParam);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(
+    () => threadParam || (mode === "ask" ? useAskSessionStore.getState().lastActiveThreadId : null),
+  );
   const [docTarget, setDocTarget] = useState<{
     sourceId: string;
     versionId?: string;
@@ -455,6 +460,65 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     [params, setParams, closeIsland, clearEdgeWakeTimer],
   );
 
+  const handleSendImageToParallelBoard = useCallback(
+    (payload: {
+      imageUrl: string;
+      alt: string;
+      sourceId: string;
+      versionId?: string;
+      sourceTitle: string;
+    }) => {
+      clearEdgeWakeTimer();
+      setCompareSourceId(null);
+      setParallelBoardOpen(true);
+      setPendingBoardExcerpt({
+        nonce: Date.now() + Math.random(),
+        imageUrl: payload.imageUrl,
+        imageAlt: payload.alt,
+        anchor: {
+          sourceId: payload.sourceId,
+          versionId: payload.versionId,
+          sourceTitle: payload.sourceTitle,
+          quote: payload.alt || undefined,
+        },
+      });
+    },
+    [clearEdgeWakeTimer],
+  );
+
+  const handleJumpParallelBoardNode = useCallback(
+    (nodeId: string | null) => {
+      if (!nodeId || !matchedGraphDetail) return;
+      const node = matchedGraphDetail.nodes.find((n) => n.id === nodeId);
+      if (!node) return;
+      const relatedEvidence = (matchedGraphDetail.relations ?? [])
+        .filter((r) => r.from_node_id === nodeId || r.to_node_id === nodeId)
+        .flatMap((r) => r.evidence ?? [])
+        .find((ev) => ev.quote?.trim());
+      const snippet = (
+        node.evidence?.trim() ||
+        relatedEvidence?.quote?.trim() ||
+        node.label?.trim() ||
+        ""
+      ).slice(0, 280);
+      if (!snippet || !docTarget?.sourceId) return;
+      setDocTarget((cur) =>
+        cur
+          ? {
+              ...cur,
+              locator: {
+                start: typeof relatedEvidence?.start === "number" ? relatedEvidence.start : undefined,
+                end: typeof relatedEvidence?.end === "number" ? relatedEvidence.end : undefined,
+                snippet,
+                nonce: ++citeNonceRef.current,
+              },
+            }
+          : cur,
+      );
+    },
+    [matchedGraphDetail, docTarget?.sourceId],
+  );
+
   const handleHoverBoardSourceAnchor = useCallback(
     (info: { anchor: BoardSourceAnchor; x: number; y: number } | null) => {
       const leftPane = leftDocPaneRef.current;
@@ -603,19 +667,27 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
       if (matched) return matched;
     } else {
-      const recent = Object.values(sessions).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-      if (recent) return recent;
+      const preferred = selectDefaultAskSession(sessions, lastActiveThreadId);
+      if (preferred) return preferred;
     }
     return null;
-  }, [threadParam, activeThreadId, sessions, mode, routeSourceId]);
+  }, [threadParam, activeThreadId, lastActiveThreadId, sessions, mode, routeSourceId]);
+
+  const askIslandOpen = islands.ask.mode !== "closed";
 
   useEffect(() => {
     if (mode === "ask" && questionParam) return;
     if (activeSession) {
       if (activeSession.threadId !== activeThreadId) setActiveThreadId(activeSession.threadId);
+      if (mode === "ask") {
+        setLastActiveThreadId(activeSession.threadId);
+      }
       return;
     }
     if (mode === "source" && routeSourceId) {
+      // Do not eagerly spawn empty "xxx · 新会话" drafts while merely browsing documents;
+      // only create a source-scoped session lazily when the user opens AI companion or asks AI.
+      if (!askIslandOpen && !selectionAsk) return;
       const src = sources.find((s) => s.id === routeSourceId);
       const scope: V2AskScope = src
         ? buildSourceScope(src, versionParam)
@@ -631,10 +703,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     } else {
       const created = createSession(buildAllScope());
       setActiveThreadId(created.threadId);
+      setLastActiveThreadId(created.threadId);
     }
   }, [
     activeSession,
     activeThreadId,
+    askIslandOpen,
+    selectionAsk,
     mode,
     questionParam,
     routeSourceId,
@@ -642,6 +717,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     sources,
     ensureSourceSession,
     createSession,
+    setLastActiveThreadId,
   ]);
 
   useEffect(() => {
@@ -728,6 +804,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const handleNewSession = (scope: V2AskScope) => {
     const created = createSession(scope);
     setActiveThreadId(created.threadId);
+    if (mode === "ask") {
+      setLastActiveThreadId(created.threadId);
+    }
     if (scope.kind === "source" && scope.sourceIds[0]) {
       setDocTarget({
         sourceId: scope.sourceIds[0],
@@ -743,6 +822,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const handleSelectSession = (threadId: string) => {
     setActiveThreadId(threadId);
+    if (mode === "ask") {
+      setLastActiveThreadId(threadId);
+    }
     const chosen = sessions[threadId];
     if (chosen?.scope.kind === "source" && chosen.scope.sourceIds[0]) {
       setDocTarget({
@@ -1151,6 +1233,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 }}
                 onAskSelection={handleAskSelection}
                 onSendExcerptToBoard={handleSendExcerptToParallelBoard}
+                onSendImageToBoard={handleSendImageToParallelBoard}
                 onOpenNotesIsland={(createdId) => {
                   if (createdId) setActiveNoteId(createdId);
                   openIsland("notes");
@@ -1219,6 +1302,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   showPageHeader={false}
                   onAskSelection={handleAskSelection}
                   onSendExcerptToBoard={handleSendExcerptToParallelBoard}
+                  onSendImageToBoard={handleSendImageToParallelBoard}
                 />
               </div>
             </div>
@@ -1279,9 +1363,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                       selectedNodeId={null}
                       selectedEdgeId={null}
                       pendingExcerpt={pendingBoardExcerpt}
-                      onSelectNode={NOOP_SELECT}
+                      hasLinkedSource={Boolean(docTarget?.sourceId)}
+                      onSelectNode={handleJumpParallelBoardNode}
                       onSelectEdge={NOOP_SELECT}
                       onJumpToSourceAnchor={handleJumpFromParallelBoard}
+                      onJumpNodeToSource={handleJumpParallelBoardNode}
                       onHoverSourceAnchor={handleHoverBoardSourceAnchor}
                     />
                   </Suspense>

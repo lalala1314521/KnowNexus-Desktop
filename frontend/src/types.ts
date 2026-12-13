@@ -233,6 +233,8 @@ export type Concept = {
   description?: string;
   summary?: string;
   domain_id?: string | null;
+  source_graph_id?: string | null;
+  source_graph_title?: string | null;
   mention_count?: number;
   mastery?: { mastery?: string; retrievability?: number | null; review_count?: number };
 };

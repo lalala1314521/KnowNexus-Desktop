@@ -27,6 +27,7 @@ import {
   ImageOff,
   Info,
   Lightbulb,
+  Pin,
   RotateCcw,
   Sparkles,
   StickyNote,
@@ -34,8 +35,10 @@ import {
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api } from "../../../api";
+import { NEXUS_IMAGE_MIME } from "../../lib/boardOverlayUtils";
 import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
+import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cleanDisplayTitle } from "../../lib/format";
 import { normalizeDisplayMarkdown } from "../../lib/markdownNormalize";
 import { hasMathSyntax, parseNoteTokens, type NoteObjectEmbed } from "../../lib/noteSyntax";
@@ -53,12 +56,20 @@ export type MarkdownCitation = {
   external?: boolean;
 };
 
+export type MarkdownImageSourceContext = {
+  sourceId?: string;
+  versionId?: string;
+  sourceTitle?: string;
+};
+
 export type MarkdownViewProps = {
   content: string;
   sourceUrl?: string | null;
   className?: string;
   headingStyle?: ReaderHeadingStyle;
   citations?: MarkdownCitation[];
+  imageSourceContext?: MarkdownImageSourceContext;
+  onPinImageToBoard?: (payload: { imageUrl: string; alt: string }) => void;
   onCitationClick?: (index: number) => void;
   onObjectClick?: (embed: NoteObjectEmbed) => void;
   onTagClick?: (tag: string) => void;
@@ -197,13 +208,19 @@ function normalizeImageSource(
   return { kind: "unresolved-relative", resolved: cleaned, attachmentId: null };
 }
 
-function MarkdownImage({
+export function MarkdownImage({
   src,
   alt,
   className,
   sourceUrl,
+  imageSourceContext,
+  onPinImageToBoard,
   ...props
-}: ComponentPropsWithoutRef<"img"> & { sourceUrl?: string | null }) {
+}: ComponentPropsWithoutRef<"img"> & {
+  sourceUrl?: string | null;
+  imageSourceContext?: MarkdownImageSourceContext;
+  onPinImageToBoard?: (payload: { imageUrl: string; alt: string }) => void;
+}) {
   const normalized = useMemo(() => normalizeImageSource(src, sourceUrl), [src, sourceUrl]);
   const [phase, setPhase] = useState<"direct" | "proxying" | "proxied" | "failed">(() => {
     if (normalized.kind === "attachment") {
@@ -371,19 +388,63 @@ function MarkdownImage({
     );
   }
 
-  return (
+  const canonicalImageUrl = normalized.resolved || resolvedSrc || "";
+  const handleImageDragStart = (e: React.DragEvent<HTMLImageElement>) => {
+    if (!canonicalImageUrl) return;
+    e.dataTransfer.setData(
+      NEXUS_IMAGE_MIME,
+      JSON.stringify({
+        imageUrl: canonicalImageUrl,
+        alt: alt ?? "",
+        sourceId: imageSourceContext?.sourceId,
+        versionId: imageSourceContext?.versionId,
+        sourceTitle: imageSourceContext?.sourceTitle,
+      }),
+    );
+    e.dataTransfer.setData("text/uri-list", canonicalImageUrl);
+    e.dataTransfer.effectAllowed = "copy";
+  };
+
+  const imgEl = (
     <img
       src={resolvedSrc ?? undefined}
       alt={alt ?? ""}
       loading="lazy"
+      draggable={Boolean(canonicalImageUrl)}
+      onDragStart={handleImageDragStart}
       referrerPolicy="no-referrer"
       onError={handleImgError}
       className={cn(
         "my-3 max-w-full max-h-[480px] rounded-xl border border-[var(--border-default)] object-contain bg-[var(--bg-subtle)]",
+        canonicalImageUrl && "cursor-grab active:cursor-grabbing",
         className,
       )}
       {...props}
     />
+  );
+
+  if (!onPinImageToBoard || !canonicalImageUrl) {
+    return imgEl;
+  }
+
+  return (
+    <span className="group/mdimg relative inline-block max-w-full align-top">
+      {imgEl}
+      <button
+        type="button"
+        data-v2-widget="img-pin"
+        title="点击或直接拖动图片到右侧空间白板"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onPinImageToBoard({ imageUrl: canonicalImageUrl, alt: alt ?? "" });
+        }}
+        className="opacity-0 group-hover/mdimg:opacity-100 focus:opacity-100 transition-opacity absolute top-5 right-2.5 z-10 inline-flex items-center gap-1 h-7 px-2.5 rounded-full v2-glass-bar text-xs font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] shadow-sm"
+      >
+        <Pin className="h-3 w-3 shrink-0" />
+        <span>钉入白板</span>
+      </button>
+    </span>
   );
 }
 
@@ -600,11 +661,14 @@ function InlineCitationBadge({
             </div>
           </div>
 
-          {citation.snippet ? (
-            <p className="text-[12px] text-[var(--ink-secondary)] leading-relaxed line-clamp-3 pl-2.5 border-l-2 border-[var(--accent)]">
-              {citation.snippet}
-            </p>
-          ) : null}
+          {(() => {
+            const preview = cleanCitationPreview(citation.snippet);
+            return preview ? (
+              <p className="text-[12px] text-[var(--ink-secondary)] leading-relaxed line-clamp-3 pl-2.5 border-l-2 border-[var(--accent)]">
+                {preview}
+              </p>
+            ) : null;
+          })()}
 
           {onClick ? (
             <button
@@ -798,6 +862,8 @@ export const MarkdownView = memo(function MarkdownView({
   className,
   headingStyle = "modern",
   citations,
+  imageSourceContext,
+  onPinImageToBoard,
   onCitationClick,
   onObjectClick,
   onTagClick,
@@ -831,7 +897,14 @@ export const MarkdownView = memo(function MarkdownView({
   const components = useMemo<Components>(
     () => ({
       a: MarkdownLink,
-      img: (imgProps) => <MarkdownImage {...imgProps} sourceUrl={sourceUrl} />,
+      img: (imgProps) => (
+        <MarkdownImage
+          {...imgProps}
+          sourceUrl={sourceUrl}
+          imageSourceContext={imageSourceContext}
+          onPinImageToBoard={onPinImageToBoard}
+        />
+      ),
       pre: CodeBlockFrame,
       p: ({ children, ...props }) => <p {...props}>{renderChildren(children)}</p>,
       li: ({ children, ...props }) => <li {...props}>{renderChildren(children)}</li>,
@@ -882,7 +955,7 @@ export const MarkdownView = memo(function MarkdownView({
         </div>
       ),
     }),
-    [renderChildren, sourceUrl],
+    [renderChildren, sourceUrl, imageSourceContext, onPinImageToBoard],
   );
 
   const headingClass =

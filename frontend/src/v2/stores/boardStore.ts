@@ -5,6 +5,7 @@ import {
   CARD_COLOR_PALETTE,
   CLUE_EDGE_PRESETS,
   EMPTY_BOARD_OVERLAY,
+  NEXUS_IMAGE_MIME,
   STAGE_COLORS,
   computeAlignedPositions,
   computeGroupBoundsFromItems,
@@ -16,6 +17,8 @@ import {
   toAbsolutePoint,
   undoBoardHistory,
   type AlignKind,
+  type BoardCanvasBg,
+  type BoardCanvasTint,
   type BoardCustomEdge,
   type BoardDivider,
   type BoardGroup,
@@ -27,6 +30,7 @@ import {
   type BoardStack,
   type BoardStageZone,
   type BoxItem,
+  type DroppedImagePayload,
   type GraphBoardOverlay,
 } from "../lib/boardOverlayUtils";
 import { desktopBridge } from "../lib/desktopBridge";
@@ -36,10 +40,13 @@ export {
   CARD_COLOR_PALETTE,
   CLUE_EDGE_PRESETS,
   EMPTY_BOARD_OVERLAY,
+  NEXUS_IMAGE_MIME,
   STAGE_COLORS,
   emptyOverlay,
   normalizeBoardOverlay,
   type AlignKind,
+  type BoardCanvasBg,
+  type BoardCanvasTint,
   type BoardCustomEdge,
   type BoardDivider,
   type BoardGroup,
@@ -50,6 +57,7 @@ export {
   type BoardStack,
   type BoardStageZone,
   type BoxItem,
+  type DroppedImagePayload,
   type GraphBoardOverlay,
 };
 
@@ -174,9 +182,11 @@ type BoardStoreState = {
       x?: number;
       y?: number;
       width?: number;
-      kind?: "note" | "excerpt";
+      kind?: "note" | "excerpt" | "image";
       heading?: "normal" | "h1" | "h2";
       stackId?: string | null;
+      imageUrl?: string;
+      imageAlt?: string;
       sourceAnchor?: BoardSourceAnchor;
     },
   ) => BoardPinnedNote;
@@ -184,8 +194,15 @@ type BoardStoreState = {
     graphId: string,
     noteId: string,
     patch: Partial<
-      Pick<BoardPinnedNote, "title" | "body" | "color" | "width" | "kind" | "heading" | "sourceAnchor">
+      Pick<
+        BoardPinnedNote,
+        "title" | "body" | "color" | "width" | "kind" | "heading" | "imageUrl" | "imageAlt" | "sourceAnchor"
+      >
     >,
+  ) => void;
+  setCanvasAppearance: (
+    graphId: string,
+    patch: { canvasBg?: BoardCanvasBg; canvasTint?: BoardCanvasTint },
   ) => void;
   movePinnedNote: (graphId: string, noteId: string, pos: BoardPoint) => void;
   removePinnedNote: (graphId: string, noteId: string) => void;
@@ -800,7 +817,20 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
 
     addPinnedNote: (
       graphId,
-      { title, body, color = "#d97706", x, y, width, kind, heading, stackId, sourceAnchor },
+      {
+        title,
+        body,
+        color = "#d97706",
+        x,
+        y,
+        width,
+        kind,
+        heading,
+        stackId,
+        imageUrl,
+        imageAlt,
+        sourceAnchor,
+      },
     ) => {
       const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
       const idx = cur.pinnedNotes.length;
@@ -815,6 +845,8 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
         ...(kind ? { kind } : {}),
         ...(heading ? { heading } : {}),
         ...(stackId ? { stackId } : {}),
+        ...(imageUrl?.trim() ? { imageUrl: imageUrl.trim() } : {}),
+        ...(imageAlt?.trim() ? { imageAlt: imageAlt.trim() } : {}),
         ...(sourceAnchor ? { sourceAnchor } : {}),
       };
       patchGraph(graphId, (c) => ({
@@ -837,6 +869,19 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
         ...cur,
         pinnedNotes: cur.pinnedNotes.map((n) => (n.id === noteId ? { ...n, ...patch } : n)),
       }));
+    },
+
+    setCanvasAppearance: (graphId, patch) => {
+      if (!graphId) return;
+      patchGraph(
+        graphId,
+        (cur) => ({
+          ...cur,
+          ...(patch.canvasBg !== undefined ? { canvasBg: patch.canvasBg } : {}),
+          ...(patch.canvasTint !== undefined ? { canvasTint: patch.canvasTint } : {}),
+        }),
+        false,
+      );
     },
 
     movePinnedNote: (graphId, noteId, pos) => {

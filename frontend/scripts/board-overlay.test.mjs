@@ -2,15 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   BOARD_SCHEMA_VERSION,
+  cleanKnowledgeNodePreview,
   computeAlignedPositions,
   computeGroupBoundsFromItems,
   emptyOverlay,
+  extractCardTags,
+  extractImageFromHtml,
   findContainingGroup,
   normalizeBoardOverlay,
   pushBoardHistory,
   redoBoardHistory,
   toAbsolutePoint,
   toRelativePoint,
+  toggleChecklistLine,
   undoBoardHistory,
 } from "../src/v2/lib/boardOverlayUtils.ts";
 
@@ -199,4 +203,67 @@ test("normalizeBoardOverlay preserves v3 excerpt cards, stacks, dividers, and ed
   assert.deepEqual(normalized.stacks[0].itemIds, ["pnote-1"]);
   assert.equal(normalized.dividers.length, 1);
   assert.equal(normalized.dividers[0].y, 421);
+});
+
+test("normalizeBoardOverlay preserves image cards, node custom colors, and canvas atmosphere", () => {
+  const raw = {
+    schema_version: 3,
+    positions: {},
+    canvasBg: "grid",
+    canvasTint: "warm",
+    pinnedNotes: [
+      {
+        id: "pnote-img-1",
+        title: "架构示意图",
+        body: "核心流程图 #Spring",
+        color: "#1e56a0",
+        x: 200,
+        y: 120,
+        width: 288,
+        kind: "image",
+        imageUrl: "https://cdn.example.test/spring.png",
+        imageAlt: "Spring 架构",
+      },
+    ],
+    node_meta: {
+      n1: { color: "#d97706", locked: false },
+    },
+  };
+  const normalized = normalizeBoardOverlay(raw);
+  assert.equal(normalized.canvasBg, "grid");
+  assert.equal(normalized.canvasTint, "warm");
+  assert.equal(normalized.pinnedNotes[0].kind, "image");
+  assert.equal(normalized.pinnedNotes[0].imageUrl, "https://cdn.example.test/spring.png");
+  assert.equal(normalized.pinnedNotes[0].imageAlt, "Spring 架构");
+  assert.equal(normalized.node_meta.n1.color, "#d97706");
+});
+
+test("spatial board helpers clean boilerplate previews, extract tags, toggle checklists, and parse dropped HTML images", () => {
+  assert.equal(
+    cleanKnowledgeNodePreview("来源自 Spring面试题，位于 15 个片段，属于概念。负责管理 Bean 生命周期"),
+    "负责管理 Bean 生命周期",
+  );
+  assert.equal(
+    cleanKnowledgeNodePreview("来源自 Spring面试题，位于 3 个片段，属于概念"),
+    "",
+  );
+
+  assert.deepEqual(extractCardTags("重点理解 #IoC 和 #Spring/事务，以及 #IoC 重复"), [
+    "IoC",
+    "Spring/事务",
+  ]);
+  assert.deepEqual(extractCardTags("# Heading not a tag"), []);
+
+  const toggled = toggleChecklistLine("- [ ] 阅读源码\n- [x] 总结笔记", 0);
+  assert.equal(toggled, "- [x] 阅读源码\n- [x] 总结笔记");
+  assert.equal(toggleChecklistLine(toggled, 1), "- [x] 阅读源码\n- [ ] 总结笔记");
+
+  const parsedImg = extractImageFromHtml(
+    '<p>说明</p><img src="https://cdn.example.test/a.png?x=1&amp;y=2" alt="启动流程" />',
+  );
+  assert.deepEqual(parsedImg, {
+    src: "https://cdn.example.test/a.png?x=1&y=2",
+    alt: "启动流程",
+  });
+  assert.equal(extractImageFromHtml('<img src="javascript:alert(1)" />'), null);
 });

@@ -12,6 +12,7 @@ import {
 import {
   applyNodeChanges,
   Background,
+  BackgroundVariant,
   MarkerType,
   MiniMap,
   ReactFlow,
@@ -41,12 +42,15 @@ import {
   ArrowRight,
   ArrowUpToLine,
   Group,
+  Image as ImageIcon,
   ImageDown,
   Layers,
   Lock,
   Map as MapIcon,
   Maximize2,
   Minus,
+  Network,
+  Palette,
   Plus,
   Redo2,
   RotateCcw,
@@ -57,17 +61,28 @@ import {
   Undo2,
   Ungroup,
   Unlock,
+  X,
 } from "lucide-react";
+import { api } from "../../../api";
 import type { GraphNode } from "../../../types";
+import { MarkdownImage } from "../../components/markdown/MarkdownView";
 import { Button } from "../../components/ui/Button";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import {
+  cleanKnowledgeNodePreview,
+  extractCardTags,
+  extractImageFromHtml,
   findContainingGroup,
+  NEXUS_IMAGE_MIME,
   toAbsolutePoint,
   toRelativePoint,
   type AlignKind,
+  type BoardCanvasBg,
+  type BoardCanvasTint,
   type BoxItem,
+  type DroppedImagePayload,
 } from "../../lib/boardOverlayUtils";
 import { cn } from "../../lib/cn";
 import { nodeTypeLabel, relationTypeLabel } from "../../lib/format";
@@ -115,6 +130,8 @@ export type PendingBoardExcerpt = {
   nonce: number;
   anchor: BoardSourceAnchor;
   color?: string;
+  imageUrl?: string;
+  imageAlt?: string;
 };
 
 type ElkLayoutEngine = {
@@ -302,9 +319,15 @@ function getNodeVisualSpec(nodeType: string | null | undefined, isDark: boolean)
 function ZoomDock({
   showMinimap,
   onToggleMinimap,
+  canvasBg,
+  canvasTint,
+  onChangeAppearance,
 }: {
   showMinimap: boolean;
   onToggleMinimap: () => void;
+  canvasBg: BoardCanvasBg;
+  canvasTint: BoardCanvasTint;
+  onChangeAppearance: (patch: { canvasBg?: BoardCanvasBg; canvasTint?: BoardCanvasTint }) => void;
 }) {
   const { zoom } = useViewport();
   const { zoomTo, fitView } = useReactFlow();
@@ -313,6 +336,79 @@ function ZoomDock({
   return (
     <div className="v2-board-zoom-dock">
       <div className="v2-glass-bar v2-board-zoom-bar">
+        <Popover>
+          <SimpleTooltip label="画布纸面与氛围" side="top">
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label="切换画布背景风格"
+                className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors"
+              >
+                <Palette className="h-3.5 w-3.5" />
+              </button>
+            </PopoverTrigger>
+          </SimpleTooltip>
+          <PopoverContent align="end" side="top" sideOffset={10} className="w-56 p-3 space-y-2.5 rounded-2xl">
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-[var(--ink-muted)]">画布底纹</p>
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+                {(
+                  [
+                    { id: "dots", label: "点阵" },
+                    { id: "grid", label: "方格" },
+                    { id: "plain", label: "素纸" },
+                  ] as Array<{ id: BoardCanvasBg; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeAppearance({ canvasBg: opt.id })}
+                    className={cn(
+                      "h-6 rounded-lg text-xs transition-colors",
+                      canvasBg === opt.id
+                        ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-[var(--ink-muted)]">空间纸色</p>
+              <div className="grid grid-cols-4 gap-1.5">
+                {(
+                  [
+                    { id: "default", label: "默认", swatch: "#f5f4f0" },
+                    { id: "warm", label: "暖纸", swatch: "#faf7f0" },
+                    { id: "mist", label: "雾蓝", swatch: "#f3f7fb" },
+                    { id: "sage", label: "微青", swatch: "#f3f8f5" },
+                  ] as Array<{ id: BoardCanvasTint; label: string; swatch: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeAppearance({ canvasTint: opt.id })}
+                    className={cn(
+                      "flex flex-col items-center gap-1 py-1 rounded-lg border text-[10px] transition-colors",
+                      canvasTint === opt.id
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                        : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <span
+                      className="h-3 w-3 rounded-full border border-[var(--border-strong)]"
+                      style={{ backgroundColor: opt.swatch }}
+                    />
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </PopoverContent>
+        </Popover>
+
         <SimpleTooltip label={showMinimap ? "隐藏迷你地图 (M)" : "显示迷你地图 (M)"} side="top">
           <button
             type="button"
@@ -377,11 +473,14 @@ export type RelationGraphCanvasProps = {
   focusNodeId?: string | null;
   pendingExcerpt?: PendingBoardExcerpt | null;
   compact?: boolean;
+  hasLinkedSource?: boolean;
   onSelectNode: (id: string | null) => void;
   onSelectEdge: (id: string | null) => void;
   onRequestAddNode?: () => void;
   onJumpToSourceAnchor?: (anchor: BoardSourceAnchor) => void;
   onHoverSourceAnchor?: (info: { anchor: BoardSourceAnchor; x: number; y: number } | null) => void;
+  onInspectNodeDetails?: (nodeId: string) => void;
+  onJumpNodeToSource?: (nodeId: string) => void;
 };
 
 function RelationGraphCanvasInner({
@@ -393,11 +492,14 @@ function RelationGraphCanvasInner({
   focusNodeId,
   pendingExcerpt,
   compact = false,
+  hasLinkedSource = false,
   onSelectNode,
   onSelectEdge,
   onRequestAddNode,
   onJumpToSourceAnchor,
   onHoverSourceAnchor,
+  onInspectNodeDetails,
+  onJumpNodeToSource,
 }: RelationGraphCanvasProps) {
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -449,9 +551,11 @@ function RelationGraphCanvasInner({
   const addDivider = useBoardStore((s) => s.addDivider);
   const updateDivider = useBoardStore((s) => s.updateDivider);
   const removeDivider = useBoardStore((s) => s.removeDivider);
+  const setCanvasAppearance = useBoardStore((s) => s.setCanvasAppearance);
   const undo = useBoardStore((s) => s.undo);
   const redo = useBoardStore((s) => s.redo);
 
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const [positions, setPositions] = useState<Map<string, { x: number; y: number }>>(new Map());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [layoutReady, setLayoutReady] = useState(false);
@@ -464,7 +568,13 @@ function RelationGraphCanvasInner({
   const [confirmAutoLayout, setConfirmAutoLayout] = useState(false);
   const [autoLayoutTrigger, setAutoLayoutTrigger] = useState(0);
   const [previewPoster, setPreviewPoster] = useState<RenderedPoster | null>(null);
+  const [previewImage, setPreviewImage] = useState<{ url: string; alt: string } | null>(null);
+  const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
+  const [focusConnectedOverride, setFocusConnectedOverride] = useState<boolean | null>(null);
   const laidOutGraphIdRef = useRef<string | null>(null);
+
+  const canvasBg: BoardCanvasBg = overlay.canvasBg ?? "dots";
+  const canvasTint: BoardCanvasTint = overlay.canvasTint ?? "default";
 
   const canUndo = (history?.past.length ?? 0) > 0;
   const canRedo = (history?.future.length ?? 0) > 0;
@@ -482,6 +592,8 @@ function RelationGraphCanvasInner({
     setSelectedCustomEdgeId(null);
     setSelectedIds(new Set());
     setEditingNoteId(null);
+    setActiveTagFilter(null);
+    setFocusConnectedOverride(null);
     lastFocusedRef.current = null;
   }, [graphId]);
 
@@ -494,7 +606,7 @@ function RelationGraphCanvasInner({
     });
   }, [screenToFlowPosition]);
 
-  // Handle imperative excerpt pulls ("摘录到白板" / 关联雷达拉入) after the canvas is mounted & ready.
+  // Handle imperative excerpt & image pulls ("摘录到白板" / "钉入白板" / 关联雷达拉入) after the canvas is mounted & ready.
   useEffect(() => {
     if (!layoutReady || !pendingExcerpt || pendingExcerpt.nonce === lastHandledExcerptNonceRef.current) {
       return;
@@ -503,23 +615,35 @@ function RelationGraphCanvasInner({
     const center = viewportCenterFlow();
     const step = excerptCascadeRef.current % 6;
     excerptCascadeRef.current += 1;
-    const x = center.x - 136 + step * 24;
-    const y = center.y - 60 + step * 28;
+    const isImagePull = Boolean(pendingExcerpt.imageUrl);
+    const width = isImagePull ? 288 : 272;
+    const x = center.x - width / 2 + step * 24;
+    const y = center.y - 72 + step * 28;
     const created = addPinnedNote(graphId, {
-      title: pendingExcerpt.anchor.sourceTitle,
+      title: isImagePull
+        ? pendingExcerpt.imageAlt?.trim() || pendingExcerpt.anchor.sourceTitle
+        : pendingExcerpt.anchor.sourceTitle,
       body: "",
-      color: pendingExcerpt.color || "#d97706",
-      kind: "excerpt",
-      width: 272,
+      color: pendingExcerpt.color || (isImagePull ? "#1e56a0" : "#d97706"),
+      kind: isImagePull ? "image" : "excerpt",
+      width,
       x,
       y,
+      ...(isImagePull
+        ? { imageUrl: pendingExcerpt.imageUrl, imageAlt: pendingExcerpt.imageAlt }
+        : {}),
       sourceAnchor: pendingExcerpt.anchor,
     });
     setSelectedIds(new Set([created.id]));
     window.requestAnimationFrame(() => {
-      void setCenter(x + 136, y + 60, { zoom: 0.96, duration: motionDuration(240) });
+      void setCenter(x + width / 2, y + 72, { zoom: 0.96, duration: motionDuration(240) });
     });
-    pushToast({ kind: "success", title: "已摘录到白板（点击来源标签可随时回跳原文）" });
+    pushToast({
+      kind: "success",
+      title: isImagePull
+        ? "已将图片钉入白板（点击来源标签可回跳原文）"
+        : "已摘录到白板（点击来源标签可随时回跳原文）",
+    });
   }, [layoutReady, pendingExcerpt, graphId, addPinnedNote, viewportCenterFlow, setCenter, pushToast]);
 
   const selectedEdgeObj = useMemo(
@@ -558,7 +682,56 @@ function RelationGraphCanvasInner({
     return null;
   }, [edges, overlay.customEdges, selectedNodeId, selectedEdgeObj, selectedIds.size]);
 
-  // Lazy ELK layout: only loads `elkjs` when AI nodes need automatic layouting!
+  const connectedKnowledgeIds = useMemo(() => {
+    const valid = new Set(nodes.map((n) => n.id));
+    const set = new Set<string>();
+    for (const e of edges) {
+      if (e.from !== e.to && valid.has(e.from) && valid.has(e.to)) {
+        set.add(e.from);
+        set.add(e.to);
+      }
+    }
+    for (const ce of overlay.customEdges) {
+      if (ce.from !== ce.to) {
+        if (valid.has(ce.from)) set.add(ce.from);
+        if (valid.has(ce.to)) set.add(ce.to);
+      }
+    }
+    return set;
+  }, [nodes, edges, overlay.customEdges]);
+
+  const unlinkedKnowledgeCount = Math.max(0, nodes.length - connectedKnowledgeIds.size);
+  const canFocusConnected =
+    nodes.length > 20 && connectedKnowledgeIds.size >= 3 && unlinkedKnowledgeCount > 0;
+  const effectiveFocusConnected =
+    canFocusConnected &&
+    (focusConnectedOverride !== null
+      ? focusConnectedOverride
+      : unlinkedKnowledgeCount >= 30);
+
+  const visibleKnowledgeNodes = useMemo(
+    () =>
+      effectiveFocusConnected
+        ? nodes.filter(
+            (n) =>
+              connectedKnowledgeIds.has(n.id) ||
+              n.id === selectedNodeId ||
+              n.id === focusNodeId ||
+              Boolean(overlay.node_meta[n.id]?.color) ||
+              Boolean(overlay.node_meta[n.id]?.parentId),
+          )
+        : nodes,
+    [
+      effectiveFocusConnected,
+      nodes,
+      connectedKnowledgeIds,
+      selectedNodeId,
+      focusNodeId,
+      overlay.node_meta,
+    ],
+  );
+
+  // Lazy ELK layout: separate connected story components from unlinked cards so core脉络 stands out cleanly!
   useEffect(() => {
     let alive = true;
     const isGraphSwitch = laidOutGraphIdRef.current !== graphId;
@@ -595,19 +768,27 @@ function RelationGraphCanvasInner({
     const validEdges = edges.filter(
       (e) => nodeIds.has(e.from) && nodeIds.has(e.to) && e.from !== e.to,
     );
+    const linkedSet = new Set<string>();
+    for (const e of validEdges) {
+      linkedSet.add(e.from);
+      linkedSet.add(e.to);
+    }
+    const primaryNodes = linkedSet.size > 0 ? nodes.filter((n) => linkedSet.has(n.id)) : nodes;
+    const secondaryNodes = linkedSet.size > 0 ? nodes.filter((n) => !linkedSet.has(n.id)) : [];
 
     const graph = {
       id: "root",
       layoutOptions: {
         "elk.algorithm": validEdges.length > 0 ? "layered" : "rectpacking",
         "elk.direction": "DOWN",
-        "elk.spacing.nodeNode": "48",
-        "elk.layered.spacing.nodeNodeBetweenLayers": "80",
+        "elk.spacing.nodeNode": "52",
+        "elk.layered.spacing.nodeNodeBetweenLayers": "86",
         "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
       },
-      children: nodes.map((n) => {
+      children: primaryNodes.map((n) => {
         const spec = getNodeVisualSpec(n.node_type, false);
-        return { id: n.id, width: spec.width, height: spec.height };
+        const hasNote = Boolean(cleanKnowledgeNodePreview(n.note));
+        return { id: n.id, width: spec.width, height: hasNote ? spec.height : 72 };
       }),
       edges: validEdges.map((e) => ({ id: e.id, sources: [e.from], targets: [e.to] })),
     };
@@ -617,8 +798,26 @@ function RelationGraphCanvasInner({
       .then((layout) => {
         if (!alive) return;
         const next = new Map<string, { x: number; y: number }>();
+        let maxY = 0;
+        let minX = Infinity;
         for (const child of layout.children ?? []) {
-          next.set(child.id, { x: child.x ?? 0, y: child.y ?? 0 });
+          const cx = child.x ?? 0;
+          const cy = child.y ?? 0;
+          next.set(child.id, { x: cx, y: cy });
+          if (cy + 110 > maxY) maxY = cy + 110;
+          if (cx < minX) minX = cx;
+        }
+        // Pack unlinked cards neatly in a compact secondary shelf below the primary constellation.
+        if (secondaryNodes.length > 0) {
+          const baseX = Number.isFinite(minX) ? minX : 0;
+          const baseY = maxY + 130;
+          const cols = Math.max(4, Math.min(8, Math.ceil(Math.sqrt(secondaryNodes.length))));
+          secondaryNodes.forEach((n, idx) => {
+            next.set(n.id, {
+              x: baseX + (idx % cols) * 260,
+              y: baseY + Math.floor(idx / cols) * 112,
+            });
+          });
         }
         setPositions(next);
         laidOutGraphIdRef.current = graphId;
@@ -629,7 +828,7 @@ function RelationGraphCanvasInner({
         const cols = Math.max(1, Math.ceil(Math.sqrt(nodes.length)));
         const next = new Map<string, { x: number; y: number }>();
         nodes.forEach((n, idx) => {
-          next.set(n.id, { x: (idx % cols) * 280, y: Math.floor(idx / cols) * 140 });
+          next.set(n.id, { x: (idx % cols) * 268, y: Math.floor(idx / cols) * 124 });
         });
         setPositions(next);
         laidOutGraphIdRef.current = graphId;
@@ -699,12 +898,23 @@ function RelationGraphCanvasInner({
   const handleSpatialCardUpdate = useCallback(
     (
       noteId: string,
-      patch: Partial<Pick<BoardPinnedNote, "title" | "body" | "color" | "heading">>,
+      patch: Partial<Pick<BoardPinnedNote, "title" | "body" | "color" | "heading" | "width">>,
     ) => {
       updatePinnedNote(graphId, noteId, patch);
     },
     [graphId, updatePinnedNote],
   );
+
+  const handleRecolorKnowledgeNode = useCallback(
+    (nodeId: string, color: string) => {
+      updateNodeMeta(graphId, [nodeId], { color: color || undefined });
+    },
+    [graphId, updateNodeMeta],
+  );
+
+  const handleSelectTag = useCallback((tag: string) => {
+    setActiveTagFilter((cur) => (cur === tag ? null : tag));
+  }, []);
 
   const handleSpatialCardEditDone = useCallback((noteId: string) => {
     setEditingNoteId((cur) => (cur === noteId ? null : cur));
@@ -835,6 +1045,31 @@ function RelationGraphCanvasInner({
     [nodeBoxMap, overlay.groups],
   );
 
+  const handleSpawnConnectedFromKnowledge = useCallback(
+    (nodeId: string) => {
+      const center = getNodeAbsoluteCenter(nodeId) ?? viewportCenterFlow();
+      const child = addPinnedNote(graphId, {
+        title: "",
+        body: "",
+        color: activeCluePreset.color,
+        kind: "note",
+        x: center.x + 150,
+        y: center.y - 36,
+      });
+      addCustomEdge(graphId, {
+        from: nodeId,
+        to: child.id,
+        label: activeCluePreset.label,
+        color: activeCluePreset.color,
+        curve: "bezier",
+        directed: true,
+      });
+      setSelectedIds(new Set([child.id]));
+      setEditingNoteId(child.id);
+    },
+    [getNodeAbsoluteCenter, viewportCenterFlow, addPinnedNote, addCustomEdge, graphId, activeCluePreset],
+  );
+
   // Smoothly focus node requested via URL param or parent selection.
   useEffect(() => {
     if (!focusNodeId || !layoutReady) return;
@@ -955,8 +1190,8 @@ function RelationGraphCanvasInner({
       };
     });
 
-    // 5. AI Knowledge Graph Cards (with unified Kinopio connector knob!)
-    const graphNodes: Node[] = nodes.map((n, index) => {
+    // 5. AI Knowledge Graph Cards (with unified connector knob + tactile tint & quick actions)
+    const graphNodes: Node[] = visibleKnowledgeNodes.map((n, index) => {
       const meta = overlay.node_meta[n.id];
       const parentId = meta?.parentId && groupMap.has(meta.parentId) ? meta.parentId : undefined;
       const hidden = Boolean(parentId && collapsedGroupIds.has(parentId));
@@ -970,7 +1205,8 @@ function RelationGraphCanvasInner({
       const isSelected = selectedNodeId === n.id || selectedIds.has(n.id);
       const isEndpoint =
         selectedEdgeObj !== null && (selectedEdgeObj.from === n.id || selectedEdgeObj.to === n.id);
-      const isDimmed = focusNodeIds !== null && !focusNodeIds.has(n.id);
+      const isDimmed =
+        Boolean(activeTagFilter) || (focusNodeIds !== null && !focusNodeIds.has(n.id));
 
       return {
         id: n.id,
@@ -981,7 +1217,7 @@ function RelationGraphCanvasInner({
         hidden,
         draggable: !locked,
         selected: selectedIds.has(n.id),
-        zIndex: meta?.zIndex ?? 2,
+        zIndex: isSelected ? 15 : (meta?.zIndex ?? 2),
         data: {
           node: n,
           spec,
@@ -992,11 +1228,17 @@ function RelationGraphCanvasInner({
           locked,
           connected: connectedNodeIds.has(n.id),
           multiSelected: selectedIds.size > 1,
+          customColor: meta?.color,
+          hasLinkedSource,
+          onRecolor: handleRecolorKnowledgeNode,
+          onSpawnConnectedNote: handleSpawnConnectedFromKnowledge,
+          onInspectDetails: onInspectNodeDetails,
+          onJumpToSource: onJumpNodeToSource,
         } satisfies KnowledgeCardNodeData,
       };
     });
 
-    // 6. Free Spatial Cards & Live Source Excerpt Cards
+    // 6. Free Spatial Cards, Live Source Excerpt Cards & Image Cards
     const freeCards: Node[] = overlay.pinnedNotes
       .filter((pn) => !stackedNoteIds.has(pn.id))
       .map((pn) => {
@@ -1004,6 +1246,9 @@ function RelationGraphCanvasInner({
         const parentId = meta?.parentId && groupMap.has(meta.parentId) ? meta.parentId : undefined;
         const hidden = Boolean(parentId && collapsedGroupIds.has(parentId));
         const locked = meta?.locked === true;
+        const tagDimmed = Boolean(
+          activeTagFilter && !extractCardTags(`${pn.title}\n${pn.body}`).includes(activeTagFilter),
+        );
 
         return {
           id: pn.id,
@@ -1014,18 +1259,22 @@ function RelationGraphCanvasInner({
           hidden,
           draggable: !locked && editingNoteId !== pn.id,
           selected: selectedIds.has(pn.id),
-          zIndex: editingNoteId === pn.id ? 20 : (meta?.zIndex ?? 3),
+          zIndex: editingNoteId === pn.id ? 20 : selectedIds.has(pn.id) ? 16 : (meta?.zIndex ?? 3),
           data: {
             note: pn,
             isDark,
+            isDimmed: tagDimmed,
             locked,
             connected: connectedNodeIds.has(pn.id),
             autoEdit: editingNoteId === pn.id,
+            activeTag: activeTagFilter,
             onEditDone: handleSpatialCardEditDone,
             onUpdate: handleSpatialCardUpdate,
             onSpawnChild: handleSpawnChildCard,
             onRemove: (noteId) => removePinnedNote(graphId, noteId),
             onJumpToAnchor: onJumpToSourceAnchor,
+            onPreviewImage: setPreviewImage,
+            onSelectTag: handleSelectTag,
           } satisfies SpatialCardNodeData,
         };
       });
@@ -1048,7 +1297,7 @@ function RelationGraphCanvasInner({
     connectedNodeIds,
     handleStackAddCard,
     handleStackDetachCard,
-    nodes,
+    visibleKnowledgeNodes,
     groupMap,
     collapsedGroupIds,
     positions,
@@ -1056,6 +1305,13 @@ function RelationGraphCanvasInner({
     selectedNodeId,
     selectedEdgeObj,
     focusNodeIds,
+    activeTagFilter,
+    hasLinkedSource,
+    handleRecolorKnowledgeNode,
+    handleSpawnConnectedFromKnowledge,
+    onInspectNodeDetails,
+    onJumpNodeToSource,
+    handleSelectTag,
     stackedNoteIds,
     editingNoteId,
     handleSpatialCardEditDone,
@@ -1091,7 +1347,7 @@ function RelationGraphCanvasInner({
     for (const div of overlay.dividers) ids.add(div.id);
     for (const grp of overlay.groups) ids.add(grp.id);
     for (const st of overlay.stacks) ids.add(st.id);
-    for (const n of nodes) ids.add(n.id);
+    for (const n of visibleKnowledgeNodes) ids.add(n.id);
     for (const pn of overlay.pinnedNotes) {
       if (!stackedNoteIds.has(pn.id)) ids.add(pn.id);
     }
@@ -1101,7 +1357,7 @@ function RelationGraphCanvasInner({
     overlay.dividers,
     overlay.groups,
     overlay.stacks,
-    nodes,
+    visibleKnowledgeNodes,
     overlay.pinnedNotes,
     stackedNoteIds,
   ]);
@@ -1505,10 +1761,84 @@ function RelationGraphCanvasInner({
     [screenToFlowPosition, createFreeCardAt],
   );
 
-  // LiquidText drag-from-document-to-canvas drop handler
+  const createImageCardFromFile = useCallback(
+    async (file: File, flowPt: { x: number; y: number }) => {
+      let imageUrl = "";
+      try {
+        const uploaded = await api.uploadWorkspaceAttachment(file);
+        imageUrl = uploaded?.url || "";
+      } catch {
+        // Offline / fallback: inline as data URL so the user's dropped image still renders immediately.
+        imageUrl = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+          reader.onerror = () => resolve("");
+          reader.readAsDataURL(file);
+        });
+      }
+      if (!imageUrl) {
+        pushToast({ kind: "error", title: "图片导入白板失败" });
+        return;
+      }
+      const cleanAlt = file.name.replace(/\.[^.]+$/, "").trim();
+      const created = addPinnedNote(graphId, {
+        title: cleanAlt || "图片卡片",
+        body: "",
+        color: "#1e56a0",
+        kind: "image",
+        width: 288,
+        x: flowPt.x - 144,
+        y: flowPt.y - 80,
+        imageUrl,
+        imageAlt: cleanAlt || "图片卡片",
+      });
+      setSelectedIds(new Set([created.id]));
+      pushToast({ kind: "success", title: "已将图片固定到白板" });
+    },
+    [graphId, addPinnedNote, pushToast],
+  );
+
+  // Paste images or text directly onto the spatial canvas (Ctrl+V)
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      ) {
+        return;
+      }
+      const root = wrapperRef.current;
+      if (!root) return;
+      const items = event.clipboardData?.items;
+      if (!items || items.length === 0) return;
+
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) {
+            event.preventDefault();
+            void createImageCardFromFile(file, viewportCenterFlow());
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [createImageCardFromFile, viewportCenterFlow]);
+
+  // Unified drag-from-document/OS-to-canvas drop handler (text excerpts, article images, local image files)
   const handleCanvasDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
-    const types = event.dataTransfer.types;
-    if (types.includes(NEXUS_SELECTION_MIME) || types.includes("text/plain")) {
+    const types = Array.from(event.dataTransfer.types || []);
+    if (
+      types.includes(NEXUS_SELECTION_MIME) ||
+      types.includes(NEXUS_IMAGE_MIME) ||
+      types.includes("Files") ||
+      types.includes("text/uri-list") ||
+      types.includes("text/html") ||
+      types.includes("text/plain")
+    ) {
       event.preventDefault();
       event.dataTransfer.dropEffect = "copy";
       setDropActive(true);
@@ -1524,13 +1854,78 @@ function RelationGraphCanvasInner({
   const handleCanvasDrop = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
       setDropActive(false);
+      const rawImagePayload = event.dataTransfer.getData(NEXUS_IMAGE_MIME);
       const rawNexus = event.dataTransfer.getData(NEXUS_SELECTION_MIME);
+      const rawHtml = event.dataTransfer.getData("text/html");
+      const rawUriList = event.dataTransfer.getData("text/uri-list");
       const rawText = event.dataTransfer.getData("text/plain");
-      if (!rawNexus && !rawText?.trim()) return;
+      const imageFiles = Array.from(event.dataTransfer.files || []).filter((f) =>
+        f.type.startsWith("image/"),
+      );
+
+      if (
+        !rawImagePayload &&
+        !rawNexus &&
+        !rawHtml &&
+        !rawUriList &&
+        !rawText?.trim() &&
+        imageFiles.length === 0
+      ) {
+        return;
+      }
 
       event.preventDefault();
       const flowPt = screenToFlowPosition({ x: event.clientX, y: event.clientY });
 
+      // 1. Article image dragged directly from MarkdownView
+      if (rawImagePayload) {
+        try {
+          const parsed = JSON.parse(rawImagePayload) as Partial<DroppedImagePayload>;
+          const imgUrl = (parsed.imageUrl || "").trim();
+          if (imgUrl) {
+            const alt = (parsed.alt || "").trim();
+            const created = addPinnedNote(graphId, {
+              title: alt || parsed.sourceTitle || "图片卡片",
+              body: "",
+              color: "#1e56a0",
+              kind: "image",
+              width: 288,
+              x: flowPt.x - 144,
+              y: flowPt.y - 80,
+              imageUrl: imgUrl,
+              imageAlt: alt || undefined,
+              ...(parsed.sourceId
+                ? {
+                    sourceAnchor: {
+                      sourceId: parsed.sourceId,
+                      versionId: parsed.versionId,
+                      sourceTitle: parsed.sourceTitle || "关联资料",
+                      quote: alt || undefined,
+                    },
+                  }
+                : {}),
+            });
+            setSelectedIds(new Set([created.id]));
+            pushToast({ kind: "success", title: "已从原文拖入图片卡片" });
+            return;
+          }
+        } catch {
+          // Fall through to HTML/URI/file handlers
+        }
+      }
+
+      // 2. Local image file(s) dropped from OS file explorer
+      if (imageFiles.length > 0) {
+        imageFiles.slice(0, 4).forEach((file, idx) => {
+          void createImageCardFromFile(file, {
+            x: flowPt.x + idx * 28,
+            y: flowPt.y + idx * 28,
+          });
+        });
+        return;
+      }
+
+      // 3. Structured text excerpt from reader selection pill
       if (rawNexus) {
         try {
           const parsed = JSON.parse(rawNexus) as Partial<DroppedSelectionPayload>;
@@ -1560,10 +1955,60 @@ function RelationGraphCanvasInner({
             return;
           }
         } catch {
-          // Fall through to plain text card below.
+          // Fall through to HTML/text handlers below.
         }
       }
 
+      // 4. HTML drag payload containing <img> (e.g. selecting text + image together or dragging browser image)
+      const htmlImage = extractImageFromHtml(rawHtml);
+      if (htmlImage) {
+        const accompanyingText = (rawText || "").trim();
+        const created = addPinnedNote(graphId, {
+          title: htmlImage.alt || "图片卡片",
+          body:
+            accompanyingText && accompanyingText !== htmlImage.src
+              ? accompanyingText.slice(0, 400)
+              : "",
+          color: "#1e56a0",
+          kind: "image",
+          width: 288,
+          x: flowPt.x - 144,
+          y: flowPt.y - 80,
+          imageUrl: htmlImage.src,
+          imageAlt: htmlImage.alt || undefined,
+        });
+        setSelectedIds(new Set([created.id]));
+        pushToast({ kind: "success", title: "已将所选图片拖入白板" });
+        return;
+      }
+
+      // 5. URI list pointing to an image URL
+      const firstUri = (rawUriList || "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line && !line.startsWith("#"));
+      if (
+        firstUri &&
+        (/^data:image\//i.test(firstUri) ||
+          /\/api\/v1\/workspace\/attachments\//i.test(firstUri) ||
+          /^https?:\/\/.+\.(?:png|jpe?g|gif|webp|svg|avif)(?:\?.*)?$/i.test(firstUri))
+      ) {
+        const created = addPinnedNote(graphId, {
+          title: "图片卡片",
+          body: "",
+          color: "#1e56a0",
+          kind: "image",
+          width: 288,
+          x: flowPt.x - 144,
+          y: flowPt.y - 80,
+          imageUrl: firstUri,
+        });
+        setSelectedIds(new Set([created.id]));
+        pushToast({ kind: "success", title: "已将图片链接拖入白板" });
+        return;
+      }
+
+      // 6. Plain text card fallback
       if (rawText?.trim()) {
         const created = addPinnedNote(graphId, {
           title: "",
@@ -1576,7 +2021,7 @@ function RelationGraphCanvasInner({
         setSelectedIds(new Set([created.id]));
       }
     },
-    [screenToFlowPosition, addPinnedNote, graphId, pushToast],
+    [screenToFlowPosition, addPinnedNote, createImageCardFromFile, graphId, pushToast],
   );
 
   const handleNodesChange = useCallback((changes: NodeChange[]) => {
@@ -1903,9 +2348,29 @@ function RelationGraphCanvasInner({
         onDragLeave={handleCanvasDragLeave}
         onDrop={handleCanvasDrop}
         onMouseLeave={handleNodeMouseLeave}
-        className={cn("relative h-full w-full bg-[var(--bg-app)]", dropActive && "v2-board-drop-active")}
+        className={cn(
+          "relative h-full w-full bg-[var(--bg-app)]",
+          canvasTint === "warm" && "v2-board-tint-warm",
+          canvasTint === "mist" && "v2-board-tint-mist",
+          canvasTint === "sage" && "v2-board-tint-sage",
+          dropActive && "v2-board-drop-active",
+        )}
       >
-        {/* Top Compact Clue Preset Bar */}
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) {
+              void createImageCardFromFile(file, viewportCenterFlow());
+            }
+          }}
+        />
+
+        {/* Top Compact Clue Preset Bar + Core Focus & Tag Filter */}
         <div
           className={cn(
             "v2-glass-bar v2-board-clue-bar",
@@ -1914,15 +2379,15 @@ function RelationGraphCanvasInner({
         >
           {!isNarrowCanvas ? (
             <>
-              <span className="text-[var(--ink-muted)] hidden sm:inline">双击空白建卡 · 拖右上角圆点连线</span>
-              <span className="h-3.5 w-px bg-[var(--border-default)] hidden sm:inline-block" />
+              <span className="text-[var(--ink-muted)] hidden xl:inline">双击建卡 · 拖图/粘贴图片 · 拖圆点连线</span>
+              <span className="h-3.5 w-px bg-[var(--border-default)] hidden xl:inline-block" />
             </>
           ) : null}
           {CLUE_EDGE_PRESETS.map((preset, idx) => (
             <button
               key={preset.label}
               type="button"
-              title={isNarrowCanvas ? `连线预设：${preset.label}（双击空白建卡 · 拖右上角圆点连线）` : undefined}
+              title={isNarrowCanvas ? `连线预设：${preset.label}（双击建卡 · 拖图入板 · 拖圆点连线）` : undefined}
               onClick={() => setCluePresetIdx(idx)}
               className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs whitespace-nowrap shrink-0 transition-colors"
               style={{
@@ -1935,6 +2400,44 @@ function RelationGraphCanvasInner({
               {preset.label}
             </button>
           ))}
+          {canFocusConnected ? (
+            <>
+              <span className="h-3.5 w-px bg-[var(--border-default)] shrink-0" />
+              <button
+                type="button"
+                onClick={() => setFocusConnectedOverride(!effectiveFocusConnected)}
+                title={
+                  effectiveFocusConnected
+                    ? `当前仅展示 ${connectedKnowledgeIds.size} 张有关联的核心卡片，点击展开全部 ${nodes.length} 张`
+                    : `点击折叠 ${unlinkedKnowledgeCount} 张未连线的散落卡片，聚焦核心脉络`
+                }
+                className={cn(
+                  "v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs whitespace-nowrap shrink-0 transition-colors",
+                  effectiveFocusConnected
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                <Network className="h-3 w-3 shrink-0" />
+                {effectiveFocusConnected
+                  ? `核心脉络 (${visibleKnowledgeNodes.length}/${nodes.length})`
+                  : "聚焦核心脉络"}
+              </button>
+            </>
+          ) : null}
+          {activeTagFilter ? (
+            <>
+              <span className="h-3.5 w-px bg-[var(--border-default)] shrink-0" />
+              <button
+                type="button"
+                onClick={() => setActiveTagFilter(null)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium whitespace-nowrap shrink-0"
+              >
+                <span>#{activeTagFilter}</span>
+                <X className="h-3 w-3" />
+              </button>
+            </>
+          ) : null}
         </div>
 
         {/* Inline Floating Glass Inspector when a Custom Edge is selected */}
@@ -2077,6 +2580,16 @@ function RelationGraphCanvasInner({
               </button>
             </SimpleTooltip>
           ) : null}
+          <SimpleTooltip label="插入本地图片卡片（也支持直接从原文拖拽或 Ctrl+V 粘贴图片）" side="right">
+            <button
+              type="button"
+              aria-label="插入图片卡片"
+              onClick={() => imageInputRef.current?.click()}
+              className="v2-pressable v2-board-dock-btn"
+            >
+              <ImageIcon className="h-4 w-4" />
+            </button>
+          </SimpleTooltip>
           <SimpleTooltip label="新建分组框（B）" side="right">
             <button
               type="button"
@@ -2564,7 +3077,14 @@ function RelationGraphCanvasInner({
           onPaneClick={handlePaneClick}
           proOptions={RF_PRO_OPTIONS}
         >
-          <Background gap={18} size={1.1} color="var(--border-strong)" />
+          {canvasBg !== "plain" ? (
+            <Background
+              variant={canvasBg === "grid" ? BackgroundVariant.Lines : BackgroundVariant.Dots}
+              gap={canvasBg === "grid" ? 24 : 18}
+              size={canvasBg === "grid" ? 0.6 : 1.1}
+              color="var(--border-strong)"
+            />
+          ) : null}
           {showMinimap ? (
             <MiniMap
               pannable
@@ -2580,7 +3100,13 @@ function RelationGraphCanvasInner({
               maskColor={isDark ? "rgba(15, 23, 42, 0.55)" : "rgba(241, 245, 249, 0.65)"}
             />
           ) : null}
-          <ZoomDock showMinimap={showMinimap} onToggleMinimap={() => setShowMinimap((v) => !v)} />
+          <ZoomDock
+            showMinimap={showMinimap}
+            onToggleMinimap={() => setShowMinimap((v) => !v)}
+            canvasBg={canvasBg}
+            canvasTint={canvasTint}
+            onChangeAppearance={(patch) => setCanvasAppearance(graphId, patch)}
+          />
         </ReactFlow>
 
         {/* Auto-layout confirmation dialog */}
@@ -2618,6 +3144,23 @@ function RelationGraphCanvasInner({
             />
           </Suspense>
         ) : null}
+
+        <Dialog open={Boolean(previewImage)} onOpenChange={(open) => !open && setPreviewImage(null)}>
+          <DialogContent
+            title={previewImage?.alt || "图片预览"}
+            className="max-w-4xl"
+          >
+            {previewImage ? (
+              <div className="flex items-center justify-center max-h-[75vh] overflow-auto rounded-xl bg-[var(--bg-subtle)] p-2">
+                <MarkdownImage
+                  src={previewImage.url}
+                  alt={previewImage.alt}
+                  className="!my-0 max-h-[70vh] !border-0"
+                />
+              </div>
+            ) : null}
+          </DialogContent>
+        </Dialog>
       </div>
     </TooltipProvider>
   );

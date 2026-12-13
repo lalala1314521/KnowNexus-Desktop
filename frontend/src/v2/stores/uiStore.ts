@@ -57,6 +57,7 @@ const READER_WIDTH_KEY = "nexus-v2-reader-width";
 const SPLIT_RATIO_KEY = "nexus-v2-split-ratio";
 const LIBRARY_VIEW_KEY = "nexus-v2-library-view";
 const READING_PROGRESS_KEY = "nexus-v2-reading-progress";
+const READING_SCROLL_KEY = "nexus-v2-reading-scroll";
 const EXLIBRIS_KEY = "nexus-v2-exlibris";
 const SEEN_MILESTONES_KEY = "nexus-v2-seen-milestones";
 const SOURCE_COVERS_KEY = "nexus-v2-source-covers";
@@ -177,6 +178,17 @@ function initialReadingProgress(): Record<string, number> {
   }
 }
 
+function initialReadingScroll(): Record<string, number> {
+  try {
+    const parsed = JSON.parse(readStorage(READING_SCROLL_KEY) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, number>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 function initialExLibris(): Record<string, ExLibrisEntry> {
   try {
     const parsed = JSON.parse(readStorage(EXLIBRIS_KEY) || "{}");
@@ -245,6 +257,7 @@ type UiState = {
   zenMode: boolean;
   libraryView: LibraryViewMode;
   readingProgressBySource: Record<string, number>;
+  readingScrollBySource: Record<string, number>;
   exLibrisBySource: Record<string, ExLibrisEntry>;
   seenMilestoneIds: string[];
   sourceCoversById: Record<string, SourceCoverOverride>;
@@ -283,6 +296,7 @@ type UiState = {
   toggleZenMode: () => void;
   setLibraryView: (view: LibraryViewMode) => void;
   setSourceReadingProgress: (sourceId: string, pct: number) => void;
+  setSourceReadingScroll: (sourceId: string, ratio: number) => void;
   stampExLibris: (entry: Omit<ExLibrisEntry, "stampedAt"> & { stampedAt?: string }) => ExLibrisEntry;
   updateExLibrisReflection: (sourceId: string, reflection: string) => void;
   removeExLibris: (sourceId: string) => void;
@@ -332,6 +346,7 @@ export const useUiStore = create<UiState>((set, get) => {
       splitRatio: s.splitRatio,
       libraryView: s.libraryView,
       readingProgressBySource: s.readingProgressBySource,
+      readingScrollBySource: s.readingScrollBySource,
       exLibrisBySource: s.exLibrisBySource,
       seenMilestoneIds: s.seenMilestoneIds,
       sourceCoversById: s.sourceCoversById,
@@ -372,6 +387,7 @@ export const useUiStore = create<UiState>((set, get) => {
     zenMode: false,
     libraryView: initialLibraryView(),
     readingProgressBySource: initialReadingProgress(),
+    readingScrollBySource: initialReadingScroll(),
     exLibrisBySource: initialExLibris(),
     seenMilestoneIds: initialSeenMilestones(),
     sourceCoversById: initialSourceCovers(),
@@ -535,6 +551,17 @@ export const useUiStore = create<UiState>((set, get) => {
       const next = { ...get().readingProgressBySource, [sourceId]: Math.max(prev, rounded) };
       writeStorage(READING_PROGRESS_KEY, JSON.stringify(next));
       set({ readingProgressBySource: next });
+      schedulePrefsSync();
+    },
+
+    setSourceReadingScroll: (sourceId, ratio) => {
+      if (!sourceId || !Number.isFinite(ratio)) return;
+      const clamped = Math.round(Math.min(1, Math.max(0, ratio)) * 10000) / 10000;
+      const prev = get().readingScrollBySource[sourceId];
+      if (typeof prev === "number" && Math.abs(clamped - prev) < 0.005) return;
+      const next = { ...get().readingScrollBySource, [sourceId]: clamped };
+      writeStorage(READING_SCROLL_KEY, JSON.stringify(next));
+      set({ readingScrollBySource: next });
       schedulePrefsSync();
     },
 
@@ -876,6 +903,15 @@ export const useUiStore = create<UiState>((set, get) => {
         const progress = payload.readingProgressBySource as Record<string, number>;
         writeStorage(READING_PROGRESS_KEY, JSON.stringify(progress));
         patch.readingProgressBySource = progress;
+      }
+      if (
+        payload.readingScrollBySource &&
+        typeof payload.readingScrollBySource === "object" &&
+        !Array.isArray(payload.readingScrollBySource)
+      ) {
+        const scrolls = payload.readingScrollBySource as Record<string, number>;
+        writeStorage(READING_SCROLL_KEY, JSON.stringify(scrolls));
+        patch.readingScrollBySource = scrolls;
       }
       if (
         payload.exLibrisBySource &&

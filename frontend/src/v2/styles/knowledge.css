@@ -1,4 +1,49 @@
-/* Kinopio x Heptabase Freeform Detective Clue Board Styles (code-split with KnowledgePage) */
+/* Tactile spatial card hover lift, image frame, tags & studio canvas atmospheres */
+.v2-spatial-card {
+  transition: transform 140ms var(--ease-out-crisp), box-shadow 160ms ease, border-color 140ms ease, opacity 160ms ease;
+}
+.v2-spatial-card:hover {
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.09);
+}
+.dark .v2-spatial-card:hover {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+}
+
+.v2-card-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+  background: var(--bg-surface);
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+.v2-card-tag-chip:hover {
+  transform: translateY(-1px);
+}
+
+.v2-board-tint-warm {
+  background-color: #faf7f0 !important;
+}
+.dark .v2-board-tint-warm {
+  background-color: #1a1815 !important;
+}
+.v2-board-tint-mist {
+  background-color: #f3f7fb !important;
+}
+.dark .v2-board-tint-mist {
+  background-color: #141920 !important;
+}
+.v2-board-tint-sage {
+  background-color: #f3f8f5 !important;
+}
+.dark .v2-board-tint-sage {
+  background-color: #141c18 !important;
+}
+
 
 .v2-board-dock {
   position: absolute;

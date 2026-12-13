@@ -334,6 +334,7 @@ export default function KnowledgePage() {
   const [reviewBusy, setReviewBusy] = useState(false);
   const [alignmentOpen, setAlignmentOpen] = useState(false);
   const [sourceSplitOpen, setSourceSplitOpen] = useState(false);
+  const [forceInspectorOpen, setForceInspectorOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"source" | "detail">("source");
   const [addCardOpen, setAddCardOpen] = useState(false);
   const [cardTitle, setCardTitle] = useState("");
@@ -379,8 +380,39 @@ export default function KnowledgePage() {
     );
   }, [params, setParams]);
 
-  const drawerOpen = Boolean(selectedNodeId || selectedEdgeId || sourceSplitOpen);
-  const splitSourceId = drawerOpen && detail?.graph.source_id ? detail.graph.source_id : "";
+  // Parallel Left Document Reader + Multi-Document Excerpt & Image Sync
+  const { data: allSources = [] } = useSourcesQuery(false);
+  const [parallelReaderOpen, setParallelReaderOpen] = useState(false);
+  const [parallelReaderPct, setParallelReaderPct] = useState(44);
+  const [draggingParallelSplit, setDraggingParallelSplit] = useState(false);
+  const [parallelSourceId, setParallelSourceId] = useState<string>("");
+  const [parallelVersionId, setParallelVersionId] = useState<string | undefined>(undefined);
+  const [parallelLocator, setParallelLocator] = useState<DocumentLocator | null>(null);
+  const [pendingExcerpt, setPendingExcerpt] = useState<PendingBoardExcerpt | null>(null);
+  const parallelStageRef = useRef<HTMLDivElement>(null);
+
+  const effectiveParallelSourceId =
+    parallelSourceId || detail?.graph.source_id || allSources[0]?.id || "";
+  const effectiveParallelVersionId =
+    parallelSourceId && parallelSourceId !== detail?.graph.source_id
+      ? parallelVersionId
+      : parallelVersionId ?? (detail?.graph.source_version_id || undefined);
+
+  const parallelCoversSource = Boolean(
+    parallelReaderOpen &&
+      detail?.graph.source_id &&
+      effectiveParallelSourceId === detail.graph.source_id,
+  );
+  const drawerOpen = Boolean(
+    sourceSplitOpen ||
+      forceInspectorOpen ||
+      (!parallelCoversSource && (selectedNodeId || selectedEdgeId)),
+  );
+  const needSourcePassage = Boolean(
+    detail?.graph.source_id &&
+      (drawerOpen || (parallelReaderOpen && (selectedNodeId || selectedEdgeId))),
+  );
+  const splitSourceId = needSourcePassage && detail?.graph.source_id ? detail.graph.source_id : "";
   const { data: splitSourceDetail, isLoading: splitSourceDetailLoading } = useSourceDetailQuery(
     splitSourceId && !detail?.graph.source_version_id ? splitSourceId : "",
   );
@@ -398,17 +430,6 @@ export default function KnowledgePage() {
 
   const { data: pendingAlignments } = useConceptAlignmentReviewsQuery(activeGraphId ?? undefined, "pending");
   const pendingAlignmentCount = pendingAlignments?.items?.length ?? 0;
-
-  // LiquidText-style Parallel Left Document Reader + Multi-Document Excerpt Sync
-  const { data: allSources = [] } = useSourcesQuery(false);
-  const [parallelReaderOpen, setParallelReaderOpen] = useState(false);
-  const [parallelReaderPct, setParallelReaderPct] = useState(44);
-  const [draggingParallelSplit, setDraggingParallelSplit] = useState(false);
-  const [parallelSourceId, setParallelSourceId] = useState<string>("");
-  const [parallelVersionId, setParallelVersionId] = useState<string | undefined>(undefined);
-  const [parallelLocator, setParallelLocator] = useState<DocumentLocator | null>(null);
-  const [pendingExcerpt, setPendingExcerpt] = useState<PendingBoardExcerpt | null>(null);
-  const parallelStageRef = useRef<HTMLDivElement>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
   const [deletingGraph, setDeletingGraph] = useState(false);
@@ -455,13 +476,6 @@ export default function KnowledgePage() {
     }
   };
 
-  const effectiveParallelSourceId =
-    parallelSourceId || detail?.graph.source_id || allSources[0]?.id || "";
-  const effectiveParallelVersionId =
-    parallelSourceId && parallelSourceId !== detail?.graph.source_id
-      ? parallelVersionId
-      : parallelVersionId ?? (detail?.graph.source_version_id || undefined);
-
   const parallelSourceOptions = useMemo(
     () =>
       allSources.map((src) => ({
@@ -474,13 +488,17 @@ export default function KnowledgePage() {
   const handleSelectCanvasNode = useCallback(
     (id: string | null) => {
       syncFocusParam(id);
-      if (!id) setSourceSplitOpen(false);
+      if (!id) {
+        setSourceSplitOpen(false);
+        setForceInspectorOpen(false);
+      }
     },
     [syncFocusParam],
   );
 
   const handleSelectCanvasEdge = useCallback((id: string | null) => {
     setSelectedEdgeId(id);
+    if (!id) setForceInspectorOpen(false);
   }, []);
 
   const handleRequestAddCanvasNode = useCallback(() => {
@@ -490,6 +508,51 @@ export default function KnowledgePage() {
   const handleSendExcerptToBoard = useCallback((anchor: BoardSourceAnchor) => {
     setPendingExcerpt({ nonce: Date.now() + Math.random(), anchor });
   }, []);
+
+  const handleSendImageToBoard = useCallback(
+    (payload: {
+      imageUrl: string;
+      alt: string;
+      sourceId: string;
+      versionId?: string;
+      sourceTitle: string;
+    }) => {
+      setPendingExcerpt({
+        nonce: Date.now() + Math.random(),
+        imageUrl: payload.imageUrl,
+        imageAlt: payload.alt,
+        anchor: {
+          sourceId: payload.sourceId,
+          versionId: payload.versionId,
+          sourceTitle: payload.sourceTitle,
+          quote: payload.alt || undefined,
+        },
+      });
+    },
+    [],
+  );
+
+  const handleInspectNodeDetails = useCallback(
+    (nodeId: string) => {
+      syncFocusParam(nodeId);
+      setDrawerTab("detail");
+      setForceInspectorOpen(true);
+    },
+    [syncFocusParam],
+  );
+
+  const handleJumpNodeToParallelReader = useCallback(
+    (nodeId: string) => {
+      lastSyncedParallelClueRef.current = "";
+      syncFocusParam(nodeId);
+      if (detail?.graph.source_id) {
+        setParallelReaderOpen(true);
+        setParallelSourceId(detail.graph.source_id);
+        setParallelVersionId(detail.graph.source_version_id || undefined);
+      }
+    },
+    [syncFocusParam, detail?.graph.source_id, detail?.graph.source_version_id],
+  );
 
   const handleJumpToSourceAnchor = useCallback((anchor: BoardSourceAnchor) => {
     setParallelReaderOpen(true);
@@ -761,6 +824,72 @@ export default function KnowledgePage() {
     }, 60);
     return () => window.clearTimeout(timer);
   }, [drawerTab, locatedPassage, selectedNodeId, selectedEdgeId]);
+
+  // Sync left parallel DocumentPane directly to the selected knowledge card / edge passage!
+  const lastSyncedParallelClueRef = useRef("");
+  useEffect(() => {
+    if (!parallelReaderOpen || !detail?.graph.source_id) {
+      lastSyncedParallelClueRef.current = "";
+      return;
+    }
+    const clueKey = selectedNodeId
+      ? `node:${selectedNodeId}`
+      : selectedEdgeId
+        ? `edge:${selectedEdgeId}`
+        : "";
+    if (!clueKey) {
+      lastSyncedParallelClueRef.current = "";
+      return;
+    }
+    // Only auto-sync when left reader is viewing this graph's linked source (or not manually switched elsewhere).
+    if (parallelSourceId && parallelSourceId !== detail.graph.source_id) {
+      return;
+    }
+    // Wait briefly for locatedPassage if source content is still loading; fall back cleanly to activeClueQueries[0].
+    const bestSnippet = (
+      locatedPassage?.match?.trim() ||
+      locatedPassage?.matchedQuery?.trim() ||
+      activeClueQueries[0] ||
+      ""
+    ).slice(0, 320);
+    if (!bestSnippet) return;
+
+    const syncToken = `${clueKey}:${bestSnippet.slice(0, 60)}`;
+    if (lastSyncedParallelClueRef.current === syncToken) return;
+    lastSyncedParallelClueRef.current = syncToken;
+
+    let exactStart: number | undefined;
+    let exactEnd: number | undefined;
+    const evidenceSource = selectedEdge
+      ? selectedEdge.evidence
+      : allEdges
+          .filter((e) => e.from === selectedNodeId || e.to === selectedNodeId)
+          .flatMap((e) => e.evidence);
+    const firstWithOffsets = evidenceSource.find(
+      (ev) => typeof ev.start === "number" && typeof ev.end === "number" && ev.end > ev.start,
+    );
+    if (firstWithOffsets && typeof firstWithOffsets.start === "number" && typeof firstWithOffsets.end === "number") {
+      exactStart = firstWithOffsets.start;
+      exactEnd = firstWithOffsets.end;
+    }
+
+    setParallelLocator({
+      start: exactStart,
+      end: exactEnd,
+      snippet: bestSnippet,
+      nonce: Date.now(),
+    });
+  }, [
+    parallelReaderOpen,
+    parallelSourceId,
+    detail?.graph.source_id,
+    selectedNodeId,
+    selectedEdgeId,
+    selectedEdge,
+    allEdges,
+    locatedPassage,
+    activeClueQueries,
+  ]);
 
   const selectedNodeTone = selectedNode ? getNodeMineralTone(selectedNode.node_type, isDark) : null;
 
@@ -1194,6 +1323,7 @@ export default function KnowledgePage() {
                     }}
                     onClearLocator={() => setParallelLocator(null)}
                     onSendExcerptToBoard={handleSendExcerptToBoard}
+                    onSendImageToBoard={handleSendImageToBoard}
                   />
                 </Suspense>
               </div>
@@ -1275,10 +1405,13 @@ export default function KnowledgePage() {
                   selectedEdgeId={selectedEdgeId}
                   focusNodeId={focusParam}
                   pendingExcerpt={pendingExcerpt}
+                  hasLinkedSource={Boolean(detail.graph.source_id)}
                   onSelectNode={handleSelectCanvasNode}
                   onSelectEdge={handleSelectCanvasEdge}
                   onRequestAddNode={handleRequestAddCanvasNode}
                   onJumpToSourceAnchor={handleJumpToSourceAnchor}
+                  onInspectNodeDetails={handleInspectNodeDetails}
+                  onJumpNodeToSource={handleJumpNodeToParallelReader}
                 />
               </Suspense>
             </ErrorBoundary>
@@ -1687,6 +1820,7 @@ export default function KnowledgePage() {
                   syncFocusParam(null);
                   setSelectedEdgeId(null);
                   setSourceSplitOpen(false);
+                  setForceInspectorOpen(false);
                 }}
                 className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors shrink-0"
               >

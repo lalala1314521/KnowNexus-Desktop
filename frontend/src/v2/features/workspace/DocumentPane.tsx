@@ -120,7 +120,7 @@ export type ReaderMetaSnapshot = {
 };
 
 const SKIP_WALKER_SELECTOR =
-  '.katex, .katex-mathml, code, pre, script, style, [data-v2-widget]';
+  '.katex, .katex-mathml, pre, script, style, [data-v2-widget]';
 
 const BLOCK_TAGS = new Set([
   "P",
@@ -562,7 +562,9 @@ function nearestBlockAncestor(node: Text, root: HTMLElement): HTMLElement | null
 
 function stripMarkdownLight(raw: string): string {
   return raw
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*$/g, " ")
+    .replace(/\[\s*#+\s*\]\([^)]*\)?/g, " ")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/^[\t ]{0,3}#{1,6}[\t ]+/gm, "")
     .replace(/^[\t ]{0,3}>[\t ]?/gm, "")
@@ -943,6 +945,38 @@ function applyHighlights(
           else entry.end = Math.max(entry.end, p.offset + 1);
         }
         recordPerNode(perNode, item, style);
+        continue;
+      }
+
+      // Tier 3 fallback: strip Markdown artifacts or match the longest clean clause (>=12 chars)
+      // so selections spanning images, links, or code boundaries still highlight & jump reliably.
+      const fallbackNeedles: string[] = [];
+      const stripped = stripMarkdownLight(item.quote).replace(/\s+/g, "");
+      if (stripped.length >= 4 && stripped !== compactNeedle) {
+        fallbackNeedles.push(stripped);
+      }
+      const clauses = item.quote
+        .split(/[\r\n。！？!?；;]+/)
+        .map((part) => stripMarkdownLight(part).replace(/\s+/g, ""))
+        .filter((part) => part.length >= 12)
+        .sort((a, b) => b.length - a.length)
+        .slice(0, 3);
+      for (const clause of clauses) {
+        if (!fallbackNeedles.includes(clause)) fallbackNeedles.push(clause);
+      }
+      for (const candidate of fallbackNeedles) {
+        const fStart = compactFlat!.indexOf(candidate);
+        if (fStart >= 0) {
+          const perNode = new Map<Text, { start: number; end: number }>();
+          for (let k = fStart; k < fStart + candidate.length; k += 1) {
+            const p = compactMap![k];
+            const entry = perNode.get(p.node);
+            if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
+            else entry.end = Math.max(entry.end, p.offset + 1);
+          }
+          recordPerNode(perNode, item, style);
+          break;
+        }
       }
     }
   }
@@ -995,6 +1029,7 @@ export function DocumentPane({
   onClearLocator,
   onAskSelection,
   onSendExcerptToBoard,
+  onSendImageToBoard,
   onOpenNotesIsland,
   onReaderMetaChange,
   onClose,
@@ -1021,6 +1056,13 @@ export function DocumentPane({
     charEnd?: number | null;
     annotationId?: string;
   }) => void;
+  onSendImageToBoard?: (payload: {
+    imageUrl: string;
+    alt: string;
+    sourceId: string;
+    versionId?: string;
+    sourceTitle: string;
+  }) => void;
   onOpenNotesIsland?: (createdId?: string) => void;
   onReaderMetaChange?: (meta: ReaderMetaSnapshot) => void;
   onClose?: () => void;
@@ -1035,6 +1077,7 @@ export function DocumentPane({
   const readerLineHeight = useUiStore((s) => s.readerLineHeight);
   const readerWidth = useUiStore((s) => s.readerWidth);
   const setSourceReadingProgress = useUiStore((s) => s.setSourceReadingProgress);
+  const setSourceReadingScroll = useUiStore((s) => s.setSourceReadingScroll);
   const exLibrisBySource = useUiStore((s) => s.exLibrisBySource);
   const stampExLibris = useUiStore((s) => s.stampExLibris);
   const updateExLibrisReflection = useUiStore((s) => s.updateExLibrisReflection);
@@ -1173,6 +1216,108 @@ export function DocumentPane({
   const lastScrolledLocatorKeyRef = useRef("");
   const pendingJumpHighlightIdRef = useRef<string | null>(null);
   const pdfAutoInitKeyRef = useRef("");
+  const stabilizeCleanupRef = useRef<(() => void) | null>(null);
+  const restoredScrollKeyRef = useRef("");
+  const scrollSaveTimerRef = useRef<number | null>(null);
+  const latestScrollRatioRef = useRef<{ sourceId: string; ratio: number } | null>(null);
+
+  const stopScrollStabilization = useCallback(() => {
+    stabilizeCleanupRef.current?.();
+    stabilizeCleanupRef.current = null;
+  }, []);
+
+  const scrollElementStable = useCallback(
+    (
+      getTarget: () => HTMLElement | null,
+      block: "center" | "start" = "center",
+      durationMs = 2200,
+    ) => {
+      stopScrollStabilization();
+      const container = scrollWrapRef.current;
+      const body = bodyRef.current;
+      if (!container) return;
+
+      const alignNow = (allowSmooth: boolean): boolean => {
+        const target = getTarget();
+        if (!target || !container.contains(target)) return false;
+        const containerRect = container.getBoundingClientRect();
+        const targetRect = target.getBoundingClientRect();
+        const delta =
+          block === "start"
+            ? targetRect.top - containerRect.top - 24
+            : targetRect.top - containerRect.top - (container.clientHeight - targetRect.height) / 2;
+        if (!allowSmooth && Math.abs(delta) <= 20) return true;
+        const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        const desiredTop = Math.max(0, Math.min(maxTop, container.scrollTop + delta));
+        const useSmooth =
+          allowSmooth && !prefersReducedMotion() && Math.abs(delta) <= container.clientHeight * 1.1;
+        container.scrollTo({ top: desiredTop, behavior: useSmooth ? "smooth" : "auto" });
+        return true;
+      };
+
+      if (!alignNow(true)) return;
+
+      let active = true;
+      let rafId: number | null = null;
+      const scheduleAlign = () => {
+        if (!active || rafId !== null) return;
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          if (!active) return;
+          alignNow(false);
+        });
+      };
+
+      const cancel = () => {
+        if (!active) return;
+        active = false;
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        window.clearTimeout(timer);
+        observer?.disconnect();
+        body?.removeEventListener("load", scheduleAlign, true);
+        container.removeEventListener("wheel", cancel);
+        container.removeEventListener("pointerdown", cancel);
+        container.removeEventListener("touchstart", cancel);
+        window.removeEventListener("keydown", onKeyDown);
+        if (stabilizeCleanupRef.current === cancel) {
+          stabilizeCleanupRef.current = null;
+        }
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (
+          ev.key === "ArrowUp" ||
+          ev.key === "ArrowDown" ||
+          ev.key === "PageUp" ||
+          ev.key === "PageDown" ||
+          ev.key === "Home" ||
+          ev.key === "End" ||
+          ev.key === " "
+        ) {
+          cancel();
+        }
+      };
+
+      let observer: ResizeObserver | null = null;
+      if (body && typeof ResizeObserver !== "undefined") {
+        observer = new ResizeObserver(scheduleAlign);
+        observer.observe(body);
+      }
+      body?.addEventListener("load", scheduleAlign, true);
+      container.addEventListener("wheel", cancel, { passive: true });
+      container.addEventListener("pointerdown", cancel, { passive: true });
+      container.addEventListener("touchstart", cancel, { passive: true });
+      window.addEventListener("keydown", onKeyDown, { passive: true });
+      const timer = window.setTimeout(cancel, durationMs);
+      stabilizeCleanupRef.current = cancel;
+    },
+    [stopScrollStabilization],
+  );
+
+  useEffect(() => stopScrollStabilization, [stopScrollStabilization]);
 
   const version = contentData?.version;
   const text = version?.parsed_content ?? "";
@@ -1201,6 +1346,28 @@ export function DocumentPane({
   }, [detail, version]);
 
   const canDownload = Boolean(version?.object_key && version.original_file_present !== false);
+
+  const imageSourceContext = useMemo(
+    () => ({
+      sourceId,
+      versionId: activeVersionId,
+      sourceTitle: title,
+    }),
+    [sourceId, activeVersionId, title],
+  );
+
+  const handlePinImageToBoard = useMemo(() => {
+    if (!onSendImageToBoard) return undefined;
+    return ({ imageUrl, alt }: { imageUrl: string; alt: string }) => {
+      onSendImageToBoard({
+        imageUrl,
+        alt,
+        sourceId,
+        versionId: activeVersionId,
+        sourceTitle: title,
+      });
+    };
+  }, [onSendImageToBoard, sourceId, activeVersionId, title]);
 
   // Sync reader metadata to WorkspacePage so floating TOC & Notes islands stay in lockstep
   useEffect(() => {
@@ -1292,14 +1459,28 @@ export function DocumentPane({
   useEffect(() => {
     if (!activeRange || renderMode !== "raw" || squeezeMode || pdfMode) return;
     const frame = window.requestAnimationFrame(() => {
-      scrollIntoViewSafe(bodyRef.current?.querySelector<HTMLElement>("mark.doc-cite-mark"), {
-        block: "center",
-      });
+      scrollElementStable(
+        () => bodyRef.current?.querySelector<HTMLElement>("mark.doc-cite-mark") ?? null,
+        "center",
+      );
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [activeRange, renderMode, squeezeMode, pdfMode, locatorKey]);
+  }, [activeRange, renderMode, squeezeMode, pdfMode, locatorKey, scrollElementStable]);
 
   useEffect(() => {
+    stopScrollStabilization();
+    if (scrollSaveTimerRef.current !== null) {
+      window.clearTimeout(scrollSaveTimerRef.current);
+      scrollSaveTimerRef.current = null;
+    }
+    if (latestScrollRatioRef.current) {
+      setSourceReadingScroll(
+        latestScrollRatioRef.current.sourceId,
+        latestScrollRatioRef.current.ratio,
+      );
+      latestScrollRatioRef.current = null;
+    }
+    restoredScrollKeyRef.current = "";
     updateProgressBarDom(0);
     setSelectionPopup(null);
     setMarkPopover(null);
@@ -1309,7 +1490,7 @@ export function DocumentPane({
     setFallbackRawKey("");
     setCiteMatch({ key: "", state: "idle" });
     lastScrolledLocatorKeyRef.current = "";
-  }, [sourceId, activeVersionId, updateProgressBarDom]);
+  }, [sourceId, activeVersionId, updateProgressBarDom, stopScrollStabilization, setSourceReadingScroll]);
 
   useEffect(() => {
     if (squeezeMode && annotations.length === 0) setSqueezeMode(false);
@@ -1360,11 +1541,15 @@ export function DocumentPane({
             : { key: locatorKey, state: "markdown" },
         );
         if (lastScrolledLocatorKeyRef.current !== locatorKey) {
-          lastScrolledLocatorKeyRef.current = locatorKey;
           scrollFrame = window.requestAnimationFrame(() => {
-            scrollIntoViewSafe(root.querySelector<HTMLElement>('mark[data-v2-cite="true"]'), {
-              block: "center",
-            });
+            scrollFrame = null;
+            const mark = bodyRef.current?.querySelector<HTMLElement>('mark[data-v2-cite="true"]') ?? null;
+            if (!mark) return;
+            lastScrolledLocatorKeyRef.current = locatorKey;
+            scrollElementStable(
+              () => bodyRef.current?.querySelector<HTMLElement>('mark[data-v2-cite="true"]') ?? null,
+              "center",
+            );
           });
         }
       } else if (activeRange && manualViewMode !== "markdown") {
@@ -1501,8 +1686,137 @@ export function DocumentPane({
         window.cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = null;
       }
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current);
+        scrollSaveTimerRef.current = null;
+      }
+      if (latestScrollRatioRef.current) {
+        setSourceReadingScroll(
+          latestScrollRatioRef.current.sourceId,
+          latestScrollRatioRef.current.ratio,
+        );
+        latestScrollRatioRef.current = null;
+      }
     };
-  }, []);
+  }, [setSourceReadingScroll]);
+
+  // Restore last reading scroll position on document open when no explicit citation/highlight/TOC jump is active.
+  useEffect(() => {
+    if (!sourceId || !text || squeezeMode || pdfMode || mathPending) return;
+    if (renderMode === "markdown" && markdownRenderEpoch === 0) return;
+    if (restoredScrollKeyRef.current === docContentKey) return;
+
+    if (hasLocator || jumpToHighlightSignal || jumpToSectionSignal) {
+      restoredScrollKeyRef.current = docContentKey;
+      return;
+    }
+
+    const uiState = useUiStore.getState();
+    const savedScroll = uiState.readingScrollBySource[sourceId];
+    const savedProgress = uiState.readingProgressBySource[sourceId];
+    const targetRatio =
+      typeof savedScroll === "number" && Number.isFinite(savedScroll)
+        ? savedScroll
+        : typeof savedProgress === "number" && savedProgress >= 3 && savedProgress < 99
+          ? savedProgress / 100
+          : 0;
+
+    if (targetRatio <= 0.015) {
+      restoredScrollKeyRef.current = docContentKey;
+      return;
+    }
+
+    const container = scrollWrapRef.current;
+    const body = bodyRef.current;
+    if (!container) return;
+
+    stopScrollStabilization();
+    let active = true;
+    let rafId: number | null = null;
+
+    const applyRatio = () => {
+      if (!active) return;
+      const maxTop = container.scrollHeight - container.clientHeight;
+      if (maxTop <= 24) return;
+      const desiredTop = Math.round(Math.min(1, Math.max(0, targetRatio)) * maxTop);
+      if (Math.abs(container.scrollTop - desiredTop) > 16) {
+        container.scrollTop = desiredTop;
+      }
+      updateProgressBarDom(targetRatio * 100);
+    };
+
+    applyRatio();
+    restoredScrollKeyRef.current = docContentKey;
+
+    const scheduleApply = () => {
+      if (!active || rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        applyRatio();
+      });
+    };
+
+    const cancel = () => {
+      if (!active) return;
+      active = false;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      window.clearTimeout(timer);
+      observer?.disconnect();
+      body?.removeEventListener("load", scheduleApply, true);
+      container.removeEventListener("wheel", cancel);
+      container.removeEventListener("pointerdown", cancel);
+      container.removeEventListener("touchstart", cancel);
+      window.removeEventListener("keydown", onKeyDown);
+      if (stabilizeCleanupRef.current === cancel) {
+        stabilizeCleanupRef.current = null;
+      }
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (
+        ev.key === "ArrowUp" ||
+        ev.key === "ArrowDown" ||
+        ev.key === "PageUp" ||
+        ev.key === "PageDown" ||
+        ev.key === "Home" ||
+        ev.key === "End" ||
+        ev.key === " "
+      ) {
+        cancel();
+      }
+    };
+
+    let observer: ResizeObserver | null = null;
+    if (body && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(scheduleApply);
+      observer.observe(body);
+    }
+    body?.addEventListener("load", scheduleApply, true);
+    container.addEventListener("wheel", cancel, { passive: true });
+    container.addEventListener("pointerdown", cancel, { passive: true });
+    container.addEventListener("touchstart", cancel, { passive: true });
+    window.addEventListener("keydown", onKeyDown, { passive: true });
+    const timer = window.setTimeout(cancel, 1800);
+    stabilizeCleanupRef.current = cancel;
+    scheduleApply();
+  }, [
+    sourceId,
+    text,
+    docContentKey,
+    renderMode,
+    markdownRenderEpoch,
+    squeezeMode,
+    pdfMode,
+    mathPending,
+    hasLocator,
+    jumpToHighlightSignal,
+    jumpToSectionSignal,
+    stopScrollStabilization,
+    updateProgressBarDom,
+  ]);
 
   // Gently auto-dismiss the bottom reflection prompt after 9s if user hasn't started typing
   useEffect(() => {
@@ -1535,9 +1849,22 @@ export function DocumentPane({
       if (maxScroll <= 10) {
         updateProgressBarDom(0);
       } else {
-        const pct = Math.min(100, Math.max(0, (el.scrollTop / maxScroll) * 100));
+        const ratio = Math.min(1, Math.max(0, el.scrollTop / maxScroll));
+        const pct = ratio * 100;
         updateProgressBarDom(pct);
         setSourceReadingProgress(sourceId, pct);
+        if (restoredScrollKeyRef.current === docContentKey) {
+          latestScrollRatioRef.current = { sourceId, ratio };
+          if (scrollSaveTimerRef.current !== null) {
+            window.clearTimeout(scrollSaveTimerRef.current);
+          }
+          scrollSaveTimerRef.current = window.setTimeout(() => {
+            scrollSaveTimerRef.current = null;
+            if (latestScrollRatioRef.current?.sourceId === sourceId) {
+              setSourceReadingScroll(sourceId, latestScrollRatioRef.current.ratio);
+            }
+          }, 250);
+        }
         if (
           pct >= 96 &&
           dwellSecondsRef.current >= 15 &&
@@ -1549,7 +1876,7 @@ export function DocumentPane({
         }
       }
     });
-  }, [sourceId, setSourceReadingProgress, updateProgressBarDom]);
+  }, [sourceId, docContentKey, setSourceReadingProgress, setSourceReadingScroll, updateProgressBarDom]);
 
   const handleSelectionCheck = useCallback(() => {
     if (squeezeMode || pdfMode) return;
@@ -1594,8 +1921,10 @@ export function DocumentPane({
       setPdfMode(false);
       setActiveOffset(sec.offset);
       if (renderMode === "raw") {
-        const el = bodyRef.current?.querySelector<HTMLElement>(`[data-text-offset="${sec.offset}"]`);
-        scrollIntoViewSafe(el, { block: "start" });
+        scrollElementStable(
+          () => bodyRef.current?.querySelector<HTMLElement>(`[data-text-offset="${sec.offset}"]`) ?? null,
+          "start",
+        );
         return;
       }
       const headings = bodyRef.current?.querySelectorAll<HTMLElement>("[data-heading-label]");
@@ -1604,28 +1933,51 @@ export function DocumentPane({
           (h) => h.dataset.headingLabel?.trim() === sec.label.trim(),
         );
         if (matched) {
-          scrollIntoViewSafe(matched, { block: "start" });
+          scrollElementStable(() => matched, "start");
           return;
         }
       }
       if (sec.offset === 0) {
+        stopScrollStabilization();
         scrollWrapRef.current?.scrollTo({
           top: 0,
           behavior: prefersReducedMotion() ? "auto" : "smooth",
         });
       }
     },
-    [renderMode],
+    [renderMode, scrollElementStable, stopScrollStabilization],
   );
 
-  const handleJumpToHighlight = useCallback((id: string) => {
-    setPdfMode(false);
-    const mark = bodyRef.current?.querySelector<HTMLElement>(`mark[data-v2-hl="${id}"]`);
-    if (!mark) return;
-    scrollIntoViewSafe(mark, { block: "center" });
-    mark.classList.add("v2-hl-flash");
-    window.setTimeout(() => mark.classList.remove("v2-hl-flash"), 950);
-  }, []);
+  const handleJumpToHighlight = useCallback(
+    (id: string) => {
+      setPdfMode(false);
+      const findMark = () =>
+        bodyRef.current?.querySelector<HTMLElement>(`mark[data-v2-hl="${id}"]`) ?? null;
+      const mark = findMark();
+      if (mark) {
+        scrollElementStable(findMark, "center");
+        mark.classList.add("v2-hl-flash");
+        window.setTimeout(() => mark.classList.remove("v2-hl-flash"), 950);
+        return;
+      }
+      // Fallback: if DOM mark wasn't wrapped (e.g. legacy annotation spanning code/images),
+      // scroll proportionally to its saved charStart offset so clicking 随记 always navigates.
+      const ann = annotations.find((item) => item.id === id);
+      const container = scrollWrapRef.current;
+      if (ann && container && text.length > 0) {
+        const approxIdx =
+          typeof ann.charStart === "number" && ann.charStart >= 0
+            ? ann.charStart
+            : text.indexOf(ann.quote.slice(0, 24));
+        if (approxIdx >= 0) {
+          const ratio = Math.min(1, Math.max(0, approxIdx / text.length));
+          const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+          container.scrollTo({ top: ratio * maxTop, behavior: "auto" });
+        }
+      }
+    },
+    [annotations, text, scrollElementStable],
+  );
 
   // Listen to Orbit jump signals from NotesConnectIsland / TOC Island
   useEffect(() => {
@@ -1681,8 +2033,30 @@ export function DocumentPane({
     }
     window.getSelection()?.removeAllRanges();
     setSelectionPopup(null);
+    invalidateWorkspace();
     if (openNotes) {
-      onOpenNotesIsland?.(created.id);
+      if (onOpenNotesIsland) {
+        onOpenNotesIsland(created.id);
+      } else {
+        // In /ask split-reader mode there is no separate Notes island; open the inline
+        // annotation popover right on the newly painted <mark> so the user gets immediate
+        // visual confirmation and can type a note right away.
+        window.requestAnimationFrame(() => {
+          const container = scrollWrapRef.current;
+          const mark = bodyRef.current?.querySelector<HTMLElement>(`mark[data-v2-hl="${created.id}"]`);
+          if (container && mark) {
+            const rect = mark.getBoundingClientRect();
+            const wrapRect = container.getBoundingClientRect();
+            const top = rect.bottom - wrapRect.top + container.scrollTop + 8;
+            const left = Math.max(
+              150,
+              Math.min(wrapRect.width - 150, rect.left - wrapRect.left + rect.width / 2),
+            );
+            setMarkPopover({ id: created.id, top, left });
+          }
+        });
+        pushToast({ kind: "success", title: "已高亮，可直接补充随记" });
+      }
     } else {
       pushToast({ kind: "success", title: "已标注并同步至随记库" });
     }
@@ -2811,6 +3185,8 @@ export function DocumentPane({
                       : null
                   }
                   headingStyle={readerHeadingStyle}
+                  imageSourceContext={imageSourceContext}
+                  onPinImageToBoard={handlePinImageToBoard}
                   onObjectClick={handleObjectClick}
                   onRendered={handleMarkdownRendered}
                   className="selection:bg-[var(--mark-bg)]"

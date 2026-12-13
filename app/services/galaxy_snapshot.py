@@ -177,6 +177,27 @@ def legacy_galaxy(
         )
         concepts_truncated = len(concepts_page) > LEGACY_GALAXY_CONCEPT_LIMIT
         concepts = concepts_page[:LEGACY_GALAXY_CONCEPT_LIMIT]
+        if concepts:
+            source_graph_rows = conn.execute(
+                """SELECT gn.concept_id, gn.graph_id, kg.title, COUNT(*) AS cnt
+                   FROM graph_nodes gn
+                   JOIN knowledge_graphs kg ON kg.id = gn.graph_id
+                   WHERE gn.concept_id IS NOT NULL AND gn.concept_id != ''
+                     AND kg.archived_at IS NULL
+                   GROUP BY gn.concept_id, gn.graph_id, kg.title
+                   ORDER BY gn.concept_id ASC, cnt DESC, kg.updated_at DESC"""
+            ).fetchall()
+            primary_graph_by_concept: dict[str, tuple[str, str | None]] = {}
+            for row in source_graph_rows:
+                cid = str(row["concept_id"])
+                if cid not in primary_graph_by_concept:
+                    raw_title = str(row["title"] or "").strip()
+                    primary_graph_by_concept[cid] = (str(row["graph_id"]), raw_title or None)
+            for item in concepts:
+                pair = primary_graph_by_concept.get(str(item["id"]))
+                if pair:
+                    item["source_graph_id"] = pair[0]
+                    item["source_graph_title"] = pair[1]
         links_page = repo.fetch_legacy_links(
             conn, limit=LEGACY_GALAXY_LINK_LIMIT + 1,
             min_confidence=min_confidence,

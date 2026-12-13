@@ -44,6 +44,7 @@ import {
   getReasoningEffortMeta,
   REASONING_EFFORT_OPTIONS,
 } from "../../lib/askTelemetry";
+import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cn } from "../../lib/cn";
 import {
   computeAutoTextareaHeight,
@@ -419,11 +420,14 @@ const AskTurnRow = memo(function AskTurnRow({
                       </span>
                       {cite.external ? <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" /> : null}
                     </div>
-                    {cite.snippet ? (
-                      <p className="mt-1.5 pl-2.5 border-l-2 border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                        {cite.snippet}
-                      </p>
-                    ) : null}
+                    {(() => {
+                      const preview = cleanCitationPreview(cite.snippet);
+                      return preview ? (
+                        <p className="mt-1.5 pl-2.5 border-l-2 border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
+                          {preview}
+                        </p>
+                      ) : null;
+                    })()}
                   </button>
                 ))}
               </div>

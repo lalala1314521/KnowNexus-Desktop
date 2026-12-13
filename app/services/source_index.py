@@ -112,6 +112,97 @@ def _chunk_content(content: str, generation_id: str) -> list[dict]:
     return chunks
 
 
+def sample_overview_chunks(
+    source_version_ids: list[str] | None,
+    limit: int = 6,
+) -> list[dict]:
+    """Sample evenly distributed, heading-preferred exact chunks across 1-3 scoped versions.
+
+    Used for broad overview/summary queries on long documents so the model receives
+    representative structural slices (opening + major sections) rather than random
+    deep chunks that happen to repeat generic words like '方法' or '核心'.
+    """
+    if not source_version_ids:
+        return []
+    unique_vids = list(dict.fromkeys(str(v) for v in source_version_ids if v))
+    if not unique_vids or len(unique_vids) > 3:
+        return []
+    safe_limit = max(1, min(int(limit), 12))
+    per_version = max(2, math.ceil(safe_limit / len(unique_vids)))
+
+    conn = get_connection()
+    try:
+        sampled: list[dict] = []
+        for vid in unique_vids:
+            rows = conn.execute(
+                """SELECT c.id, c.source_version_id, c.generation_id, c.chunk_index,
+                          c.text, c.char_start, c.char_end,
+                          sv.source_id, sv.version_number,
+                          d.title, d.source_name
+                   FROM source_index_chunks c
+                   JOIN source_index_states s
+                     ON s.source_version_id = c.source_version_id
+                    AND s.active_generation_id = c.generation_id
+                   JOIN source_index_generations g
+                     ON g.id = c.generation_id
+                    AND g.status = 'ready'
+                    AND g.chunk_spec = ?
+                    AND g.content_sha256 = s.current_content_sha256
+                   JOIN source_versions sv ON sv.id = c.source_version_id
+                   JOIN source_documents d ON d.id = sv.source_id
+                   WHERE c.source_version_id = ? AND sv.parse_status = 'ready'
+                   ORDER BY c.chunk_index ASC""",
+                (CHUNK_SPEC, vid),
+            ).fetchall()
+            if not rows:
+                continue
+            total = len(rows)
+            if total <= per_version:
+                chosen_indices = list(range(total))
+            else:
+                chosen_indices = []
+                # Always include opening chunk (0) and evenly spaced buckets across the document,
+                # preferring a chunk within each bucket that contains a Markdown heading.
+                bucket_size = total / per_version
+                for slot in range(per_version):
+                    b_start = int(slot * bucket_size)
+                    b_end = min(total, max(b_start + 1, int((slot + 1) * bucket_size)))
+                    if slot == 0:
+                        pick = 0
+                    else:
+                        pick = b_start
+                        for idx in range(b_start, b_end):
+                            txt = str(rows[idx]["text"] or "")
+                            if re.search(r"(?:^|\n)#{1,4}\s+\S", txt):
+                                pick = idx
+                                break
+                    if pick not in chosen_indices:
+                        chosen_indices.append(pick)
+            for idx in chosen_indices:
+                row = rows[idx]
+                sampled.append({
+                    "id": row["id"],
+                    "source_id": row["source_id"],
+                    "source_version_id": row["source_version_id"],
+                    "generation_id": row["generation_id"],
+                    "version_number": row["version_number"],
+                    "title": row["title"],
+                    "source_name": row["source_name"],
+                    "chunk_index": row["chunk_index"],
+                    "text": row["text"],
+                    "char_start": row["char_start"],
+                    "char_end": row["char_end"],
+                    "locator_status": "exact",
+                    "overview_sampled": True,
+                })
+        return sampled[:safe_limit]
+    except Exception:
+        logger.debug("采样长文档概览分块失败，已跳过", exc_info=True)
+        return []
+    finally:
+        conn.close()
+
+
 def _backend_name() -> str:
     conn = get_connection()
     try:

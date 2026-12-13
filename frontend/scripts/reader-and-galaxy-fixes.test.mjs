@@ -1,0 +1,154 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import Graph from "graphology";
+import {
+  cleanCitationPreview,
+  selectDefaultAskSession,
+} from "../src/v2/lib/citationPreview.ts";
+import {
+  assignComponentAwareGalaxyLayout,
+  consolidateGalaxyCommunities,
+  shouldUseBackendDomains,
+} from "../src/v2/features/galaxy/galaxyLayout.ts";
+
+test("cleanCitationPreview strips markdown images, truncated CDN URLs, heading anchors, and table dividers", () => {
+  const noisy =
+    "![](https://cdn.xiaolincoding.com/xiaolincoding/interview/images/spring/a781055e_starter-wiring.png) ### [#](https://xiaolincoding.com#spring) `Spring Boot` 自动装配流程详解 | --- | --- | ![](https://cdn.example.com/truncated";
+  const cleaned = cleanCitationPreview(noisy);
+  assert.equal(cleaned, "Spring Boot 自动装配流程详解");
+  assert.equal(cleaned.includes("http"), false);
+  assert.equal(cleaned.includes("!["), false);
+});
+
+test("selectDefaultAskSession remembers lastActiveThreadId and prefers non-empty threads over empty auto-drafts", () => {
+  const sessions = {
+    emptyNewest: {
+      threadId: "emptyNewest",
+      updatedAt: "2026-12-11T12:00:00.000Z",
+      turns: [],
+    },
+    realOlder: {
+      threadId: "realOlder",
+      updatedAt: "2026-12-11T11:00:00.000Z",
+      turns: [{ id: "u1" }, { id: "a1" }],
+    },
+    realOldest: {
+      threadId: "realOldest",
+      updatedAt: "2026-12-11T10:00:00.000Z",
+      turns: [{ id: "u0" }],
+    },
+  };
+
+  // Remembers explicitly persisted lastActiveThreadId
+  assert.equal(selectDefaultAskSession(sessions, "realOldest")?.threadId, "realOldest");
+  // When lastActiveThreadId is missing or deleted, skips emptyNewest and picks realOlder
+  assert.equal(selectDefaultAskSession(sessions, null)?.threadId, "realOlder");
+  assert.equal(selectDefaultAskSession(sessions, "deleted-id")?.threadId, "realOlder");
+});
+
+test("shouldUseBackendDomains rejects singleton-fragmented domains and accepts cohesive multi-node domains", () => {
+  // Simulate 100 fragmented 1-node domains + 2 multi-node domains (like real AppData)
+  const fragmentedDomains = Array.from({ length: 102 }, (_, i) => ({
+    id: `d-${i}`,
+    name: `Domain ${i}`,
+  }));
+  const fragmentedConcepts = [
+    ...Array.from({ length: 100 }, (_, i) => ({ domain_id: `d-${i}` })),
+    { domain_id: "d-100" },
+    { domain_id: "d-100" },
+    { domain_id: "d-100" },
+    { domain_id: "d-101" },
+    { domain_id: "d-101" },
+    { domain_id: "d-101" },
+  ];
+  assert.equal(shouldUseBackendDomains(fragmentedConcepts, fragmentedDomains), false);
+
+  // Cohesive 3-domain knowledge graph
+  const cohesiveDomains = [
+    { id: "d-spring", name: "Spring" },
+    { id: "d-langgraph", name: "LangGraph" },
+    { id: "d-db", name: "Database" },
+  ];
+  const cohesiveConcepts = [
+    ...Array.from({ length: 6 }, () => ({ domain_id: "d-spring" })),
+    ...Array.from({ length: 5 }, () => ({ domain_id: "d-langgraph" })),
+    ...Array.from({ length: 4 }, () => ({ domain_id: "d-db" })),
+  ];
+  assert.equal(shouldUseBackendDomains(cohesiveConcepts, cohesiveDomains), true);
+});
+
+test("consolidateGalaxyCommunities & assignComponentAwareGalaxyLayout organize connected hubs in core and group isolated nodes neatly", () => {
+  const g = new Graph({ type: "directed", multi: false });
+  const nodes = [];
+
+  // Create 2 connected clusters (6 nodes each)
+  for (let c = 0; c < 2; c += 1) {
+    const hub = `hub-${c}`;
+    g.addNode(hub);
+    nodes.push({
+      id: hub,
+      label: c === 0 ? "IoC 容器" : "Checkpoint",
+      domainId: `frag-hub-${c}`,
+      sourceGraphId: c === 0 ? "g-spring" : "g-lg",
+      sourceGraphTitle: c === 0 ? "Spring面试题" : "Capabilities",
+      mentions: 5,
+    });
+    for (let k = 0; k < 5; k += 1) {
+      const leaf = `leaf-${c}-${k}`;
+      g.addNode(leaf);
+      g.addEdge(hub, leaf);
+      nodes.push({
+        id: leaf,
+        label: `Concept ${c}-${k}`,
+        domainId: `frag-${leaf}`,
+        sourceGraphId: c === 0 ? "g-spring" : "g-lg",
+        sourceGraphTitle: c === 0 ? "Spring面试题" : "Capabilities",
+        mentions: 1,
+      });
+    }
+  }
+
+  // Create 40 isolated nodes across 2 source graphs with 40 singleton domains
+  const domains = nodes.map((n) => ({ id: n.domainId, name: n.label }));
+  for (let i = 0; i < 40; i += 1) {
+    const id = `iso-${i}`;
+    g.addNode(id);
+    const isSpring = i < 30;
+    nodes.push({
+      id,
+      label: `Isolated ${i}`,
+      domainId: `frag-${id}`,
+      sourceGraphId: isSpring ? "g-spring" : "g-lg",
+      sourceGraphTitle: isSpring ? "Spring面试题" : "Capabilities",
+      mentions: 1,
+    });
+    domains.push({ id: `frag-${id}`, name: `Isolated ${i}` });
+  }
+
+  const res = consolidateGalaxyCommunities(g, nodes, domains);
+  assert.equal(res.connectedCount, 12);
+  assert.equal(res.isolatedCount, 40);
+  // Instead of 52 fragmented domains, we should have ~4 clean communities (2 connected + 2 isolated source groups)
+  assert.ok(res.communities.length <= 6, `expected <=6 communities, got ${res.communities.length}`);
+  assert.equal(res.communities.filter((c) => c.isIsolatedGroup).length, 2);
+
+  const span = assignComponentAwareGalaxyLayout(g, res.nodeCommunityId);
+  assert.ok(Number.isFinite(span) && span > 20);
+
+  // Connected nodes must sit inside the core, while isolated nodes orbit outside the core.
+  let maxConnectedDist = 0;
+  let minIsolatedDist = Infinity;
+  g.forEachNode((id, attrs) => {
+    assert.ok(Number.isFinite(attrs.x) && Number.isFinite(attrs.y));
+    const d = Math.hypot(attrs.x, attrs.y);
+    if (g.degree(id) > 0) {
+      if (d > maxConnectedDist) maxConnectedDist = d;
+    } else if (d < minIsolatedDist) {
+      minIsolatedDist = d;
+    }
+  });
+  assert.ok(
+    minIsolatedDist > maxConnectedDist,
+    `expected isolated nodes (${minIsolatedDist.toFixed(1)}) outside connected core (${maxConnectedDist.toFixed(1)})`,
+  );
+});
