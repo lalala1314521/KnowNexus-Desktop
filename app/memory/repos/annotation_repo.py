@@ -110,6 +110,33 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     }
 
 
+def list_all_source_annotations(*, limit: int | None = None) -> list[dict[str, Any]]:
+    """查询全部未软删除的资料批注，按最近更新与创建时间倒序返回。"""
+    conn = get_connection()
+    try:
+        if limit is not None:
+            rows = conn.execute(
+                """SELECT id, source_id, source_version_id, quote, note, color,
+                          char_start, char_end, page, rects_json, created_at, updated_at
+                   FROM source_annotations
+                   WHERE deleted_at IS NULL
+                   ORDER BY updated_at DESC, created_at DESC, id DESC
+                   LIMIT ?""",
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT id, source_id, source_version_id, quote, note, color,
+                          char_start, char_end, page, rects_json, created_at, updated_at
+                   FROM source_annotations
+                   WHERE deleted_at IS NULL
+                   ORDER BY updated_at DESC, created_at DESC, id DESC"""
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
 def list_source_annotations(
     source_id: str,
     source_version_id: str | None = None,

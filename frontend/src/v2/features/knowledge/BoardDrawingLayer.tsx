@@ -4,7 +4,7 @@ import {
   buildArrowHeadPath,
   buildSmoothSvgPath,
   isPointNearStroke,
-  simplifyStrokePoints,
+  rdpSimplifyPoints,
   type BoardStroke,
   type BoardStrokeKind,
 } from "../../lib/boardOverlayUtils";
@@ -82,6 +82,7 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
   const drawingRef = useRef(false);
   const erasingRef = useRef(false);
   const draftPointsRef = useRef<Array<[number, number]>>([]);
+  const emaPointRef = useRef<[number, number] | null>(null);
   const erasedInGestureRef = useRef<Set<string>>(new Set());
 
   const eraseAtClientPoint = useCallback(
@@ -115,7 +116,9 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
 
       drawingRef.current = true;
       const pt = screenToFlowPosition({ x: e.clientX, y: e.clientY });
-      const initial: Array<[number, number]> = [[pt.x, pt.y]];
+      const startPt: [number, number] = [pt.x, pt.y];
+      emaPointRef.current = startPt;
+      const initial: Array<[number, number]> = [startPt];
       draftPointsRef.current = initial;
       setDraftPoints(initial);
     },
@@ -128,25 +131,57 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
       if (erasingRef.current && tool === "eraser") {
         e.preventDefault();
         e.stopPropagation();
-        eraseAtClientPoint(e.clientX, e.clientY);
+        const coalesced = e.nativeEvent.getCoalescedEvents?.();
+        const samples = coalesced && coalesced.length > 0 ? coalesced : [e.nativeEvent];
+        for (const ev of samples) {
+          eraseAtClientPoint(ev.clientX, ev.clientY);
+        }
         return;
       }
       if (!drawingRef.current) return;
       e.preventDefault();
       e.stopPropagation();
-      const pt = screenToFlowPosition({ x: e.clientX, y: e.clientY });
-      const prev = draftPointsRef.current;
-      const last = prev[prev.length - 1];
-      if (last) {
-        const dx = pt.x - last[0];
-        const dy = pt.y - last[1];
-        if (dx * dx + dy * dy < 3.2) return;
+
+      const coalesced = e.nativeEvent.getCoalescedEvents?.();
+      const samples = coalesced && coalesced.length > 0 ? coalesced : [e.nativeEvent];
+      const alpha = tool === "highlighter" ? 0.42 : 0.5;
+      const minStep = Math.max(1.2, 2.0 / Math.max(0.45, zoom));
+      const minStepSq = minStep * minStep;
+
+      let next: Array<[number, number]> | null = null;
+      let prev = draftPointsRef.current;
+
+      for (const sample of samples) {
+        const rawPt = screenToFlowPosition({ x: sample.clientX, y: sample.clientY });
+        const emaPrev = emaPointRef.current;
+        const filtered: [number, number] = emaPrev
+          ? [
+              emaPrev[0] + (rawPt.x - emaPrev[0]) * alpha,
+              emaPrev[1] + (rawPt.y - emaPrev[1]) * alpha,
+            ]
+          : [rawPt.x, rawPt.y];
+        emaPointRef.current = filtered;
+
+        const last = prev[prev.length - 1];
+        if (last) {
+          const dx = filtered[0] - last[0];
+          const dy = filtered[1] - last[1];
+          if (dx * dx + dy * dy < minStepSq) continue;
+        }
+        if (!next) {
+          next = [...prev, filtered];
+          prev = next;
+        } else {
+          next.push(filtered);
+        }
       }
-      const next: Array<[number, number]> = [...prev, [pt.x, pt.y]];
-      draftPointsRef.current = next;
-      setDraftPoints(next);
+
+      if (next) {
+        draftPointsRef.current = next;
+        setDraftPoints(next);
+      }
     },
-    [active, tool, eraseAtClientPoint, screenToFlowPosition],
+    [active, tool, zoom, eraseAtClientPoint, screenToFlowPosition],
   );
 
   const finishStroke = useCallback(
@@ -165,11 +200,23 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
       }
       if (!drawingRef.current) return;
       drawingRef.current = false;
-      const raw = draftPointsRef.current;
+      emaPointRef.current = null;
+
+      let raw = draftPointsRef.current;
+      const endFlow = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      const tail = raw[raw.length - 1];
+      if (tail) {
+        const dx = endFlow.x - tail[0];
+        const dy = endFlow.y - tail[1];
+        if (dx * dx + dy * dy >= 1.5) {
+          raw = [...raw, [endFlow.x, endFlow.y]];
+        }
+      }
+
       draftPointsRef.current = [];
       setDraftPoints([]);
       if (raw.length < 2 || tool === "eraser") return;
-      const simplified = simplifyStrokePoints(raw, tool === "highlighter" ? 3.5 : 2.2);
+      const simplified = rdpSimplifyPoints(raw, tool === "highlighter" ? 3.2 : 2.0);
       if (simplified.length < 2) return;
       const effectiveWidth = tool === "highlighter" ? Math.max(14, strokeWidth * 3.2) : strokeWidth;
       onCommitStroke({
@@ -180,7 +227,7 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
         opacity: tool === "highlighter" ? 0.34 : 0.94,
       });
     },
-    [tool, strokeWidth, color, onCommitStroke],
+    [tool, strokeWidth, color, onCommitStroke, screenToFlowPosition],
   );
 
   const activeDraftStroke: BoardStroke | null =
@@ -199,6 +246,7 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
     <>
       <svg
         aria-hidden="true"
+        shapeRendering="geometricPrecision"
         className="v2-board-drawing-svg pointer-events-none absolute inset-0 h-full w-full overflow-visible"
         style={{ zIndex: 4 }}
       >

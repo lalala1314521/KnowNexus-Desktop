@@ -30,6 +30,7 @@ import {
   Info,
   LayoutGrid,
   MoreHorizontal,
+  Network,
   PenLine,
   Pencil,
   Pin,
@@ -91,6 +92,7 @@ import {
   type DocumentAnnotation,
   type HighlightColor,
 } from "../../stores/annotationStore";
+import { useBoardStore } from "../../stores/boardStore";
 import { useContextMenuStore } from "../../stores/contextMenuStore";
 import {
   getAnnotationStyle,
@@ -166,6 +168,59 @@ type StudioNoteItem =
 
 function colorMeta(color: HighlightColor) {
   return HIGHLIGHT_COLORS.find((c) => c.id === color) ?? HIGHLIGHT_COLORS[0];
+}
+
+function hasPlainWikiTitleLink(text: string, title: string): boolean {
+  const clean = title.trim().toLowerCase();
+  if (!text || !clean) return false;
+  const lower = text.toLowerCase();
+  return lower.includes(`[[${clean}]]`) || lower.includes(`[[${clean}|`);
+}
+
+function matchBacklinkReason(text: string, activeId: string, activeTitle: string): string | null {
+  if (!text) return null;
+  const embeds = extractObjectEmbeds(text);
+  if (embeds.some((em) => em.kind === "note" && em.id === activeId)) {
+    return "正文 [[双链]] 引用";
+  }
+  if (activeTitle && hasPlainWikiTitleLink(text, activeTitle)) {
+    return "正文 [[标题]] 引用";
+  }
+  if (activeTitle && matchesTitleMention(text, activeTitle)) {
+    return "正文提及标题";
+  }
+  return null;
+}
+
+const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^)\s]+)([^)]*)\)/g;
+const ALT_WIDTH_SUFFIX_RE = /\|\d+(?:px|%)?$/;
+
+function updateMarkdownImageWidth(
+  markdown: string,
+  targetSrc: string,
+  nextWidth: string | null,
+): string {
+  const normalizedTarget = targetSrc.trim().replace(/&amp;/g, "&");
+  if (!markdown || !normalizedTarget) return markdown;
+  let changed = false;
+  const updated = markdown.replace(
+    MARKDOWN_IMAGE_RE,
+    (full, rawAlt: string, rawUrl: string, trailing: string) => {
+      const unwrapped = rawUrl.replace(/^<|>$/g, "").trim().replace(/&amp;/g, "&");
+      if (unwrapped !== normalizedTarget && rawUrl.trim() !== normalizedTarget) {
+        return full;
+      }
+      const baseAlt = rawAlt.replace(ALT_WIDTH_SUFFIX_RE, "").trim();
+      const nextAlt = nextWidth
+        ? baseAlt
+          ? `${baseAlt}|${nextWidth.trim()}`
+          : `图片|${nextWidth.trim()}`
+        : baseAlt;
+      changed = true;
+      return `![${nextAlt}](${rawUrl}${trailing})`;
+    },
+  );
+  return changed ? updated : markdown;
 }
 
 function annotationStyleCss(style: HighlightStyle, swatch: string): CSSProperties {
@@ -283,9 +338,9 @@ export default function NotesStudioPage() {
   const concepts = useMemo(() => galaxy?.concepts ?? [], [galaxy]);
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
-  const hydrateMultipleFromServer = useAnnotationStore((s) => s.hydrateMultipleFromServer);
   const updateAnnotationNote = useAnnotationStore((s) => s.updateNote);
   const updateAnnotationColor = useAnnotationStore((s) => s.updateColor);
+  const boardByGraph = useBoardStore((s) => s.byGraph);
 
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const extensionsById = useNotesExtensionStore((s) => s.extensionsById);
@@ -403,7 +458,8 @@ export default function NotesStudioPage() {
   const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
   const paperPaneRef = useRef<HTMLElement>(null);
   const previewScrollRef = useRef<HTMLDivElement>(null);
-  const hydratedKeysRef = useRef<Set<string>>(new Set());
+  const syncingScrollRef = useRef<"editor" | "preview" | null>(null);
+  const scrollSyncTimerRef = useRef<number | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findActiveIndex, setFindActiveIndex] = useState(0);
@@ -458,20 +514,43 @@ export default function NotesStudioPage() {
   }, [findOpen, findQuery, findActiveIndex, editorMode, draftBody]);
 
   useEffect(() => {
-    if (sources.length === 0) return;
-    const existing = useAnnotationStore.getState().byDoc;
-    const pending: Array<{ sourceId: string; versionId: string }> = [];
-    for (const s of sources.slice(0, 24)) {
-      if (!s.latest_version_id) continue;
-      const key = `${s.id}:${s.latest_version_id}`;
-      if (existing[key] || hydratedKeysRef.current.has(key)) continue;
-      hydratedKeysRef.current.add(key);
-      pending.push({ sourceId: s.id, versionId: s.latest_version_id });
+    const hydrateAll = useAnnotationStore.getState().hydrateAllFromServer;
+    if (typeof hydrateAll === "function") {
+      void hydrateAll();
     }
-    if (pending.length > 0) {
-      void hydrateMultipleFromServer(pending, 4);
-    }
-  }, [sources, hydrateMultipleFromServer]);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollSyncTimerRef.current !== null) {
+        window.clearTimeout(scrollSyncTimerRef.current);
+        scrollSyncTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const syncSplitScroll = useCallback(
+    (source: "editor" | "preview", fromEl: HTMLElement | null, toEl: HTMLElement | null) => {
+      if (editorMode !== "split" || !fromEl || !toEl) return;
+      if (syncingScrollRef.current && syncingScrollRef.current !== source) return;
+      const maxFrom = fromEl.scrollHeight - fromEl.clientHeight;
+      const maxTo = toEl.scrollHeight - toEl.clientHeight;
+      if (maxFrom <= 0 || maxTo <= 0) return;
+
+      syncingScrollRef.current = source;
+      const ratio = Math.min(1, Math.max(0, fromEl.scrollTop / maxFrom));
+      toEl.scrollTop = Math.round(ratio * maxTo);
+
+      if (scrollSyncTimerRef.current !== null) {
+        window.clearTimeout(scrollSyncTimerRef.current);
+      }
+      scrollSyncTimerRef.current = window.setTimeout(() => {
+        syncingScrollRef.current = null;
+        scrollSyncTimerRef.current = null;
+      }, 60);
+    },
+    [editorMode],
+  );
 
   const sourceById = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
   const allAnnotations = useMemo(() => getAllAnnotations(byDoc), [byDoc]);
@@ -859,6 +938,16 @@ export default function NotesStudioPage() {
       }
     },
     [activeItem, draftTitle, scheduleStandaloneSave, updateAnnotationNote],
+  );
+
+  const handleResizeMarkdownImage = useCallback(
+    (src: string, nextWidth: string | null) => {
+      if (!activeItem) return;
+      const nextBody = updateMarkdownImageWidth(activeTextForEditing, src, nextWidth);
+      if (nextBody === activeTextForEditing) return;
+      updateActiveBody(nextBody);
+    },
+    [activeItem, activeTextForEditing, updateActiveBody],
   );
 
   const handleInsertWikiCandidate = useCallback(
@@ -1476,42 +1565,151 @@ export default function NotesStudioPage() {
     [activeTextForEditing],
   );
 
-  const backlinks = useMemo(() => {
-    if (!activeItem) return [];
-    const results: Array<{ item: StudioNoteItem; reason: string }> = [];
-    const seen = new Set<string>();
-    const rawTitle = activeItem.kind === "standalone" ? activeItem.raw.title.trim() : "";
+  const backlinksData = useMemo(() => {
+    type NoteBacklink = {
+      id: string;
+      title: string;
+      snippet: string;
+      reason: string;
+    };
+    type BoardBacklink = {
+      key: string;
+      graphId: string;
+      cardTitle: string;
+      boardLabel: string;
+      reason: string;
+      href: string;
+    };
+    type AnnotationBacklink = {
+      id: string;
+      title: string;
+      sourceTitle: string;
+      reason: string;
+    };
 
-    for (const candidate of allItems) {
-      if (candidate.id === activeItem.id) continue;
-      const embeds = extractObjectEmbeds(candidate.body);
-      if (embeds.some((em) => em.kind === "note" && em.id === activeItem.id)) {
-        seen.add(candidate.id);
-        results.push({ item: candidate, reason: "正文 [[双链]] 引用" });
-        continue;
-      }
-      if (rawTitle && matchesTitleMention(candidate.body, rawTitle)) {
-        seen.add(candidate.id);
-        results.push({ item: candidate, reason: "正文提及标题" });
+    const noteBacklinks: NoteBacklink[] = [];
+    const boardBacklinks: BoardBacklink[] = [];
+    const annotationBacklinks: AnnotationBacklink[] = [];
+
+    if (!activeItem) {
+      return { noteBacklinks, boardBacklinks, annotationBacklinks, totalCount: 0 };
+    }
+
+    const activeId = activeItem.id;
+    const rawTitle =
+      activeItem.kind === "standalone" ? activeItem.raw.title.trim() : activeItem.title.trim();
+    const activeTitle = rawTitle === "未命名笔记" ? "" : rawTitle;
+    const seenNoteIds = new Set<string>();
+    const seenAnnIds = new Set<string>();
+
+    // 1. Other standalone notes
+    for (const note of standaloneNotes) {
+      if (note.id === activeId) continue;
+      const reason = matchBacklinkReason(note.body, activeId, activeTitle);
+      if (!reason) continue;
+      seenNoteIds.add(note.id);
+      const displayTitle =
+        note.title.trim() ||
+        note.body.trim().split(/\r?\n/)[0]?.replace(/^#+\s*/, "").slice(0, 40) ||
+        "未命名笔记";
+      noteBacklinks.push({
+        id: note.id,
+        title: displayTitle,
+        snippet: note.body.replace(/\s+/g, " ").trim().slice(0, 72),
+        reason,
+      });
+    }
+
+    // 2. Spatial board cards (pinnedNotes across all boards in boardStore)
+    for (const [graphId, overlay] of Object.entries(boardByGraph)) {
+      if (!overlay?.pinnedNotes?.length) continue;
+      const isSourceBoard = graphId.startsWith("source-board:");
+      const sourceBoardId = isSourceBoard ? graphId.slice("source-board:".length) : "";
+      const boundSource = sourceBoardId ? sourceById.get(sourceBoardId) : undefined;
+      const href = isSourceBoard
+        ? `/sources/${encodeURIComponent(sourceBoardId)}`
+        : `/knowledge?graph=${encodeURIComponent(graphId)}`;
+
+      for (const card of overlay.pinnedNotes) {
+        const combined = `${card.title || ""}\n${card.body || ""}\n${card.sourceAnchor?.quote || ""}`;
+        let reason = matchBacklinkReason(combined, activeId, activeTitle);
+        if (!reason && activeItem.kind === "annotation" && card.sourceAnchor?.annotationId === activeId) {
+          reason = "摘录卡源自此批注";
+        }
+        if (!reason) continue;
+
+        const boardLabel = boundSource
+          ? cleanDisplayTitle(boundSource.title || boundSource.source_name, "资料空间白板")
+          : card.sourceAnchor?.sourceTitle
+            ? cleanDisplayTitle(card.sourceAnchor.sourceTitle, "线索白板")
+            : isSourceBoard
+              ? "资料空间白板"
+              : "线索白板";
+        const cardTitle =
+          (card.title || "").trim() ||
+          (card.body || "").replace(/\s+/g, " ").trim().slice(0, 42) ||
+          "白板便签卡片";
+
+        boardBacklinks.push({
+          key: `${graphId}:${card.id}`,
+          graphId,
+          cardTitle,
+          boardLabel,
+          reason,
+          href,
+        });
       }
     }
 
+    // 3. Source annotations mentioning or linking to this note
+    for (const ann of allAnnotations) {
+      if (ann.id === activeId) continue;
+      const reason = matchBacklinkReason(ann.note, activeId, activeTitle);
+      if (!reason) continue;
+      seenAnnIds.add(ann.id);
+      const src = sourceById.get(ann.sourceId);
+      const sourceTitle = src ? cleanDisplayTitle(src.title || src.source_name) : "关联资料";
+      annotationBacklinks.push({
+        id: ann.id,
+        title: ann.quote.replace(/\s+/g, " ").trim().slice(0, 44) || "原文划线摘录",
+        sourceTitle,
+        reason,
+      });
+    }
+
+    // Include explicit manual relations in matching buckets if not already detected
     for (const link of links) {
       const otherId =
-        link.fromId === activeItem.id
-          ? link.toId
-          : link.toId === activeItem.id
-            ? link.fromId
-            : null;
-      if (!otherId || seen.has(otherId)) continue;
+        link.fromId === activeId ? link.toId : link.toId === activeId ? link.fromId : null;
+      if (!otherId) continue;
       const other = itemById.get(otherId);
-      if (other) {
-        seen.add(otherId);
-        results.push({ item: other, reason: link.label || "关系串联" });
+      if (!other) continue;
+      if (other.kind === "standalone" && !seenNoteIds.has(otherId)) {
+        seenNoteIds.add(otherId);
+        noteBacklinks.push({
+          id: other.id,
+          title: other.title,
+          snippet: other.snippet.slice(0, 72),
+          reason: link.label || "关系串联",
+        });
+      } else if (other.kind === "annotation" && !seenAnnIds.has(otherId)) {
+        seenAnnIds.add(otherId);
+        annotationBacklinks.push({
+          id: other.id,
+          title: other.title,
+          sourceTitle: other.sourceTitle,
+          reason: link.label || "关系串联",
+        });
       }
     }
-    return results;
-  }, [activeItem, allItems, links, itemById]);
+
+    return {
+      noteBacklinks,
+      boardBacklinks,
+      annotationBacklinks,
+      totalCount: noteBacklinks.length + boardBacklinks.length + annotationBacklinks.length,
+    };
+  }, [activeItem, standaloneNotes, allAnnotations, boardByGraph, links, itemById, sourceById]);
 
   const itemRelations = useMemo(() => {
     if (!activeItem) return [];
@@ -2470,9 +2668,9 @@ export default function NotesStudioPage() {
                               value: "links",
                               label: "反链",
                               badge:
-                                backlinks.length + itemRelations.length > 0 ? (
+                                backlinksData.totalCount + itemRelations.length > 0 ? (
                                   <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
-                                    {backlinks.length + itemRelations.length}
+                                    {backlinksData.totalCount + itemRelations.length}
                                   </span>
                                 ) : undefined,
                             },
@@ -2501,12 +2699,16 @@ export default function NotesStudioPage() {
                                     {metrics.paragraphs}
                                   </p>
                                 </div>
-                                <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
-                                  <p className="text-[11px] text-[var(--ink-muted)]">关联与反链</p>
-                                  <p className="text-sm font-semibold tabular-nums mt-0.5">
-                                    {backlinks.length + itemRelations.length}
+                                <button
+                                  type="button"
+                                  onClick={() => setInfoTab("links")}
+                                  className="p-2.5 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-left transition-colors"
+                                >
+                                  <p className="text-[11px] text-[var(--ink-muted)]">反向链接</p>
+                                  <p className="text-sm font-semibold tabular-nums mt-0.5 text-[var(--accent)]">
+                                    {backlinksData.totalCount}
                                   </p>
-                                </div>
+                                </button>
                               </div>
 
                               <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)] space-y-2 text-xs">
@@ -2589,36 +2791,129 @@ export default function NotesStudioPage() {
                             </div>
                           ) : (
                             <>
-                              <div className="space-y-1.5">
-                                <p className="text-[11px] font-semibold text-[var(--ink-muted)] px-1">
-                                  反向链接 ({backlinks.length})
-                                </p>
-                                {backlinks.length === 0 ? (
-                                  <p className="text-xs text-[var(--ink-muted)] px-1">
-                                    暂无其他笔记引用此条目
+                              <div className="space-y-2.5">
+                                <div className="flex items-center justify-between px-1">
+                                  <p className="text-[11px] font-semibold text-[var(--ink-muted)]">
+                                    反向链接 ({backlinksData.totalCount})
+                                  </p>
+                                  {backlinksData.totalCount > 0 ? (
+                                    <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
+                                      笔记 {backlinksData.noteBacklinks.length} · 白板{" "}
+                                      {backlinksData.boardBacklinks.length} · 批注{" "}
+                                      {backlinksData.annotationBacklinks.length}
+                                    </span>
+                                  ) : null}
+                                </div>
+
+                                {backlinksData.totalCount === 0 ? (
+                                  <p className="text-xs text-[var(--ink-muted)] px-1 leading-relaxed">
+                                    暂无其他笔记、空间白板卡片或资料批注引用此条目
                                   </p>
                                 ) : (
-                                  <ul className="space-y-1.5">
-                                    {backlinks.map(({ item, reason }) => (
-                                      <li key={item.id}>
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            handleSelectItem(item.id);
-                                            setInfoOpen(false);
-                                          }}
-                                          className="w-full text-left p-2 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] transition-colors space-y-0.5"
-                                        >
-                                          <p className="text-xs font-medium text-[var(--ink-primary)] truncate">
-                                            {item.title}
-                                          </p>
-                                          <p className="text-[11px] text-[var(--ink-muted)] truncate">
-                                            {reason}
-                                          </p>
-                                        </button>
-                                      </li>
-                                    ))}
-                                  </ul>
+                                  <div className="space-y-2.5">
+                                    {backlinksData.noteBacklinks.length > 0 ? (
+                                      <div className="ns-backlink-group">
+                                        <p className="px-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)]">
+                                          <StickyNote className="h-3 w-3 text-[var(--warm)] shrink-0" />
+                                          <span>其他独立笔记</span>
+                                          <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
+                                            ({backlinksData.noteBacklinks.length})
+                                          </span>
+                                        </p>
+                                        <ul className="space-y-1">
+                                          {backlinksData.noteBacklinks.map((entry) => (
+                                            <li key={entry.id}>
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  handleSelectItem(entry.id);
+                                                  setInfoOpen(false);
+                                                }}
+                                                className="ns-backlink-card space-y-0.5"
+                                              >
+                                                <p className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                                                  {entry.title}
+                                                </p>
+                                                <p className="text-[11px] text-[var(--ink-muted)] truncate">
+                                                  {entry.reason}
+                                                  {entry.snippet ? ` · ${entry.snippet}` : ""}
+                                                </p>
+                                              </button>
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      </div>
+                                    ) : null}
+
+                                    {backlinksData.boardBacklinks.length > 0 ? (
+                                      <div className="ns-backlink-group">
+                                        <p className="px-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)]">
+                                          <Network className="h-3 w-3 text-[var(--accent)] shrink-0" />
+                                          <span>空间白板卡片</span>
+                                          <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
+                                            ({backlinksData.boardBacklinks.length})
+                                          </span>
+                                        </p>
+                                        <ul className="space-y-1">
+                                          {backlinksData.boardBacklinks.map((entry) => (
+                                            <li key={entry.key}>
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  navigate(entry.href);
+                                                  setInfoOpen(false);
+                                                }}
+                                                className="ns-backlink-card space-y-0.5"
+                                              >
+                                                <div className="flex items-center justify-between gap-1.5">
+                                                  <p className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                                                    {entry.cardTitle}
+                                                  </p>
+                                                  <ArrowUpRight className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
+                                                </div>
+                                                <p className="text-[11px] text-[var(--ink-muted)] truncate">
+                                                  {entry.boardLabel} · {entry.reason}
+                                                </p>
+                                              </button>
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      </div>
+                                    ) : null}
+
+                                    {backlinksData.annotationBacklinks.length > 0 ? (
+                                      <div className="ns-backlink-group">
+                                        <p className="px-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)]">
+                                          <Highlighter className="h-3 w-3 text-[var(--coral)] shrink-0" />
+                                          <span>资料随记批注</span>
+                                          <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
+                                            ({backlinksData.annotationBacklinks.length})
+                                          </span>
+                                        </p>
+                                        <ul className="space-y-1">
+                                          {backlinksData.annotationBacklinks.map((entry) => (
+                                            <li key={entry.id}>
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  handleSelectItem(entry.id);
+                                                  setInfoOpen(false);
+                                                }}
+                                                className="ns-backlink-card space-y-0.5"
+                                              >
+                                                <p className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                                                  {entry.title}
+                                                </p>
+                                                <p className="text-[11px] text-[var(--ink-muted)] truncate">
+                                                  {entry.sourceTitle} · {entry.reason}
+                                                </p>
+                                              </button>
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      </div>
+                                    ) : null}
+                                  </div>
                                 )}
                               </div>
 
@@ -2811,7 +3106,7 @@ export default function NotesStudioPage() {
                     </SimpleTooltip>
                   </div>
 
-            {/* Pure Centered Bear Writing Surface */}
+            {/* Pure Centered Editorial Writing Surface */}
             {activeItem.kind === "standalone" ? (
               <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
                 <div
@@ -2966,6 +3261,9 @@ export default function NotesStudioPage() {
                           }}
                           onKeyDown={handleEditorKeyDown}
                           onPaste={handleEditorPaste}
+                          onScroll={(e) =>
+                            syncSplitScroll("editor", e.currentTarget, previewScrollRef.current)
+                          }
                           onBlur={() => {
                             setWikiTrigger(null);
                             setSlashTrigger(null);
@@ -2990,6 +3288,9 @@ export default function NotesStudioPage() {
                   {editorMode !== "edit" ? (
                     <div
                       ref={previewScrollRef}
+                      onScroll={(e) =>
+                        syncSplitScroll("preview", e.currentTarget, bodyTextareaRef.current)
+                      }
                       data-width-scrollport={editorMode === "preview" ? "true" : undefined}
                       className={cn(
                         "flex-1 min-w-0 overflow-y-auto ns-pane-scroll px-5 md:px-10 pt-14 pb-16",
@@ -3017,6 +3318,7 @@ export default function NotesStudioPage() {
                       {draftBody.trim() ? (
                         <MarkdownView
                           content={draftBody}
+                          onResizeImage={handleResizeMarkdownImage}
                           onObjectClick={handleObjectEmbedClick}
                           onTagClick={(tag) => setActiveTagFilter(normalizeTagPath(tag))}
                         />
@@ -3078,7 +3380,7 @@ export default function NotesStudioPage() {
                     </span>
                   </blockquote>
 
-                  {/* Clean Bear Style Pills */}
+                  {/* Clean Highlight Style Pills */}
                   <div className="flex flex-wrap items-center gap-2">
                     {HIGHLIGHT_STYLE_OPTIONS.map((opt) => {
                       const selected = activeItem.style === opt.id;
@@ -3138,6 +3440,7 @@ export default function NotesStudioPage() {
                       <div className="p-4 rounded-2xl bg-[var(--bg-subtle)]/60">
                         <MarkdownView
                           content={annDraftNote}
+                          onResizeImage={handleResizeMarkdownImage}
                           onObjectClick={handleObjectEmbedClick}
                           onTagClick={(tag) => setActiveTagFilter(normalizeTagPath(tag))}
                         />

@@ -123,6 +123,9 @@ export type ReaderMetaSnapshot = {
   sections: DocumentSection[];
   activeOffset: number;
   annotations: DocumentAnnotation[];
+  activeSectionTitle?: string;
+  activeSectionContent?: string;
+  activeSelectionText?: string;
 };
 
 const SKIP_WALKER_SELECTOR =
@@ -454,24 +457,38 @@ export function ReaderTocPanel({
   activeOffset: number;
   onJump: (sec: DocumentSection) => void;
 }) {
+  const navRef = useRef<HTMLElement | null>(null);
+  const activeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const nav = navRef.current;
+    const btn = activeBtnRef.current;
+    if (!nav || !btn || nav.scrollHeight <= nav.clientHeight) return;
+    if (typeof btn.scrollIntoView === "function") {
+      btn.scrollIntoView({ block: "nearest", behavior: "auto" });
+    }
+  }, [activeOffset, sections.length]);
+
   if (sections.length === 0) {
     return (
       <div className="p-6 text-center text-xs text-[var(--ink-muted)]">当前文档暂无章节标题</div>
     );
   }
   return (
-    <nav aria-label="文档章节目录" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
+    <nav ref={navRef} aria-label="文档章节目录" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
       {sections.map((sec, idx) => {
         const indentLevel = Math.max(0, Math.min(3, (sec.level ?? 2) - 1));
+        const isActive = activeOffset === sec.offset;
         return (
           <button
             key={`${sec.offset}-${idx}`}
+            ref={isActive ? activeBtnRef : undefined}
             type="button"
             onClick={() => onJump(sec)}
             style={{ paddingLeft: 10 + indentLevel * 10 }}
             className={cn(
               "w-full text-left pr-2.5 py-1.5 rounded-lg text-xs truncate transition-colors",
-              activeOffset === sec.offset
+              isActive
                 ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
                 : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
             )}
@@ -1112,6 +1129,9 @@ export function DocumentPane({
   const [activeStyle, setActiveStyle] = useState<HighlightStyle>("highlight");
   const [markPopover, setMarkPopover] = useState<{ id: string; top: number; left: number } | null>(null);
   const [activeOffset, setActiveOffset] = useState(0);
+  const activeOffsetRef = useRef(0);
+  activeOffsetRef.current = activeOffset;
+  const [activeSelectionText, setActiveSelectionText] = useState("");
   const [busyAction, setBusyAction] = useState(false);
   const [manualView, setManualView] = useState<{ key: string; mode: "markdown" | "raw" } | null>(null);
   const [fallbackRawKey, setFallbackRawKey] = useState("");
@@ -1352,7 +1372,31 @@ export function DocumentPane({
     };
   }, [onSendImageToBoard, sourceId, activeVersionId, title]);
 
-  // Sync reader metadata to WorkspacePage so floating TOC & Notes islands stay in lockstep
+  const activeSectionSlice = useMemo(() => {
+    if (!text || sections.length === 0) {
+      return { title: "", content: "" };
+    }
+    let idx = sections.findIndex((sec) => sec.offset === activeOffset);
+    if (idx < 0) {
+      idx = 0;
+      for (let i = sections.length - 1; i >= 0; i -= 1) {
+        if (sections[i].offset <= activeOffset) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    const cur = sections[idx];
+    const next = sections[idx + 1];
+    const start = Math.max(0, Math.min(text.length, cur.offset));
+    const end = next ? Math.max(start, Math.min(text.length, next.offset)) : text.length;
+    return {
+      title: cur.label,
+      content: text.slice(start, end).trim().slice(0, 3500),
+    };
+  }, [text, sections, activeOffset]);
+
+  // Sync reader metadata to WorkspacePage so floating TOC, Compare & Ask islands stay in lockstep
   useEffect(() => {
     onReaderMetaChange?.({
       sourceId,
@@ -1361,8 +1405,22 @@ export function DocumentPane({
       sections,
       activeOffset,
       annotations,
+      activeSectionTitle: activeSectionSlice.title || undefined,
+      activeSectionContent: activeSectionSlice.content || undefined,
+      activeSelectionText: activeSelectionText || undefined,
     });
-  }, [sourceId, activeVersionId, title, sections, activeOffset, annotations, onReaderMetaChange]);
+  }, [
+    sourceId,
+    activeVersionId,
+    title,
+    sections,
+    activeOffset,
+    annotations,
+    activeSectionSlice.title,
+    activeSectionSlice.content,
+    activeSelectionText,
+    onReaderMetaChange,
+  ]);
 
   const directRange = useMemo(
     () => codePointRangeToUtf16(text, locator?.start, locator?.end),
@@ -1465,6 +1523,9 @@ export function DocumentPane({
     }
     restoredScrollKeyRef.current = "";
     updateProgressBarDom(0);
+    setActiveOffset(0);
+    activeOffsetRef.current = 0;
+    setActiveSelectionText("");
     setSelectionPopup(null);
     setMarkPopover(null);
     setSqueezeMode(false);
@@ -1820,6 +1881,85 @@ export function DocumentPane({
     };
   }, [reflectionCardOpen, reflectionInteracting]);
 
+  const syncScrollSpy = useCallback(() => {
+    const el = scrollWrapRef.current;
+    const body = bodyRef.current;
+    if (!el || !body || sections.length === 0 || squeezeMode || pdfMode || editingContent) return;
+
+    const containerTop = el.getBoundingClientRect().top;
+    const threshold = containerTop + 96;
+    let nextOffset: number | null = null;
+
+    if (renderMode === "raw") {
+      const markers = body.querySelectorAll<HTMLElement>("[data-text-offset]");
+      for (const marker of markers) {
+        if (marker.getBoundingClientRect().top <= threshold) {
+          const parsed = Number(marker.dataset.textOffset);
+          if (Number.isFinite(parsed)) nextOffset = parsed;
+        } else {
+          break;
+        }
+      }
+      if (nextOffset === null) {
+        nextOffset = sections[0]?.offset ?? 0;
+      }
+    } else {
+      const headings = Array.from(body.querySelectorAll<HTMLElement>("[data-heading-label]"));
+      if (headings.length > 0) {
+        let activeHeadingIdx = -1;
+        for (let i = 0; i < headings.length; i += 1) {
+          if (headings[i].getBoundingClientRect().top <= threshold) {
+            activeHeadingIdx = i;
+          } else {
+            break;
+          }
+        }
+        if (activeHeadingIdx < 0) {
+          nextOffset = sections[0]?.offset ?? 0;
+        } else {
+          const renderedLabels = headings.map(
+            (h) => h.dataset.headingLabel ?? h.textContent ?? "",
+          );
+          for (const sec of sections) {
+            if (matchHeadingIndex(renderedLabels, sec) === activeHeadingIdx) {
+              nextOffset = sec.offset;
+              break;
+            }
+          }
+          if (nextOffset === null) {
+            const byOrdinal = sections.find((sec) => sec.headingIndex === activeHeadingIdx);
+            if (byOrdinal) nextOffset = byOrdinal.offset;
+          }
+        }
+      }
+    }
+
+    if (nextOffset === null && text.length > 0) {
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      const ratio = maxScroll <= 10 ? 0 : Math.min(1, Math.max(0, el.scrollTop / maxScroll));
+      const approxPos = ratio * text.length;
+      let matchedOffset = sections[0]?.offset ?? 0;
+      for (const sec of sections) {
+        if (sec.offset <= approxPos) matchedOffset = sec.offset;
+        else break;
+      }
+      nextOffset = matchedOffset;
+    }
+
+    if (nextOffset !== null && nextOffset !== activeOffsetRef.current) {
+      activeOffsetRef.current = nextOffset;
+      setActiveOffset(nextOffset);
+    }
+  }, [sections, renderMode, squeezeMode, pdfMode, editingContent, text.length]);
+
+  useEffect(() => {
+    if (!text || squeezeMode || pdfMode || editingContent) return;
+    const frame = window.requestAnimationFrame(() => {
+      syncScrollSpy();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [text, markdownRenderEpoch, renderMode, squeezeMode, pdfMode, editingContent, syncScrollSpy]);
+
   const handleScroll = useCallback(() => {
     setSelectionPopup((prev) => (prev ? null : prev));
     setMarkPopover((prev) => (prev ? null : prev));
@@ -1828,6 +1968,7 @@ export function DocumentPane({
       scrollRafRef.current = null;
       const el = scrollWrapRef.current;
       if (!el) return;
+      syncScrollSpy();
       const maxScroll = el.scrollHeight - el.clientHeight;
       if (maxScroll <= 10) {
         updateProgressBarDom(0);
@@ -1859,7 +2000,14 @@ export function DocumentPane({
         }
       }
     });
-  }, [sourceId, docContentKey, setSourceReadingProgress, setSourceReadingScroll, updateProgressBarDom]);
+  }, [
+    sourceId,
+    docContentKey,
+    setSourceReadingProgress,
+    setSourceReadingScroll,
+    updateProgressBarDom,
+    syncScrollSpy,
+  ]);
 
   const handleSelectionCheck = useCallback(() => {
     if (squeezeMode || pdfMode) return;
@@ -1870,11 +2018,13 @@ export function DocumentPane({
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       setSelectionPopup(null);
+      setActiveSelectionText("");
       return;
     }
     const selectedText = sel.toString().trim();
     if (selectedText.length < 3) {
       setSelectionPopup(null);
+      setActiveSelectionText("");
       return;
     }
     const range = sel.getRangeAt(0);
@@ -1891,6 +2041,7 @@ export function DocumentPane({
     const rawTop = rect.top - wrapRect.top + container.scrollTop - 50;
     const rawLeft = rect.left - wrapRect.left + rect.width / 2;
     const clampedLeft = Math.max(175, Math.min(wrapRect.width - 175, rawLeft));
+    setActiveSelectionText(selectedText.slice(0, 1200));
     setSelectionPopup({
       text: selectedText.slice(0, 600),
       top: Math.max(8, rawTop),
@@ -1902,6 +2053,7 @@ export function DocumentPane({
     (sec: DocumentSection) => {
       setSqueezeMode(false);
       setPdfMode(false);
+      activeOffsetRef.current = sec.offset;
       setActiveOffset(sec.offset);
       if (renderMode === "raw") {
         scrollElementStable(
@@ -2030,6 +2182,7 @@ export function DocumentPane({
     }
     window.getSelection()?.removeAllRanges();
     setSelectionPopup(null);
+    setActiveSelectionText("");
     invalidateWorkspace();
     if (openNotes) {
       if (onOpenNotesIsland) {
@@ -3045,6 +3198,7 @@ export function DocumentPane({
                     });
                     window.getSelection()?.removeAllRanges();
                     setSelectionPopup(null);
+                    setActiveSelectionText("");
                   } else {
                     handleHighlightSelection("sky", true);
                   }
@@ -3067,6 +3221,7 @@ export function DocumentPane({
                     const q = selectionPopup.text;
                     window.getSelection()?.removeAllRanges();
                     setSelectionPopup(null);
+                    setActiveSelectionText("");
                     onAskSelection(q);
                   }}
                   className="inline-flex items-center gap-1 px-2.5 h-6 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium whitespace-nowrap"
@@ -3085,6 +3240,7 @@ export function DocumentPane({
                   });
                   window.getSelection()?.removeAllRanges();
                   setSelectionPopup(null);
+                  setActiveSelectionText("");
                 }}
                 className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
               >

@@ -97,6 +97,7 @@ type AnnotationState = {
   byDoc: Record<string, DocumentAnnotation[]>;
   syncingDocs: Record<string, boolean>;
   loadFromServer: (sourceId: string, versionId: string) => Promise<void>;
+  hydrateAllFromServer: () => Promise<void>;
   hydrateMultipleFromServer: (
     targets: Array<{ sourceId: string; versionId: string }>,
     concurrency?: number,
@@ -160,6 +161,49 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
       // Keep local cache silently if backend is unreachable.
     } finally {
       set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: false } }));
+    }
+  },
+
+  hydrateAllFromServer: async () => {
+    try {
+      const remote = await api.listAllAnnotations();
+      if (!Array.isArray(remote)) return;
+      const mapped = remote.map(fromServer);
+      set((state) => {
+        const remoteIds = new Set(mapped.map((m) => m.id));
+        const grouped: Record<string, DocumentAnnotation[]> = {};
+
+        for (const item of mapped) {
+          const key = docKey(item.sourceId, item.versionId);
+          const existingList = state.byDoc[key] ?? [];
+          const local = existingList.find((x) => x.id === item.id);
+          const timerKey = `${key}:${item.id}`;
+          const keepNote = Boolean(local && pendingNoteEdits.has(timerKey));
+          const keepColor = Boolean(local && pendingColorEdits.has(timerKey));
+          const protectedItem: DocumentAnnotation = {
+            ...item,
+            ...(local?.clientKey ? { clientKey: local.clientKey } : {}),
+            ...(keepNote && local ? { note: local.note, updatedAt: local.updatedAt } : {}),
+            ...(keepColor && local ? { color: local.color, updatedAt: local.updatedAt } : {}),
+          };
+          (grouped[key] ??= []).push(protectedItem);
+        }
+
+        // Preserve unsynced optimistic local drafts (hl-*) across all documents.
+        for (const [key, existingList] of Object.entries(state.byDoc)) {
+          const drafts = existingList.filter(
+            (item) => (item.synced === false || item.id.startsWith("hl-")) && !remoteIds.has(item.id),
+          );
+          if (drafts.length > 0) {
+            grouped[key] = [...drafts, ...(grouped[key] ?? [])];
+          }
+        }
+
+        saveAll(grouped);
+        return { byDoc: grouped };
+      });
+    } catch {
+      // Keep local cache silently if backend is unreachable.
     }
   },
 

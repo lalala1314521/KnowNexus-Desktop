@@ -53,14 +53,37 @@
 }
 
 .ns-info-popover {
-  width: 284px;
-  max-height: min(72dvh, 520px);
+  width: 308px;
+  max-height: min(76dvh, 560px);
 }
 
 .ns-info-tabs {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   width: 100%;
+}
+
+.ns-backlink-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+.ns-backlink-card {
+  width: 100%;
+  text-align: left;
+  padding: 0.5rem 0.625rem;
+  border-radius: 11px;
+  background-color: var(--bg-subtle);
+  border: 1px solid transparent;
+  transition:
+    background-color var(--motion-fast, 140ms) var(--ease-out-crisp, ease),
+    border-color var(--motion-fast, 140ms) var(--ease-out-crisp, ease);
+}
+
+.ns-backlink-card:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-default);
 }
 
 .ns-quote-highlight {

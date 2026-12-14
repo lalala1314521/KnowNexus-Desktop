@@ -10,15 +10,19 @@ import {
   Compass,
   Copy,
   Cpu,
+  Crosshair,
   Database,
   ExternalLink,
   GitBranch,
   Globe,
+  History,
   Layers,
+  LayoutGrid,
   Loader2,
   MessageSquarePlus,
   PanelLeft,
   Pencil,
+  Pin,
   RotateCcw,
   Search,
   SendHorizontal,
@@ -38,6 +42,10 @@ import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import {
+  computeBoardCardGroupLayout,
+  extractAnswerKeyPoints,
+} from "../../lib/askBoardExport";
+import {
   computeSessionContextSummary,
   describeTraceStep,
   formatCompactTokens,
@@ -56,12 +64,14 @@ import { scrollIntoViewSafe } from "../../lib/motion";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
 import { useAnnotationStore } from "../../stores/annotationStore";
+import { CARD_COLOR_PALETTE, useBoardStore } from "../../stores/boardStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import {
   buildAllScope,
   buildSourceScope,
   IDLE_ASK_RUNTIME,
   sessionDisplayTitle,
+  sortAskSessions,
   useAskSessionStore,
   type V2AskScope,
   type V2AskSession,
@@ -242,6 +252,50 @@ function AgentTraceAccordion({
   );
 }
 
+function renderHighlightedMatch(text: string, rawQuery: string) {
+  const q = rawQuery.trim();
+  if (!q) return text;
+  const lower = text.toLowerCase();
+  const qLower = q.toLowerCase();
+  const idx = lower.indexOf(qLower);
+  if (idx < 0) return text;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="rounded px-0.5 bg-[var(--accent-soft)] text-[var(--accent)] font-medium">
+        {text.slice(idx, idx + q.length)}
+      </mark>
+      {text.slice(idx + q.length)}
+    </>
+  );
+}
+
+function findSessionContentSnippet(session: V2AskSession, rawQuery: string): string | null {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return null;
+  for (const turn of session.turns) {
+    const clean = (turn.text ?? "").replace(/\s+/g, " ").trim();
+    if (!clean) continue;
+    const hit = clean.toLowerCase().indexOf(q);
+    if (hit >= 0) {
+      const start = Math.max(0, hit - 14);
+      const end = Math.min(clean.length, hit + q.length + 28);
+      const prefix = start > 0 ? "…" : "";
+      const suffix = end < clean.length ? "…" : "";
+      return `${prefix}${clean.slice(start, end)}${suffix}`;
+    }
+  }
+  return null;
+}
+
+const BOARD_POINT_CARD_COLORS: ReadonlyArray<string> = [
+  CARD_COLOR_PALETTE[0].value, // 奶油黄
+  CARD_COLOR_PALETTE[1].value, // 薄荷绿
+  CARD_COLOR_PALETTE[3].value, // 薰衣紫
+  CARD_COLOR_PALETTE[4].value, // 珊瑚粉
+  CARD_COLOR_PALETTE[5].value, // 云朵白
+];
+
 type AskTurnRowProps = {
   turn: V2AskTurn;
   turnIdx: number;
@@ -250,12 +304,14 @@ type AskTurnRowProps = {
   editingDraft: string;
   canSaveNote: boolean;
   isSavedNote: boolean;
+  isBoardExported: boolean;
   isCopied: boolean;
   onStartEdit: (turn: V2AskTurn) => void;
   onChangeEditingDraft: (value: string) => void;
   onCancelEdit: () => void;
   onSubmitEdit: (text: string, turnIdx: number) => void;
   onSaveAsNote: (turn: V2AskTurn, turnIdx: number) => void;
+  onExportToBoard: (turn: V2AskTurn, turnIdx: number) => void;
   onCopy: (turn: V2AskTurn) => void;
   onObjectClick: (embed: NoteObjectEmbed) => void;
   onOpenCitation: (citation: V2Citation) => void;
@@ -269,12 +325,14 @@ const AskTurnRow = memo(function AskTurnRow({
   editingDraft,
   canSaveNote,
   isSavedNote,
+  isBoardExported,
   isCopied,
   onStartEdit,
   onChangeEditingDraft,
   onCancelEdit,
   onSubmitEdit,
   onSaveAsNote,
+  onExportToBoard,
   onCopy,
   onObjectClick,
   onOpenCitation,
@@ -339,7 +397,13 @@ const AskTurnRow = memo(function AskTurnRow({
               </button>
             ) : null}
             <div className="rounded-2xl rounded-tr-sm bg-[var(--bg-subtle)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--ink-primary)] whitespace-pre-wrap">
-              {turn.text}
+              {turn.focusLabel ? (
+                <div className="mb-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium max-w-full">
+                  <Crosshair className="h-2.5 w-2.5 shrink-0" />
+                  <span className="truncate">聚焦：{turn.focusLabel}</span>
+                </div>
+              ) : null}
+              <div>{turn.text}</div>
             </div>
           </div>
         )
@@ -352,7 +416,21 @@ const AskTurnRow = memo(function AskTurnRow({
               <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">{turn.at}</span>
               {turn.webUsed ? <Badge variant="brand">含联网检索</Badge> : null}
             </div>
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+              <button
+                type="button"
+                title="提炼中心主题与要点，一键生成连线白板卡片组"
+                onClick={() => onExportToBoard(turn, turnIdx)}
+                className={cn(
+                  "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] transition-colors",
+                  isBoardExported
+                    ? "bg-[var(--ok-soft)] text-[var(--ok)] font-medium"
+                    : "text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]",
+                )}
+              >
+                {isBoardExported ? <Check className="h-3 w-3" /> : <LayoutGrid className="h-3 w-3" />}
+                {isBoardExported ? "已拆白板" : "拆成白板卡片组"}
+              </button>
               {canSaveNote ? (
                 <button
                   type="button"
@@ -452,6 +530,9 @@ export function AskPane({
   sourcePaneOpen,
   onToggleSourcePane,
   activeDoc,
+  activeSectionContext,
+  activeSelectionText,
+  onBoardCardsCreated,
 }: {
   session: V2AskSession;
   sources: SourceSummary[];
@@ -465,6 +546,9 @@ export function AskPane({
   sourcePaneOpen?: boolean;
   onToggleSourcePane?: () => void;
   activeDoc?: { sourceId: string; versionId?: string } | null;
+  activeSectionContext?: { title: string; content: string } | null;
+  activeSelectionText?: string | null;
+  onBoardCardsCreated?: (boardId: string) => void;
 }) {
   const navigate = useNavigate();
   const sessions = useAskSessionStore((s) => s.sessions);
@@ -472,6 +556,8 @@ export function AskPane({
     (s) => s.runtimeByThread[session.threadId] ?? IDLE_ASK_RUNTIME,
   );
   const updateSession = useAskSessionStore((s) => s.updateSession);
+  const renameSession = useAskSessionStore((s) => s.renameSession);
+  const togglePinSession = useAskSessionStore((s) => s.togglePinSession);
   const deleteSession = useAskSessionStore((s) => s.deleteSession);
   const storeSubmitQuestion = useAskSessionStore((s) => s.submitQuestion);
   const storeCancelQuestion = useAskSessionStore((s) => s.cancelQuestion);
@@ -486,7 +572,12 @@ export function AskPane({
   }, [modelState]);
 
   const [historyOpen, setHistoryOpen] = useState(!compactIsland && !sourcePaneOpen);
+  const [compactHistoryOpen, setCompactHistoryOpen] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
+  const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const renameCancelledRef = useRef(false);
+  const [focusContextEnabled, setFocusContextEnabled] = useState(false);
   const [scopeOpen, setScopeOpen] = useState(false);
   const [scopeSearch, setScopeSearch] = useState("");
   const [draftScopeIds, setDraftScopeIds] = useState<string[]>([]);
@@ -503,6 +594,7 @@ export function AskPane({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedNoteIds, setSavedNoteIds] = useState<Record<string, boolean>>({});
+  const [exportedBoardIds, setExportedBoardIds] = useState<Record<string, boolean>>({});
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [editingTurnDraft, setEditingTurnDraft] = useState("");
   const [localDraft, setLocalDraft] = useState<string>(() => session.draft ?? "");
@@ -627,20 +719,45 @@ export function AskPane({
     else setHistoryOpen(!sourcePaneOpen);
   }, [compactIsland, sourcePaneOpen]);
 
-  const sessionList = useMemo(
-    () => Object.values(sessions).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-    [sessions],
-  );
+  const sessionList = useMemo(() => sortAskSessions(Object.values(sessions)), [sessions]);
 
   const filteredSessions = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
     if (!q) return sessionList;
-    return sessionList.filter(
-      (s) =>
-        sessionDisplayTitle(s).toLowerCase().includes(q) ||
-        cleanDisplayTitle(s.scope.label, s.scope.label).toLowerCase().includes(q),
-    );
+    return sessionList.filter((s) => {
+      if (sessionDisplayTitle(s).toLowerCase().includes(q)) return true;
+      if (cleanDisplayTitle(s.scope.label, s.scope.label).toLowerCase().includes(q)) return true;
+      return s.turns.some((turn) => (turn.text ?? "").toLowerCase().includes(q));
+    });
   }, [sessionList, historyQuery]);
+
+  const focusTarget = useMemo(() => {
+    const selection = (activeSelectionText ?? "").trim();
+    if (selection.length >= 3) {
+      return {
+        kind: "selection" as const,
+        pillLabel: "聚焦划词",
+        badgeLabel: "当前划词",
+        tooltip: `仅聚焦当前划词片段提问（${selection.length} 字），减少全篇检索噪音`,
+        buildPrompt: (q: string) =>
+          `【当前聚焦划词片段】\n${selection.slice(0, 1500)}\n\n用户问题：${q}`,
+      };
+    }
+    const secTitle = (activeSectionContext?.title ?? "").trim();
+    const secContent = (activeSectionContext?.content ?? "").trim();
+    if (secTitle && secContent) {
+      const shortTitle = secTitle.length > 10 ? `${secTitle.slice(0, 10)}…` : secTitle;
+      return {
+        kind: "section" as const,
+        pillLabel: `聚焦当前章节（${shortTitle}）`,
+        badgeLabel: `章节：${secTitle}`,
+        tooltip: `仅聚焦当前章节《${secTitle}》（${secContent.length} 字）提问，减少全篇检索噪音`,
+        buildPrompt: (q: string) =>
+          `【当前聚焦章节：《${secTitle}》】\n${secContent.slice(0, 3500)}\n\n用户问题：${q}`,
+      };
+    }
+    return null;
+  }, [activeSelectionText, activeSectionContext]);
 
   const filteredScopeSources = useMemo(() => {
     const q = scopeSearch.trim().toLowerCase();
@@ -772,9 +889,34 @@ export function AskPane({
       shouldAutoScrollRef.current = true;
       setEditingTurnId(null);
       setEditingTurnDraft("");
-      await storeSubmitQuestion(session.threadId, question, { isRetry, replaceFromIndex });
+
+      const promptOverride = isRetry
+        ? runtime.lastPromptOverride
+        : focusContextEnabled && focusTarget
+          ? focusTarget.buildPrompt(question)
+          : undefined;
+      const focusLabel = isRetry
+        ? runtime.lastFocusLabel
+        : focusContextEnabled && focusTarget
+          ? focusTarget.badgeLabel
+          : undefined;
+
+      await storeSubmitQuestion(session.threadId, question, {
+        isRetry,
+        replaceFromIndex,
+        promptOverride,
+        focusLabel,
+      });
     },
-    [runStatus, session.threadId, storeSubmitQuestion],
+    [
+      runStatus,
+      session.threadId,
+      storeSubmitQuestion,
+      focusContextEnabled,
+      focusTarget,
+      runtime.lastPromptOverride,
+      runtime.lastFocusLabel,
+    ],
   );
 
   const handleCancel = () => {
@@ -851,6 +993,125 @@ export function AskPane({
       pushToast({ kind: "success", title: "已收入本文随记库" });
     },
     [noteTarget, addAnnotation, pushToast],
+  );
+
+  const handleExportToBoard = useCallback(
+    (turn: V2AskTurn, turnIdx: number) => {
+      const answerText = (turn.text ?? "").trim();
+      if (!answerText) return;
+      const prevTurn = turnIdx > 0 ? turnsRef.current[turnIdx - 1] : null;
+      const prevQuestion = prevTurn?.role === "user" ? (prevTurn.text ?? "").trim() : "";
+      const group = extractAnswerKeyPoints(answerText, prevQuestion);
+
+      const primarySourceId =
+        scopedSourceId || activeDoc?.sourceId || session.scope.sourceIds[0] || null;
+      const matchedGraph =
+        linkedGraph ??
+        (primarySourceId ? allGraphs.find((g) => g.source_id === primarySourceId) ?? null : null);
+      const targetBoardId =
+        matchedGraph?.id ||
+        (primarySourceId ? `source-board:${primarySourceId}` : allGraphs[0]?.id || "ask-board:default");
+
+      const boardStore = useBoardStore.getState();
+      const existingNotes = boardStore.byGraph[targetBoardId]?.pinnedNotes ?? [];
+      const maxExistingY = existingNotes.reduce((acc, n) => Math.max(acc, n.y + 180), 0);
+      const originY = existingNotes.length > 0 ? maxExistingY + 48 : 80;
+
+      const layout = computeBoardCardGroupLayout(group.points.length, { x: 80, y: originY });
+      const primarySourceObj = primarySourceId
+        ? sources.find((s) => s.id === primarySourceId) ?? null
+        : null;
+      const primarySourceTitle = primarySourceObj
+        ? cleanDisplayTitle(primarySourceObj.title || primarySourceObj.source_name, "当前资料")
+        : cleanDisplayTitle(session.scope.label, "AI 伴读");
+
+      const centerCard = boardStore.addPinnedNote(targetBoardId, {
+        title: group.center.title,
+        body: group.center.body,
+        color: CARD_COLOR_PALETTE[2].value, // 晴空蓝中心主题卡
+        x: layout.center.x,
+        y: layout.center.y,
+        width: layout.center.width,
+        heading: "h2",
+        kind: "note",
+        ...(primarySourceId
+          ? {
+              sourceAnchor: {
+                sourceId: primarySourceId,
+                versionId: activeDoc?.versionId || primarySourceObj?.latest_version_id || undefined,
+                sourceTitle: primarySourceTitle,
+                quote: group.center.body.slice(0, 180),
+              },
+            }
+          : {}),
+      });
+
+      group.points.forEach((pt, idx) => {
+        const slot = layout.points[idx];
+        const pointCard = boardStore.addPinnedNote(targetBoardId, {
+          title: pt.title,
+          body: pt.body,
+          color: BOARD_POINT_CARD_COLORS[idx % BOARD_POINT_CARD_COLORS.length],
+          x: slot?.x,
+          y: slot?.y,
+          width: slot?.width ?? 256,
+          kind: "note",
+        });
+        boardStore.addCustomEdge(targetBoardId, {
+          from: centerCard.id,
+          to: pointCard.id,
+          label: "要点",
+          color: "#2563eb",
+          curve: "bezier",
+          directed: true,
+        });
+      });
+
+      const totalCards = 1 + group.points.length;
+      setExportedBoardIds((prev) => ({ ...prev, [turn.id]: true }));
+      onBoardCardsCreated?.(targetBoardId);
+
+      const canJumpGraph = Boolean(
+        matchedGraph || allGraphs.some((g) => g.id === targetBoardId),
+      );
+      pushToast({
+        kind: "success",
+        title: `已拆成 ${totalCards} 张白板卡片组并连线`,
+        description: onBoardCardsCreated
+          ? "已生成 1 张中心主题卡与要点卡，并在白板中展开。"
+          : "已生成 1 张中心主题卡与要点卡，并自动连接脉络。",
+        ...(onBoardCardsCreated
+          ? {}
+          : canJumpGraph
+            ? {
+                action: {
+                  label: "前往白板",
+                  onClick: () => navigate(buildKnowledgeHref({ graph: targetBoardId })),
+                },
+              }
+            : primarySourceId
+              ? {
+                  action: {
+                    label: "打开资料白板",
+                    onClick: () => navigate(`/sources/${encodeURIComponent(primarySourceId)}`),
+                  },
+                }
+              : {}),
+      });
+    },
+    [
+      scopedSourceId,
+      activeDoc?.sourceId,
+      activeDoc?.versionId,
+      session.scope.sourceIds,
+      session.scope.label,
+      linkedGraph,
+      allGraphs,
+      sources,
+      onBoardCardsCreated,
+      pushToast,
+      navigate,
+    ],
   );
 
   const handleCopy = useCallback((turn: V2AskTurn) => {
@@ -936,6 +1197,187 @@ export function AskPane({
       }
     }
   };
+
+  const startRenameSession = (item: V2AskSession) => {
+    renameCancelledRef.current = false;
+    setRenamingThreadId(item.threadId);
+    setRenameDraft(sessionDisplayTitle(item));
+  };
+
+  const commitRenameSession = (threadId: string) => {
+    if (renameCancelledRef.current) {
+      renameCancelledRef.current = false;
+      setRenamingThreadId(null);
+      return;
+    }
+    renameSession(threadId, renameDraft);
+    setRenamingThreadId(null);
+  };
+
+  const cancelRenameSession = () => {
+    renameCancelledRef.current = true;
+    setRenamingThreadId(null);
+  };
+
+  const renderSessionHistoryBody = (closePopover?: () => void) => (
+    <>
+      {sessionList.length > 0 ? (
+        <div className="px-2 pb-2 shrink-0">
+          <label className="relative block">
+            <Search className="h-3 w-3 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              value={historyQuery}
+              onChange={(e) => setHistoryQuery(e.target.value)}
+              placeholder="搜索标题或问答内容…"
+              aria-label="搜索历史对话"
+              className="w-full h-7 pl-7 pr-6 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+            />
+            {historyQuery ? (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => setHistoryQuery("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            ) : null}
+          </label>
+        </div>
+      ) : null}
+
+      <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
+        {filteredSessions.length === 0 ? (
+          <p className="py-6 text-center text-xs text-[var(--ink-muted)]">
+            {historyQuery.trim() ? `未找到包含「${historyQuery.trim()}」的会话` : "暂无历史对话"}
+          </p>
+        ) : (
+          filteredSessions.map((item) => {
+            const active = item.threadId === session.threadId;
+            const isRenaming = renamingThreadId === item.threadId;
+            const title = sessionDisplayTitle(item);
+            const itemScope =
+              item.scope.kind === "all"
+                ? "全部资料"
+                : cleanDisplayTitle(item.scope.label, item.scope.label);
+            const contentSnippet = historyQuery.trim()
+              ? findSessionContentSnippet(item, historyQuery)
+              : null;
+
+            return (
+              <div
+                key={item.threadId}
+                className={cn(
+                  "group flex items-start gap-1 px-2.5 py-2 rounded-xl transition-colors",
+                  active ? "v2-nav-active" : "hover:bg-[var(--bg-hover)]",
+                )}
+              >
+                {isRenaming ? (
+                  <input
+                    autoFocus
+                    value={renameDraft}
+                    maxLength={80}
+                    aria-label="重命名会话标题"
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={() => commitRenameSession(item.threadId)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        commitRenameSession(item.threadId);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        cancelRenameSession();
+                      }
+                    }}
+                    className="flex-1 min-w-0 h-6 px-2 rounded-md bg-[var(--bg-surface)] border border-[var(--accent)] text-xs text-[var(--ink-primary)] focus:outline-none"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectSession(item.threadId);
+                      closePopover?.();
+                    }}
+                    className="flex-1 min-w-0 text-left"
+                  >
+                    <p className="flex items-center gap-1 text-xs font-medium text-[var(--ink-primary)]">
+                      {item.pinned ? (
+                        <Pin
+                          className="h-3 w-3 text-[var(--accent)] fill-current shrink-0"
+                          aria-label="已置顶"
+                        />
+                      ) : null}
+                      <span className="truncate">{renderHighlightedMatch(title, historyQuery)}</span>
+                    </p>
+                    <p className="truncate text-[11px] text-[var(--ink-muted)] mt-0.5 tabular-nums">
+                      {renderHighlightedMatch(itemScope, historyQuery)} · {item.turns.length} 条
+                    </p>
+                    {contentSnippet ? (
+                      <p className="truncate text-[10px] text-[var(--ink-secondary)] mt-0.5">
+                        {renderHighlightedMatch(contentSnippet, historyQuery)}
+                      </p>
+                    ) : null}
+                  </button>
+                )}
+
+                {!isRenaming ? (
+                  <div className="flex items-center gap-0.5 shrink-0 pt-0.5">
+                    <button
+                      type="button"
+                      title={item.pinned ? "取消置顶" : "置顶会话"}
+                      aria-label={item.pinned ? "取消置顶会话" : "置顶会话"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePinSession(item.threadId);
+                      }}
+                      className={cn(
+                        "p-1 rounded transition-opacity",
+                        item.pinned
+                          ? "opacity-100 text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                          : "opacity-0 group-hover:opacity-100 focus:opacity-100 text-[var(--ink-muted)] hover:text-[var(--accent)]",
+                      )}
+                    >
+                      <Pin className={cn("h-3 w-3", item.pinned && "fill-current")} />
+                    </button>
+                    <button
+                      type="button"
+                      title="重命名会话"
+                      aria-label="重命名会话"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startRenameSession(item);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-opacity"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    {sessionList.length > 1 ? (
+                      <button
+                        type="button"
+                        title="删除会话"
+                        aria-label="删除会话"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteSession(item.threadId);
+                          if (active) {
+                            const fallback = sessionList.find((x) => x.threadId !== item.threadId);
+                            if (fallback) onSelectSession(fallback.threadId);
+                          }
+                        }}
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </>
+  );
 
   const isRunning = runStatus === "running" || runStatus === "cancelling";
   const cleanScopeLabel =
@@ -1037,79 +1479,7 @@ export function AskPane({
               </button>
             </div>
 
-            {sessionList.length > 4 ? (
-              <div className="px-2 pb-2">
-                <label className="relative block">
-                  <Search className="h-3 w-3 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    value={historyQuery}
-                    onChange={(e) => setHistoryQuery(e.target.value)}
-                    placeholder="搜索历史对话…"
-                    aria-label="搜索历史对话"
-                    className="w-full h-7 pl-7 pr-6 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-                  />
-                  {historyQuery ? (
-                    <button
-                      type="button"
-                      aria-label="清空搜索"
-                      onClick={() => setHistoryQuery("")}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)]"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  ) : null}
-                </label>
-              </div>
-            ) : null}
-
-            <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
-              {filteredSessions.map((item) => {
-                const active = item.threadId === session.threadId;
-                const itemScope =
-                  item.scope.kind === "all"
-                    ? "全部资料"
-                    : cleanDisplayTitle(item.scope.label, item.scope.label);
-                return (
-                  <div
-                    key={item.threadId}
-                    className={cn(
-                      "group flex items-center gap-1 px-2.5 py-2 rounded-xl transition-colors",
-                      active ? "v2-nav-active" : "hover:bg-[var(--bg-hover)]",
-                    )}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onSelectSession(item.threadId)}
-                      className="flex-1 min-w-0 text-left"
-                    >
-                      <p className="truncate text-xs font-medium text-[var(--ink-primary)]">
-                        {sessionDisplayTitle(item)}
-                      </p>
-                      <p className="truncate text-[11px] text-[var(--ink-muted)] mt-0.5 tabular-nums">
-                        {itemScope} · {item.turns.length} 条
-                      </p>
-                    </button>
-                    {sessionList.length > 1 ? (
-                      <button
-                        type="button"
-                        aria-label="删除会话"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          deleteSession(item.threadId);
-                          if (active) {
-                            const fallback = sessionList.find((x) => x.threadId !== item.threadId);
-                            if (fallback) onSelectSession(fallback.threadId);
-                          }
-                        }}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
+            {renderSessionHistoryBody()}
           </aside>
         ) : null}
 
@@ -1133,14 +1503,56 @@ export function AskPane({
               <span className="text-xs text-[var(--ink-secondary)] truncate">
                 范围：{cleanScopeLabel}
               </span>
-              <button
-                type="button"
-                onClick={() => onNewSession(session.scope)}
-                className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-              >
-                <MessageSquarePlus className="h-3 w-3" />
-                新对话
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                <Popover open={compactHistoryOpen} onOpenChange={setCompactHistoryOpen}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      title="历史对话（搜索、置顶、重命名）"
+                      className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <History className="h-3 w-3" />
+                      <span>历史</span>
+                      {sessionList.length > 1 ? (
+                        <span className="tabular-nums text-[10px] text-[var(--ink-muted)]">
+                          {sessionList.length}
+                        </span>
+                      ) : null}
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    align="end"
+                    side="bottom"
+                    sideOffset={6}
+                    className="w-72 max-h-80 flex flex-col rounded-2xl p-2 bg-[var(--bg-app)]"
+                  >
+                    <div className="px-2 pb-1.5 flex items-center justify-between">
+                      <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                        历史对话（{sessionList.length}）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompactHistoryOpen(false);
+                          onNewSession(session.scope);
+                        }}
+                        className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                      >
+                        新对话
+                      </button>
+                    </div>
+                    {renderSessionHistoryBody(() => setCompactHistoryOpen(false))}
+                  </PopoverContent>
+                </Popover>
+                <button
+                  type="button"
+                  onClick={() => onNewSession(session.scope)}
+                  className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                >
+                  <MessageSquarePlus className="h-3 w-3" />
+                  新对话
+                </button>
+              </div>
             </div>
           ) : null}
 
@@ -1236,12 +1648,14 @@ export function AskPane({
                   editingDraft={editingTurnId === turn.id ? editingTurnDraft : ""}
                   canSaveNote={Boolean(noteTarget)}
                   isSavedNote={Boolean(savedNoteIds[turn.id])}
+                  isBoardExported={Boolean(exportedBoardIds[turn.id])}
                   isCopied={copiedId === turn.id}
                   onStartEdit={handleStartEditTurn}
                   onChangeEditingDraft={setEditingTurnDraft}
                   onCancelEdit={handleCancelEditTurn}
                   onSubmitEdit={handleSubmitEditTurn}
                   onSaveAsNote={handleSaveAsNote}
+                  onExportToBoard={handleExportToBoard}
                   onCopy={handleCopy}
                   onObjectClick={handleObjectClick}
                   onOpenCitation={onOpenCitation}
@@ -1340,7 +1754,7 @@ export function AskPane({
               className="block w-full px-3.5 pt-2.5 pb-1.5 bg-transparent text-sm leading-6 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none resize-none"
             />
             <div className="px-2.5 pt-1 pb-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                 <Popover open={scopeOpen} onOpenChange={handleOpenScopePopover}>
                   <PopoverTrigger asChild>
                     <button
@@ -1435,6 +1849,24 @@ export function AskPane({
                     </div>
                   </PopoverContent>
                 </Popover>
+
+                {focusTarget ? (
+                  <button
+                    type="button"
+                    aria-pressed={focusContextEnabled}
+                    title={focusTarget.tooltip}
+                    onClick={() => setFocusContextEnabled((v) => !v)}
+                    className={cn(
+                      "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium max-w-48 transition-colors",
+                      focusContextEnabled
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    <Crosshair className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{focusTarget.pillLabel}</span>
+                  </button>
+                ) : null}
 
                 <Popover open={effortOpen} onOpenChange={setEffortOpen}>
                   <PopoverTrigger asChild>

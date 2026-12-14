@@ -1400,6 +1400,8 @@ export default function KnowledgePage() {
               >
                 <LazyRelationGraphCanvas
                   graphId={detail.graph.id}
+                  boardTitle={activeTitle}
+                  linkedSourceId={detail.graph.source_id ?? undefined}
                   nodes={detail.nodes}
                   edges={visibleEdges}
                   selectedNodeId={selectedNodeId}

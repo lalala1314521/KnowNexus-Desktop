@@ -3,11 +3,13 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   ArrowRight,
   ArrowUpRight,
+  BookOpen,
   Clock,
   Compass,
   FileText,
   GitBranch,
   Loader2,
+  MessageSquare,
   Plus,
   RefreshCw,
   Search,
@@ -39,6 +41,7 @@ import {
   formatShortDate,
 } from "../../lib/format";
 import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationStore";
+import { sessionDisplayTitle, useAskSessionStore } from "../../stores/askSessionStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/home.css";
@@ -49,14 +52,37 @@ import {
   type OrbitCardItem,
 } from "./OrbitCardsRing";
 
+type ScrollRecordInput =
+  | number
+  | { ratio?: number; scrollTop?: number; updatedAt?: string }
+  | undefined;
+
+function extractReadingScrollMeta(raw: ScrollRecordInput): {
+  ratio: number;
+  updatedAt: string;
+} {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return { ratio: Math.min(1, Math.max(0, raw)), updatedAt: "" };
+  }
+  if (raw && typeof raw === "object") {
+    const ratio = typeof raw.ratio === "number" && Number.isFinite(raw.ratio) ? raw.ratio : 0;
+    const updatedAt = typeof raw.updatedAt === "string" ? raw.updatedAt : "";
+    return { ratio: Math.min(1, Math.max(0, ratio)), updatedAt };
+  }
+  return { ratio: 0, updatedAt: "" };
+}
+
 export default function HomePage() {
   const navigate = useNavigate();
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const readingProgress = useUiStore((s) => s.readingProgressBySource);
+  const readingScroll = useUiStore((s) => s.readingScrollBySource);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
-  const hydrateMultipleFromServer = useAnnotationStore((s) => s.hydrateMultipleFromServer);
+  const askSessions = useAskSessionStore((s) => s.sessions);
+  const lastActiveThreadId = useAskSessionStore((s) => s.lastActiveThreadId);
+  const setLastActiveThreadId = useAskSessionStore((s) => s.setLastActiveThreadId);
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const addStandaloneNote = useNotesExtensionStore((s) => s.addStandaloneNote);
 
@@ -70,7 +96,6 @@ export default function HomePage() {
   const [quickNoteOpen, setQuickNoteOpen] = useState(false);
   const [quickNoteBody, setQuickNoteBody] = useState("");
   const [orbitBatch, setOrbitBatch] = useState(0);
-  const hydratedKeysRef = useRef<Set<string>>(new Set());
   const heroRef = useRef<HTMLElement | null>(null);
   const parallaxRafRef = useRef<number | null>(null);
 
@@ -120,22 +145,13 @@ export default function HomePage() {
     [searchData],
   );
 
-  // Gently hydrate annotations for recent sources so the Orbit Ring & Search reflect real highlights
+  // Hydrate all library annotations once so Orbit Ring, counts & quick resume stay consistent
   useEffect(() => {
-    if (sources.length === 0) return;
-    const existing = useAnnotationStore.getState().byDoc;
-    const pending: Array<{ sourceId: string; versionId: string }> = [];
-    for (const s of sources.slice(0, 8)) {
-      if (!s.latest_version_id) continue;
-      const key = `${s.id}:${s.latest_version_id}`;
-      if (existing[key] || hydratedKeysRef.current.has(key)) continue;
-      hydratedKeysRef.current.add(key);
-      pending.push({ sourceId: s.id, versionId: s.latest_version_id });
+    const hydrateAll = useAnnotationStore.getState().hydrateAllFromServer;
+    if (typeof hydrateAll === "function") {
+      void hydrateAll();
     }
-    if (pending.length > 0) {
-      void hydrateMultipleFromServer(pending, 3);
-    }
-  }, [sources, hydrateMultipleFromServer]);
+  }, []);
 
   const sourceById = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
   const allHighlights = useMemo(() => getAllAnnotations(byDoc), [byDoc]);
@@ -262,6 +278,87 @@ export default function HomePage() {
   }, [allHighlights, standaloneNotes, sourceById]);
 
   const totalNotesCount = allHighlights.length + standaloneNotes.length;
+
+  // Quick resume card: most recent half-read source (or recently read) + latest real AI companion session
+  const resumeReading = useMemo(() => {
+    if (sources.length === 0) return null;
+    const scrollOrder = new Map(Object.keys(readingScroll).map((id, idx) => [id, idx]));
+
+    type ResumeCandidate = {
+      source: SourceSummary;
+      ratio: number;
+      pct: number;
+      isMidRead: boolean;
+      updatedAt: string;
+      orderIdx: number;
+    };
+
+    const candidates: ResumeCandidate[] = [];
+    for (const src of sources) {
+      const scrollMeta = extractReadingScrollMeta(readingScroll[src.id] as ScrollRecordInput);
+      const progressRatio = (readingProgress[src.id] ?? 0) / 100;
+      const ratio = scrollMeta.ratio > 0 ? scrollMeta.ratio : progressRatio;
+      if (ratio <= 0.01) continue;
+      const clamped = Math.min(1, Math.max(0, ratio));
+      const pct = Math.min(100, Math.max(1, Math.round(clamped * 100)));
+      candidates.push({
+        source: src,
+        ratio: clamped,
+        pct,
+        isMidRead: clamped > 0.01 && clamped < 0.98,
+        updatedAt: scrollMeta.updatedAt,
+        orderIdx: scrollOrder.get(src.id) ?? -1,
+      });
+    }
+    if (candidates.length === 0) return null;
+
+    candidates.sort((a, b) => {
+      if (a.isMidRead !== b.isMidRead) return a.isMidRead ? -1 : 1;
+      if (a.updatedAt !== b.updatedAt) return b.updatedAt.localeCompare(a.updatedAt);
+      if (a.orderIdx !== b.orderIdx) return b.orderIdx - a.orderIdx;
+      return (b.source.captured_at || "").localeCompare(a.source.captured_at || "");
+    });
+
+    const best = candidates[0];
+    const meta = extractSourceDisplayMeta(best.source);
+    return {
+      source: best.source,
+      title: meta.displayTitle,
+      pct: best.pct,
+      isCompleted: best.pct >= 98,
+    };
+  }, [sources, readingScroll, readingProgress]);
+
+  const resumeAsk = useMemo(() => {
+    const withTurns = Object.values(askSessions).filter((s) => s.turns.length > 0);
+    if (withTurns.length === 0) return null;
+    const preferred =
+      lastActiveThreadId && askSessions[lastActiveThreadId]?.turns.length
+        ? askSessions[lastActiveThreadId]
+        : [...withTurns].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    if (!preferred) return null;
+
+    const lastTurn = preferred.turns[preferred.turns.length - 1];
+    const previewRaw = (lastTurn?.text || "")
+      .replace(/[#>*`[\]()]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const rolePrefix = lastTurn?.role === "user" ? "问：" : "答：";
+    const userRounds = preferred.turns.filter((t) => t.role === "user").length;
+    const roundCount = Math.max(1, userRounds || Math.ceil(preferred.turns.length / 2));
+
+    return {
+      threadId: preferred.threadId,
+      title: cleanDisplayTitle(sessionDisplayTitle(preferred), "AI 伴读会话"),
+      preview: previewRaw ? `${rolePrefix}${previewRaw}` : "点击接续当前伴读对话",
+      roundCount,
+    };
+  }, [askSessions, lastActiveThreadId]);
+
+  const handleResumeAsk = (threadId: string) => {
+    setLastActiveThreadId(threadId);
+    navigate(`/ask?thread=${encodeURIComponent(threadId)}`);
+  };
 
   const buildSearchHref = (q: string) => {
     const p = new URLSearchParams();
@@ -581,6 +678,96 @@ export default function HomePage() {
                   </div>
                 </form>
               ) : null}
+
+              {/* Compact One-Click Resume Card: Last Reading Progress + Recent AI Companion */}
+              {!searchQuery.trim() && (resumeReading || resumeAsk) ? (
+                <div
+                  aria-label="继续研读快捷续读卡"
+                  className="v2-reveal-card v2-glass-island w-full max-w-xl rounded-2xl border border-[var(--border-default)] text-left overflow-hidden"
+                >
+                  <div
+                    className={
+                      resumeReading && resumeAsk
+                        ? "grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-default)]"
+                        : "grid grid-cols-1"
+                    }
+                  >
+                    {resumeReading ? (
+                      <button
+                        type="button"
+                        onClick={() => openSource(resumeReading.source)}
+                        className="group p-3.5 text-left hover:bg-[var(--bg-hover)]/60 transition-colors flex flex-col justify-between gap-2 min-w-0"
+                      >
+                        <div className="space-y-1.5 min-w-0">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-muted)]">
+                              <BookOpen className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                              <span>上次阅读进度</span>
+                            </span>
+                            <span className="font-semibold tabular-nums text-[var(--accent)] shrink-0">
+                              已读 {resumeReading.pct}%
+                            </span>
+                          </div>
+                          <p className="text-xs font-semibold text-[var(--ink-primary)] truncate group-hover:text-[var(--accent)] transition-colors">
+                            {resumeReading.title}
+                          </p>
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="h-1.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{
+                                width: `${Math.max(4, resumeReading.pct)}%`,
+                                backgroundColor: resumeReading.isCompleted
+                                  ? "var(--ok)"
+                                  : "var(--accent)",
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-end">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] group-hover:translate-x-0.5 transition-transform">
+                              继续精读
+                              <ArrowRight className="h-3 w-3" />
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                    ) : null}
+
+                    {resumeAsk ? (
+                      <button
+                        type="button"
+                        onClick={() => handleResumeAsk(resumeAsk.threadId)}
+                        className="group p-3.5 text-left hover:bg-[var(--bg-hover)]/60 transition-colors flex flex-col justify-between gap-2 min-w-0"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-muted)]">
+                              <MessageSquare className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                              <span>最近 AI 伴读</span>
+                            </span>
+                            <span className="tabular-nums text-[var(--ink-muted)] shrink-0">
+                              {resumeAsk.roundCount} 轮对话
+                            </span>
+                          </div>
+                          <p className="text-xs font-semibold text-[var(--ink-primary)] truncate group-hover:text-[var(--accent)] transition-colors">
+                            {resumeAsk.title}
+                          </p>
+                          <p className="text-[11px] text-[var(--ink-secondary)] truncate leading-relaxed">
+                            {resumeAsk.preview}
+                          </p>
+                        </div>
+                        <div className="flex items-center justify-end">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] group-hover:translate-x-0.5 transition-transform">
+                            接续伴读
+                            <ArrowRight className="h-3 w-3" />
+                          </span>
+                        </div>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
             </div>
           </section>
 
@@ -617,7 +804,7 @@ export default function HomePage() {
                     放入第一份论文、笔记或网页文章
                   </h3>
                   <p className="text-sm text-[var(--ink-secondary)] max-w-md mx-auto leading-relaxed">
-                    支持直接把 PDF、DOCX、Markdown、HTML 或 Obsidian 笔记库拖进窗口，开启无边框精读与 AI 伴读。
+                    支持直接把 PDF、DOCX、Markdown、HTML 或本地 Markdown 笔记库拖进窗口，开启无边框精读与 AI 伴读。
                   </p>
                   <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
                     <Plus className="h-3.5 w-3.5" />

@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from app.config import config
 from app.memory import repository
 from app.memory.database import init_db
+from app.memory.repos import annotation_repo
 from app.services.source_storage import (
     object_file_present,
     object_matches_hash,
@@ -331,6 +332,13 @@ def get_source_chunk(source_id: str, version_id: str, chunk_id: str):
     if not chunk:
         raise ApiError("该版本没有此引用片段", status=404)
     return ok(chunk)
+
+
+@router.get("/annotations")
+def list_all_annotations():
+    init_db()
+    items = annotation_repo.list_all_source_annotations()
+    return ok({"annotations": items})
 
 
 @router.get("/sources/{source_id}/annotations")

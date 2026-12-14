@@ -28,15 +28,21 @@ import type { SearchGroup } from "../../../types";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { CompactSelect, type SelectOption } from "../../components/ui/Select";
 import { AnimatedTabs, type AnimatedTabItem } from "../../components/ui/Tabs";
 import { cn } from "../../lib/cn";
 import { desktopBridge } from "../../lib/desktopBridge";
 import { cleanDisplayTitle, errorMessage, formatCompactSourcePath } from "../../lib/format";
+import { useUiStore } from "../../stores/uiStore";
 import "../../styles/search.css";
 import {
+  SEARCH_TIME_RANGE_OPTIONS,
   SEARCH_TYPE_LABELS,
   SEARCH_TYPE_ORDER,
   flattenSearchGroups,
+  parseSearchSpaceParam,
+  parseSearchTimeRangeParam,
+  parseSearchTitleOnlyParam,
   parseSearchTypeParam,
   recordRecentSearch,
   readRecentSearches,
@@ -45,6 +51,7 @@ import {
   sliceSnippetRanges,
   useSearchQuery,
   type SearchResultEntry,
+  type SearchTimeRange,
   type SearchType,
 } from "./useSearchQuery";
 
@@ -163,9 +170,13 @@ function SearchResultRow({
 export default function SearchPage() {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
+  const collections = useUiStore((s) => s.collections);
 
   const queryParam = params.get("q") ?? "";
   const typeFilter = useMemo(() => parseSearchTypeParam(params.get("type")), [params]);
+  const spaceId = useMemo(() => parseSearchSpaceParam(params.get("space")), [params]);
+  const timeRange = useMemo(() => parseSearchTimeRangeParam(params.get("range")), [params]);
+  const titleOnly = useMemo(() => parseSearchTitleOnlyParam(params.get("title_only")), [params]);
 
   const [inputValue, setInputValue] = useState(queryParam);
   const [sortBy, setSortBy] = useState<"relevance" | "title" | "updated">("relevance");
@@ -179,7 +190,12 @@ export default function SearchPage() {
   const { data, error, isError, isFetching, isPending, refetch, debouncedQuery } = useSearchQuery(
     queryParam,
     typeFilter,
-    { limit: PAGE_LIMIT },
+    {
+      limit: PAGE_LIMIT,
+      spaceId,
+      timeRange,
+      titleOnly,
+    },
   );
 
   const sortedGroups: SearchGroup[] = useMemo(() => {
@@ -288,6 +304,58 @@ export default function SearchPage() {
     [updateParams],
   );
 
+  const selectSpace = useCallback(
+    (value: string) => {
+      updateParams((next) => {
+        if (value) next.set("space", value);
+        else next.delete("space");
+      });
+    },
+    [updateParams],
+  );
+
+  const selectTimeRange = useCallback(
+    (value: SearchTimeRange) => {
+      updateParams((next) => {
+        if (value !== "all") next.set("range", value);
+        else next.delete("range");
+      });
+    },
+    [updateParams],
+  );
+
+  const toggleTitleOnly = useCallback(() => {
+    updateParams((next) => {
+      const current = parseSearchTitleOnlyParam(next.get("title_only"));
+      if (current) next.delete("title_only");
+      else next.set("title_only", "1");
+    });
+  }, [updateParams]);
+
+  const resetAdvancedFilters = useCallback(() => {
+    updateParams((next) => {
+      next.delete("space");
+      next.delete("range");
+      next.delete("title_only");
+    });
+  }, [updateParams]);
+
+  const hasAdvancedFilters = Boolean(spaceId) || timeRange !== "all" || titleOnly;
+
+  const spaceOptions = useMemo<ReadonlyArray<SelectOption<string>>>(() => {
+    const options: SelectOption<string>[] = [
+      { value: "", label: "全部空间" },
+      ...collections.map((collection) => ({
+        value: collection.id,
+        label: collection.name,
+      })),
+    ];
+    if (spaceId && !collections.some((collection) => collection.id === spaceId)) {
+      options.push({ value: spaceId, label: "当前空间" });
+    }
+    return options;
+  }, [collections, spaceId]);
+
   const toggleNoteFilter = useCallback(() => {
     updateParams((next) => {
       const current = parseSearchTypeParam(next.get("type"));
@@ -375,6 +443,7 @@ export default function SearchPage() {
         return;
       }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        if (target?.getAttribute("role") === "combobox") return;
         event.preventDefault();
         moveSelection(event.key === "ArrowDown" ? 1 : -1);
         return;
@@ -494,6 +563,47 @@ export default function SearchPage() {
                     <X className="h-3 w-3" />
                   </button>
                 ) : null}
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <CompactSelect<string>
+                    value={spaceId}
+                    onValueChange={selectSpace}
+                    options={spaceOptions}
+                    ariaLabel="按专题空间筛选"
+                    className="h-8 w-auto min-w-[6.75rem] max-w-[11rem] px-2.5 text-xs"
+                  />
+                  <CompactSelect<SearchTimeRange>
+                    value={timeRange}
+                    onValueChange={selectTimeRange}
+                    options={SEARCH_TIME_RANGE_OPTIONS}
+                    ariaLabel="按时间范围筛选"
+                    className="h-8 w-auto min-w-[6.25rem] px-2.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={toggleTitleOnly}
+                    aria-pressed={titleOnly}
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1 rounded-full border px-3 text-xs font-medium transition-colors",
+                      titleOnly
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    <span>仅搜标题</span>
+                  </button>
+                  {hasAdvancedFilters ? (
+                    <button
+                      type="button"
+                      onClick={resetAdvancedFilters}
+                      aria-label="重置筛选条件"
+                      className="inline-flex h-8 items-center gap-1 rounded-full px-2 text-xs text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors"
+                    >
+                      <X className="h-3 w-3" />
+                      <span>重置</span>
+                    </button>
+                  ) : null}
+                </div>
               </div>
 
               {hasQuery ? (
@@ -642,6 +752,11 @@ export default function SearchPage() {
               description="可以换更短的关键词、切换筛选类型，或让伴读用语义方式检索整座资料库。"
               action={
                 <>
+                  {hasAdvancedFilters ? (
+                    <Button size="sm" variant="secondary" onClick={resetAdvancedFilters}>
+                      重置筛选
+                    </Button>
+                  ) : null}
                   <Button size="sm" variant="secondary" onClick={clearQuery}>
                     清空关键词
                   </Button>

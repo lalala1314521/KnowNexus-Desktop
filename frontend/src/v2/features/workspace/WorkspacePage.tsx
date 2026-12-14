@@ -24,8 +24,10 @@ import {
   Minimize2,
   Network,
   Radar,
+  Scale,
   Sparkles,
   StickyNote,
+  Trash2,
   Type,
   X,
 } from "lucide-react";
@@ -41,7 +43,7 @@ import {
 import { ErrorBoundary } from "../../components/desktop/ErrorBoundary";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { RelatedRadarPanel } from "./RelatedRadarPanel";
-import type { BoardSourceAnchor } from "../../stores/boardStore";
+import { CARD_COLOR_PALETTE, useBoardStore, type BoardSourceAnchor } from "../../stores/boardStore";
 import type { NormalizedEdge, PendingBoardExcerpt } from "../knowledge/RelationGraphCanvas";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
@@ -175,6 +177,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   // Reader island bridge state
   const [readerMeta, setReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
+  const [compareReaderMeta, setCompareReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
+  const [compareLeftExcerpt, setCompareLeftExcerpt] = useState("");
+  const [compareRightExcerpt, setCompareRightExcerpt] = useState("");
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [jumpHlSignal, setJumpHlSignal] = useState<{ id: string; nonce: number } | null>(null);
   const [jumpSecSignal, setJumpSecSignal] = useState<{ section: DocumentSection; nonce: number } | null>(null);
@@ -199,6 +204,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const lastDragPointerRef = useRef<{ x: number; y: number } | null>(null);
   const leftDocPaneRef = useRef<HTMLDivElement>(null);
+  const rightComparePaneRef = useRef<HTMLDivElement>(null);
   const edgeWakeTimerRef = useRef<number | null>(null);
 
   const { data: relatedSources = [], isLoading: relatedLoading } = useRelatedSourcesQuery(
@@ -208,6 +214,12 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   useEffect(() => {
     setCompareSourceId(compareParam);
   }, [compareParam]);
+
+  useEffect(() => {
+    setCompareReaderMeta(null);
+    setCompareLeftExcerpt("");
+    setCompareRightExcerpt("");
+  }, [docTarget?.sourceId, compareSourceId]);
 
   const openCompareSource = useCallback(
     (otherId: string) => {
@@ -926,6 +938,197 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     pushToast({ kind: "success", title: `已导出 ${readerMeta.annotations.length} 条摘录` });
   }, [readerMeta, pushToast]);
 
+  const askSectionContext = useMemo(() => {
+    const title = readerMeta?.activeSectionTitle?.trim() ?? "";
+    const content = readerMeta?.activeSectionContent?.trim() ?? "";
+    if (!title || !content) return null;
+    return { title, content };
+  }, [readerMeta?.activeSectionTitle, readerMeta?.activeSectionContent]);
+
+  const askSelectionText = readerMeta?.activeSelectionText?.trim() || null;
+
+  const extractCompareSideText = useCallback(
+    (meta: ReaderMetaSnapshot | null, paneEl: HTMLElement | null): string => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0 && paneEl) {
+        const range = sel.getRangeAt(0);
+        if (paneEl.contains(range.commonAncestorContainer)) {
+          const liveSelected = sel.toString().replace(/\s+/g, " ").trim();
+          if (liveSelected.length >= 3) return liveSelected.slice(0, 500);
+        }
+      }
+      const savedSel = (meta?.activeSelectionText ?? "").replace(/\s+/g, " ").trim();
+      if (savedSel.length >= 3) return savedSel.slice(0, 500);
+
+      const secContent = (meta?.activeSectionContent ?? "")
+        .replace(/[#*`>]+/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (secContent) {
+        const prefix = meta?.activeSectionTitle ? `【${meta.activeSectionTitle}】` : "";
+        return `${prefix}${secContent}`.slice(0, 360);
+      }
+      return "";
+    },
+    [],
+  );
+
+  const handleCaptureCompareSide = useCallback(
+    (side: "left" | "right") => {
+      const captured =
+        side === "left"
+          ? extractCompareSideText(readerMeta, leftDocPaneRef.current)
+          : extractCompareSideText(compareReaderMeta, rightComparePaneRef.current);
+      if (!captured) {
+        pushToast({
+          kind: "info",
+          title: side === "left" ? "未获取到左栏内容" : "未获取到右栏内容",
+          description: "请先在对应文档中划词，或等待正文章节加载完成。",
+        });
+        return;
+      }
+      if (side === "left") setCompareLeftExcerpt(captured);
+      else setCompareRightExcerpt(captured);
+      pushToast({
+        kind: "success",
+        title: side === "left" ? `已采集左栏观点（${captured.length} 字）` : `已采集右栏观点（${captured.length} 字）`,
+      });
+    },
+    [readerMeta, compareReaderMeta, extractCompareSideText, pushToast],
+  );
+
+  const resolveComparePair = useCallback(() => {
+    const leftText =
+      compareLeftExcerpt.trim() || extractCompareSideText(readerMeta, leftDocPaneRef.current);
+    const rightText =
+      compareRightExcerpt.trim() || extractCompareSideText(compareReaderMeta, rightComparePaneRef.current);
+    const leftTitle = cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧文档");
+    const rightTitle = cleanDisplayTitle(
+      compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name,
+      "右侧文档",
+    );
+    return { leftText, rightText, leftTitle, rightTitle };
+  }, [
+    compareLeftExcerpt,
+    compareRightExcerpt,
+    readerMeta,
+    compareReaderMeta,
+    currentSourceTitle,
+    compareSourceObj,
+    extractCompareSideText,
+  ]);
+
+  const handleSynthesizeCompareToBoard = useCallback(() => {
+    const { leftText, rightText, leftTitle, rightTitle } = resolveComparePair();
+    if (!leftText && !rightText) {
+      pushToast({
+        kind: "info",
+        title: "暂无可合成的对照摘录",
+        description: "请先在左右栏划词，或点击「采左栏 / 采右栏」采集观点。",
+      });
+      return;
+    }
+    const boardKey =
+      parallelBoardId || (docTarget?.sourceId ? `source-board:${docTarget.sourceId}` : "compare-board:default");
+    const boardStore = useBoardStore.getState();
+    const existingNotes = boardStore.byGraph[boardKey]?.pinnedNotes ?? [];
+    const maxY = existingNotes.reduce((acc, n) => Math.max(acc, n.y + 180), 0);
+    const nextY = existingNotes.length > 0 ? maxY + 40 : 80;
+
+    const cardTitle = `对比：${leftTitle.slice(0, 14)} vs ${rightTitle.slice(0, 14)}`;
+    const cardBody = [
+      `【左栏 · ${leftTitle}】`,
+      leftText || "（未采集）",
+      "",
+      `【右栏 · ${rightTitle}】`,
+      rightText || "（未采集）",
+    ].join("\n");
+
+    boardStore.addPinnedNote(boardKey, {
+      title: cardTitle,
+      body: cardBody,
+      color: CARD_COLOR_PALETTE[3].value, // 薰衣紫对比卡
+      x: 80,
+      y: nextY,
+      width: 340,
+      heading: "h2",
+      kind: "note",
+      ...(docTarget?.sourceId
+        ? {
+            sourceAnchor: {
+              sourceId: docTarget.sourceId,
+              versionId: docTarget.versionId,
+              sourceTitle: leftTitle,
+              quote: (leftText || rightText).slice(0, 180),
+            },
+          }
+        : {}),
+    });
+
+    closeCompareSource();
+    setParallelBoardOpen(true);
+    pushToast({
+      kind: "success",
+      title: "已合成对比卡并写入空间白板",
+      description: "已在右侧并行空间白板展开展示。",
+    });
+  }, [resolveComparePair, parallelBoardId, docTarget, closeCompareSource, pushToast]);
+
+  const handleSynthesizeCompareToNote = useCallback(() => {
+    const { leftText, rightText, leftTitle, rightTitle } = resolveComparePair();
+    if (!leftText && !rightText) {
+      pushToast({
+        kind: "info",
+        title: "暂无可合成的对照摘录",
+        description: "请先在左右栏划词，或点击「采左栏 / 采右栏」采集观点。",
+      });
+      return;
+    }
+    const escapeCell = (s: string) =>
+      (s || "（未采集）").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
+    const leftRef = docTarget?.sourceId ? `[[source:${docTarget.sourceId}|${leftTitle}]]` : leftTitle;
+    const rightRef = compareSourceId ? `[[source:${compareSourceId}|${rightTitle}]]` : rightTitle;
+
+    const body = [
+      `| 对比维度 | 左栏 · ${escapeCell(leftTitle)} | 右栏 · ${escapeCell(rightTitle)} |`,
+      "| --- | --- | --- |",
+      `| 来源文档 | ${leftRef} | ${rightRef} |`,
+      `| 摘录要点 | ${escapeCell(leftText)} | ${escapeCell(rightText)} |`,
+      "",
+      `### 左栏观点 · ${leftTitle}`,
+      `> ${(leftText || "（未采集）").replace(/\r?\n/g, "\n> ")}`,
+      "",
+      `### 右栏观点 · ${rightTitle}`,
+      `> ${(rightText || "（未采集）").replace(/\r?\n/g, "\n> ")}`,
+      "",
+      "### 对比结论与思考",
+      "- 共识与交叉点：",
+      "- 差异与互补点：",
+    ].join("\n");
+
+    const created = useNotesExtensionStore.getState().addStandaloneNote({
+      title: `对照对比：${leftTitle} vs ${rightTitle}`,
+      body,
+      tags: ["双文档对照", "对比卡片"],
+      color: "sky",
+      sourceId: docTarget?.sourceId,
+    });
+
+    pushToast({
+      kind: "success",
+      title: "已合成双文档对比笔记",
+      action: {
+        label: "打开笔记",
+        onClick: () => navigate(`/notes?id=${encodeURIComponent(created.id)}`),
+      },
+    });
+  }, [resolveComparePair, docTarget?.sourceId, compareSourceId, pushToast, navigate]);
+
+  const handleAskBoardCardsCreated = useCallback(() => {
+    closeCompareSource();
+    setParallelBoardOpen(true);
+  }, [closeCompareSource]);
+
   const hasDoc = Boolean(docTarget?.sourceId);
   const zenActive = zenMode && hasDoc && showDocPane;
 
@@ -953,6 +1156,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
               : null
           }
+          activeSectionContext={askSectionContext}
+          activeSelectionText={askSelectionText}
+          onBoardCardsCreated={handleAskBoardCardsCreated}
         />
       ) : null;
     }
@@ -1099,6 +1305,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   }
                   onClearLocator={() => setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur))}
                   onAskSelection={handleAskSelection}
+                  onReaderMetaChange={setReaderMeta}
                   onClose={() => setShowDocPane(false)}
                 />
               </div>
@@ -1139,6 +1346,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                       ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
                       : null
                   }
+                  activeSectionContext={splitActive ? askSectionContext : null}
+                  activeSelectionText={splitActive ? askSelectionText : null}
                 />
               ) : null}
             </div>
@@ -1294,13 +1503,115 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   </button>
                 </div>
               </div>
-              <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              {/* Dual-Document Compare Capture & Card Synthesis Strip */}
+              <div
+                aria-label="双文档对比采集工具条"
+                className="px-3 py-1.5 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 shrink-0"
+              >
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink-muted)] shrink-0">
+                    <Scale className="h-3 w-3 text-[var(--accent)]" />
+                    对比采集
+                  </span>
+
+                  <div className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                    <SimpleTooltip label="采集左栏当前划词（未划词则采集左栏当前章节摘要）">
+                      <button
+                        type="button"
+                        onClick={() => handleCaptureCompareSide("left")}
+                        className={cn(
+                          "h-6 px-2 text-[11px] font-medium transition-colors inline-flex items-center gap-1",
+                          compareLeftExcerpt
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        <span>{compareLeftExcerpt ? `左栏 ${compareLeftExcerpt.length}字` : "采左栏观点"}</span>
+                      </button>
+                    </SimpleTooltip>
+                    {compareLeftExcerpt ? (
+                      <button
+                        type="button"
+                        aria-label="清空左栏采集"
+                        onClick={() => setCompareLeftExcerpt("")}
+                        className="h-6 px-1.5 bg-[var(--accent-soft)] text-[var(--accent)] hover:text-[var(--danger)] transition-colors"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    ) : null}
+                  </div>
+
+                  <div className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                    <SimpleTooltip label="采集右栏当前划词（未划词则采集右栏当前章节摘要）">
+                      <button
+                        type="button"
+                        onClick={() => handleCaptureCompareSide("right")}
+                        className={cn(
+                          "h-6 px-2 text-[11px] font-medium transition-colors inline-flex items-center gap-1",
+                          compareRightExcerpt
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        <span>{compareRightExcerpt ? `右栏 ${compareRightExcerpt.length}字` : "采右栏观点"}</span>
+                      </button>
+                    </SimpleTooltip>
+                    {compareRightExcerpt ? (
+                      <button
+                        type="button"
+                        aria-label="清空右栏采集"
+                        onClick={() => setCompareRightExcerpt("")}
+                        className="h-6 px-1.5 bg-[var(--accent-soft)] text-[var(--accent)] hover:text-[var(--danger)] transition-colors"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {compareLeftExcerpt || compareRightExcerpt ? (
+                    <button
+                      type="button"
+                      title="清空双栏采集内容"
+                      aria-label="清空双栏采集内容"
+                      onClick={() => {
+                        setCompareLeftExcerpt("");
+                        setCompareRightExcerpt("");
+                      }}
+                      className="h-6 px-1.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-0.5 transition-colors"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      清空
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleSynthesizeCompareToBoard}
+                    className="v2-pressable inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] text-[11px] font-medium transition-colors"
+                  >
+                    <Network className="h-3 w-3" />
+                    <span>合成对比卡 → 白板</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSynthesizeCompareToNote}
+                    className="v2-pressable inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[var(--bg-subtle)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] text-[11px] font-medium transition-colors"
+                  >
+                    <StickyNote className="h-3 w-3 text-[var(--warm)]" />
+                    <span>合成对比笔记</span>
+                  </button>
+                </div>
+              </div>
+              <div ref={rightComparePaneRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
                 <DocumentPane
                   key={`compare:${compareSourceId}`}
                   sourceId={compareSourceId}
                   versionId={compareSourceObj?.latest_version_id ?? undefined}
                   showPageHeader={false}
                   onAskSelection={handleAskSelection}
+                  onReaderMetaChange={setCompareReaderMeta}
                   onSendExcerptToBoard={handleSendExcerptToParallelBoard}
                   onSendImageToBoard={handleSendImageToParallelBoard}
                 />

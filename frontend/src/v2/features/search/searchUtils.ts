@@ -2,6 +2,39 @@ import type { SearchGroup, SearchItem, SearchSnippet } from "../../../types";
 
 export type SearchType = SearchGroup["type"];
 
+export type SearchTimeRange = "all" | "7d" | "30d" | "90d";
+
+export const SEARCH_TIME_RANGE_OPTIONS: ReadonlyArray<{
+  value: SearchTimeRange;
+  label: string;
+}> = [
+  { value: "all", label: "全部时间" },
+  { value: "7d", label: "近 7 天" },
+  { value: "30d", label: "近 30 天" },
+  { value: "90d", label: "近 90 天" },
+];
+
+const SEARCH_TIME_RANGE_SET: ReadonlySet<string> = new Set(
+  SEARCH_TIME_RANGE_OPTIONS.map((option) => option.value),
+);
+
+export function parseSearchTimeRangeParam(raw: string | null | undefined): SearchTimeRange {
+  const clean = (raw ?? "").trim().toLowerCase();
+  if (SEARCH_TIME_RANGE_SET.has(clean)) {
+    return clean as SearchTimeRange;
+  }
+  return "all";
+}
+
+export function parseSearchTitleOnlyParam(raw: string | null | undefined): boolean {
+  const clean = (raw ?? "").trim().toLowerCase();
+  return clean === "1" || clean === "true";
+}
+
+export function parseSearchSpaceParam(raw: string | null | undefined): string {
+  return (raw ?? "").trim();
+}
+
 export type SearchResultEntry = {
   type: SearchType;
   item: SearchItem;

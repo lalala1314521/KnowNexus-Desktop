@@ -22,6 +22,7 @@ export type BoardGroup = {
 };
 
 export const NEXUS_IMAGE_MIME = "application/x-knownexus-image";
+export const NEXUS_CONCEPT_MIME = "application/x-knownexus-concept";
 
 export type DroppedImagePayload = {
   imageUrl: string;
@@ -29,6 +30,11 @@ export type DroppedImagePayload = {
   sourceId?: string;
   versionId?: string;
   sourceTitle?: string;
+};
+
+export type DroppedConceptPayload = {
+  nodeId: string;
+  label: string;
 };
 
 export type BoardNodeMeta = {
@@ -642,78 +648,275 @@ export function cleanKnowledgeNodePreview(raw: string | undefined | null): strin
   return text;
 }
 
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function perpendicularDistance(
+  point: readonly [number, number],
+  lineStart: readonly [number, number],
+  lineEnd: readonly [number, number],
+): number {
+  const dx = lineEnd[0] - lineStart[0];
+  const dy = lineEnd[1] - lineStart[1];
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-9) {
+    return Math.hypot(point[0] - lineStart[0], point[1] - lineStart[1]);
+  }
+  const area2 = Math.abs(dy * point[0] - dx * point[1] + lineEnd[0] * lineStart[1] - lineEnd[1] * lineStart[0]);
+  return area2 / Math.sqrt(lenSq);
+}
+
+/**
+ * Ramer-Douglas-Peucker simplification to denoise high-frequency pointer jitter
+ * while preserving intentional corners and endpoints.
+ */
+export function rdpSimplifyPoints(
+  points: ReadonlyArray<[number, number]>,
+  epsilon = 2.0,
+): Array<[number, number]> {
+  if (points.length <= 2) {
+    return points.map(([x, y]) => [round1(x), round1(y)]);
+  }
+  const tol = Math.max(0, Number.isFinite(epsilon) ? epsilon : 2.0);
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+
+  const stack: Array<[number, number]> = [[0, points.length - 1]];
+  while (stack.length > 0) {
+    const range = stack.pop();
+    if (!range) break;
+    const [startIdx, endIdx] = range;
+    if (endIdx - startIdx <= 1) continue;
+
+    let maxDist = -1;
+    let maxIdx = -1;
+    const startPt = points[startIdx];
+    const endPt = points[endIdx];
+    for (let i = startIdx + 1; i < endIdx; i += 1) {
+      const dist = perpendicularDistance(points[i], startPt, endPt);
+      if (dist > maxDist) {
+        maxDist = dist;
+        maxIdx = i;
+      }
+    }
+
+    if (maxDist > tol && maxIdx > startIdx && maxIdx < endIdx) {
+      keep[maxIdx] = 1;
+      stack.push([startIdx, maxIdx], [maxIdx, endIdx]);
+    }
+  }
+
+  const out: Array<[number, number]> = [];
+  for (let i = 0; i < points.length; i += 1) {
+    if (keep[i]) {
+      out.push([round1(points[i][0]), round1(points[i][1])]);
+    }
+  }
+  return out;
+}
+
+/**
+ * Chaikin corner-cutting subdivision (preserving first & last endpoints)
+ * to turn angular polylines into organic, silky curves.
+ */
+export function smoothStrokePoints(
+  points: ReadonlyArray<[number, number]>,
+  iterations = 2,
+): Array<[number, number]> {
+  if (points.length <= 2 || iterations <= 0) {
+    return points.map(([x, y]) => [round2(x), round2(y)]);
+  }
+  const passes = Math.min(4, Math.max(0, Math.floor(iterations)));
+  let current: Array<[number, number]> = points.map(([x, y]) => [x, y]);
+
+  for (let iter = 0; iter < passes; iter += 1) {
+    const next: Array<[number, number]> = [[current[0][0], current[0][1]]];
+    for (let i = 0; i < current.length - 1; i += 1) {
+      const [x0, y0] = current[i];
+      const [x1, y1] = current[i + 1];
+      next.push([0.75 * x0 + 0.25 * x1, 0.75 * y0 + 0.25 * y1]);
+      next.push([0.25 * x0 + 0.75 * x1, 0.25 * y0 + 0.75 * y1]);
+    }
+    const last = current[current.length - 1];
+    next.push([last[0], last[1]]);
+    current = next;
+  }
+
+  return current.map(([x, y]) => [round2(x), round2(y)]);
+}
+
+export type CubicBezierSegment = [number, number, number, number, number, number];
+
+/**
+ * Convert raw stroke points into smooth Catmull-Rom cubic Bezier segments
+ * after a light Chaikin pass. Shared by SVG live rendering and Canvas 2D poster export.
+ */
+export function buildSmoothCubicSegments(
+  points: ReadonlyArray<[number, number]>,
+): { start: [number, number]; segments: CubicBezierSegment[] } | null {
+  if (points.length === 0) return null;
+  if (points.length === 1) {
+    return { start: [round1(points[0][0]), round1(points[0][1])], segments: [] };
+  }
+  if (points.length === 2) {
+    const [x0, y0] = points[0];
+    const [x1, y1] = points[1];
+    return {
+      start: [round1(x0), round1(y0)],
+      segments: [[round1(x0), round1(y0), round1(x1), round1(y1), round1(x1), round1(y1)]],
+    };
+  }
+
+  const smoothed = smoothStrokePoints(points, 1);
+  const n = smoothed.length;
+  const segments: CubicBezierSegment[] = [];
+
+  for (let i = 0; i < n - 1; i += 1) {
+    const p0 = smoothed[Math.max(0, i - 1)];
+    const p1 = smoothed[i];
+    const p2 = smoothed[i + 1];
+    const p3 = smoothed[Math.min(n - 1, i + 2)];
+
+    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const cp1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const cp2y = p2[1] - (p3[1] - p1[1]) / 6;
+
+    segments.push([
+      round1(cp1x),
+      round1(cp1y),
+      round1(cp2x),
+      round1(cp2y),
+      round1(p2[0]),
+      round1(p2[1]),
+    ]);
+  }
+
+  return {
+    start: [round1(smoothed[0][0]), round1(smoothed[0][1])],
+    segments,
+  };
+}
+
 /** Simplify raw pointer points by minimum Euclidean distance to keep SVG paths & JSON compact. */
 export function simplifyStrokePoints(
   points: ReadonlyArray<[number, number]>,
   minDist = 2.5,
 ): Array<[number, number]> {
   if (points.length <= 2) {
-    return points.map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]);
+    return points.map(([x, y]) => [round1(x), round1(y)]);
   }
   const minDistSq = minDist * minDist;
-  const out: Array<[number, number]> = [
-    [Math.round(points[0][0] * 10) / 10, Math.round(points[0][1] * 10) / 10],
-  ];
+  const out: Array<[number, number]> = [[round1(points[0][0]), round1(points[0][1])]];
   let last = points[0];
   for (let i = 1; i < points.length - 1; i += 1) {
     const pt = points[i];
     const dx = pt[0] - last[0];
     const dy = pt[1] - last[1];
     if (dx * dx + dy * dy >= minDistSq) {
-      out.push([Math.round(pt[0] * 10) / 10, Math.round(pt[1] * 10) / 10]);
+      out.push([round1(pt[0]), round1(pt[1])]);
       last = pt;
     }
   }
   const tail = points[points.length - 1];
-  out.push([Math.round(tail[0] * 10) / 10, Math.round(tail[1] * 10) / 10]);
+  out.push([round1(tail[0]), round1(tail[1])]);
   return out;
 }
 
-/** Convert world-coordinate stroke points into a smooth quadratic-midpoint SVG path string. */
+/** Convert world-coordinate stroke points into a smooth Catmull-Rom cubic Bezier SVG path string. */
 export function buildSmoothSvgPath(points: ReadonlyArray<[number, number]>): string {
   if (points.length === 0) return "";
-  if (points.length === 1) return `M ${points[0][0]} ${points[0][1]}`;
+  if (points.length === 1) return `M ${round1(points[0][0])} ${round1(points[0][1])}`;
   if (points.length === 2) {
-    return `M ${points[0][0]} ${points[0][1]} L ${points[1][0]} ${points[1][1]}`;
+    return `M ${round1(points[0][0])} ${round1(points[0][1])} L ${round1(points[1][0])} ${round1(points[1][1])}`;
   }
-  let d = `M ${points[0][0]} ${points[0][1]}`;
-  for (let i = 1; i < points.length - 1; i += 1) {
-    const [x0, y0] = points[i];
-    const [x1, y1] = points[i + 1];
-    const mx = Math.round(((x0 + x1) / 2) * 10) / 10;
-    const my = Math.round(((y0 + y1) / 2) * 10) / 10;
-    d += ` Q ${x0} ${y0} ${mx} ${my}`;
+  const cubic = buildSmoothCubicSegments(points);
+  if (!cubic) return "";
+  let d = `M ${cubic.start[0]} ${cubic.start[1]}`;
+  for (const [cx1, cy1, cx2, cy2, x, y] of cubic.segments) {
+    d += ` C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x} ${y}`;
   }
-  const [lx, ly] = points[points.length - 1];
-  d += ` L ${lx} ${ly}`;
   return d;
 }
 
-/** Build a clean open arrowhead SVG path anchored at the end of a freehand arrow stroke. */
+export type ArrowHeadGeometry = {
+  tip: [number, number];
+  leftWing: [number, number];
+  leftCtrl: [number, number];
+  rightWing: [number, number];
+  rightCtrl: [number, number];
+};
+
+/** Compute curved double-wing arrowhead geometry using a ~28px arc-length lookback tangent. */
+export function computeArrowHeadGeometry(
+  points: ReadonlyArray<[number, number]>,
+  strokeWidth = 4,
+): ArrowHeadGeometry | null {
+  if (points.length < 2) return null;
+  const tip: [number, number] = [round1(points[points.length - 1][0]), round1(points[points.length - 1][1])];
+  const targetArc = 28;
+  let accumulated = 0;
+  let ref: [number, number] = [points[0][0], points[0][1]];
+
+  for (let i = points.length - 2; i >= 0; i -= 1) {
+    const curr = points[i + 1];
+    const prev = points[i];
+    const segLen = Math.hypot(curr[0] - prev[0], curr[1] - prev[1]);
+    if (segLen <= 1e-6) continue;
+    if (accumulated + segLen >= targetArc) {
+      const remain = targetArc - accumulated;
+      const t = remain / segLen;
+      ref = [curr[0] + (prev[0] - curr[0]) * t, curr[1] + (prev[1] - curr[1]) * t];
+      break;
+    }
+    accumulated += segLen;
+    ref = [prev[0], prev[1]];
+  }
+
+  const dx = tip[0] - ref[0];
+  const dy = tip[1] - ref[1];
+  if (dx * dx + dy * dy <= 1e-6) return null;
+
+  const angle = Math.atan2(dy, dx);
+  const headLen = Math.max(14, strokeWidth * 3.6);
+  const spread = Math.PI / 5.4;
+  const ctrlLen = headLen * 0.54;
+  const ctrlSpread = spread * 0.64;
+
+  const leftWing: [number, number] = [
+    round1(tip[0] - headLen * Math.cos(angle - spread)),
+    round1(tip[1] - headLen * Math.sin(angle - spread)),
+  ];
+  const leftCtrl: [number, number] = [
+    round1(tip[0] - ctrlLen * Math.cos(angle - ctrlSpread)),
+    round1(tip[1] - ctrlLen * Math.sin(angle - ctrlSpread)),
+  ];
+  const rightWing: [number, number] = [
+    round1(tip[0] - headLen * Math.cos(angle + spread)),
+    round1(tip[1] - headLen * Math.sin(angle + spread)),
+  ];
+  const rightCtrl: [number, number] = [
+    round1(tip[0] - ctrlLen * Math.cos(angle + ctrlSpread)),
+    round1(tip[1] - ctrlLen * Math.sin(angle + ctrlSpread)),
+  ];
+
+  return { tip, leftWing, leftCtrl, rightWing, rightCtrl };
+}
+
+/** Build a graceful curved-wing open arrowhead SVG path anchored at the end of a freehand arrow stroke. */
 export function buildArrowHeadPath(
   points: ReadonlyArray<[number, number]>,
   strokeWidth = 4,
 ): string {
-  if (points.length < 2) return "";
-  const tip = points[points.length - 1];
-  // Look back a few points so slight hand jitter at pointer-up doesn't skew the arrowhead angle.
-  let ref = points[points.length - 2];
-  for (let i = points.length - 2; i >= 0; i -= 1) {
-    const dx = tip[0] - points[i][0];
-    const dy = tip[1] - points[i][1];
-    if (dx * dx + dy * dy >= 64) {
-      ref = points[i];
-      break;
-    }
-  }
-  const angle = Math.atan2(tip[1] - ref[1], tip[0] - ref[0]);
-  const headLen = Math.max(12, strokeWidth * 3.4);
-  const spread = Math.PI / 6;
-  const x1 = Math.round((tip[0] - headLen * Math.cos(angle - spread)) * 10) / 10;
-  const y1 = Math.round((tip[1] - headLen * Math.sin(angle - spread)) * 10) / 10;
-  const x2 = Math.round((tip[0] - headLen * Math.cos(angle + spread)) * 10) / 10;
-  const y2 = Math.round((tip[1] - headLen * Math.sin(angle + spread)) * 10) / 10;
-  return `M ${x1} ${y1} L ${tip[0]} ${tip[1]} L ${x2} ${y2}`;
+  const geo = computeArrowHeadGeometry(points, strokeWidth);
+  if (!geo) return "";
+  return `M ${geo.leftWing[0]} ${geo.leftWing[1]} Q ${geo.leftCtrl[0]} ${geo.leftCtrl[1]} ${geo.tip[0]} ${geo.tip[1]} Q ${geo.rightCtrl[0]} ${geo.rightCtrl[1]} ${geo.rightWing[0]} ${geo.rightWing[1]}`;
 }
 
 /** Segment-distance hit test used by the whiteboard eraser tool. */
@@ -1055,4 +1258,287 @@ export function toRelativePoint(absPos: BoardPoint, group: BoardGroup): BoardPoi
     x: Math.max(8, snapToGridValue(absPos.x - group.x)),
     y: Math.max(44, snapToGridValue(absPos.y - group.y)),
   };
+}
+
+export type BoardMarkdownExportConcept = {
+  id: string;
+  label: string;
+  nodeType?: string | null;
+  note?: string | null;
+};
+
+export type BoardMarkdownExportInput = {
+  title: string;
+  overlay: GraphBoardOverlay;
+  visibleConcepts?: ReadonlyArray<BoardMarkdownExportConcept>;
+  conceptPositions?: ReadonlyMap<string, BoardPoint> | Record<string, BoardPoint>;
+};
+
+function compareReadingOrder(a: { x: number; y: number }, b: { x: number; y: number }): number {
+  if (Math.abs(a.y - b.y) > 48) return a.y - b.y;
+  return a.x - b.x;
+}
+
+function formatBlockquote(text: string): string[] {
+  return text
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .split("\n")
+    .map((line) => `> ${line.trim()}`);
+}
+
+function formatPinnedNoteMarkdown(note: BoardPinnedNote, numberedPrefix?: string): string[] {
+  const lines: string[] = [];
+  const prefix = numberedPrefix ?? "-";
+  const title = note.title.trim();
+  const body = note.body.replace(/\r\n/g, "\n").trim();
+
+  if (note.kind === "image" && note.imageUrl) {
+    const alt = (note.imageAlt || title || "白板图片").replace(/[[\]]/g, "");
+    lines.push(`![${alt}](${note.imageUrl})`);
+    if (title && title !== alt) {
+      lines.push(`${prefix} **${title}**${body ? `：${body.replace(/\n+/g, " ")}` : ""}`);
+    } else if (body) {
+      lines.push(`${prefix} ${body.replace(/\n+/g, " ")}`);
+    }
+    return lines;
+  }
+
+  if (note.kind === "link" && note.linkUrl) {
+    const linkLabel = title || note.linkUrl;
+    lines.push(`${prefix} [${linkLabel}](${note.linkUrl})${body ? ` — ${body.replace(/\n+/g, " ")}` : ""}`);
+    return lines;
+  }
+
+  const isExcerpt = note.kind === "excerpt" || Boolean(note.sourceAnchor);
+  if (isExcerpt) {
+    const heading = title || note.sourceAnchor?.sourceTitle || "原文摘录";
+    const pageTag =
+      typeof note.sourceAnchor?.page === "number" && Number.isFinite(note.sourceAnchor.page)
+        ? `（第 ${note.sourceAnchor.page} 页）`
+        : "";
+    lines.push(`${prefix} **${heading}**${pageTag}`);
+    const quote = note.sourceAnchor?.quote?.trim();
+    if (quote) {
+      lines.push(...formatBlockquote(quote));
+    }
+    if (body) {
+      lines.push(`  ${body.replace(/\n+/g, "\n  ")}`);
+    }
+    return lines;
+  }
+
+  if (title && body) {
+    const bodyLines = body.split("\n");
+    if (bodyLines.length === 1) {
+      lines.push(`${prefix} **${title}**：${bodyLines[0]}`);
+    } else {
+      lines.push(`${prefix} **${title}**`);
+      for (const bl of bodyLines) {
+        if (bl.trim()) lines.push(`  ${bl}`);
+      }
+    }
+  } else if (title) {
+    lines.push(`${prefix} **${title}**`);
+  } else if (body) {
+    const bodyLines = body.split("\n");
+    lines.push(`${prefix} ${bodyLines[0]}`);
+    for (let i = 1; i < bodyLines.length; i += 1) {
+      if (bodyLines[i].trim()) lines.push(`  ${bodyLines[i]}`);
+    }
+  }
+  return lines;
+}
+
+function formatConceptMarkdown(
+  concept: BoardMarkdownExportConcept,
+  meta: BoardNodeMeta | undefined,
+): string {
+  const customNote = meta?.customNote?.trim();
+  const notePreview = customNote || cleanKnowledgeNodePreview(concept.note);
+  return `- **${concept.label}**${notePreview ? `：${notePreview}` : ""}`;
+}
+
+/**
+ * Export a spatial board into a clean, topologically ordered structured Markdown note:
+ * - Splits chapters by horizontal dividers (sorted by Y)
+ * - Orders groups, stacks, free/excerpt/image/link cards, and visible concepts in reading order
+ * - Appends a concise summary of custom relationship edges
+ */
+export function exportBoardToStructuredMarkdown(input: BoardMarkdownExportInput): string {
+  const { overlay } = input;
+  const cleanTitle = (input.title || "未命名白板").trim() || "未命名白板";
+  const visibleConcepts = input.visibleConcepts ?? [];
+
+  const pinnedById = new Map(overlay.pinnedNotes.map((pn) => [pn.id, pn]));
+  const stackedIds = new Set<string>();
+  for (const st of overlay.stacks) {
+    for (const id of st.itemIds) stackedIds.add(id);
+  }
+  const groupById = new Map(overlay.groups.map((g) => [g.id, g]));
+  const stackById = new Map(overlay.stacks.map((st) => [st.id, st]));
+  const conceptById = new Map(visibleConcepts.map((c) => [c.id, c]));
+
+  const readConceptPos = (id: string): BoardPoint => {
+    const saved = overlay.positions[id];
+    if (saved) return saved;
+    const extra = input.conceptPositions;
+    if (extra) {
+      if ("get" in extra && typeof extra.get === "function") {
+        const hit = extra.get(id);
+        if (hit) return hit;
+      } else {
+        const record = extra as Record<string, BoardPoint>;
+        const hit = record[id];
+        if (hit) return hit;
+      }
+    }
+    return { x: 0, y: 0 };
+  };
+
+  type GroupChild =
+    | { kind: "note"; x: number; y: number; note: BoardPinnedNote }
+    | { kind: "concept"; x: number; y: number; concept: BoardMarkdownExportConcept };
+
+  const groupChildren = new Map<string, GroupChild[]>();
+  for (const g of overlay.groups) groupChildren.set(g.id, []);
+
+  type TopLevelEntry =
+    | { kind: "group"; x: number; y: number; group: BoardGroup }
+    | { kind: "stack"; x: number; y: number; stack: BoardStack }
+    | { kind: "note"; x: number; y: number; note: BoardPinnedNote }
+    | { kind: "concept"; x: number; y: number; concept: BoardMarkdownExportConcept };
+
+  const topEntries: TopLevelEntry[] = [];
+
+  for (const g of overlay.groups) {
+    topEntries.push({ kind: "group", x: g.x, y: g.y, group: g });
+  }
+  for (const st of overlay.stacks) {
+    topEntries.push({ kind: "stack", x: st.x, y: st.y, stack: st });
+  }
+  for (const pn of overlay.pinnedNotes) {
+    if (stackedIds.has(pn.id)) continue;
+    const parentId = overlay.node_meta[pn.id]?.parentId;
+    if (parentId && groupById.has(parentId)) {
+      groupChildren.get(parentId)?.push({ kind: "note", x: pn.x, y: pn.y, note: pn });
+    } else {
+      topEntries.push({ kind: "note", x: pn.x, y: pn.y, note: pn });
+    }
+  }
+  for (const concept of visibleConcepts) {
+    const pos = readConceptPos(concept.id);
+    const parentId = overlay.node_meta[concept.id]?.parentId;
+    if (parentId && groupById.has(parentId)) {
+      groupChildren.get(parentId)?.push({ kind: "concept", x: pos.x, y: pos.y, concept });
+    } else {
+      topEntries.push({ kind: "concept", x: pos.x, y: pos.y, concept });
+    }
+  }
+
+  const renderEntryLines = (entry: TopLevelEntry): string[] => {
+    if (entry.kind === "group") {
+      const children = (groupChildren.get(entry.group.id) ?? []).sort(compareReadingOrder);
+      const block: string[] = [`### ${entry.group.title || "未命名分组"}`, ""];
+      if (children.length === 0) {
+        block.push("- （空分组）");
+      } else {
+        for (const ch of children) {
+          if (ch.kind === "note") {
+            block.push(...formatPinnedNoteMarkdown(ch.note));
+          } else {
+            block.push(formatConceptMarkdown(ch.concept, overlay.node_meta[ch.concept.id]));
+          }
+        }
+      }
+      return block;
+    }
+    if (entry.kind === "stack") {
+      const items = entry.stack.itemIds
+        .map((id) => pinnedById.get(id))
+        .filter((item): item is BoardPinnedNote => Boolean(item));
+      const block: string[] = [`### ${entry.stack.title || "卡片栈"}`, ""];
+      if (items.length === 0) {
+        block.push("- （空卡片栈）");
+      } else {
+        items.forEach((item, idx) => {
+          block.push(...formatPinnedNoteMarkdown(item, `${idx + 1}.`));
+        });
+      }
+      return block;
+    }
+    if (entry.kind === "note") {
+      return formatPinnedNoteMarkdown(entry.note);
+    }
+    return [formatConceptMarkdown(entry.concept, overlay.node_meta[entry.concept.id])];
+  };
+
+  const out: string[] = [`# ${cleanTitle}`, ""];
+  const sortedDividers = [...overlay.dividers].sort((a, b) => a.y - b.y);
+
+  const appendEntries = (entries: TopLevelEntry[]) => {
+    const sorted = [...entries].sort(compareReadingOrder);
+    for (const entry of sorted) {
+      const lines = renderEntryLines(entry);
+      if (lines.length === 0) continue;
+      if (entry.kind === "group" || entry.kind === "stack") {
+        if (out[out.length - 1] !== "") out.push("");
+        out.push(...lines, "");
+      } else {
+        out.push(...lines);
+      }
+    }
+  };
+
+  if (sortedDividers.length === 0) {
+    if (topEntries.length === 0 && overlay.customEdges.length === 0) {
+      out.push("（当前白板暂无内容）");
+    } else {
+      appendEntries(topEntries);
+    }
+  } else {
+    const leading = topEntries.filter((e) => e.y < sortedDividers[0].y);
+    if (leading.length > 0) {
+      appendEntries(leading);
+      if (out[out.length - 1] !== "") out.push("");
+    }
+    for (let i = 0; i < sortedDividers.length; i += 1) {
+      const div = sortedDividers[i];
+      const nextY = i + 1 < sortedDividers.length ? sortedDividers[i + 1].y : Infinity;
+      const chapterEntries = topEntries.filter((e) => e.y >= div.y && e.y < nextY);
+      if (out[out.length - 1] !== "") out.push("");
+      out.push(`## ${div.title || `章节 ${i + 1}`}`, "");
+      if (chapterEntries.length > 0) {
+        appendEntries(chapterEntries);
+      }
+    }
+  }
+
+  if (overlay.customEdges.length > 0) {
+    const resolveLabel = (id: string): string => {
+      const concept = conceptById.get(id);
+      if (concept) return concept.label;
+      const note = pinnedById.get(id);
+      if (note) return note.title.trim() || note.sourceAnchor?.sourceTitle || note.body.trim().slice(0, 24) || "卡片";
+      const grp = groupById.get(id);
+      if (grp) return grp.title;
+      const st = stackById.get(id);
+      if (st) return st.title;
+      return id;
+    };
+    if (out[out.length - 1] !== "") out.push("");
+    out.push("## 核心连线摘要", "");
+    for (const ce of overlay.customEdges) {
+      const fromLabel = resolveLabel(ce.from);
+      const toLabel = resolveLabel(ce.to);
+      const arrow = ce.directed === false ? "↔" : "→";
+      const relTag = ce.label.trim() ? ` [${ce.label.trim()}] ` : " ";
+      out.push(`- **${fromLabel}** ${arrow}${relTag}**${toLabel}**`);
+    }
+  }
+
+  return out
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }

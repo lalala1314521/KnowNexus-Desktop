@@ -1,14 +1,22 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { api } from "../../../api";
-import { normalizeSearchTypes, type SearchType } from "./searchUtils";
+import {
+  normalizeSearchTypes,
+  type SearchTimeRange,
+  type SearchType,
+} from "./searchUtils";
 
 export {
+  SEARCH_TIME_RANGE_OPTIONS,
   SEARCH_TYPE_LABELS,
   SEARCH_TYPE_ORDER,
   flattenSearchGroups,
   isSearchType,
   normalizeSearchTypes,
+  parseSearchSpaceParam,
+  parseSearchTimeRangeParam,
+  parseSearchTitleOnlyParam,
   parseSearchTypeParam,
   searchEntryKey,
   searchItemHref,
@@ -16,6 +24,7 @@ export {
   sliceSnippetRanges,
   sourceLocatorHref,
   type SearchResultEntry,
+  type SearchTimeRange,
   type SearchType,
   type SnippetSegment,
 } from "./searchUtils";
@@ -23,6 +32,9 @@ export {
 export type UseSearchQueryOptions = {
   limit?: number;
   enabled?: boolean;
+  spaceId?: string;
+  timeRange?: SearchTimeRange;
+  titleOnly?: boolean;
 };
 
 export const SEARCH_DEBOUNCE_MS = 200;
@@ -50,15 +62,43 @@ export function useSearchQuery(
   types: readonly SearchType[] = [],
   options: UseSearchQueryOptions = {},
 ) {
-  const { limit = 20, enabled = true } = options;
+  const {
+    limit = 20,
+    enabled = true,
+    spaceId = "",
+    timeRange = "all",
+    titleOnly = false,
+  } = options;
   const trimmedQuery = query.trim();
   const debouncedQuery = useDebouncedValue(trimmedQuery, SEARCH_DEBOUNCE_MS).trim();
   const orderedTypes = normalizeSearchTypes(types);
   const typesKey = orderedTypes.join(",");
+  const cleanSpaceId = spaceId.trim();
 
   const result = useQuery({
-    queryKey: ["search", { q: debouncedQuery, types: typesKey, limit }] as const,
-    queryFn: ({ signal }) => api.search(debouncedQuery, { types: orderedTypes, limit }, signal),
+    queryKey: [
+      "search",
+      {
+        q: debouncedQuery,
+        types: typesKey,
+        limit,
+        spaceId: cleanSpaceId,
+        timeRange,
+        titleOnly,
+      },
+    ] as const,
+    queryFn: ({ signal }) =>
+      api.search(
+        debouncedQuery,
+        {
+          types: orderedTypes,
+          limit,
+          ...(cleanSpaceId ? { spaceId: cleanSpaceId } : {}),
+          ...(timeRange !== "all" ? { timeRange } : {}),
+          ...(titleOnly ? { titleOnly: true } : {}),
+        },
+        signal,
+      ),
     enabled: enabled && debouncedQuery.length > 0,
     staleTime: 30_000,
     retry: 1,

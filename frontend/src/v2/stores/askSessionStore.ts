@@ -47,6 +47,7 @@ export type V2AskTurn = {
   role: "user" | "assistant";
   text: string;
   at: string;
+  focusLabel?: string;
   citations?: V2Citation[];
   webUsed?: boolean;
   hasSources?: boolean;
@@ -65,7 +66,11 @@ export type V2AskSession = {
   webEnabled: boolean;
   reasoningEffort: AskReasoningEffort;
   updatedAt: string;
+  customTitle?: string;
+  pinned?: boolean;
 };
+
+export type AskSessionRecord = V2AskSession;
 
 export type V2AskRunStatus = "idle" | "running" | "cancelling" | "error" | "cancelled";
 
@@ -78,6 +83,8 @@ export type V2AskRuntime = {
   liveContextUsage: AskContextUsage | null;
   error: string;
   lastQuestion: string;
+  lastPromptOverride?: string;
+  lastFocusLabel?: string;
   startedAt: number | null;
 };
 
@@ -161,6 +168,41 @@ export function sanitizeAskTurns(rawTurns: unknown): V2AskTurn[] {
   return out;
 }
 
+export function sanitizeSession(raw: unknown): V2AskSession | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const s = raw as Partial<V2AskSession>;
+  if (typeof s.threadId !== "string" || !s.scope || !Array.isArray(s.turns)) return null;
+  const cleanCustomTitle =
+    typeof s.customTitle === "string" && s.customTitle.trim()
+      ? s.customTitle.trim().slice(0, 80)
+      : undefined;
+  return {
+    threadId: s.threadId,
+    scope: {
+      kind: s.scope.kind === "source" || s.scope.kind === "selected" ? s.scope.kind : "all",
+      label: typeof s.scope.label === "string" ? s.scope.label : "全部资料",
+      sourceIds: Array.isArray(s.scope.sourceIds) ? s.scope.sourceIds : [],
+      sourceVersionIds: Array.isArray(s.scope.sourceVersionIds) ? s.scope.sourceVersionIds : [],
+      sourceScopeId: typeof s.scope.sourceScopeId === "string" ? s.scope.sourceScopeId : null,
+    },
+    turns: sanitizeAskTurns(s.turns),
+    draft: typeof s.draft === "string" ? s.draft : "",
+    webEnabled: Boolean(s.webEnabled),
+    reasoningEffort: normalizeReasoningEffort(s.reasoningEffort),
+    updatedAt: typeof s.updatedAt === "string" ? s.updatedAt : new Date().toISOString(),
+    ...(cleanCustomTitle ? { customTitle: cleanCustomTitle } : {}),
+    ...(s.pinned ? { pinned: true } : {}),
+  };
+}
+
+export function sortAskSessions(sessions: ReadonlyArray<V2AskSession>): V2AskSession[] {
+  return [...sessions].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
 function readStoredSessions(): Record<string, V2AskSession> {
   try {
     const raw = window.localStorage.getItem(STORE_KEY) || window.localStorage.getItem(LEGACY_KEY);
@@ -169,24 +211,8 @@ function readStoredSessions(): Record<string, V2AskSession> {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const out: Record<string, V2AskSession> = {};
     for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
-      const s = val as Partial<V2AskSession>;
-      if (typeof s.threadId !== "string" || !s.scope || !Array.isArray(s.turns)) continue;
-      out[key] = {
-        threadId: s.threadId,
-        scope: {
-          kind: s.scope.kind === "source" || s.scope.kind === "selected" ? s.scope.kind : "all",
-          label: typeof s.scope.label === "string" ? s.scope.label : "全部资料",
-          sourceIds: Array.isArray(s.scope.sourceIds) ? s.scope.sourceIds : [],
-          sourceVersionIds: Array.isArray(s.scope.sourceVersionIds) ? s.scope.sourceVersionIds : [],
-          sourceScopeId: typeof s.scope.sourceScopeId === "string" ? s.scope.sourceScopeId : null,
-        },
-        turns: sanitizeAskTurns(s.turns),
-        draft: typeof s.draft === "string" ? s.draft : "",
-        webEnabled: Boolean(s.webEnabled),
-        reasoningEffort: normalizeReasoningEffort(s.reasoningEffort),
-        updatedAt: typeof s.updatedAt === "string" ? s.updatedAt : new Date().toISOString(),
-      };
+      const clean = sanitizeSession(val);
+      if (clean) out[key] = clean;
     }
     return out;
   } catch {
@@ -226,6 +252,8 @@ function scheduleAskSessionSync(session: V2AskSession): void {
           draft: latest.draft,
           webEnabled: latest.webEnabled,
           reasoningEffort: latest.reasoningEffort,
+          ...(latest.pinned ? { pinned: true } : {}),
+          ...(latest.customTitle ? { customTitle: latest.customTitle } : {}),
         },
         messages: latest.turns as unknown as Array<Record<string, unknown>>,
       })
@@ -278,6 +306,16 @@ export function mergeHydratedAskSessions(
     const localIsNewer = cleanLocal.updatedAt > remoteSession.updatedAt;
     if (hasPendingSync || isRunning || localHasMoreTurns || localIsNewer) {
       merged[threadId] = cleanLocal;
+    } else if (cleanLocal.pinned || cleanLocal.customTitle) {
+      merged[threadId] = {
+        ...remoteSession,
+        ...(remoteSession.pinned !== undefined ? {} : cleanLocal.pinned ? { pinned: true } : {}),
+        ...(remoteSession.customTitle
+          ? {}
+          : cleanLocal.customTitle
+            ? { customTitle: cleanLocal.customTitle }
+            : {}),
+      };
     }
   }
 
@@ -285,6 +323,8 @@ export function mergeHydratedAskSessions(
 }
 
 export function sessionDisplayTitle(session: V2AskSession): string {
+  const custom = typeof session.customTitle === "string" ? session.customTitle.trim() : "";
+  if (custom) return custom.slice(0, 80);
   return resolveAskSessionTitle(session);
 }
 
@@ -344,12 +384,14 @@ export function citationsFromAskResult(result: AskResult, threadId: string): V2C
   });
 }
 
-export function makeUserTurn(text: string): V2AskTurn {
+export function makeUserTurn(text: string, focusLabel?: string): V2AskTurn {
+  const cleanFocus = typeof focusLabel === "string" ? focusLabel.trim() : "";
   return {
     id: makeId("u"),
     role: "user",
     text,
     at: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
+    ...(cleanFocus ? { focusLabel: cleanFocus } : {}),
   };
 }
 
@@ -397,12 +439,19 @@ type AskStoreState = {
   createSession: (scope: V2AskScope, initialDraft?: string) => V2AskSession;
   ensureSourceSession: (scope: V2AskScope) => V2AskSession;
   updateSession: (threadId: string, updater: (session: V2AskSession) => V2AskSession) => void;
+  renameSession: (threadId: string, title: string) => void;
+  togglePinSession: (threadId: string) => void;
   deleteSession: (threadId: string) => void;
   hydrateFromWorkspace: (sessions: Record<string, V2AskSession>) => void;
   submitQuestion: (
     threadId: string,
     rawQuestion: string,
-    options?: { isRetry?: boolean; replaceFromIndex?: number },
+    options?: {
+      isRetry?: boolean;
+      replaceFromIndex?: number;
+      promptOverride?: string;
+      focusLabel?: string;
+    },
   ) => Promise<void>;
   cancelQuestion: (threadId: string) => void;
   clearRuntimeError: (threadId: string) => void;
@@ -475,6 +524,37 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       persistSessions(next);
       set({ sessions: next });
       scheduleAskSessionSync(updated);
+    },
+
+    renameSession: (threadId, title) => {
+      const current = get().sessions[threadId];
+      if (!current) return;
+      const cleanTitle = (title ?? "").trim().slice(0, 80);
+      const nextSession: V2AskSession = { ...current };
+      if (cleanTitle) {
+        nextSession.customTitle = cleanTitle;
+      } else {
+        delete nextSession.customTitle;
+      }
+      const next = { ...get().sessions, [threadId]: nextSession };
+      persistSessions(next);
+      set({ sessions: next });
+      scheduleAskSessionSync(nextSession);
+    },
+
+    togglePinSession: (threadId) => {
+      const current = get().sessions[threadId];
+      if (!current) return;
+      const nextSession: V2AskSession = { ...current };
+      if (current.pinned) {
+        delete nextSession.pinned;
+      } else {
+        nextSession.pinned = true;
+      }
+      const next = { ...get().sessions, [threadId]: nextSession };
+      persistSessions(next);
+      set({ sessions: next });
+      scheduleAskSessionSync(nextSession);
     },
 
     deleteSession: (threadId) => {
@@ -563,6 +643,8 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
 
       const isRetry = options?.isRetry === true;
       const replaceFromIndex = options?.replaceFromIndex;
+      const promptToSend = options?.promptOverride?.trim() || question;
+      const focusLabel = options?.focusLabel?.trim() || undefined;
 
       setThreadRuntime(threadId, () => ({
         status: "running",
@@ -573,19 +655,21 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         liveContextUsage: null,
         error: "",
         lastQuestion: question,
+        lastPromptOverride: promptToSend !== question ? promptToSend : undefined,
+        lastFocusLabel: focusLabel,
         startedAt: Date.now(),
       }));
 
       if (typeof replaceFromIndex === "number" && replaceFromIndex >= 0) {
         get().updateSession(threadId, (cur) => ({
           ...cur,
-          turns: [...cur.turns.slice(0, replaceFromIndex), makeUserTurn(question)],
+          turns: [...cur.turns.slice(0, replaceFromIndex), makeUserTurn(question, focusLabel)],
           updatedAt: new Date().toISOString(),
         }));
       } else if (!isRetry) {
         get().updateSession(threadId, (cur) => ({
           ...cur,
-          turns: [...cur.turns, makeUserTurn(question)],
+          turns: [...cur.turns, makeUserTurn(question, focusLabel)],
           draft: "",
           updatedAt: new Date().toISOString(),
         }));
@@ -625,7 +709,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         }));
 
         const started = await api.askAsync(
-          question,
+          promptToSend,
           true,
           controller.signal,
           threadId,
@@ -670,6 +754,8 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
               ...IDLE_ASK_RUNTIME,
               status: "cancelled",
               lastQuestion: cur.lastQuestion,
+              lastPromptOverride: cur.lastPromptOverride,
+              lastFocusLabel: cur.lastFocusLabel,
             }));
             return;
           }
@@ -715,6 +801,8 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
               ...IDLE_ASK_RUNTIME,
               status: "cancelled",
               lastQuestion: cur.lastQuestion,
+              lastPromptOverride: cur.lastPromptOverride,
+              lastFocusLabel: cur.lastFocusLabel,
             }));
           } else {
             setThreadRuntime(threadId, (cur) => ({
@@ -722,6 +810,8 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
               status: "error",
               error: "请求超时或已中止，请重试。",
               lastQuestion: cur.lastQuestion,
+              lastPromptOverride: cur.lastPromptOverride,
+              lastFocusLabel: cur.lastFocusLabel,
             }));
           }
         } else {
@@ -730,6 +820,8 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
             status: "error",
             error: errorMessage(err, "问答请求失败，请检查模型配置或后端连接"),
             lastQuestion: cur.lastQuestion,
+            lastPromptOverride: cur.lastPromptOverride,
+            lastFocusLabel: cur.lastFocusLabel,
           }));
         }
       } finally {

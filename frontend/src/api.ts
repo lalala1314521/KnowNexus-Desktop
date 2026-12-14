@@ -532,6 +532,10 @@ export const api = {
       `/sources/${encodeURIComponent(sourceId)}`,
       { method: "PATCH", body: JSON.stringify(payload) },
     ),
+  listAllAnnotations: async (signal?: AbortSignal): Promise<SourceAnnotation[]> => {
+    const data = await request<{ annotations: SourceAnnotation[] }>("/annotations", { signal });
+    return Array.isArray(data?.annotations) ? data.annotations : [];
+  },
   sourceAnnotations: (sourceId: string, versionId?: string, signal?: AbortSignal) =>
     request<SourceAnnotation[]>(
       `/sources/${encodeURIComponent(sourceId)}/annotations${versionId ? `?version_id=${encodeURIComponent(versionId)}` : ""}`,
@@ -669,13 +673,23 @@ export const api = {
     }),
   search: (
     query: string,
-    options: { types?: string[]; limit?: number; offset?: number } = {},
+    options: {
+      types?: string[];
+      limit?: number;
+      offset?: number;
+      spaceId?: string;
+      timeRange?: "all" | "7d" | "30d" | "90d";
+      titleOnly?: boolean;
+    } = {},
     signal?: AbortSignal,
   ) => {
     const params = new URLSearchParams({ q: query });
     if (options.types && options.types.length > 0) params.set("types", options.types.join(","));
     params.set("limit", String(Math.max(1, Math.min(options.limit ?? 20, 50))));
     params.set("offset", String(Math.max(0, Math.min(options.offset ?? 0, 1000))));
+    if (options.spaceId?.trim()) params.set("space_id", options.spaceId.trim());
+    if (options.timeRange && options.timeRange !== "all") params.set("time_range", options.timeRange);
+    if (options.titleOnly) params.set("title_only", "true");
     return request<SearchResponse>(`/search?${params.toString()}`, { signal });
   },
   createBackup: (label?: string) =>

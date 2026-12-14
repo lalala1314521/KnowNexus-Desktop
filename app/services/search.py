@@ -14,7 +14,7 @@ import logging
 import re
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
 from app.memory.database import get_connection
@@ -39,6 +39,12 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
 DEFAULT_OFFSET = 0
 MAX_OFFSET = 1000
+TIME_RANGE_DAYS: dict[str, int | None] = {
+    "all": None,
+    "7d": 7,
+    "30d": 30,
+    "90d": 90,
+}
 
 PER_TYPE_LIMIT = 50
 FTS_CANDIDATE_LIMIT = 300
@@ -122,6 +128,36 @@ def parse_offset(raw: Any) -> int:
     return value
 
 
+def normalize_space_id(raw: Any) -> str:
+    if raw is None:
+        return ""
+    return str(raw).strip()
+
+
+def parse_time_range(raw: Any) -> str:
+    if raw is None:
+        return "all"
+    value = str(raw).strip().lower()
+    if not value:
+        return "all"
+    if value not in TIME_RANGE_DAYS:
+        raise SearchQueryError("time_range 仅支持 all、7d、30d 或 90d")
+    return value
+
+
+def parse_title_only(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return False
+    value = str(raw).strip().lower()
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    if value in ("1", "true", "yes", "on"):
+        return True
+    raise SearchQueryError("title_only 必须是布尔值")
+
+
 def _normalize_types(types: Iterable[str]) -> tuple[str, ...]:
     requested: set[str] = set()
     for name in types:
@@ -143,6 +179,9 @@ def search(
     types: Sequence[str] | None = None,
     limit: int = DEFAULT_LIMIT,
     offset: int = DEFAULT_OFFSET,
+    space_id: str = "",
+    time_range: str = "all",
+    title_only: bool = False,
 ) -> dict:
     """执行一次统一检索并返回 ``ok.data`` 载荷。"""
     started = time.perf_counter()
@@ -150,20 +189,58 @@ def search(
     selected = _normalize_types(types) if types is not None else SEARCH_TYPES
     page_limit = parse_limit(limit)
     page_offset = parse_offset(offset)
+    clean_space_id = normalize_space_id(space_id)
+    clean_time_range = parse_time_range(time_range)
+    clean_title_only = parse_title_only(title_only)
     normalized_query = _normalize_text(clean_query)
+
+    space_scope = _load_space_scope(clean_space_id) if clean_space_id else None
+    cutoff_ts, sql_floor = _cutoff_timestamp(clean_time_range)
 
     results: dict[str, list[dict]] = {name: [] for name in SEARCH_TYPES}
     degraded = False
     if "source" in selected:
-        results["source"], degraded = _search_sources(clean_query, normalized_query)
+        results["source"], degraded = _search_sources(
+            clean_query,
+            normalized_query,
+            space_scope=space_scope,
+            cutoff_ts=cutoff_ts,
+            title_only=clean_title_only,
+        )
     if "note" in selected:
-        results["note"] = _search_notes(clean_query, normalized_query)
+        results["note"] = _search_notes(
+            clean_query,
+            normalized_query,
+            space_scope=space_scope,
+            cutoff_ts=cutoff_ts,
+            sql_floor=sql_floor,
+            title_only=clean_title_only,
+        )
     if "annotation" in selected:
-        results["annotation"] = _search_annotations(clean_query, normalized_query)
+        results["annotation"] = _search_annotations(
+            clean_query,
+            normalized_query,
+            space_scope=space_scope,
+            cutoff_ts=cutoff_ts,
+            sql_floor=sql_floor,
+            title_only=clean_title_only,
+        )
     if "graph" in selected:
-        results["graph"] = _search_graphs(clean_query, normalized_query)
+        results["graph"] = _search_graphs(
+            clean_query,
+            normalized_query,
+            space_scope=space_scope,
+            cutoff_ts=cutoff_ts,
+            sql_floor=sql_floor,
+        )
     if "space" in selected:
-        results["space"] = _search_spaces(clean_query, normalized_query)
+        results["space"] = _search_spaces(
+            clean_query,
+            normalized_query,
+            space_scope=space_scope,
+            cutoff_ts=cutoff_ts,
+            sql_floor=sql_floor,
+        )
 
     entries: list[tuple[str, dict]] = [
         (type_name, item)
@@ -197,12 +274,128 @@ def search(
     }
 
 
+def _cutoff_timestamp(time_range: str) -> tuple[float | None, str | None]:
+    days = TIME_RANGE_DAYS.get(time_range)
+    if days is None:
+        return None, None
+    cutoff_ts = time.time() - days * 86400.0
+    # 宽松 1 天作为 SQL 预筛下界以兼容不同时间戳格式/时区，随后在内存中按 cutoff_ts 精确裁剪。
+    sql_floor = (datetime.now(timezone.utc) - timedelta(days=days + 1)).strftime("%Y-%m-%d")
+    return cutoff_ts, sql_floor
+
+
+def _within_time_range(updated_at: Any, created_at: Any, cutoff_ts: float | None) -> bool:
+    if cutoff_ts is None:
+        return True
+    stamp = _timestamp(updated_at) or _timestamp(created_at)
+    return stamp >= cutoff_ts
+
+
+def _load_space_scope(space_id: str) -> dict[str, Any]:
+    conn = get_connection()
+    try:
+        space_row = conn.execute(
+            "SELECT id FROM spaces WHERE id = ? AND deleted_at IS NULL",
+            (space_id,),
+        ).fetchone()
+        if not space_row:
+            return {
+                "id": space_id,
+                "exists": False,
+                "source_ids": set(),
+                "note_ids": set(),
+                "annotation_ids": set(),
+                "graph_ids": set(),
+            }
+        rows = conn.execute(
+            "SELECT item_type, item_id FROM space_items WHERE space_id = ?",
+            (space_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    source_ids: set[str] = set()
+    note_ids: set[str] = set()
+    annotation_ids: set[str] = set()
+    graph_ids: set[str] = set()
+    for row in rows:
+        item_type = row["item_type"]
+        item_id = str(row["item_id"] or "")
+        if not item_id:
+            continue
+        if item_type == "source":
+            source_ids.add(item_id)
+        elif item_type == "note":
+            note_ids.add(item_id)
+        elif item_type == "annotation":
+            annotation_ids.add(item_id)
+        elif item_type == "graph":
+            graph_ids.add(item_id)
+    return {
+        "id": space_id,
+        "exists": True,
+        "source_ids": source_ids,
+        "note_ids": note_ids,
+        "annotation_ids": annotation_ids,
+        "graph_ids": graph_ids,
+    }
+
+
+def _resolve_filtered_source_versions(
+    space_scope: dict[str, Any] | None,
+    cutoff_ts: float | None,
+) -> list[str] | None:
+    """当启用了空间或时间范围过滤时，解析符合条件的最新资料版本 ID 列表。"""
+    if space_scope is None and cutoff_ts is None:
+        return None
+    if space_scope is not None and (not space_scope["exists"] or not space_scope["source_ids"]):
+        return []
+
+    clauses = ["d.archived_at IS NULL", "v.parse_status = 'ready'"]
+    params: list[Any] = []
+    if space_scope is not None:
+        sorted_ids = sorted(space_scope["source_ids"])
+        placeholders = ",".join("?" for _ in sorted_ids)
+        clauses.append(f"d.id IN ({placeholders})")
+        params.extend(sorted_ids)
+
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            f"""SELECT v.id AS source_version_id, d.updated_at, d.created_at
+                FROM source_documents d
+                JOIN source_versions v ON v.id = (
+                    SELECT newest.id FROM source_versions newest
+                    WHERE newest.source_id = d.id
+                    ORDER BY newest.version_number DESC, newest.id DESC
+                    LIMIT 1
+                )
+                WHERE {' AND '.join(clauses)}""",
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
+
+    allowed: list[str] = []
+    for row in rows:
+        if _within_time_range(row["updated_at"], row["created_at"], cutoff_ts):
+            allowed.append(str(row["source_version_id"]))
+    return allowed
+
+
 # ---------------------------------------------------------------------------
 # 资料正文
 # ---------------------------------------------------------------------------
 
 
-def _search_sources(query: str, normalized_query: str) -> tuple[list[dict], bool]:
+def _search_sources(
+    query: str,
+    normalized_query: str,
+    *,
+    space_scope: dict[str, Any] | None = None,
+    cutoff_ts: float | None = None,
+    title_only: bool = False,
+) -> tuple[list[dict], bool]:
     """检索资料文件名/标题与正文，返回（按源聚合的结果, 是否降级）。
 
     文件名/标题/路径匹配（精确、前缀、子串、多词与有序模糊）与正文 FTS 并行召回并按
@@ -211,59 +404,69 @@ def _search_sources(query: str, normalized_query: str) -> tuple[list[dict], bool
     tokens = source_index._lexical_tokens(query)
     if not normalized_query and not query.strip():
         return [], False
+    if space_scope is not None and (not space_scope["exists"] or not space_scope["source_ids"]):
+        return [], False
 
-    meta_hits = _search_source_metadata(query, normalized_query)
+    meta_hits = _search_source_metadata(
+        query,
+        normalized_query,
+        space_scope=space_scope,
+        cutoff_ts=cutoff_ts,
+        title_only=title_only,
+    )
 
     degraded = False
     grouped: dict[str, list[dict]] = {}
     body_terms = _split_query_terms(query)
     used_multi_term = False
 
-    if normalized_query and tokens:
-        short_query = _is_short_query(query)
-        rows: list[dict] | None = None
-        if short_query:
-            # CJK 单字/拉丁 1–2 字符无法可靠使用二元组 FTS，直接走有界扫描。
-            degraded = True
-        else:
-            try:
-                if _fts_available():
-                    rows = source_index_repo.search_fts(
-                        _fts_and_query(tokens),
-                        source_index.CHUNK_SPEC,
-                        FTS_CANDIDATE_LIMIT,
-                        None,
-                    )
-                    if rows is None:
+    if not title_only and normalized_query and tokens:
+        allowed_version_ids = _resolve_filtered_source_versions(space_scope, cutoff_ts)
+        if allowed_version_ids is None or len(allowed_version_ids) > 0:
+            short_query = _is_short_query(query)
+            rows: list[dict] | None = None
+            if short_query:
+                # CJK 单字/拉丁 1–2 字符无法可靠使用二元组 FTS，直接走有界扫描。
+                degraded = True
+            else:
+                try:
+                    if _fts_available():
+                        rows = source_index_repo.search_fts(
+                            _fts_and_query(tokens),
+                            source_index.CHUNK_SPEC,
+                            FTS_CANDIDATE_LIMIT,
+                            allowed_version_ids,
+                        )
+                        if rows is None:
+                            degraded = True
+                    else:
                         degraded = True
-                else:
+                except Exception:
+                    logger.exception("资料正文 FTS 检索失败，退回有界扫描")
+                    rows = None
                     degraded = True
-            except Exception:
-                logger.exception("资料正文 FTS 检索失败，退回有界扫描")
-                rows = None
+
+            if rows is None:
+                probe = normalized_query if short_query else _longest_token(tokens)
+                rows = _scan_active_chunks(probe, allowed_version_ids=allowed_version_ids)
                 degraded = True
 
-        if rows is None:
-            probe = normalized_query if short_query else _longest_token(tokens)
-            rows = _scan_active_chunks(probe)
-            degraded = True
-
-        matched = [
-            row for row in rows
-            if normalized_query in _normalize_text(row.get("text") or "")
-        ]
-        # 若整串未连续命中且查询含多个空格分词，放宽为“同一片段同时包含所有分词”。
-        if not matched and len(body_terms) >= 2:
             matched = [
                 row for row in rows
-                if _chunk_contains_all_terms(row.get("text") or "", body_terms)
+                if normalized_query in _normalize_text(row.get("text") or "")
             ]
-            used_multi_term = bool(matched)
+            # 若整串未连续命中且查询含多个空格分词，放宽为“同一片段同时包含所有分词”。
+            if not matched and len(body_terms) >= 2:
+                matched = [
+                    row for row in rows
+                    if _chunk_contains_all_terms(row.get("text") or "", body_terms)
+                ]
+                used_multi_term = bool(matched)
 
-        if matched:
-            verified = _verify_source_rows(matched)
-            for row in verified:
-                grouped.setdefault(row["source_id"], []).append(row)
+            if matched:
+                verified = _verify_source_rows(matched)
+                for row in verified:
+                    grouped.setdefault(row["source_id"], []).append(row)
 
     all_source_ids = set(grouped.keys()) | set(meta_hits.keys())
     if not all_source_ids:
@@ -541,31 +744,52 @@ def _score_metadata_candidates(
     return 0.0, "", []
 
 
-def _search_source_metadata(query: str, normalized_query: str) -> dict[str, dict]:
+def _search_source_metadata(
+    query: str,
+    normalized_query: str,
+    *,
+    space_scope: dict[str, Any] | None = None,
+    cutoff_ts: float | None = None,
+    title_only: bool = False,
+) -> dict[str, dict]:
     """按文件名、原始文件名、路径与主标题检索未归档且解析就绪的资料。"""
+    if space_scope is not None and (not space_scope["exists"] or not space_scope["source_ids"]):
+        return {}
+
+    clauses = ["d.archived_at IS NULL", "v.parse_status = 'ready'"]
+    params: list[Any] = []
+    if space_scope is not None:
+        sorted_ids = sorted(space_scope["source_ids"])
+        placeholders = ",".join("?" for _ in sorted_ids)
+        clauses.append(f"d.id IN ({placeholders})")
+        params.extend(sorted_ids)
+
     conn = get_connection()
     try:
         rows = conn.execute(
-            """SELECT d.id AS source_id, d.title, d.source_name,
-                      d.updated_at AS source_updated_at,
-                      v.id AS source_version_id, v.original_filename,
-                      substr(COALESCE(v.parsed_content, ''), 1, 600) AS content_head
-               FROM source_documents d
-               JOIN source_versions v ON v.id = (
-                   SELECT newest.id FROM source_versions newest
-                   WHERE newest.source_id = d.id
-                   ORDER BY newest.version_number DESC, newest.id DESC
-                   LIMIT 1
-               )
-               WHERE d.archived_at IS NULL
-                 AND v.parse_status = 'ready'
-               ORDER BY d.updated_at DESC, d.id ASC""",
+            f"""SELECT d.id AS source_id, d.title, d.source_name,
+                       d.created_at AS source_created_at,
+                       d.updated_at AS source_updated_at,
+                       v.id AS source_version_id, v.original_filename,
+                       substr(COALESCE(v.parsed_content, ''), 1, 600) AS content_head
+                FROM source_documents d
+                JOIN source_versions v ON v.id = (
+                    SELECT newest.id FROM source_versions newest
+                    WHERE newest.source_id = d.id
+                    ORDER BY newest.version_number DESC, newest.id DESC
+                    LIMIT 1
+                )
+                WHERE {' AND '.join(clauses)}
+                ORDER BY d.updated_at DESC, d.id ASC""",
+            params,
         ).fetchall()
     finally:
         conn.close()
 
     hits: dict[str, dict] = {}
     for row in rows:
+        if not _within_time_range(row["source_updated_at"], row["source_created_at"], cutoff_ts):
+            continue
         title = str(row["title"] or "").strip()
         source_name = str(row["source_name"] or "").strip()
         orig_filename = str(row["original_filename"] or "").strip()
@@ -573,7 +797,7 @@ def _search_source_metadata(query: str, normalized_query: str) -> dict[str, dict
 
         basename = _extract_basename(orig_filename or source_name)
         stem = _strip_extension(basename) if basename else ""
-        h1_heading = _extract_first_heading(content_head)
+        h1_heading = "" if title_only else _extract_first_heading(content_head)
 
         primary_labels: list[str] = []
         for candidate in (orig_filename, basename, stem, title, h1_heading):
@@ -599,16 +823,17 @@ def _search_source_metadata(query: str, normalized_query: str) -> dict[str, dict
                 "version_id": version_id,
             }
         ]
-        preview = _preview(content_head, 110)
-        if preview and preview != matched_label:
-            snippets.append(
-                {
-                    "text": preview,
-                    "ranges": _find_occurrences(preview, normalized_query, 4) if normalized_query else [],
-                    "source_id": source_id,
-                    "version_id": version_id,
-                }
-            )
+        if not title_only:
+            preview = _preview(content_head, 110)
+            if preview and preview != matched_label:
+                snippets.append(
+                    {
+                        "text": preview,
+                        "ranges": _find_occurrences(preview, normalized_query, 4) if normalized_query else [],
+                        "source_id": source_id,
+                        "version_id": version_id,
+                    }
+                )
 
         promoted_title = (
             h1_heading
@@ -645,40 +870,54 @@ def _longest_token(tokens: list[str]) -> str:
     return max(tokens, key=lambda token: (len(token), token))
 
 
-def _scan_active_chunks(probe: str) -> list[dict]:
+def _scan_active_chunks(
+    probe: str,
+    *,
+    allowed_version_ids: list[str] | None = None,
+) -> list[dict]:
     """有界扫描：instr 预筛 + LIMIT + 1.5s 预算，供 FTS 不可用时降级。"""
+    if allowed_version_ids is not None and not allowed_version_ids:
+        return []
     safe_probe = probe.casefold()
     deadline = time.perf_counter() + FALLBACK_TIME_BUDGET_SECONDS
     rows: list[dict] = []
+    version_clause = ""
+    params: list[Any] = [source_index.CHUNK_SPEC]
+    if allowed_version_ids is not None:
+        placeholders = ",".join("?" for _ in allowed_version_ids)
+        version_clause = f" AND v.id IN ({placeholders})"
+        params.extend(allowed_version_ids)
+    params.extend((safe_probe, FALLBACK_CANDIDATE_LIMIT))
+
     conn = get_connection()
     try:
         cursor = conn.execute(
-            """SELECT c.id, c.source_version_id, c.generation_id, c.chunk_index,
-                      c.text, c.char_start, c.char_end,
-                      d.id AS source_id, d.title, d.source_name,
-                      d.updated_at AS source_updated_at, v.version_number
-               FROM source_index_chunks c
-               JOIN source_index_states s
-                 ON s.source_version_id = c.source_version_id
-                AND s.active_generation_id = c.generation_id
-               JOIN source_index_generations g
-                 ON g.id = c.generation_id AND g.status = 'ready'
-               JOIN source_versions v
-                 ON v.id = c.source_version_id AND v.parse_status = 'ready'
-               JOIN source_documents d
-                 ON d.id = v.source_id AND d.archived_at IS NULL
-               WHERE g.content_sha256 = s.current_content_sha256
-                 AND g.chunk_spec = ?
-                 AND v.id = (
-                     SELECT newest.id FROM source_versions newest
-                     WHERE newest.source_id = v.source_id
-                     ORDER BY newest.version_number DESC, newest.id DESC
-                     LIMIT 1
-                 )
-                 AND instr(lower(c.text), ?) > 0
-               ORDER BY d.id, c.chunk_index, c.id
-               LIMIT ?""",
-            (source_index.CHUNK_SPEC, safe_probe, FALLBACK_CANDIDATE_LIMIT),
+            f"""SELECT c.id, c.source_version_id, c.generation_id, c.chunk_index,
+                       c.text, c.char_start, c.char_end,
+                       d.id AS source_id, d.title, d.source_name,
+                       d.updated_at AS source_updated_at, v.version_number
+                FROM source_index_chunks c
+                JOIN source_index_states s
+                  ON s.source_version_id = c.source_version_id
+                 AND s.active_generation_id = c.generation_id
+                JOIN source_index_generations g
+                  ON g.id = c.generation_id AND g.status = 'ready'
+                JOIN source_versions v
+                  ON v.id = c.source_version_id AND v.parse_status = 'ready'
+                JOIN source_documents d
+                  ON d.id = v.source_id AND d.archived_at IS NULL
+                WHERE g.content_sha256 = s.current_content_sha256
+                  AND g.chunk_spec = ?
+                  AND v.id = (
+                      SELECT newest.id FROM source_versions newest
+                      WHERE newest.source_id = v.source_id
+                      ORDER BY newest.version_number DESC, newest.id DESC
+                      LIMIT 1
+                  ){version_clause}
+                  AND instr(lower(c.text), ?) > 0
+                ORDER BY d.id, c.chunk_index, c.id
+                LIMIT ?""",
+            params,
         )
         while len(rows) < FALLBACK_CANDIDATE_LIMIT:
             batch = cursor.fetchmany(_SCAN_BATCH_SIZE)
@@ -801,29 +1040,78 @@ def _occurrence_count(text: str, normalized_query: str) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _search_notes(query: str, normalized_query: str) -> list[dict]:
+def _search_notes(
+    query: str,
+    normalized_query: str,
+    *,
+    space_scope: dict[str, Any] | None = None,
+    cutoff_ts: float | None = None,
+    sql_floor: str | None = None,
+    title_only: bool = False,
+) -> list[dict]:
+    if space_scope is not None:
+        if not space_scope["exists"]:
+            return []
+        if not space_scope["note_ids"] and not space_scope["source_ids"]:
+            return []
+
     pattern = _like_pattern(query)
+    clauses = ["deleted_at IS NULL"]
+    params: list[Any] = []
+    if title_only:
+        clauses.append("title LIKE ? ESCAPE '!'")
+        params.append(pattern)
+    else:
+        clauses.append("(title LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')")
+        params.extend((pattern, pattern))
+
+    if space_scope is not None:
+        space_parts: list[str] = []
+        if space_scope["note_ids"]:
+            sorted_note_ids = sorted(space_scope["note_ids"])
+            space_parts.append(f"id IN ({','.join('?' for _ in sorted_note_ids)})")
+            params.extend(sorted_note_ids)
+        if space_scope["source_ids"]:
+            sorted_source_ids = sorted(space_scope["source_ids"])
+            space_parts.append(f"source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+            params.extend(sorted_source_ids)
+        clauses.append(f"({' OR '.join(space_parts)})")
+
+    if sql_floor:
+        clauses.append("COALESCE(updated_at, created_at) >= ?")
+        params.append(sql_floor)
+
+    sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
+    order_clause = (
+        "ORDER BY updated_at DESC, id ASC"
+        if title_only
+        else "ORDER BY (CASE WHEN title LIKE ? ESCAPE '!' THEN 0 ELSE 1 END), updated_at DESC, id ASC"
+    )
+    if not title_only:
+        params.append(pattern)
+    params.append(sql_limit)
+
     conn = get_connection()
     try:
         rows = conn.execute(
-            """SELECT id, title, content, updated_at
-               FROM standalone_notes
-               WHERE deleted_at IS NULL
-                 AND (title LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')
-               ORDER BY (CASE WHEN title LIKE ? ESCAPE '!' THEN 0 ELSE 1 END),
-                        updated_at DESC, id ASC
-               LIMIT ?""",
-            (pattern, pattern, pattern, PER_TYPE_LIMIT),
+            f"""SELECT id, title, content, created_at, updated_at
+                FROM standalone_notes
+                WHERE {' AND '.join(clauses)}
+                {order_clause}
+                LIMIT ?""",
+            params,
         ).fetchall()
     finally:
         conn.close()
 
     items: list[dict] = []
     for row in rows:
+        if not _within_time_range(row["updated_at"], row["created_at"], cutoff_ts):
+            continue
         title = str(row["title"] or "").strip()
         content = row["content"] or ""
         title_hit = bool(normalized_query) and normalized_query in _normalize_text(title)
-        content_hit = bool(normalized_query) and normalized_query in _normalize_text(content)
+        content_hit = False if title_only else (bool(normalized_query) and normalized_query in _normalize_text(content))
         display_title = title or _preview(content, 60) or "未命名随记"
         snippets: list[dict] = []
         if content_hit:
@@ -846,32 +1134,81 @@ def _search_notes(query: str, normalized_query: str) -> list[dict]:
     return items[:PER_TYPE_LIMIT]
 
 
-def _search_annotations(query: str, normalized_query: str) -> list[dict]:
+def _search_annotations(
+    query: str,
+    normalized_query: str,
+    *,
+    space_scope: dict[str, Any] | None = None,
+    cutoff_ts: float | None = None,
+    sql_floor: str | None = None,
+    title_only: bool = False,
+) -> list[dict]:
+    if space_scope is not None:
+        if not space_scope["exists"]:
+            return []
+        if not space_scope["annotation_ids"] and not space_scope["source_ids"]:
+            return []
+
     pattern = _like_pattern(query)
+    clauses = ["a.deleted_at IS NULL"]
+    params: list[Any] = []
+    if title_only:
+        clauses.append("a.quote LIKE ? ESCAPE '!'")
+        params.append(pattern)
+    else:
+        clauses.append("(a.quote LIKE ? ESCAPE '!' OR a.note LIKE ? ESCAPE '!')")
+        params.extend((pattern, pattern))
+
+    if space_scope is not None:
+        space_parts: list[str] = []
+        if space_scope["annotation_ids"]:
+            sorted_ann_ids = sorted(space_scope["annotation_ids"])
+            space_parts.append(f"a.id IN ({','.join('?' for _ in sorted_ann_ids)})")
+            params.extend(sorted_ann_ids)
+        if space_scope["source_ids"]:
+            sorted_source_ids = sorted(space_scope["source_ids"])
+            space_parts.append(f"a.source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+            params.extend(sorted_source_ids)
+        clauses.append(f"({' OR '.join(space_parts)})")
+
+    if sql_floor:
+        clauses.append("COALESCE(a.updated_at, a.created_at) >= ?")
+        params.append(sql_floor)
+
+    sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
+    order_clause = (
+        "ORDER BY a.updated_at DESC, a.id ASC"
+        if title_only
+        else "ORDER BY (CASE WHEN a.quote LIKE ? ESCAPE '!' THEN 0 ELSE 1 END), a.updated_at DESC, a.id ASC"
+    )
+    if not title_only:
+        params.append(pattern)
+    params.append(sql_limit)
+
     conn = get_connection()
     try:
         rows = conn.execute(
-            """SELECT a.id, a.source_id, a.source_version_id, a.quote, a.note,
-                      a.char_start, a.char_end, a.updated_at,
-                      d.title AS source_title, d.source_name
-               FROM source_annotations a
-               LEFT JOIN source_documents d ON d.id = a.source_id
-               WHERE a.deleted_at IS NULL
-                 AND (a.quote LIKE ? ESCAPE '!' OR a.note LIKE ? ESCAPE '!')
-               ORDER BY (CASE WHEN a.quote LIKE ? ESCAPE '!' THEN 0 ELSE 1 END),
-                        a.updated_at DESC, a.id ASC
-               LIMIT ?""",
-            (pattern, pattern, pattern, PER_TYPE_LIMIT),
+            f"""SELECT a.id, a.source_id, a.source_version_id, a.quote, a.note,
+                       a.char_start, a.char_end, a.created_at, a.updated_at,
+                       d.title AS source_title, d.source_name
+                FROM source_annotations a
+                LEFT JOIN source_documents d ON d.id = a.source_id
+                WHERE {' AND '.join(clauses)}
+                {order_clause}
+                LIMIT ?""",
+            params,
         ).fetchall()
     finally:
         conn.close()
 
     items: list[dict] = []
     for row in rows:
+        if not _within_time_range(row["updated_at"], row["created_at"], cutoff_ts):
+            continue
         quote = row["quote"] or ""
         note = row["note"] or ""
         quote_hit = bool(normalized_query) and normalized_query in _normalize_text(quote)
-        note_hit = bool(normalized_query) and normalized_query in _normalize_text(note)
+        note_hit = False if title_only else (bool(normalized_query) and normalized_query in _normalize_text(note))
         title = _preview(quote, 60) or "划线摘录"
         snippets: list[dict] = []
         if quote_hit:
@@ -910,23 +1247,60 @@ def _attach_annotation_span(snippet: dict, row: dict) -> None:
         snippet["end"] = char_end
 
 
-def _search_graphs(query: str, normalized_query: str) -> list[dict]:
+def _search_graphs(
+    query: str,
+    normalized_query: str,
+    *,
+    space_scope: dict[str, Any] | None = None,
+    cutoff_ts: float | None = None,
+    sql_floor: str | None = None,
+) -> list[dict]:
+    if space_scope is not None:
+        if not space_scope["exists"]:
+            return []
+        if not space_scope["graph_ids"] and not space_scope["source_ids"]:
+            return []
+
     pattern = _like_pattern(query)
+    clauses = ["archived_at IS NULL", "title LIKE ? ESCAPE '!'"]
+    params: list[Any] = [pattern]
+
+    if space_scope is not None:
+        space_parts: list[str] = []
+        if space_scope["graph_ids"]:
+            sorted_graph_ids = sorted(space_scope["graph_ids"])
+            space_parts.append(f"id IN ({','.join('?' for _ in sorted_graph_ids)})")
+            params.extend(sorted_graph_ids)
+        if space_scope["source_ids"]:
+            sorted_source_ids = sorted(space_scope["source_ids"])
+            space_parts.append(f"source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+            params.extend(sorted_source_ids)
+        clauses.append(f"({' OR '.join(space_parts)})")
+
+    if sql_floor:
+        clauses.append("COALESCE(updated_at, created_at) >= ?")
+        params.append(sql_floor)
+
+    sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
+    params.append(sql_limit)
+
     conn = get_connection()
     try:
         rows = conn.execute(
-            """SELECT id, title, updated_at
-               FROM knowledge_graphs
-               WHERE archived_at IS NULL AND title LIKE ? ESCAPE '!'
-               ORDER BY updated_at DESC, id ASC
-               LIMIT ?""",
-            (pattern, PER_TYPE_LIMIT),
+            f"""SELECT id, title, created_at, updated_at
+                FROM knowledge_graphs
+                WHERE {' AND '.join(clauses)}
+                ORDER BY updated_at DESC, id ASC
+                LIMIT ?""",
+            params,
         ).fetchall()
     finally:
         conn.close()
 
     items: list[dict] = []
     for row in rows:
+        if not _within_time_range(row["updated_at"], row["created_at"], cutoff_ts):
+            continue
         title = str(row["title"] or "").strip()
         display_title = title or "未命名白板"
         title_hit = bool(normalized_query) and normalized_query in _normalize_text(title)
@@ -947,23 +1321,49 @@ def _search_graphs(query: str, normalized_query: str) -> list[dict]:
     return items[:PER_TYPE_LIMIT]
 
 
-def _search_spaces(query: str, normalized_query: str) -> list[dict]:
+def _search_spaces(
+    query: str,
+    normalized_query: str,
+    *,
+    space_scope: dict[str, Any] | None = None,
+    cutoff_ts: float | None = None,
+    sql_floor: str | None = None,
+) -> list[dict]:
+    if space_scope is not None and not space_scope["exists"]:
+        return []
+
     pattern = _like_pattern(query)
+    clauses = ["deleted_at IS NULL", "name LIKE ? ESCAPE '!'"]
+    params: list[Any] = [pattern]
+
+    if space_scope is not None:
+        clauses.append("id = ?")
+        params.append(space_scope["id"])
+
+    if sql_floor:
+        clauses.append("COALESCE(updated_at, created_at) >= ?")
+        params.append(sql_floor)
+
+    sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
+    params.append(sql_limit)
+
     conn = get_connection()
     try:
         rows = conn.execute(
-            """SELECT id, name, updated_at
-               FROM spaces
-               WHERE deleted_at IS NULL AND name LIKE ? ESCAPE '!'
-               ORDER BY updated_at DESC, id ASC
-               LIMIT ?""",
-            (pattern, PER_TYPE_LIMIT),
+            f"""SELECT id, name, created_at, updated_at
+                FROM spaces
+                WHERE {' AND '.join(clauses)}
+                ORDER BY updated_at DESC, id ASC
+                LIMIT ?""",
+            params,
         ).fetchall()
     finally:
         conn.close()
 
     items: list[dict] = []
     for row in rows:
+        if not _within_time_range(row["updated_at"], row["created_at"], cutoff_ts):
+            continue
         name = str(row["name"] or "").strip()
         display_title = name or "未命名空间"
         title_hit = bool(normalized_query) and normalized_query in _normalize_text(name)

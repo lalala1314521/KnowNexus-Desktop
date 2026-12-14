@@ -258,6 +258,26 @@ export function DesktopSidebar() {
   }, [spaceMenuOpen]);
 
   const allAnnotations = useMemo(() => getAllAnnotations(byDoc), [byDoc]);
+  const hydratedAllAnnotationsRef = useRef(false);
+  const lastSyncedOverviewAnnRef = useRef<number>(-1);
+  useEffect(() => {
+    const hydrateAll = useAnnotationStore.getState().hydrateAllFromServer;
+    if (typeof hydrateAll !== "function") return;
+    if (!hydratedAllAnnotationsRef.current) {
+      hydratedAllAnnotationsRef.current = true;
+      void hydrateAll();
+      return;
+    }
+    const remoteAnnCount = overview?.annotations ?? 0;
+    if (
+      remoteAnnCount > allAnnotations.length &&
+      lastSyncedOverviewAnnRef.current !== remoteAnnCount
+    ) {
+      lastSyncedOverviewAnnRef.current = remoteAnnCount;
+      void hydrateAll();
+    }
+  }, [overview?.annotations, allAnnotations.length]);
+
   const totalSourcesCount = overview?.sources ?? 0;
   const archivedSourcesCount = overview?.archived_sources ?? 0;
   const notesCount = overview

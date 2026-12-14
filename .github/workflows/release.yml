@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.0)"
+        description: "Release tag (e.g. v0.4.1)"
         required: false
-        default: "v0.4.0"
+        default: "v0.4.1"
 
 permissions:
   contents: write
@@ -93,23 +93,23 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **空间白板引擎级升级 · 自由手绘涂鸦层（快捷键 `D`）**：新增独立 SVG 世界坐标手绘层，内置**画笔 / 荧光笔 / 手绘箭头 / 橡皮擦**、6 色墨水、3 档笔触与一键清空，随视口流畅缩放平移、支持撤销重做并持久化至 SQLite。
-          - **柔和实色便利贴卡片与直接操控**：升级 6 色柔和便利贴质感（明暗双主题适配）与紧凑自适应宽度；所有卡片新增**右侧边缘直接拖拽调宽**与**底边一键折叠长文**；支持概念卡就地改写摘要备注、剪贴板/拖拽网址自动生成**链接卡片**，以及实色彩色卡片栈与视口居中锚定的全宽章节分隔线（修复拖拽分隔线引发的状态循环）。
-          - **大白板彻底降噪、概念抽屉与粗圆润彩线**：彻底清除概念卡与原文抽屉中的 `关系命题claim-xx / 逐字引文已核验 / 依据：` 机器提取残留；大文档白板默认进入「精选核心」枢纽工作台，其余概念收纳于右侧**概念抽屉**（支持实时搜索一键上板，画布卡片支持单键/Delete 收纳回抽屉而不删除原数据）；升级用户自定义连线为粗圆润彩色贝塞尔弧线并收敛大量待审虚线。
-          - **白板效率套件**：新增白板内 **`Ctrl+F` 实时聚光搜索与定位**（同步提示抽屉内命中数）、**`P` 键专注/演示模式**（隐藏全部外围工具栏）以及左下角**新建卡片默认色 + `Snap` 网格吸附开关 + 涂鸦快捷入口**。
-          - **概念星图放大自然渐进显字**：移除初始化阶段阻断 Sigma `labelGrid` 索引的排名隐藏规则，改为按缩放倍率动态调节标签密度与渲染阈值，放大至任意星簇时周边叶子概念标签无需悬停即可自然完整浮现。
-          - **网页文档章节目录精准识别与跳转**：新增代码块安全跳过与网页锚点清洗（自动清除 `[#](https://...)` / `[¶](...)` 与正文标题中多余的 `#` 锚点链接），支持多级目录缩进、同名章节按序精准跳转与无标题文档比例滚动兜底。
+          - **修复笔记库全量计数与列表一致性**：新增全量批注同步接口 `GET /api/v1/annotations` 与前端一次全量水合，修复资料超过 24 篇后侧栏笔记数与笔记库列表条数不一致的问题。
+          - **空间白板手绘曲线自然平滑与完整导出**：升级手绘采集与渲染管线（`getCoalescedEvents` 高频采样 + 实时 EMA + RDP 抽稀 + Chaikin 细分 + Catmull-Rom 三次贝塞尔曲线 + `geometricPrecision` 抗锯齿与柔和弧线箭头），彻底消除折线锯齿；2× 高清 PNG 水彩海报同步渲染手绘涂鸦与图片卡。
+          - **白板结构化笔记导出、抽屉拖拽与批量改色**：白板左侧坞新增「导出为结构化 Markdown 笔记」（按章节分隔线 → 分组框 → 卡片栈 / 便利贴 / 概念卡顺序汇总）；右侧概念抽屉支持直接拖拽到画布任意坐标及分组框内；多选卡片底部工具条新增 6 色一键批量换色。
+          - **阅读器 ScrollSpy 与双文档对比卡片**：阅读长文滚动正文时章节目录自动跟随高亮并滚动可见；双文档对照模式新增底部「对比采集」条，支持采集左右栏划词观点并一键合成对比卡发至白板或生成对比笔记。
+          - **AI 伴读深度研读闭环**：新增「聚焦当前章节 / 当前划词」范围开关，收窄长文提问上下文；每条 AI 回答支持一键「拆成白板卡片组」（自动提炼中心主题卡 + 3～6 张带连线的彩色要点便利贴）；历史会话全面支持重命名、置顶与标题/正文关键词搜索。
+          - **首页续读卡、笔记反链/同步滚动/图片调宽与全局检索过滤**：探索首页顶部新增「上次阅读进度 + 未完伴读」双列一键续读卡；笔记右侧信息栏补齐三来源「反向链接（Backlinks）」，分屏模式支持编辑/预览双向比例同步滚动及图片快捷/拖拽自由调宽（持久化 `![alt|width](url)`）；全局检索新增「专题空间 / 时间范围 / 仅搜标题」多维过滤与 URL 参数同步。
 
           ---
 
           ### English Highlights
 
-          - **Spatial Whiteboard Engine Overhaul · Freehand SVG Drawing Layer (`D`)**: Added a world-coordinate SVG drawing layer with **Pen, Highlighter, Freehand Arrow, and Eraser** tools, 6 ink colors, 3 stroke widths, full Undo/Redo, and SQLite persistence.
-          - **Tactile Pastel Sticky Cards & Direct Manipulation**: Upgraded cards to harmonious light/dark pastel surfaces with compact auto-sizing, **direct right-edge drag-to-resize**, **bottom-edge fold/truncate**, inline concept-card note editing, automatic **URL Link Cards** on paste/drop, color-filled Card Stacks, and viewport-anchored full-width Section Dividers (also fixed divider drag update-loop errors).
-          - **Large-Board Decluttering, Concept Curation Drawer & Expressive Curves**: Stripped all machine-extraction artifacts (`claim-xx`, raw evidence suffixes) from both canvas cards and inspector drawers; added **Curated / Core / All** density modes with a searchable right-side **Concept Drawer** (pull concepts on demand or tuck noisy cards away without deleting source data), plus thick rounded-cap Bezier user connections and calmer pending edges.
-          - **Whiteboard Productivity Suite**: Added in-board **`Ctrl+F` Spotlight Search** (with off-board drawer hit counts), **`P` Focus/Presentation Mode**, and a bottom-left studio bar for **Default Card Color**, **`Snap` to Grid**, and quick drawing toggle.
-          - **Concept Galaxy Natural Zoom-In Label Reveal**: Indexed all concepts into Sigma's viewport-aware `labelGrid` from startup and tuned zoom-responsive `labelDensity` & `labelRenderedSizeThreshold` so zooming into any cluster naturally reveals surrounding leaf labels without requiring hover.
-          - **Clean Web Document TOC & Reliable Click-to-Jump**: Skips fenced code blocks, strips scraped doc-site `[#](https://...)` anchor links from both the TOC and rendered `h1`–`h6` headings, adds hierarchical indentation, and resolves clicks via 3-tier resilient matching (handling duplicate headings and plain-text fallback).
+          - **Full Annotation Hydration & Notes Count Consistency Fix**: Added `GET /api/v1/annotations` and single-pass full hydration so sidebar counts and the Notes Studio list always match even with 24+ sources.
+          - **Silky-Smooth Freehand Curves & Complete Poster Export**: Upgraded freehand drawing with `getCoalescedEvents()` high-frequency sampling, live EMA smoothing, RDP simplification, Chaikin subdivision, Catmull-Rom cubic Bezier paths (`geometricPrecision`), and curved tangent arrowheads; 2× HiDPI PNG watercolor poster exports now include freehand strokes and image cards.
+          - **Whiteboard Structured Note Export, Drag-to-Place Drawer & Batch Recolor**: Added one-click export from Spatial Whiteboard to structured Markdown notes (ordered by Section Dividers → Groups → Card Stacks / Stickies / Concepts), direct drag-and-drop placement from the Concept Drawer onto exact coordinates or inside Groups, and 6-color batch recoloring for multi-selected cards.
+          - **Reader ScrollSpy & Dual-Document Comparison Cards**: Document TOC now automatically tracks and highlights the active section while scrolling long texts; Dual-Document Compare mode adds a comparison capture bar to synthesize left/right excerpts into a whiteboard comparison card or structured comparison note.
+          - **AI Companion Focus Scope, Split-to-Board & Session Management**: Added a lightweight "Focus Current Section / Selection" toggle, one-click "Split into Whiteboard Cards" on every AI reply (creating a hub card plus 3–6 connected color-coded key-point stickies), and full session history management (inline rename, pin to top, and title/content keyword search).
+          - **Home Resume Card, Note Backlinks / Sync Scroll / Image Resize & Multi-Filter Global Search**: Added a top dual-column "Continue Studying" card (reading progress % + latest AI Companion thread) on Home; added 3-source Backlinks in the Notes inspector, bidirectional proportional split-view scroll sync, and drag/preset image width resizing (`![alt|width](url)`); added Space, Time Range (`7d` / `30d` / `90d`), and Title-Only filters with URL sync to Global Search.
           '@
           $notes = $notes.Replace("__TAG__", $tag)
           $notes | Set-Content -Path release_notes.md -Encoding utf8

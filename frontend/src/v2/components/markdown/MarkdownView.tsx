@@ -72,6 +72,7 @@ export type MarkdownViewProps = {
   citations?: MarkdownCitation[];
   imageSourceContext?: MarkdownImageSourceContext;
   onPinImageToBoard?: (payload: { imageUrl: string; alt: string }) => void;
+  onResizeImage?: (src: string, nextWidth: string | null) => void;
   onCitationClick?: (index: number) => void;
   onObjectClick?: (embed: NoteObjectEmbed) => void;
   onTagClick?: (tag: string) => void;
@@ -210,20 +211,52 @@ function normalizeImageSource(
   return { kind: "unresolved-relative", resolved: cleaned, attachmentId: null };
 }
 
+const IMAGE_ALT_WIDTH_RE = /^(.*?)\|(\d+(?:px|%)?)$/;
+const IMAGE_WIDTH_PRESETS = ["40%", "68%", "100%"] as const;
+
+export function parseImageAltWidth(rawAlt?: string): {
+  cleanAlt: string;
+  widthStyle: string | null;
+} {
+  const text = rawAlt ?? "";
+  const match = IMAGE_ALT_WIDTH_RE.exec(text.trim());
+  if (!match) {
+    return { cleanAlt: text, widthStyle: null };
+  }
+  const cleanAlt = match[1].trim();
+  const token = match[2];
+  if (token.endsWith("%")) {
+    const pct = Number.parseInt(token.slice(0, -1), 10);
+    if (!Number.isFinite(pct) || pct < 10 || pct > 100) {
+      return { cleanAlt: text, widthStyle: null };
+    }
+    return { cleanAlt, widthStyle: `${pct}%` };
+  }
+  const pxNum = Number.parseInt(token.replace(/px$/i, ""), 10);
+  if (!Number.isFinite(pxNum) || pxNum < 60 || pxNum > 2400) {
+    return { cleanAlt: text, widthStyle: null };
+  }
+  return { cleanAlt, widthStyle: `${pxNum}px` };
+}
+
 export function MarkdownImage({
   src,
   alt,
   className,
+  style,
   sourceUrl,
   imageSourceContext,
   onPinImageToBoard,
+  onResizeImage,
   ...props
 }: ComponentPropsWithoutRef<"img"> & {
   sourceUrl?: string | null;
   imageSourceContext?: MarkdownImageSourceContext;
   onPinImageToBoard?: (payload: { imageUrl: string; alt: string }) => void;
+  onResizeImage?: (src: string, nextWidth: string | null) => void;
 }) {
   const normalized = useMemo(() => normalizeImageSource(src, sourceUrl), [src, sourceUrl]);
+  const { cleanAlt, widthStyle: parsedWidth } = useMemo(() => parseImageAltWidth(alt), [alt]);
   const [phase, setPhase] = useState<"direct" | "proxying" | "proxied" | "failed">(() => {
     if (normalized.kind === "attachment") {
       return normalized.attachmentId && attachmentBlobCache.has(normalized.attachmentId)
@@ -248,7 +281,18 @@ export function MarkdownImage({
     return normalized.resolved;
   });
   const [retrySeq, setRetrySeq] = useState(0);
+  const [dragWidthPx, setDragWidthPx] = useState<number | null>(null);
   const proxyAbortRef = useRef<AbortController | null>(null);
+  const wrapperRef = useRef<HTMLSpanElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     proxyAbortRef.current?.abort();
@@ -347,7 +391,7 @@ export function MarkdownImage({
   }
 
   if (phase === "failed") {
-    const label = (alt || "").trim() || "图片";
+    const label = cleanAlt.trim() || "图片";
     const isRelative = normalized.kind === "unresolved-relative";
     const remoteHref = normalized.kind === "remote" ? normalized.resolved : null;
     return (
@@ -391,13 +435,18 @@ export function MarkdownImage({
   }
 
   const canonicalImageUrl = normalized.resolved || resolvedSrc || "";
+  const rawMarkdownSrc = (src ?? "").trim() || canonicalImageUrl;
+  const effectiveWidth = dragWidthPx !== null ? `${dragWidthPx}px` : parsedWidth;
+  const canResize = Boolean(onResizeImage && rawMarkdownSrc);
+  const canPin = Boolean(onPinImageToBoard && canonicalImageUrl);
+
   const handleImageDragStart = (e: React.DragEvent<HTMLImageElement>) => {
-    if (!canonicalImageUrl) return;
+    if (!canonicalImageUrl || dragWidthPx !== null) return;
     e.dataTransfer.setData(
       NEXUS_IMAGE_MIME,
       JSON.stringify({
         imageUrl: canonicalImageUrl,
-        alt: alt ?? "",
+        alt: cleanAlt,
         sourceId: imageSourceContext?.sourceId,
         versionId: imageSourceContext?.versionId,
         sourceTitle: imageSourceContext?.sourceTitle,
@@ -407,45 +456,210 @@ export function MarkdownImage({
     e.dataTransfer.effectAllowed = "copy";
   };
 
-  const imgEl = (
-    <img
-      src={resolvedSrc ?? undefined}
-      alt={alt ?? ""}
-      loading="lazy"
-      draggable={Boolean(canonicalImageUrl)}
-      onDragStart={handleImageDragStart}
-      referrerPolicy="no-referrer"
-      onError={handleImgError}
-      className={cn(
-        "my-3 max-w-full max-h-[480px] rounded-xl border border-[var(--border-default)] object-contain bg-[var(--bg-subtle)]",
-        canonicalImageUrl && "cursor-grab active:cursor-grabbing",
-        className,
-      )}
-      {...props}
-    />
-  );
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!onResizeImage || !rawMarkdownSrc) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragCleanupRef.current?.();
 
-  if (!onPinImageToBoard || !canonicalImageUrl) {
-    return imgEl;
+    const startX = e.clientX;
+    const measuredWidth =
+      imgRef.current?.getBoundingClientRect().width ??
+      wrapperRef.current?.getBoundingClientRect().width ??
+      360;
+    const containerWidth = wrapperRef.current?.parentElement?.clientWidth ?? 720;
+    const maxPx = Math.max(240, Math.round(containerWidth));
+    let latestPx = Math.round(Math.min(maxPx, Math.max(120, measuredWidth)));
+    setDragWidthPx(latestPx);
+
+    const onMove = (ev: PointerEvent) => {
+      const nextPx = Math.round(Math.min(maxPx, Math.max(120, measuredWidth + (ev.clientX - startX))));
+      latestPx = nextPx;
+      setDragWidthPx(nextPx);
+    };
+
+    const finish = (commit: boolean) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      dragCleanupRef.current = null;
+      setDragWidthPx(null);
+      if (commit) {
+        onResizeImage(rawMarkdownSrc, `${latestPx}px`);
+      }
+    };
+
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    dragCleanupRef.current = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+  };
+
+  if (!canPin && !canResize) {
+    return (
+      <img
+        ref={imgRef}
+        src={resolvedSrc ?? undefined}
+        alt={cleanAlt}
+        loading="lazy"
+        draggable={Boolean(canonicalImageUrl)}
+        onDragStart={handleImageDragStart}
+        referrerPolicy="no-referrer"
+        onError={handleImgError}
+        style={
+          parsedWidth
+            ? { ...style, width: parsedWidth, maxWidth: "100%", height: "auto" }
+            : style
+        }
+        className={cn(
+          "my-3 max-w-full rounded-xl border border-[var(--border-default)] object-contain bg-[var(--bg-subtle)]",
+          !parsedWidth && "max-h-[480px]",
+          canonicalImageUrl && "cursor-grab active:cursor-grabbing",
+          className,
+        )}
+        {...props}
+      />
+    );
   }
 
   return (
-    <span className="group/mdimg relative inline-block max-w-full align-top">
-      {imgEl}
-      <button
-        type="button"
-        data-v2-widget="img-pin"
-        title="点击或直接拖动图片到右侧空间白板"
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onPinImageToBoard({ imageUrl: canonicalImageUrl, alt: alt ?? "" });
-        }}
-        className="opacity-0 group-hover/mdimg:opacity-100 focus:opacity-100 transition-opacity absolute top-5 right-2.5 z-10 inline-flex items-center gap-1 h-7 px-2.5 rounded-full v2-glass-bar text-xs font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] shadow-sm"
-      >
-        <Pin className="h-3 w-3 shrink-0" />
-        <span>钉入白板</span>
-      </button>
+    <span
+      ref={wrapperRef}
+      style={effectiveWidth ? { width: effectiveWidth, maxWidth: "100%" } : undefined}
+      className={cn(
+        "group/mdimg relative inline-block max-w-full align-top my-3",
+        dragWidthPx !== null && "select-none",
+      )}
+    >
+      <img
+        ref={imgRef}
+        src={resolvedSrc ?? undefined}
+        alt={cleanAlt}
+        loading="lazy"
+        draggable={Boolean(canonicalImageUrl) && dragWidthPx === null}
+        onDragStart={handleImageDragStart}
+        referrerPolicy="no-referrer"
+        onError={handleImgError}
+        style={
+          effectiveWidth
+            ? { ...style, width: "100%", maxWidth: "100%", height: "auto" }
+            : style
+        }
+        className={cn(
+          "block max-w-full rounded-xl border border-[var(--border-default)] object-contain bg-[var(--bg-subtle)]",
+          !effectiveWidth && "max-h-[480px]",
+          dragWidthPx !== null && "ring-2 ring-[var(--accent)]/60",
+          canonicalImageUrl && dragWidthPx === null && "cursor-grab active:cursor-grabbing",
+          className,
+        )}
+        {...props}
+      />
+
+      {canPin && onPinImageToBoard ? (
+        <button
+          type="button"
+          data-v2-widget="img-pin"
+          title="点击或直接拖动图片到右侧空间白板"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onPinImageToBoard({ imageUrl: canonicalImageUrl, alt: cleanAlt });
+          }}
+          className="opacity-0 group-hover/mdimg:opacity-100 focus:opacity-100 transition-opacity absolute top-2 right-2 z-10 inline-flex items-center gap-1 h-7 px-2.5 rounded-full v2-glass-bar text-xs font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] shadow-sm"
+        >
+          <Pin className="h-3 w-3 shrink-0" />
+          <span>钉入白板</span>
+        </button>
+      ) : null}
+
+      {canResize && onResizeImage ? (
+        <>
+          <span
+            data-v2-widget="img-resize-bar"
+            className={cn(
+              "transition-opacity absolute z-10 inline-flex items-center gap-0.5 p-0.5 rounded-full v2-glass-bar border border-[var(--border-default)] shadow-sm",
+              canPin ? "bottom-2 left-2" : "top-2 right-2",
+              dragWidthPx !== null
+                ? "opacity-100"
+                : "opacity-0 group-hover/mdimg:opacity-100 group-focus-within/mdimg:opacity-100",
+            )}
+          >
+            {IMAGE_WIDTH_PRESETS.map((preset) => {
+              const isActive = dragWidthPx === null && parsedWidth === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onResizeImage(rawMarkdownSrc, preset);
+                  }}
+                  className={cn(
+                    "h-6 px-2 rounded-full text-[11px] font-medium tabular-nums transition-colors",
+                    isActive
+                      ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  {preset}
+                </button>
+              );
+            })}
+            {parsedWidth ? (
+              <button
+                type="button"
+                title="恢复原始宽度"
+                aria-label="恢复图片原始宽度"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onResizeImage(rawMarkdownSrc, null);
+                }}
+                className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                <RotateCcw className="h-3 w-3" />
+              </button>
+            ) : null}
+          </span>
+
+          {dragWidthPx !== null ? (
+            <span
+              data-v2-widget="img-resize-readout"
+              className="pointer-events-none absolute left-2 top-2 z-10 px-2 py-0.5 rounded-full bg-[var(--ink-primary)] text-[var(--bg-surface)] text-[11px] font-medium tabular-nums shadow-sm"
+            >
+              {dragWidthPx}px
+            </span>
+          ) : null}
+
+          <button
+            type="button"
+            data-v2-widget="img-resize-handle"
+            aria-label="拖拽微调图片宽度"
+            title="左右拖拽自由调整图片宽度"
+            onPointerDown={handleResizePointerDown}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            className={cn(
+              "transition-opacity absolute right-1.5 bottom-1.5 z-10 h-7 w-4 rounded-full v2-glass-bar border border-[var(--border-strong)] inline-flex items-center justify-center cursor-ew-resize shadow-sm",
+              dragWidthPx !== null
+                ? "opacity-100 border-[var(--accent)]"
+                : "opacity-0 group-hover/mdimg:opacity-100 focus:opacity-100",
+            )}
+          >
+            <span className="h-3.5 w-1 rounded-full bg-[var(--ink-muted)]" />
+          </button>
+        </>
+      ) : null}
     </span>
   );
 }
@@ -765,7 +979,7 @@ function decoratePlainString(
   onObjectClick?: (embed: NoteObjectEmbed) => void,
   onTagClick?: (tag: string) => void,
 ): ReactNode {
-  // Step 1: split Capacities [[kind:id|label]] & Bear #tag# tokens if present
+  // Step 1: split [[kind:id|label]] object embeds & #tag# tokens if present
   const tokens = parseNoteTokens(text);
   const hasEmbedOrTag = !(tokens.length === 1 && tokens[0].type === "text");
   const hasCites = Boolean(citations && citations.length > 0 && text.includes("["));
@@ -895,6 +1109,7 @@ export const MarkdownView = memo(function MarkdownView({
   citations,
   imageSourceContext,
   onPinImageToBoard,
+  onResizeImage,
   onCitationClick,
   onObjectClick,
   onTagClick,
@@ -934,6 +1149,7 @@ export const MarkdownView = memo(function MarkdownView({
           sourceUrl={sourceUrl}
           imageSourceContext={imageSourceContext}
           onPinImageToBoard={onPinImageToBoard}
+          onResizeImage={onResizeImage}
         />
       ),
       pre: CodeBlockFrame,
@@ -1014,7 +1230,7 @@ export const MarkdownView = memo(function MarkdownView({
         </div>
       ),
     }),
-    [renderChildren, sourceUrl, imageSourceContext, onPinImageToBoard],
+    [renderChildren, sourceUrl, imageSourceContext, onPinImageToBoard, onResizeImage],
   );
 
   const headingClass =

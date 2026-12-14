@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   BOARD_SCHEMA_VERSION,
+  NEXUS_CONCEPT_MIME,
   buildArrowHeadPath,
+  buildSmoothCubicSegments,
   buildSmoothSvgPath,
   cleanKnowledgeNodePreview,
   computeAlignedPositions,
+  computeArrowHeadGeometry,
   computeGroupBoundsFromItems,
   emptyOverlay,
+  exportBoardToStructuredMarkdown,
   extractCardTags,
   extractImageFromHtml,
   extractStandaloneUrl,
@@ -15,10 +19,12 @@ import {
   isPointNearStroke,
   normalizeBoardOverlay,
   pushBoardHistory,
+  rdpSimplifyPoints,
   redoBoardHistory,
   resolveStickyCardSurface,
   selectCuratedKnowledgeIds,
   simplifyStrokePoints,
+  smoothStrokePoints,
   toAbsolutePoint,
   toRelativePoint,
   toggleChecklistLine,
@@ -348,8 +354,12 @@ test("drawing geometry, machine-artifact preview cleaning, URL detection, and cu
   const rawPts = [[0, 0], [0.5, 0.5], [10, 0], [20, 10]];
   const simplified = simplifyStrokePoints(rawPts, 3);
   assert.equal(simplified.length, 3);
-  assert.ok(buildSmoothSvgPath(simplified).startsWith("M 0 0"));
-  assert.ok(buildArrowHeadPath(simplified, 4).includes("L 20 10"));
+  const smoothPath = buildSmoothSvgPath(simplified);
+  assert.ok(smoothPath.startsWith("M 0 0"));
+  assert.ok(smoothPath.includes(" C "));
+  const arrowPath = buildArrowHeadPath(simplified, 4);
+  assert.ok(arrowPath.includes("20 10"));
+  assert.ok(arrowPath.includes(" Q "));
 
   const stroke = { id: "s1", points: [[0, 0], [100, 0]], color: "#2563eb", width: 4, kind: "pen" };
   assert.equal(isPointNearStroke({ x: 50, y: 8 }, stroke, 12), true);
@@ -387,4 +397,194 @@ test("drawing geometry, machine-artifact preview cleaning, URL detection, and cu
   assert.equal(curated.has("n9"), true);
   assert.equal(curated.has("n1"), false);
   assert.equal(curated.size, 4);
+});
+
+test("rdpSimplifyPoints removes hand-jitter noise while preserving sharp corners and endpoints", () => {
+  const jitteryLine = [
+    [0, 0],
+    [10, 0.4],
+    [20, -0.5],
+    [30, 0.6],
+    [40, 0],
+    [50, 0.2],
+    [50, 40], // deliberate 90-degree corner at (50, 0.2) -> (50, 40)
+    [50.4, 60],
+    [50, 80],
+  ];
+  const rdp = rdpSimplifyPoints(jitteryLine, 2.0);
+  assert.deepEqual(rdp[0], [0, 0]);
+  assert.deepEqual(rdp[rdp.length - 1], [50, 80]);
+  assert.ok(rdp.length <= 4, `Expected <= 4 points after RDP, got ${rdp.length}`);
+  assert.ok(
+    rdp.some(([x, y]) => Math.abs(x - 50) <= 1 && Math.abs(y - 0.2) <= 1),
+    "Deliberate 90-degree corner must be preserved",
+  );
+});
+
+test("smoothStrokePoints Chaikin subdivision and Catmull-Rom cubic Bezier paths produce silky curves", () => {
+  const corner = [[0, 0], [50, 0], [50, 50]];
+  const chaikin = smoothStrokePoints(corner, 2);
+  assert.deepEqual(chaikin[0], [0, 0]);
+  assert.deepEqual(chaikin[chaikin.length - 1], [50, 50]);
+  assert.ok(chaikin.length > corner.length * 3);
+  // Midpoints around the corner should curve inward away from the sharp (50, 0) vertex
+  assert.ok(chaikin.every(([x, y]) => !(x === 50 && y === 0)));
+
+  const cubic = buildSmoothCubicSegments(corner);
+  assert.ok(cubic);
+  assert.deepEqual(cubic.start, [0, 0]);
+  assert.ok(cubic.segments.length >= 4);
+  const lastSeg = cubic.segments[cubic.segments.length - 1];
+  assert.equal(lastSeg[4], 50);
+  assert.equal(lastSeg[5], 50);
+
+  const svgPath = buildSmoothSvgPath(corner);
+  assert.ok(svgPath.startsWith("M 0 0 C "));
+  assert.ok(svgPath.endsWith("50 50"));
+
+  // Arrowhead tangent should look back ~28px along arc length so terminal micro-jitter does not flip direction
+  const arrowStroke = [
+    [0, 0],
+    [20, 0],
+    [40, 0],
+    [60, 0],
+    [61, 2], // tiny 2px upward-downward micro-jitter at pointer up
+  ];
+  const geo = computeArrowHeadGeometry(arrowStroke, 4);
+  assert.ok(geo);
+  assert.deepEqual(geo.tip, [61, 2]);
+  // Both wings should trail behind the tip (x < tip.x) because overall tangent is rightward
+  assert.ok(geo.leftWing[0] < geo.tip[0]);
+  assert.ok(geo.rightWing[0] < geo.tip[0]);
+  assert.equal(NEXUS_CONCEPT_MIME, "application/x-knownexus-concept");
+});
+
+test("exportBoardToStructuredMarkdown organizes dividers, groups, stacks, excerpts, images, links, concepts, and edges", () => {
+  const overlay = normalizeBoardOverlay({
+    schema_version: 4,
+    positions: {
+      c1: { x: 10, y: 50 },
+      c2: { x: 300, y: 520 },
+    },
+    dividers: [
+      { id: "div-2", title: "实验验证", color: "#1e56a0", y: 460 },
+      { id: "div-1", title: "核心原理", color: "#0f766e", y: 120 },
+    ],
+    groups: [
+      { id: "grp-1", title: "架构分组", color: "#1e56a0", x: 40, y: 180, width: 420, height: 220 },
+    ],
+    stacks: [
+      {
+        id: "stack-1",
+        title: "关键论据栈",
+        color: "#0f766e",
+        x: 520,
+        y: 200,
+        width: 280,
+        itemIds: ["pnote-stack-1", "pnote-stack-2"],
+      },
+    ],
+    pinnedNotes: [
+      {
+        id: "pnote-intro",
+        title: "前置想法",
+        body: "先梳理核心假设",
+        color: "#d97706",
+        x: 40,
+        y: 40,
+        kind: "note",
+      },
+      {
+        id: "pnote-in-grp",
+        title: "原文摘录",
+        body: "解释为什么并行度高",
+        color: "#d97706",
+        x: 20,
+        y: 60,
+        kind: "excerpt",
+        sourceAnchor: {
+          sourceId: "src-1",
+          sourceTitle: "Transformer 论文",
+          quote: "Self-attention connects all positions with O(1) path length",
+          page: 4,
+        },
+      },
+      {
+        id: "pnote-stack-1",
+        title: "论据一",
+        body: "梯度传播稳定",
+        color: "#0f766e",
+        x: 520,
+        y: 220,
+        kind: "note",
+        stackId: "stack-1",
+      },
+      {
+        id: "pnote-stack-2",
+        title: "参考文档",
+        body: "官方实现说明",
+        color: "#1e56a0",
+        x: 520,
+        y: 280,
+        kind: "link",
+        linkUrl: "https://example.org/spec",
+        stackId: "stack-1",
+      },
+      {
+        id: "pnote-img",
+        title: "结构图",
+        body: "多头注意力示意",
+        color: "#1e56a0",
+        x: 60,
+        y: 510,
+        kind: "image",
+        imageUrl: "/api/v1/workspace/attachments/abcd.png",
+        imageAlt: "多头注意力图",
+      },
+    ],
+    node_meta: {
+      "pnote-in-grp": { parentId: "grp-1" },
+      c1: { parentId: "grp-1", customNote: "我的概念批注" },
+    },
+    customEdges: [
+      {
+        id: "ce-1",
+        from: "c1",
+        to: "c2",
+        label: "推导",
+        color: "#2563eb",
+        directed: true,
+      },
+    ],
+  });
+
+  const md = exportBoardToStructuredMarkdown({
+    title: "注意力机制白板",
+    overlay,
+    visibleConcepts: [
+      { id: "c1", label: "自注意力", note: "原始说明" },
+      { id: "c2", label: "长程依赖", note: "来源自 论文，位于 5 个片段，属于概念。捕获全局上下文" },
+    ],
+  });
+
+  assert.ok(md.startsWith("# 注意力机制白板"));
+  const idxIntro = md.indexOf("前置想法");
+  const idxCh1 = md.indexOf("## 核心原理");
+  const idxGrp = md.indexOf("### 架构分组");
+  const idxQuote = md.indexOf("> Self-attention connects all positions with O(1) path length");
+  const idxStack = md.indexOf("### 关键论据栈");
+  const idxLink = md.indexOf("[参考文档](https://example.org/spec)");
+  const idxCh2 = md.indexOf("## 实验验证");
+  const idxImg = md.indexOf("![多头注意力图](/api/v1/workspace/attachments/abcd.png)");
+  const idxConcept2 = md.indexOf("- **长程依赖**：捕获全局上下文");
+  const idxEdges = md.indexOf("## 核心连线摘要");
+
+  assert.ok(idxIntro > 0 && idxIntro < idxCh1);
+  assert.ok(idxCh1 < idxGrp && idxGrp < idxQuote);
+  assert.ok(md.includes("- **自注意力**：我的概念批注"));
+  assert.ok(idxGrp < idxStack && idxStack < idxLink);
+  assert.ok(idxStack < idxCh2 && idxCh2 < idxImg);
+  assert.ok(idxCh2 < idxConcept2);
+  assert.ok(idxEdges > idxCh2);
+  assert.ok(md.includes("- **自注意力** → [推导] **长程依赖**"));
 });

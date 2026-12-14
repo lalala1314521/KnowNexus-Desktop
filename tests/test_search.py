@@ -650,6 +650,253 @@ class SearchApiTestCase(unittest.TestCase):
         self.assertEqual(related[0]["title"], "类型对象协议")
         self.assertGreaterEqual(len(related[0]["shared_terms"]), 2)
 
+    # -- 专题空间 / 时间范围 / 仅标题过滤 ---------------------------------
+
+    def test_space_id_filter_scopes_all_entity_types(self):
+        space_a = workspace_repo.create_space("空间过滤主题甲")
+        space_b = workspace_repo.create_space("空间过滤主题乙")
+
+        src_a = self._persist_source("空间过滤资料甲", "空间过滤正文内容甲。")
+        src_b = self._persist_source("空间过滤资料乙", "空间过滤正文内容乙。")
+
+        note_direct = workspace_repo.create_standalone_note(
+            "空间过滤直接加入笔记", title="空间过滤随记甲"
+        )
+        note_by_source = workspace_repo.create_standalone_note(
+            "空间过滤关联资料笔记", title="空间过滤随记关联甲", source_id=src_a["source"]["id"]
+        )
+        note_b = workspace_repo.create_standalone_note(
+            "空间过滤其他空间笔记", title="空间过滤随记乙"
+        )
+
+        ann_a = annotation_repo.create_source_annotation(
+            src_a["source"]["id"],
+            src_a["version"]["id"],
+            "空间过滤划线甲",
+            note="空间过滤批注甲",
+        )
+        ann_b = annotation_repo.create_source_annotation(
+            src_b["source"]["id"],
+            src_b["version"]["id"],
+            "空间过滤划线乙",
+            note="空间过滤批注乙",
+        )
+
+        graph_a = repository.create_graph(
+            title="空间过滤白板甲",
+            source_id=src_a["source"]["id"],
+            source_version_id=src_a["version"]["id"],
+        )
+        graph_b = repository.create_graph(
+            title="空间过滤白板乙",
+            source_id=src_b["source"]["id"],
+            source_version_id=src_b["version"]["id"],
+        )
+
+        workspace_repo.replace_space_items(
+            space_a["id"],
+            [
+                {"item_type": "source", "item_id": src_a["source"]["id"]},
+                {"item_type": "note", "item_id": note_direct["id"]},
+            ],
+        )
+        workspace_repo.replace_space_items(
+            space_b["id"],
+            [
+                {"item_type": "source", "item_id": src_b["source"]["id"]},
+                {"item_type": "note", "item_id": note_b["id"]},
+            ],
+        )
+
+        scoped = self._search(q="空间过滤", space_id=space_a["id"])
+        self.assertEqual(
+            [item["id"] for item in self._items(scoped, "source")],
+            [src_a["source"]["id"]],
+        )
+        self.assertEqual(
+            {item["id"] for item in self._items(scoped, "note")},
+            {note_direct["id"], note_by_source["id"]},
+        )
+        self.assertEqual(
+            [item["id"] for item in self._items(scoped, "annotation")],
+            [ann_a["id"]],
+        )
+        self.assertEqual(
+            [item["id"] for item in self._items(scoped, "graph")],
+            [graph_a],
+        )
+        self.assertEqual(
+            [item["id"] for item in self._items(scoped, "space")],
+            [space_a["id"]],
+        )
+        # 确认空间乙的实体未泄露
+        self.assertNotIn(ann_b["id"], [item["id"] for item in self._items(scoped, "annotation")])
+        self.assertNotIn(graph_b, [item["id"] for item in self._items(scoped, "graph")])
+
+        # 不存在的空间返回空结果
+        missing = self._search(q="空间过滤", space_id="spc_not_exists")
+        self.assertEqual(missing["total"], 0)
+
+    def test_time_range_filter_and_validation(self):
+        from datetime import datetime, timedelta, timezone
+        from app.memory.database import get_connection
+
+        now_utc = datetime.now(timezone.utc)
+        ts_2d = (now_utc - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        ts_15d = (now_utc - timedelta(days=15)).strftime("%Y-%m-%d %H:%M:%S")
+        ts_60d = (now_utc - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
+        ts_120d = (now_utc - timedelta(days=120)).strftime("%Y-%m-%d %H:%M:%S")
+
+        src_recent = self._persist_source("时间窗资料近", "时间窗测试统一检索正文近。")
+        src_old = self._persist_source("时间窗资料旧", "时间窗测试统一检索正文旧。")
+        note_2d = workspace_repo.create_standalone_note("时间窗测试随记正文2天", title="时间窗测试随记2天")
+        note_15d = workspace_repo.create_standalone_note("时间窗测试随记正文15天", title="时间窗测试随记15天")
+        note_60d = workspace_repo.create_standalone_note("时间窗测试随记正文60天", title="时间窗测试随记60天")
+        note_120d = workspace_repo.create_standalone_note("时间窗测试随记正文120天", title="时间窗测试随记120天")
+
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE source_documents SET created_at = ?, updated_at = ? WHERE id = ?",
+                (ts_2d, ts_2d, src_recent["source"]["id"]),
+            )
+            conn.execute(
+                "UPDATE source_documents SET created_at = ?, updated_at = ? WHERE id = ?",
+                (ts_120d, ts_120d, src_old["source"]["id"]),
+            )
+            for nid, stamp in (
+                (note_2d["id"], ts_2d),
+                (note_15d["id"], ts_15d),
+                (note_60d["id"], ts_60d),
+                (note_120d["id"], ts_120d),
+            ):
+                conn.execute(
+                    "UPDATE standalone_notes SET created_at = ?, updated_at = ? WHERE id = ?",
+                    (stamp, stamp, nid),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        res_7d = self._search(q="时间窗测试", time_range="7d")
+        self.assertEqual([i["id"] for i in self._items(res_7d, "source")], [src_recent["source"]["id"]])
+        self.assertEqual([i["id"] for i in self._items(res_7d, "note")], [note_2d["id"]])
+
+        res_30d = self._search(q="时间窗测试", time_range="30d")
+        self.assertEqual(
+            {i["id"] for i in self._items(res_30d, "note")},
+            {note_2d["id"], note_15d["id"]},
+        )
+
+        res_90d = self._search(q="时间窗测试", time_range="90d")
+        self.assertEqual(
+            {i["id"] for i in self._items(res_90d, "note")},
+            {note_2d["id"], note_15d["id"], note_60d["id"]},
+        )
+
+        res_all = self._search(q="时间窗测试", time_range="all")
+        self.assertEqual(
+            {i["id"] for i in self._items(res_all, "note")},
+            {note_2d["id"], note_15d["id"], note_60d["id"], note_120d["id"]},
+        )
+        self.assertEqual(
+            {i["id"] for i in self._items(res_all, "source")},
+            {src_recent["source"]["id"], src_old["source"]["id"]},
+        )
+
+        # 非法 time_range 返回 400 错误包
+        for bad_range in ("1d", "14d", "365d", "invalid"):
+            with self.subTest(time_range=bad_range):
+                resp = self._get(q="时间窗测试", time_range=bad_range)
+                self.assertEqual(resp.status_code, 400)
+                body = resp.json()
+                self.assertFalse(body["ok"])
+                self.assertIsNone(body["data"])
+
+    def test_title_only_filter_excludes_body_only_matches(self):
+        src_title = self._persist_source("专属标题命中资料", "普通资料正文没有任何特异词。")
+        src_body = self._persist_source("普通资料名", "正文包含专属标题命中关键词但标题不含。")
+
+        note_title = workspace_repo.create_standalone_note("普通随记内容", title="专属标题命中随记")
+        note_body = workspace_repo.create_standalone_note(
+            "正文包含专属标题命中关键词", title="普通随记名"
+        )
+
+        ann_quote = annotation_repo.create_source_annotation(
+            src_title["source"]["id"],
+            src_title["version"]["id"],
+            "专属标题命中摘录",
+            note="普通批注说明",
+        )
+        ann_note = annotation_repo.create_source_annotation(
+            src_title["source"]["id"],
+            src_title["version"]["id"],
+            "普通摘录文本",
+            note="专属标题命中批注正文",
+        )
+
+        for flag in ("true", "1"):
+            with self.subTest(title_only=flag):
+                data = self._search(q="专属标题命中", title_only=flag)
+                self.assertEqual(
+                    [i["id"] for i in self._items(data, "source")],
+                    [src_title["source"]["id"]],
+                )
+                self.assertEqual(
+                    [i["id"] for i in self._items(data, "note")],
+                    [note_title["id"]],
+                )
+                self.assertEqual(
+                    [i["id"] for i in self._items(data, "annotation")],
+                    [ann_quote["id"]],
+                )
+
+        # 默认模式应同时召回正文命中
+        full = self._search(q="专属标题命中")
+        self.assertEqual(
+            {i["id"] for i in self._items(full, "source")},
+            {src_title["source"]["id"], src_body["source"]["id"]},
+        )
+        self.assertEqual(
+            {i["id"] for i in self._items(full, "note")},
+            {note_title["id"], note_body["id"]},
+        )
+        self.assertEqual(
+            {i["id"] for i in self._items(full, "annotation")},
+            {ann_quote["id"], ann_note["id"]},
+        )
+
+    def test_list_all_annotations_returns_all_active_records(self):
+        from app.web.routers.sources import router as sources_router
+
+        src_1 = self._persist_source("全量批注资料1", "正文内容1")
+        src_2 = self._persist_source("全量批注资料2", "正文内容2")
+        ann_1 = annotation_repo.create_source_annotation(
+            src_1["source"]["id"], src_1["version"]["id"], "摘录1", note="批注1"
+        )
+        ann_2 = annotation_repo.create_source_annotation(
+            src_2["source"]["id"], src_2["version"]["id"], "摘录2", note="批注2"
+        )
+        ann_deleted = annotation_repo.create_source_annotation(
+            src_2["source"]["id"], src_2["version"]["id"], "已删除摘录", note="已删除"
+        )
+        annotation_repo.delete_source_annotation(ann_deleted["id"])
+
+        items = annotation_repo.list_all_source_annotations()
+        self.assertEqual({item["id"] for item in items}, {ann_1["id"], ann_2["id"]})
+
+        app = FastAPI()
+        app.include_router(sources_router, prefix="/api/v1")
+        client = TestClient(app)
+        resp = client.get("/api/v1/annotations")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(
+            {item["id"] for item in body["data"]["annotations"]},
+            {ann_1["id"], ann_2["id"]},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

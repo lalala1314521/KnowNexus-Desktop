@@ -9,6 +9,7 @@ import {
   type DragEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   applyNodeChanges,
   Background,
@@ -45,6 +46,7 @@ import {
   ChevronDown,
   ChevronUp,
   Eraser,
+  FileText,
   Group,
   Highlighter,
   Image as ImageIcon,
@@ -84,11 +86,14 @@ import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import {
   cleanKnowledgeNodePreview,
   DRAWING_INK_PALETTE,
+  exportBoardToStructuredMarkdown,
   extractCardTags,
   extractImageFromHtml,
   extractStandaloneUrl,
   findContainingGroup,
+  NEXUS_CONCEPT_MIME,
   NEXUS_IMAGE_MIME,
+  resolveStickyCardSurface,
   selectCuratedKnowledgeIds,
   toAbsolutePoint,
   toRelativePoint,
@@ -97,12 +102,13 @@ import {
   type BoardCanvasTint,
   type BoardViewMode,
   type BoxItem,
+  type DroppedConceptPayload,
   type DroppedImagePayload,
 } from "../../lib/boardOverlayUtils";
 import { cn } from "../../lib/cn";
 import { nodeTypeLabel, relationTypeLabel } from "../../lib/format";
 import { motionDuration, prefersReducedMotion } from "../../lib/motion";
-import type { RenderedPoster } from "../../lib/posterExport";
+import type { BoardPosterNode, RenderedPoster } from "../../lib/posterExport";
 import {
   CARD_COLOR_PALETTE,
   CLUE_EDGE_PRESETS,
@@ -111,6 +117,7 @@ import {
   type BoardPinnedNote,
   type BoardSourceAnchor,
 } from "../../stores/boardStore";
+import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import { NEXUS_SELECTION_MIME, type DroppedSelectionPayload } from "../workspace/NotesConnectIsland";
 import { BoardDrawingLayer, type DrawingToolMode } from "./BoardDrawingLayer";
@@ -482,6 +489,8 @@ function ZoomDock({
 
 export type RelationGraphCanvasProps = {
   graphId: string;
+  boardTitle?: string;
+  linkedSourceId?: string;
   nodes: GraphNode[];
   edges: NormalizedEdge[];
   selectedNodeId: string | null;
@@ -501,6 +510,8 @@ export type RelationGraphCanvasProps = {
 
 function RelationGraphCanvasInner({
   graphId,
+  boardTitle,
+  linkedSourceId,
   nodes,
   edges,
   selectedNodeId,
@@ -517,6 +528,7 @@ function RelationGraphCanvasInner({
   onInspectNodeDetails,
   onJumpNodeToSource,
 }: RelationGraphCanvasProps) {
+  const navigate = useNavigate();
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const pushToast = useUiStore((s) => s.pushToast);
   const isDark = resolvedTheme === "dark";
@@ -1832,6 +1844,62 @@ function RelationGraphCanvasInner({
     });
   }, [selectedCardItems, allSelectedLocked, updateNodeMeta, graphId, pushToast]);
 
+  const handleBatchRecolorSelected = useCallback(
+    (color: string) => {
+      if (selectedCardItems.length === 0) return;
+      const conceptIds: string[] = [];
+      for (const item of selectedCardItems) {
+        if (item.isPinned) {
+          updatePinnedNote(graphId, item.id, { color });
+        } else {
+          conceptIds.push(item.id);
+        }
+      }
+      if (conceptIds.length > 0) {
+        updateNodeMeta(graphId, conceptIds, { color });
+      }
+      pushToast({
+        kind: "info",
+        title: `已为 ${selectedCardItems.length} 张卡片统一更换配色`,
+      });
+    },
+    [selectedCardItems, updatePinnedNote, updateNodeMeta, graphId, pushToast],
+  );
+
+  const handleExportToStructuredNote = useCallback(() => {
+    const resolvedTitle =
+      boardTitle?.trim() ||
+      (graphId.startsWith("source-board:") ? "空间阅读白板" : "线索脉络白板");
+    const markdown = exportBoardToStructuredMarkdown({
+      title: resolvedTitle,
+      overlay,
+      visibleConcepts: visibleKnowledgeNodes.map((n) => ({
+        id: n.id,
+        label: n.label,
+        nodeType: n.node_type,
+        note: n.note,
+      })),
+      conceptPositions: positions,
+    });
+    const created = useNotesExtensionStore.getState().addStandaloneNote({
+      title: `${resolvedTitle} · 结构化笔记`,
+      body: markdown,
+      color: "sky",
+      tags: ["白板导出"],
+      sourceId: linkedSourceId,
+    });
+    pushToast({
+      kind: "success",
+      title: `已导出结构化笔记「${created.title}」`,
+      description: "已按白板章节与卡片拓扑生成 Markdown 笔记。",
+      timeoutMs: 8000,
+      action: {
+        label: "打开笔记",
+        onClick: () => navigate(`/notes?id=${encodeURIComponent(created.id)}`),
+      },
+    });
+  }, [boardTitle, graphId, overlay, visibleKnowledgeNodes, positions, linkedSourceId, pushToast, navigate]);
+
   const handleDeleteSelectedOverlay = useCallback(() => {
     const stageIds: string[] = [];
     const groupIds: string[] = [];
@@ -2146,10 +2214,11 @@ function RelationGraphCanvasInner({
     return () => window.removeEventListener("paste", onPaste);
   }, [createImageCardFromFile, viewportCenterFlow, addPinnedNote, graphId, pushToast]);
 
-  // Unified drag-from-document/OS-to-canvas drop handler (text excerpts, article images, local image files)
+  // Unified drag-from-document/tray/OS-to-canvas drop handler (concepts, text excerpts, article images, local image files)
   const handleCanvasDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
     const types = Array.from(event.dataTransfer.types || []);
     if (
+      types.includes(NEXUS_CONCEPT_MIME) ||
       types.includes(NEXUS_SELECTION_MIME) ||
       types.includes(NEXUS_IMAGE_MIME) ||
       types.includes("Files") ||
@@ -2172,6 +2241,7 @@ function RelationGraphCanvasInner({
   const handleCanvasDrop = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
       setDropActive(false);
+      const rawConceptPayload = event.dataTransfer.getData(NEXUS_CONCEPT_MIME);
       const rawImagePayload = event.dataTransfer.getData(NEXUS_IMAGE_MIME);
       const rawNexus = event.dataTransfer.getData(NEXUS_SELECTION_MIME);
       const rawHtml = event.dataTransfer.getData("text/html");
@@ -2182,6 +2252,7 @@ function RelationGraphCanvasInner({
       );
 
       if (
+        !rawConceptPayload &&
         !rawImagePayload &&
         !rawNexus &&
         !rawHtml &&
@@ -2194,6 +2265,36 @@ function RelationGraphCanvasInner({
 
       event.preventDefault();
       const flowPt = screenToFlowPosition({ x: event.clientX, y: event.clientY });
+
+      // 0. Concept dragged directly from the right-side Concept Drawer
+      if (rawConceptPayload) {
+        try {
+          const parsed = JSON.parse(rawConceptPayload) as Partial<DroppedConceptPayload>;
+          const nodeId = typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "";
+          if (nodeId) {
+            const dropPos = { x: flowPt.x - 110, y: flowPt.y - 40 };
+            showNodes(graphId, [nodeId], dropPos);
+            const targetGroup = findContainingGroup(flowPt, overlay.groups);
+            if (targetGroup) {
+              const rel = toRelativePoint(dropPos, targetGroup);
+              setNodeParent(graphId, nodeId, targetGroup.id, rel, false);
+            } else if (overlay.node_meta[nodeId]?.parentId) {
+              setNodeParent(graphId, nodeId, null, dropPos, false);
+            }
+            setSelectedIds(new Set([nodeId]));
+            onSelectNode(nodeId);
+            pushToast({
+              kind: "success",
+              title: targetGroup
+                ? `已将概念「${parsed.label || "节点"}」放入分组「${targetGroup.title}」`
+                : `已将概念「${parsed.label || "节点"}」摆放到白板`,
+            });
+            return;
+          }
+        } catch {
+          // Ignore malformed concept drag payload.
+        }
+      }
 
       // 1. Article image dragged directly from MarkdownView
       if (rawImagePayload) {
@@ -2356,7 +2457,19 @@ function RelationGraphCanvasInner({
         setSelectedIds(new Set([created.id]));
       }
     },
-    [screenToFlowPosition, addPinnedNote, createImageCardFromFile, graphId, pushToast, defaultCardColor],
+    [
+      screenToFlowPosition,
+      showNodes,
+      overlay.groups,
+      overlay.node_meta,
+      setNodeParent,
+      onSelectNode,
+      addPinnedNote,
+      createImageCardFromFile,
+      graphId,
+      pushToast,
+      defaultCardColor,
+    ],
   );
 
   const handleNodesChange = useCallback((changes: NodeChange[]) => {
@@ -3289,151 +3402,200 @@ function RelationGraphCanvasInner({
                 <Presentation className="h-4 w-4" />
               </button>
             </SimpleTooltip>
-          <SimpleTooltip label="导出高清 PNG 水彩脉络海报" side="right">
-            <button
-              type="button"
-              aria-label="导出水彩脉络海报"
-              onClick={async () => {
-                try {
-                  const rfNodes = getNodes();
-                  const rfEdges = getEdges();
-                  const nodeMap = new Map(rfNodes.map((n) => [n.id, n]));
-                  const posterNodes = rfNodes.map((n) => {
-                    const w = Number(n.measured?.width ?? n.width ?? 228);
-                    const h = Number(n.measured?.height ?? n.height ?? 96);
-                    if (n.type === "knowledgeCard") {
-                      const d = n.data as KnowledgeCardNodeData;
-                      return {
-                        id: n.id,
-                        label: d.node?.label || "未命名概念",
-                        subtext: (d.node?.note || "").replace(/\s+/g, " ").trim().slice(0, 96) || undefined,
-                        x: n.position.x,
-                        y: n.position.y,
-                        width: w,
-                        height: h,
-                        accent: resolveCanvasColor(d.spec?.accent, "#0f766e"),
-                        kind: "concept" as const,
-                      };
+            <SimpleTooltip label="一键导出为结构化 Markdown 笔记" side="right">
+              <button
+                type="button"
+                aria-label="导出为结构化笔记"
+                onClick={handleExportToStructuredNote}
+                className="v2-pressable v2-board-dock-btn"
+              >
+                <FileText className="h-4 w-4" />
+              </button>
+            </SimpleTooltip>
+            <SimpleTooltip label="导出高清 PNG 水彩脉络海报（含涂鸦与图片）" side="right">
+              <button
+                type="button"
+                aria-label="导出水彩脉络海报"
+                onClick={async () => {
+                  try {
+                    const exportDark = useUiStore.getState().resolvedTheme === "dark";
+                    const rfNodes = getNodes().filter((n) => !n.hidden);
+                    const rfEdges = getEdges();
+                    const absPosById = new Map<string, { x: number; y: number }>();
+                    for (const n of rfNodes) {
+                      absPosById.set(n.id, toAbsolutePoint(n.position, n.parentId, overlay.groups));
                     }
-                    if (n.type === "spatialCard") {
-                      const d = n.data as SpatialCardNodeData;
-                      const note = d.note;
-                      const isExcerpt = note?.kind === "excerpt" || Boolean(note?.sourceAnchor);
-                      const label =
-                        (isExcerpt ? note?.sourceAnchor?.sourceTitle : note?.title) ||
-                        note?.title ||
-                        note?.sourceAnchor?.sourceTitle ||
-                        "自由卡片";
-                      const rawSub = isExcerpt
-                        ? [note?.sourceAnchor?.quote, note?.body].filter(Boolean).join(" — ")
-                        : note?.body || "";
+                    const nodeMap = new Map(rfNodes.map((n) => [n.id, n]));
+                    const posterNodes: BoardPosterNode[] = rfNodes.map((n) => {
+                      const abs = absPosById.get(n.id) ?? n.position;
+                      const w = Number(n.measured?.width ?? n.width ?? 228);
+                      const h = Number(n.measured?.height ?? n.height ?? 96);
+                      if (n.type === "knowledgeCard") {
+                        const d = n.data as KnowledgeCardNodeData;
+                        const customSurface = d.customColor
+                          ? resolveStickyCardSurface(d.customColor, exportDark)
+                          : null;
+                        return {
+                          id: n.id,
+                          label: d.node?.label || "未命名概念",
+                          subtext:
+                            (d.customNote?.trim() || cleanKnowledgeNodePreview(d.node?.note))
+                              .replace(/\s+/g, " ")
+                              .trim()
+                              .slice(0, 96) || undefined,
+                          x: abs.x,
+                          y: abs.y,
+                          width: w,
+                          height: h,
+                          accent: resolveCanvasColor(
+                            customSurface?.accent ?? d.spec?.accent,
+                            "#0f766e",
+                          ),
+                          ...(customSurface ? { surfaceBg: customSurface.bg } : {}),
+                          kind: "concept",
+                        };
+                      }
+                      if (n.type === "spatialCard") {
+                        const d = n.data as SpatialCardNodeData;
+                        const note = d.note;
+                        const isImage = note?.kind === "image" && Boolean(note?.imageUrl);
+                        const isLink = note?.kind === "link" && Boolean(note?.linkUrl);
+                        const isExcerpt = !isImage && (note?.kind === "excerpt" || Boolean(note?.sourceAnchor));
+                        const surface = resolveStickyCardSurface(note?.color, exportDark);
+                        const label = isImage
+                          ? note?.title || note?.imageAlt || note?.sourceAnchor?.sourceTitle || "图片卡片"
+                          : isLink
+                            ? note?.title || note?.linkUrl || "网页链接"
+                            : (isExcerpt ? note?.sourceAnchor?.sourceTitle : note?.title) ||
+                              note?.title ||
+                              note?.sourceAnchor?.sourceTitle ||
+                              "自由卡片";
+                        const rawSub = isExcerpt
+                          ? [note?.sourceAnchor?.quote, note?.body].filter(Boolean).join(" — ")
+                          : isLink
+                            ? note?.body || note?.linkUrl || ""
+                            : note?.body || "";
+                        return {
+                          id: n.id,
+                          label,
+                          subtext: rawSub.replace(/\s+/g, " ").trim().slice(0, 110) || undefined,
+                          x: abs.x,
+                          y: abs.y,
+                          width: w,
+                          height: isImage ? Math.max(h, 176) : h,
+                          accent: resolveCanvasColor(surface.accent, "#d97706"),
+                          surfaceBg: surface.bg,
+                          kind: isImage ? "image" : isLink ? "link" : isExcerpt ? "excerpt" : "note",
+                          ...(isImage && note?.imageUrl ? { imageUrl: note.imageUrl } : {}),
+                        };
+                      }
+                      if (n.type === "boardGroup") {
+                        const d = n.data as GroupNodeData;
+                        return {
+                          id: n.id,
+                          label: d.group?.title || "分组",
+                          x: abs.x,
+                          y: abs.y,
+                          width: d.group?.width ?? w,
+                          height: d.group?.collapsed ? 48 : (d.group?.height ?? h),
+                          accent: resolveCanvasColor(d.group?.color, "#2563eb"),
+                          kind: "group",
+                        };
+                      }
+                      if (n.type === "boardStack") {
+                        const d = n.data as BoardStackNodeData;
+                        const preview = (d.items ?? [])
+                          .slice(0, 2)
+                          .map((it) => it.title || it.sourceAnchor?.quote || it.body)
+                          .filter(Boolean)
+                          .join(" · ");
+                        return {
+                          id: n.id,
+                          label: d.stack?.title || "卡片栈",
+                          subtext: preview.slice(0, 96) || undefined,
+                          x: abs.x,
+                          y: abs.y,
+                          width: d.stack?.width ?? w,
+                          height: h,
+                          accent: resolveCanvasColor(d.stack?.color, "#0f766e"),
+                          kind: "group",
+                        };
+                      }
+                      if (n.type === "boardDivider") {
+                        const d = n.data as BoardDividerNodeData;
+                        return {
+                          id: n.id,
+                          label: d.divider?.title || "章节分隔",
+                          x: abs.x,
+                          y: abs.y,
+                          width: Math.min(w, 320),
+                          height: 44,
+                          accent: resolveCanvasColor(d.divider?.color, "#0f766e"),
+                          kind: "group",
+                        };
+                      }
+                      const dataObj = (n.data ?? {}) as Record<string, unknown>;
+                      const label = typeof dataObj.title === "string" && dataObj.title.trim()
+                        ? dataObj.title
+                        : "白板卡片";
                       return {
                         id: n.id,
                         label,
-                        subtext: rawSub.replace(/\s+/g, " ").trim().slice(0, 110) || undefined,
-                        x: n.position.x,
-                        y: n.position.y,
+                        x: abs.x,
+                        y: abs.y,
                         width: w,
                         height: h,
-                        accent: resolveCanvasColor(note?.color, "#d97706"),
-                        kind: (isExcerpt ? "excerpt" : "note") as "excerpt" | "note",
+                        accent: resolveCanvasColor(dataObj.color, "#2563eb"),
+                        kind: "concept",
                       };
-                    }
-                    if (n.type === "boardGroup") {
-                      const d = n.data as GroupNodeData;
-                      return {
-                        id: n.id,
-                        label: d.group?.title || "分组",
-                        x: n.position.x,
-                        y: n.position.y,
-                        width: d.group?.width ?? w,
-                        height: d.group?.collapsed ? 48 : (d.group?.height ?? h),
-                        accent: resolveCanvasColor(d.group?.color, "#2563eb"),
-                        kind: "group" as const,
-                      };
-                    }
-                    if (n.type === "boardStack") {
-                      const d = n.data as BoardStackNodeData;
-                      const preview = (d.items ?? [])
-                        .slice(0, 2)
-                        .map((it) => it.title || it.sourceAnchor?.quote || it.body)
-                        .filter(Boolean)
-                        .join(" · ");
-                      return {
-                        id: n.id,
-                        label: d.stack?.title || "卡片栈",
-                        subtext: preview.slice(0, 96) || undefined,
-                        x: n.position.x,
-                        y: n.position.y,
-                        width: d.stack?.width ?? w,
-                        height: h,
-                        accent: resolveCanvasColor(d.stack?.color, "#0f766e"),
-                        kind: "group" as const,
-                      };
-                    }
-                    if (n.type === "boardDivider") {
-                      const d = n.data as BoardDividerNodeData;
-                      return {
-                        id: n.id,
-                        label: d.divider?.title || "章节分隔",
-                        x: n.position.x,
-                        y: n.position.y,
-                        width: Math.min(w, 320),
-                        height: 44,
-                        accent: resolveCanvasColor(d.divider?.color, "#0f766e"),
-                        kind: "group" as const,
-                      };
-                    }
-                    const dataObj = (n.data ?? {}) as Record<string, unknown>;
-                    const label = typeof dataObj.title === "string" && dataObj.title.trim()
-                      ? dataObj.title
-                      : "白板卡片";
-                    return {
-                      id: n.id,
-                      label,
-                      x: n.position.x,
-                      y: n.position.y,
-                      width: w,
-                      height: h,
-                      accent: resolveCanvasColor(dataObj.color, "#2563eb"),
-                      kind: "concept" as const,
-                    };
-                  });
-                  const posterEdges = rfEdges
-                    .map((e) => {
-                      const src = nodeMap.get(e.source);
-                      const dst = nodeMap.get(e.target);
-                      if (!src || !dst) return null;
-                      const sw = Number(src.measured?.width ?? src.width ?? 220);
-                      const sh = Number(src.measured?.height ?? src.height ?? 96);
-                      const dw = Number(dst.measured?.width ?? dst.width ?? 220);
-                      const dh = Number(dst.measured?.height ?? dst.height ?? 96);
-                      return {
-                        fromX: src.position.x + sw / 2,
-                        fromY: src.position.y + sh / 2,
-                        toX: dst.position.x + dw / 2,
-                        toY: dst.position.y + dh / 2,
-                        label: typeof e.label === "string" ? e.label : undefined,
-                      };
-                    })
-                    .filter((item): item is NonNullable<typeof item> => item !== null);
-                  const { renderBoardPoster } = await import("../../lib/posterExport");
-                  const rendered = await renderBoardPoster({
-                    title: graphId.startsWith("source-board:") ? "空间阅读白板" : "线索脉络白板",
-                    nodes: posterNodes,
-                    edges: posterEdges,
-                    dark: useUiStore.getState().resolvedTheme === "dark",
-                  });
-                  setPreviewPoster(rendered);
-                } catch {
-                  pushToast({ kind: "error", title: "白板海报生成失败" });
-                }
-              }}
-              className="v2-pressable v2-board-dock-btn"
-            >
-              <ImageDown className="h-4 w-4" />
-            </button>
-          </SimpleTooltip>
+                    });
+                    const posterEdges = rfEdges
+                      .map((e) => {
+                        const src = nodeMap.get(e.source);
+                        const dst = nodeMap.get(e.target);
+                        if (!src || !dst) return null;
+                        const srcAbs = absPosById.get(src.id) ?? src.position;
+                        const dstAbs = absPosById.get(dst.id) ?? dst.position;
+                        const sw = Number(src.measured?.width ?? src.width ?? 220);
+                        const sh = Number(src.measured?.height ?? src.height ?? 96);
+                        const dw = Number(dst.measured?.width ?? dst.width ?? 220);
+                        const dh = Number(dst.measured?.height ?? dst.height ?? 96);
+                        return {
+                          fromX: srcAbs.x + sw / 2,
+                          fromY: srcAbs.y + sh / 2,
+                          toX: dstAbs.x + dw / 2,
+                          toY: dstAbs.y + dh / 2,
+                          label: typeof e.label === "string" ? e.label : undefined,
+                          color: typeof e.style?.stroke === "string" ? resolveCanvasColor(e.style.stroke) : undefined,
+                        };
+                      })
+                      .filter((item): item is NonNullable<typeof item> => item !== null);
+                    const { renderBoardPoster } = await import("../../lib/posterExport");
+                    const rendered = await renderBoardPoster({
+                      title:
+                        boardTitle?.trim() ||
+                        (graphId.startsWith("source-board:") ? "空间阅读白板" : "线索脉络白板"),
+                      nodes: posterNodes,
+                      edges: posterEdges,
+                      strokes: strokes.map((st) => ({
+                        points: st.points,
+                        color: st.color,
+                        width: st.width,
+                        kind: st.kind,
+                        opacity: st.opacity,
+                      })),
+                      dark: exportDark,
+                    });
+                    setPreviewPoster(rendered);
+                  } catch {
+                    pushToast({ kind: "error", title: "白板海报生成失败" });
+                  }
+                }}
+                className="v2-pressable v2-board-dock-btn"
+              >
+                <ImageDown className="h-4 w-4" />
+              </button>
+            </SimpleTooltip>
         </aside>
         ) : null}
 
@@ -3505,7 +3667,18 @@ function RelationGraphCanvasInner({
                   return (
                     <div
                       key={item.id}
-                      className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-2 space-y-1 hover:border-[var(--accent)] transition-colors"
+                      draggable
+                      title="拖拽到画布指定位置（支持直接放入分组框），或点击右侧「+ 上板」"
+                      onDragStart={(e) => {
+                        const payload: DroppedConceptPayload = {
+                          nodeId: item.id,
+                          label: item.label,
+                        };
+                        e.dataTransfer.setData(NEXUS_CONCEPT_MIME, JSON.stringify(payload));
+                        e.dataTransfer.setData("text/plain", item.label);
+                        e.dataTransfer.effectAllowed = "copyMove";
+                      }}
+                      className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-2 space-y-1 hover:border-[var(--accent)] transition-colors cursor-grab active:cursor-grabbing"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <span className="text-xs font-semibold text-[var(--ink-primary)] leading-snug line-clamp-2">
@@ -3768,6 +3941,24 @@ function RelationGraphCanvasInner({
 
             {selectedCardItems.length > 0 ? (
               <>
+                <span className="v2-board-sel-sep" aria-hidden="true" />
+                <div
+                  role="group"
+                  aria-label="批量修改卡片配色"
+                  className="inline-flex items-center gap-1 px-1"
+                >
+                  {CARD_COLOR_PALETTE.map((c) => (
+                    <SimpleTooltip key={c.value} label={`批量改色：${c.label}`} side="top">
+                      <button
+                        type="button"
+                        aria-label={`批量改色 ${c.label}`}
+                        onClick={() => handleBatchRecolorSelected(c.value)}
+                        className="h-4 w-4 rounded-full border border-black/15 transition-transform hover:scale-110 shrink-0"
+                        style={{ backgroundColor: isDark ? c.border : c.lightBg }}
+                      />
+                    </SimpleTooltip>
+                  ))}
+                </div>
                 <span className="v2-board-sel-sep" aria-hidden="true" />
                 <SimpleTooltip
                   label={allSelectedLocked ? "解锁位置" : "锁定位置（不可拖拽，仍可查看）"}
