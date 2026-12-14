@@ -10,6 +10,11 @@ import {
   consolidateGalaxyCommunities,
   shouldUseBackendDomains,
 } from "../src/v2/features/galaxy/galaxyLayout.ts";
+import {
+  cleanHeadingText,
+  extractDocumentSections,
+  matchHeadingIndex,
+} from "../src/v2/lib/documentToc.ts";
 
 test("cleanCitationPreview strips markdown images, truncated CDN URLs, heading anchors, and table dividers", () => {
   const noisy =
@@ -151,4 +156,49 @@ test("consolidateGalaxyCommunities & assignComponentAwareGalaxyLayout organize c
     minIsolatedDist > maxConnectedDist,
     `expected isolated nodes (${minIsolatedDist.toFixed(1)}) outside connected core (${maxConnectedDist.toFixed(1)})`,
   );
+});
+
+test("extractDocumentSections strips scraped web anchor links, ignores code block comments, and matchHeadingIndex resolves duplicates accurately", () => {
+  assert.equal(
+    cleanHeadingText("[#](https://xiaolincoding.com#spring%E9%9D%A2%E8%AF%95%E9%A2%98) Spring面试题"),
+    "Spring面试题",
+  );
+  assert.equal(
+    cleanHeadingText("[#](https://example.com#foo(bar)) **依赖注入（DI）** `#`"),
+    "依赖注入（DI）",
+  );
+  assert.equal(cleanHeadingText("[Spring Boot](https://spring.io) 自动装配"), "Spring Boot 自动装配");
+
+  const doc = [
+    "# [#](https://xiaolincoding.com#spring) Spring",
+    "正文介绍",
+    "```python",
+    "# 这不是章节标题",
+    "## 也不是标题",
+    "```",
+    "## [#](https://xiaolincoding.com#ioc) IoC 容器",
+    "### 总结",
+    "## [#](https://xiaolincoding.com#aop) `AOP` 原理",
+    "### 总结",
+  ].join("\n");
+
+  const sections = extractDocumentSections(doc);
+  assert.deepEqual(
+    sections.map((s) => ({ label: s.label, level: s.level })),
+    [
+      { label: "Spring", level: 1 },
+      { label: "IoC 容器", level: 2 },
+      { label: "总结", level: 3 },
+      { label: "AOP 原理", level: 2 },
+      { label: "总结", level: 3 },
+    ],
+  );
+
+  // Rendered heading labels from DOM (even if legacy `# ` prefix lingered or punctuation changed)
+  const rendered = ["# Spring", "IoC 容器", "总结", "AOP 原理", "总结"];
+  assert.equal(matchHeadingIndex(rendered, sections[0]), 0);
+  assert.equal(matchHeadingIndex(rendered, sections[1]), 1);
+  assert.equal(matchHeadingIndex(rendered, sections[2]), 2);
+  assert.equal(matchHeadingIndex(rendered, sections[3]), 3);
+  assert.equal(matchHeadingIndex(rendered, sections[4]), 4);
 });

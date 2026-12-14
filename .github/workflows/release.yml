@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.3)"
+        description: "Release tag (e.g. v0.4.0)"
         required: false
-        default: "v0.3.3"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -93,23 +93,23 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **概念星图星域重组与可视化布局升级**：按所属知识脉络自动收拢高度碎片化的孤立星域，消除数百个零散单点星域杂波；引入连通分量感知 ForceAtlas2 与黄金角斐波那契螺旋星云排布、星域水印碰撞避让与 `仅看关联网络` 视图切换，大知识库星图一眼清晰可读。
-          - **超长文档引用相关性与单次精准跳转**：为大篇幅资料总结问答新增全局分层采样，优先对齐已生成精确分块索引并优先展示模型实际引用的 `片段#N`，同时净化引用卡片中的原始图片/锚点 Markdown；重构阅读器高亮与滚动稳定器（兼容行内 `<code>` 与懒加载图片异步撑高），在分屏未展开时也能单次点击直达并脉冲高亮对应原文与随记。
-          - **阅读进度记忆、AI 伴读会话保持与分屏实时标注**：完整记录并按文档布局稳定恢复每篇资料的精确滚动位置；持久化 AI 伴读最近活跃会话并优先打开有内容对话，避免每次刷新退回首个空白会话；伴读区打开原文分屏后支持就地划词添加随记并跨面板实时同步刷新。
-          - **白板与原文分屏联动升级**：在「线索白板」与「阅读并行白板」中点击任意概念卡片或关系边，直接联动左侧原文阅读分屏平滑滚动并脉冲高亮对应段落，不再重复弹出右侧原文抽屉（按需通过卡片快捷栏「详情」打开）。
-          - **原文图片 / 本地图片 / 剪贴板图片直入白板**：原文阅读器图片支持直接拖拽或点击悬浮「钉入白板」按钮生成可放大查看的图片卡片，同时支持白板拖拽本地图片、工具栏上传及 `Ctrl+V` 剪贴板粘贴建卡。
-          - **空间白板基础整理体验优化**：清理概念卡预览中的冗余样板前缀，为概念卡与自由便签新增 6 色柔和配色、交互式 `- [ ]` 任务清单、`#标签` 筛选与快捷延伸/回溯工具栏；新增连线节点与孤立节点分区排布、`核心脉络` 收拢切换以及画布点阵/网格/纸张色调切换。
+          - **空间白板引擎级升级 · 自由手绘涂鸦层（快捷键 `D`）**：新增独立 SVG 世界坐标手绘层，内置**画笔 / 荧光笔 / 手绘箭头 / 橡皮擦**、6 色墨水、3 档笔触与一键清空，随视口流畅缩放平移、支持撤销重做并持久化至 SQLite。
+          - **柔和实色便利贴卡片与直接操控**：升级 6 色柔和便利贴质感（明暗双主题适配）与紧凑自适应宽度；所有卡片新增**右侧边缘直接拖拽调宽**与**底边一键折叠长文**；支持概念卡就地改写摘要备注、剪贴板/拖拽网址自动生成**链接卡片**，以及实色彩色卡片栈与视口居中锚定的全宽章节分隔线（修复拖拽分隔线引发的状态循环）。
+          - **大白板彻底降噪、概念抽屉与粗圆润彩线**：彻底清除概念卡与原文抽屉中的 `关系命题claim-xx / 逐字引文已核验 / 依据：` 机器提取残留；大文档白板默认进入「精选核心」枢纽工作台，其余概念收纳于右侧**概念抽屉**（支持实时搜索一键上板，画布卡片支持单键/Delete 收纳回抽屉而不删除原数据）；升级用户自定义连线为粗圆润彩色贝塞尔弧线并收敛大量待审虚线。
+          - **白板效率套件**：新增白板内 **`Ctrl+F` 实时聚光搜索与定位**（同步提示抽屉内命中数）、**`P` 键专注/演示模式**（隐藏全部外围工具栏）以及左下角**新建卡片默认色 + `Snap` 网格吸附开关 + 涂鸦快捷入口**。
+          - **概念星图放大自然渐进显字**：移除初始化阶段阻断 Sigma `labelGrid` 索引的排名隐藏规则，改为按缩放倍率动态调节标签密度与渲染阈值，放大至任意星簇时周边叶子概念标签无需悬停即可自然完整浮现。
+          - **网页文档章节目录精准识别与跳转**：新增代码块安全跳过与网页锚点清洗（自动清除 `[#](https://...)` / `[¶](...)` 与正文标题中多余的 `#` 锚点链接），支持多级目录缩进、同名章节按序精准跳转与无标题文档比例滚动兜底。
 
           ---
 
           ### English Highlights
 
-          - **Concept Galaxy Domain Consolidation & Spatial Layout Overhaul**: Automatically groups fragmented singleton domains by source knowledge graph, applies component-aware ForceAtlas2 + golden-angle Fibonacci spiral packing with watermark collision avoidance, and adds a **Connected Network Only** toggle for clean readability on large knowledge bases.
-          - **Long-Document Citation Relevance & Single-Click Stabilized Jumping**: Added stratified overview chunk sampling for broad summaries on long sources, skipped unverified legacy chunks when exact chunk indexes exist, prioritized cited `片段#N` snippets, cleaned raw image/anchor Markdown in previews, and built a layout-stabilized highlighter/scroller (supporting inline `<code>` and async image loading) for reliable single-click citation and annotation jumps even when the split reader starts closed.
-          - **Reading Scroll Restoration, AI Companion Session Persistence & Live Split-Reader Annotations**: Persists and layout-stably restores exact reading scroll positions per document, remembers the last active non-empty AI Companion thread instead of resetting to the first tab, and supports live inline annotation creation with immediate cross-pane sync inside the AI Companion split reader.
-          - **Whiteboard-to-Split-Reader Sync**: Clicking any concept card or relation edge on `/knowledge` or the parallel board now immediately scrolls and pulse-highlights the corresponding passage in the left split reader without opening a redundant right-hand drawer (available on demand via card **Details**).
-          - **Image Cards from Article, Disk & Clipboard**: Drag article images (or click the hover **Pin to Board** button), drop local image files, upload from the dock, or press `Ctrl+V` to create zoomable lightbox Image Cards on the spatial whiteboard.
-          - **Spatial Whiteboard Organization Polish**: Stripped boilerplate snippet prefixes, added 6-color soft card tinting, interactive `- [ ]` checklists, `#tag` filter chips, quick extend/source actions, connected-vs-isolated layout separation with a **Core Graph** toggle, and customizable canvas dot/grid/paper tints.
+          - **Spatial Whiteboard Engine Overhaul · Freehand SVG Drawing Layer (`D`)**: Added a world-coordinate SVG drawing layer with **Pen, Highlighter, Freehand Arrow, and Eraser** tools, 6 ink colors, 3 stroke widths, full Undo/Redo, and SQLite persistence.
+          - **Tactile Pastel Sticky Cards & Direct Manipulation**: Upgraded cards to harmonious light/dark pastel surfaces with compact auto-sizing, **direct right-edge drag-to-resize**, **bottom-edge fold/truncate**, inline concept-card note editing, automatic **URL Link Cards** on paste/drop, color-filled Card Stacks, and viewport-anchored full-width Section Dividers (also fixed divider drag update-loop errors).
+          - **Large-Board Decluttering, Concept Curation Drawer & Expressive Curves**: Stripped all machine-extraction artifacts (`claim-xx`, raw evidence suffixes) from both canvas cards and inspector drawers; added **Curated / Core / All** density modes with a searchable right-side **Concept Drawer** (pull concepts on demand or tuck noisy cards away without deleting source data), plus thick rounded-cap Bezier user connections and calmer pending edges.
+          - **Whiteboard Productivity Suite**: Added in-board **`Ctrl+F` Spotlight Search** (with off-board drawer hit counts), **`P` Focus/Presentation Mode**, and a bottom-left studio bar for **Default Card Color**, **`Snap` to Grid**, and quick drawing toggle.
+          - **Concept Galaxy Natural Zoom-In Label Reveal**: Indexed all concepts into Sigma's viewport-aware `labelGrid` from startup and tuned zoom-responsive `labelDensity` & `labelRenderedSizeThreshold` so zooming into any cluster naturally reveals surrounding leaf labels without requiring hover.
+          - **Clean Web Document TOC & Reliable Click-to-Jump**: Skips fenced code blocks, strips scraped doc-site `[#](https://...)` anchor links from both the TOC and rendered `h1`–`h6` headings, adds hierarchical indentation, and resolves clicks via 3-tier resilient matching (handling duplicate headings and plain-text fallback).
           '@
           $notes = $notes.Replace("__TAG__", $tag)
           $notes | Set-Content -Path release_notes.md -Encoding utf8

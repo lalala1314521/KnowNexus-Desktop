@@ -133,13 +133,24 @@ function truncateGalaxyLabel(raw: string, maxChars = 18): string {
   return `${clean.slice(0, maxChars - 1)}…`;
 }
 
-function resolveZoomLabelLimit(nodeCount: number, cameraRatio: number): number {
-  if (nodeCount <= 36) return Number.POSITIVE_INFINITY;
-  if (cameraRatio >= 1.0) return Math.min(20, Math.max(8, Math.ceil(nodeCount * 0.08)));
-  if (cameraRatio >= 0.65) return 38;
-  if (cameraRatio >= 0.4) return 80;
-  if (cameraRatio >= 0.24) return 160;
-  return Number.POSITIVE_INFINITY;
+function resolveZoomLabelProfile(
+  nodeCount: number,
+  cameraRatio: number,
+): { tier: number; labelDensity: number; labelRenderedSizeThreshold: number } {
+  if (nodeCount <= 36) {
+    return { tier: 0, labelDensity: 1.4, labelRenderedSizeThreshold: 3 };
+  }
+  if (cameraRatio >= 0.85) {
+    return {
+      tier: 1,
+      labelDensity: 0.24,
+      labelRenderedSizeThreshold: nodeCount > 100 ? 9 : 6,
+    };
+  }
+  if (cameraRatio >= 0.48) {
+    return { tier: 2, labelDensity: 0.78, labelRenderedSizeThreshold: 5.5 };
+  }
+  return { tier: 3, labelDensity: 2.0, labelRenderedSizeThreshold: 2.5 };
 }
 
 type NodeStatus = "normal" | "active";
@@ -249,7 +260,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       getNodeDisplayData: Sigma["getNodeDisplayData"];
       setNodeState: (node: string, state: Partial<{ status: NodeStatus; isHighlighted: boolean }>) => void;
       setEdgeState: (edge: string, state: Partial<{ status: EdgeStatus }>) => void;
-      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean; labelLimit: number; isDark: boolean }>) => void;
+      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean; isDark: boolean }>) => void;
       refresh: (opts?: { skipIndexation?: boolean }) => void;
       kill: () => void;
     } | null>(null);
@@ -505,7 +516,6 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           },
           customGraphState: {
             hasActiveSubgraph: false,
-            labelLimit: resolveZoomLabelLimit(graph.order, 1),
             isDark: darkRef.current,
           },
           primitives: {
@@ -593,14 +603,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                 },
               },
               {
-                when: (attributes, { status, isHovered, isHighlighted }, { hasActiveSubgraph, labelLimit }) =>
-                  !isHovered &&
-                  !isHighlighted &&
-                  !(hasActiveSubgraph && status === "active") &&
-                  typeof attributes.rank === "number" &&
-                  attributes.rank >= labelLimit,
+                when: (_attributes, { status }, { hasActiveSubgraph }) =>
+                  Boolean(hasActiveSubgraph) && status === "active",
                 then: {
-                  labelVisibility: "hidden",
+                  labelVisibility: "visible",
                 },
               },
               {
@@ -668,9 +674,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             itemSizesReference: "positions",
             renderLabels: true,
             renderEdgeLabels: graph.size <= 60,
-            labelDensity: 0.16,
-            labelGridCellSize: 160,
-            labelRenderedSizeThreshold: graph.order > 100 ? 7 : 5,
+            labelDensity: resolveZoomLabelProfile(graph.order, 1).labelDensity,
+            labelGridCellSize: 112,
+            labelRenderedSizeThreshold: resolveZoomLabelProfile(graph.order, 1).labelRenderedSizeThreshold,
             stagePadding: 68,
             minCameraRatio: 0.05,
             maxCameraRatio: 4.5,
@@ -694,14 +700,19 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       sigmaRef.current = instance;
       overlayRef.current = overlay;
 
-      // Sync progressive zoom-tier label budget on camera updates (only triggers on tier transitions).
-      let lastLabelLimit = resolveZoomLabelLimit(graph.order, instance.getCamera().getState().ratio);
-      const syncZoomLabelLimit = () => {
+      // Sync progressive zoom-tier label density & rendered size threshold on camera updates.
+      // Because all nodes stay indexed in Sigma's labelGrid from startup, zooming in naturally
+      // reveals surrounding labels without hover and without expensive re-indexation.
+      let lastZoomTier = resolveZoomLabelProfile(graph.order, instance.getCamera().getState().ratio).tier;
+      const syncZoomLabelProfile = () => {
         const ratio = instance.getCamera().getState().ratio;
-        const nextLimit = resolveZoomLabelLimit(graph.order, ratio);
-        if (nextLimit !== lastLabelLimit) {
-          lastLabelLimit = nextLimit;
-          instance.setGraphState({ labelLimit: nextLimit });
+        const next = resolveZoomLabelProfile(graph.order, ratio);
+        if (next.tier !== lastZoomTier) {
+          lastZoomTier = next.tier;
+          instance.setSettings({
+            labelDensity: next.labelDensity,
+            labelRenderedSizeThreshold: next.labelRenderedSizeThreshold,
+          });
         }
       };
 
@@ -781,8 +792,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       instance.on("enterNode", handleEnterNode);
       instance.on("leaveNode", handleLeaveNode);
       instance.on("afterRender", syncClusterWatermarks);
-      instance.getCamera().on("updated", syncZoomLabelLimit);
-      syncZoomLabelLimit();
+      instance.getCamera().on("updated", syncZoomLabelProfile);
+      syncZoomLabelProfile();
       syncClusterWatermarks();
 
       const canvases = container.querySelectorAll("canvas");

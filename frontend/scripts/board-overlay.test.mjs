@@ -2,16 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   BOARD_SCHEMA_VERSION,
+  buildArrowHeadPath,
+  buildSmoothSvgPath,
   cleanKnowledgeNodePreview,
   computeAlignedPositions,
   computeGroupBoundsFromItems,
   emptyOverlay,
   extractCardTags,
   extractImageFromHtml,
+  extractStandaloneUrl,
   findContainingGroup,
+  isPointNearStroke,
   normalizeBoardOverlay,
   pushBoardHistory,
   redoBoardHistory,
+  resolveStickyCardSurface,
+  selectCuratedKnowledgeIds,
+  simplifyStrokePoints,
   toAbsolutePoint,
   toRelativePoint,
   toggleChecklistLine,
@@ -266,4 +273,118 @@ test("spatial board helpers clean boilerplate previews, extract tags, toggle che
     alt: "启动流程",
   });
   assert.equal(extractImageFromHtml('<img src="javascript:alert(1)" />'), null);
+});
+
+test("normalizeBoardOverlay preserves v4 drawing strokes, hidden/curated nodes, link cards, and card resize/fold meta", () => {
+  const raw = {
+    schema_version: 4,
+    positions: {},
+    snapToGrid: false,
+    defaultCardColor: "#0f766e",
+    viewMode: "curated",
+    hiddenNodeIds: ["n-hide", "n-hide"],
+    pinnedKnowledgeIds: ["n-keep"],
+    strokes: [
+      {
+        id: "stroke-1",
+        points: [[0, 0], [10.12, 20.48], [30, 40]],
+        color: "#2563eb",
+        width: 5,
+        kind: "arrow",
+      },
+      {
+        id: "stroke-bad",
+        points: [[1, 1]],
+        color: "#000",
+        width: 4,
+        kind: "pen",
+      },
+    ],
+    pinnedNotes: [
+      {
+        id: "pnote-link",
+        title: "文档参考",
+        body: "核心设计思路",
+        color: "#1e56a0",
+        x: 100,
+        y: 120,
+        width: 264,
+        collapsed: true,
+        kind: "link",
+        linkUrl: "https://example.com/docs",
+      },
+    ],
+    node_meta: {
+      n1: { color: "#d97706", width: 320, collapsed: true, customNote: "我的核心总结" },
+    },
+  };
+  const normalized = normalizeBoardOverlay(raw);
+  assert.equal(normalized.snapToGrid, false);
+  assert.equal(normalized.defaultCardColor, "#0f766e");
+  assert.equal(normalized.viewMode, "curated");
+  assert.deepEqual(normalized.hiddenNodeIds, ["n-hide"]);
+  assert.deepEqual(normalized.pinnedKnowledgeIds, ["n-keep"]);
+  assert.equal(normalized.strokes.length, 1);
+  assert.equal(normalized.strokes[0].kind, "arrow");
+  assert.deepEqual(normalized.strokes[0].points[1], [10.1, 20.5]);
+  assert.equal(normalized.pinnedNotes[0].kind, "link");
+  assert.equal(normalized.pinnedNotes[0].linkUrl, "https://example.com/docs");
+  assert.equal(normalized.pinnedNotes[0].collapsed, true);
+  assert.equal(normalized.node_meta.n1.width, 320);
+  assert.equal(normalized.node_meta.n1.collapsed, true);
+  assert.equal(normalized.node_meta.n1.customNote, "我的核心总结");
+});
+
+test("drawing geometry, machine-artifact preview cleaning, URL detection, and curated hub selection work cleanly", () => {
+  assert.equal(
+    cleanKnowledgeNodePreview("关系命题claim-37的object端点；逐字引文已核验。依据：和业务无关、但又必须要做的事情"),
+    "",
+  );
+  assert.equal(
+    cleanKnowledgeNodePreview("面向切面编程，将横切关注点模块化，提高可维护性 依据：AOP**..."),
+    "面向切面编程，将横切关注点模块化，提高可维护性",
+  );
+
+  const rawPts = [[0, 0], [0.5, 0.5], [10, 0], [20, 10]];
+  const simplified = simplifyStrokePoints(rawPts, 3);
+  assert.equal(simplified.length, 3);
+  assert.ok(buildSmoothSvgPath(simplified).startsWith("M 0 0"));
+  assert.ok(buildArrowHeadPath(simplified, 4).includes("L 20 10"));
+
+  const stroke = { id: "s1", points: [[0, 0], [100, 0]], color: "#2563eb", width: 4, kind: "pen" };
+  assert.equal(isPointNearStroke({ x: 50, y: 8 }, stroke, 12), true);
+  assert.equal(isPointNearStroke({ x: 50, y: 40 }, stroke, 12), false);
+
+  assert.equal(extractStandaloneUrl("https://spring.io/projects/spring-boot"), "https://spring.io/projects/spring-boot");
+  assert.equal(extractStandaloneUrl("看看 https://spring.io 这个网站"), null);
+  assert.equal(extractStandaloneUrl("javascript:alert(1)"), null);
+
+  const surfaceLight = resolveStickyCardSurface("#d97706", false);
+  const surfaceDark = resolveStickyCardSurface("#d97706", true);
+  assert.equal(surfaceLight.bg, "#fef5c3");
+  assert.equal(surfaceDark.bg, "#312915");
+
+  const nodes = Array.from({ length: 10 }, (_, i) => ({ id: `n${i}` }));
+  const edges = [
+    { from: "n0", to: "n1", status: "confirmed" },
+    { from: "n0", to: "n2", status: "confirmed" },
+    { from: "n0", to: "n3", status: "pending" },
+    { from: "n4", to: "n5", status: "pending" },
+  ];
+  const curated = selectCuratedKnowledgeIds(
+    nodes,
+    edges,
+    {
+      customEdges: [],
+      node_meta: { n8: { color: "#0f766e" } },
+      hiddenNodeIds: ["n1"],
+      pinnedKnowledgeIds: ["n9"],
+    },
+    { maxHubs: 4 },
+  );
+  assert.equal(curated.has("n0"), true);
+  assert.equal(curated.has("n8"), true);
+  assert.equal(curated.has("n9"), true);
+  assert.equal(curated.has("n1"), false);
+  assert.equal(curated.size, 4);
 });

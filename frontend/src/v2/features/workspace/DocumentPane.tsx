@@ -87,6 +87,13 @@ import {
 } from "../../stores/uiStore";
 import { HighlightSqueezeView } from "./MarginNotesRail";
 import { NEXUS_SELECTION_MIME } from "./NotesConnectIsland";
+import {
+  extractDocumentSections,
+  matchHeadingIndex,
+  type DocumentSection,
+} from "../../lib/documentToc";
+
+export { extractDocumentSections, type DocumentSection };
 
 const LazyPdfOriginalViewer = lazy(() =>
   import("./PdfOriginalViewer").then((mod) => ({ default: mod.PdfOriginalViewer })),
@@ -101,7 +108,6 @@ export type DocumentLocator = {
   nonce?: number;
 };
 
-export type DocumentSection = { offset: number; label: string };
 type TextRange = { start: number; end: number };
 type SelectionPopup = {
   text: string;
@@ -140,33 +146,6 @@ const BLOCK_TAGS = new Set([
   "SECTION",
   "ARTICLE",
 ]);
-
-export function extractDocumentSections(text: string): DocumentSection[] {
-  const headings = [
-    ...text.matchAll(
-      /^(?:#{1,6}[ \t]+(.+)|((?:第[一二三四五六七八九十百零〇\d]+[章节篇]|[一二三四五六七八九十]+、)[^\r\n]{0,75}))/gm,
-    ),
-  ];
-  if (headings.length > 0) {
-    const sections = headings.map((match) => ({
-      offset: match.index ?? 0,
-      label: (match[1] || match[2] || "").trim(),
-    }));
-    if (sections[0].offset > 0 && text.slice(0, sections[0].offset).trim()) {
-      sections.unshift({ offset: 0, label: "开篇" });
-    }
-    return sections;
-  }
-  const sections: DocumentSection[] = [];
-  let last = -Infinity;
-  for (const match of text.matchAll(/(?:^|\n[ \t\r]*\n)([^\s][^\r\n]*)/g)) {
-    const offset = (match.index ?? 0) + match[0].length - match[1].length;
-    if (offset - last < 900) continue;
-    sections.push({ offset, label: match[1].slice(0, 32) });
-    last = offset;
-  }
-  return sections.length > 0 ? sections : text ? [{ offset: 0, label: "正文开头" }] : [];
-}
 
 function codePointRangeToUtf16(text: string, start?: number, end?: number): TextRange | null {
   if (
@@ -482,22 +461,26 @@ export function ReaderTocPanel({
   }
   return (
     <nav aria-label="文档章节目录" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
-      {sections.map((sec) => (
-        <button
-          key={sec.offset}
-          type="button"
-          onClick={() => onJump(sec)}
-          className={cn(
-            "w-full text-left px-2.5 py-1.5 rounded-lg text-xs truncate transition-colors",
-            activeOffset === sec.offset
-              ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-              : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-          )}
-          title={sec.label}
-        >
-          {sec.label}
-        </button>
-      ))}
+      {sections.map((sec, idx) => {
+        const indentLevel = Math.max(0, Math.min(3, (sec.level ?? 2) - 1));
+        return (
+          <button
+            key={`${sec.offset}-${idx}`}
+            type="button"
+            onClick={() => onJump(sec)}
+            style={{ paddingLeft: 10 + indentLevel * 10 }}
+            className={cn(
+              "w-full text-left pr-2.5 py-1.5 rounded-lg text-xs truncate transition-colors",
+              activeOffset === sec.offset
+                ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+            )}
+            title={sec.label}
+          >
+            {sec.label}
+          </button>
+        );
+      })}
     </nav>
   );
 }
@@ -1927,13 +1910,16 @@ export function DocumentPane({
         );
         return;
       }
-      const headings = bodyRef.current?.querySelectorAll<HTMLElement>("[data-heading-label]");
-      if (headings && headings.length > 0) {
-        const matched = Array.from(headings).find(
-          (h) => h.dataset.headingLabel?.trim() === sec.label.trim(),
+      const headings = Array.from(
+        bodyRef.current?.querySelectorAll<HTMLElement>("[data-heading-label]") ?? [],
+      );
+      if (headings.length > 0) {
+        const matchedIdx = matchHeadingIndex(
+          headings.map((h) => h.dataset.headingLabel ?? h.textContent ?? ""),
+          sec,
         );
-        if (matched) {
-          scrollElementStable(() => matched, "start");
+        if (matchedIdx >= 0 && headings[matchedIdx]) {
+          scrollElementStable(() => headings[matchedIdx], "start");
           return;
         }
       }
@@ -1943,9 +1929,20 @@ export function DocumentPane({
           top: 0,
           behavior: prefersReducedMotion() ? "auto" : "smooth",
         });
+        return;
+      }
+      const container = scrollWrapRef.current;
+      if (container && text.length > 0) {
+        stopScrollStabilization();
+        const ratio = Math.min(1, Math.max(0, sec.offset / text.length));
+        const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        container.scrollTo({
+          top: ratio * maxTop,
+          behavior: prefersReducedMotion() ? "auto" : "smooth",
+        });
       }
     },
-    [renderMode, scrollElementStable, stopScrollStabilization],
+    [renderMode, scrollElementStable, stopScrollStabilization, text.length],
   );
 
   const handleJumpToHighlight = useCallback(

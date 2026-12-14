@@ -1,4 +1,5 @@
 import {
+  Children,
   Fragment,
   Suspense,
   cloneElement,
@@ -39,6 +40,7 @@ import { NEXUS_IMAGE_MIME } from "../../lib/boardOverlayUtils";
 import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanCitationPreview } from "../../lib/citationPreview";
+import { cleanHeadingText } from "../../lib/documentToc";
 import { cleanDisplayTitle } from "../../lib/format";
 import { normalizeDisplayMarkdown } from "../../lib/markdownNormalize";
 import { hasMathSyntax, parseNoteTokens, type NoteObjectEmbed } from "../../lib/noteSyntax";
@@ -456,6 +458,35 @@ function extractText(node: ReactNode): string {
     return extractText(props?.children);
   }
   return "";
+}
+
+function isAnchorOnlyHeadingChild(node: ReactNode): boolean {
+  if (!isValidElement<{ href?: string; children?: ReactNode }>(node)) return false;
+  if (typeof node.props?.href !== "string") return false;
+  const label = extractText(node.props.children).trim();
+  return label === "" || /^[#¶§🔗]+$/u.test(label);
+}
+
+/** Remove scraped doc-site header anchor links (`[#](https://...)`) from rendered headings. */
+function stripHeadingAnchorLinks(children: ReactNode): ReactNode {
+  const arr = Children.toArray(children);
+  if (arr.length === 0) return children;
+  let start = 0;
+  let end = arr.length;
+  let strippedLead = false;
+  while (start < end && isAnchorOnlyHeadingChild(arr[start])) {
+    start += 1;
+    strippedLead = true;
+  }
+  while (end > start && isAnchorOnlyHeadingChild(arr[end - 1])) {
+    end -= 1;
+  }
+  if (start === 0 && end === arr.length) return children;
+  const sliced = arr.slice(start, end);
+  if (strippedLead && sliced.length > 0 && typeof sliced[0] === "string") {
+    sliced[0] = sliced[0].replace(/^\s+/, "");
+  }
+  return sliced.length === 1 ? sliced[0] : sliced;
 }
 
 function CodeBlockFrame({ children, ...props }: ComponentPropsWithoutRef<"pre">) {
@@ -927,26 +958,54 @@ export const MarkdownView = memo(function MarkdownView({
       },
       td: ({ children, ...props }) => <td {...props}>{renderChildren(children)}</td>,
       th: ({ children, ...props }) => <th {...props}>{renderChildren(children)}</th>,
-      h1: ({ children, ...props }) => (
-        <h1 data-heading-label={extractText(children).trim()} {...props}>
-          {renderChildren(children)}
-        </h1>
-      ),
-      h2: ({ children, ...props }) => (
-        <h2 data-heading-label={extractText(children).trim()} {...props}>
-          {renderChildren(children)}
-        </h2>
-      ),
-      h3: ({ children, ...props }) => (
-        <h3 data-heading-label={extractText(children).trim()} {...props}>
-          {renderChildren(children)}
-        </h3>
-      ),
-      h4: ({ children, ...props }) => (
-        <h4 data-heading-label={extractText(children).trim()} {...props}>
-          {renderChildren(children)}
-        </h4>
-      ),
+      h1: ({ children, ...props }) => {
+        const cleaned = stripHeadingAnchorLinks(children);
+        return (
+          <h1 data-heading-label={cleanHeadingText(extractText(cleaned))} {...props}>
+            {renderChildren(cleaned)}
+          </h1>
+        );
+      },
+      h2: ({ children, ...props }) => {
+        const cleaned = stripHeadingAnchorLinks(children);
+        return (
+          <h2 data-heading-label={cleanHeadingText(extractText(cleaned))} {...props}>
+            {renderChildren(cleaned)}
+          </h2>
+        );
+      },
+      h3: ({ children, ...props }) => {
+        const cleaned = stripHeadingAnchorLinks(children);
+        return (
+          <h3 data-heading-label={cleanHeadingText(extractText(cleaned))} {...props}>
+            {renderChildren(cleaned)}
+          </h3>
+        );
+      },
+      h4: ({ children, ...props }) => {
+        const cleaned = stripHeadingAnchorLinks(children);
+        return (
+          <h4 data-heading-label={cleanHeadingText(extractText(cleaned))} {...props}>
+            {renderChildren(cleaned)}
+          </h4>
+        );
+      },
+      h5: ({ children, ...props }) => {
+        const cleaned = stripHeadingAnchorLinks(children);
+        return (
+          <h5 data-heading-label={cleanHeadingText(extractText(cleaned))} {...props}>
+            {renderChildren(cleaned)}
+          </h5>
+        );
+      },
+      h6: ({ children, ...props }) => {
+        const cleaned = stripHeadingAnchorLinks(children);
+        return (
+          <h6 data-heading-label={cleanHeadingText(extractText(cleaned))} {...props}>
+            {renderChildren(cleaned)}
+          </h6>
+        );
+      },
       table: ({ children, ...props }) => (
         <div className="my-3 overflow-x-auto rounded-xl border border-[var(--border-default)]">
           <table className="!my-0" {...props}>

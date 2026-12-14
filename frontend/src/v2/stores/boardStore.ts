@@ -4,6 +4,7 @@ import {
   BOARD_SCHEMA_VERSION,
   CARD_COLOR_PALETTE,
   CLUE_EDGE_PRESETS,
+  DRAWING_INK_PALETTE,
   EMPTY_BOARD_OVERLAY,
   NEXUS_IMAGE_MIME,
   STAGE_COLORS,
@@ -13,6 +14,8 @@ import {
   normalizeBoardOverlay,
   pushBoardHistory,
   redoBoardHistory,
+  resolveStickyCardSurface,
+  simplifyStrokePoints,
   snapToGridValue,
   toAbsolutePoint,
   undoBoardHistory,
@@ -29,6 +32,9 @@ import {
   type BoardSourceAnchor,
   type BoardStack,
   type BoardStageZone,
+  type BoardStroke,
+  type BoardStrokeKind,
+  type BoardViewMode,
   type BoxItem,
   type DroppedImagePayload,
   type GraphBoardOverlay,
@@ -39,11 +45,13 @@ export {
   BOARD_SCHEMA_VERSION,
   CARD_COLOR_PALETTE,
   CLUE_EDGE_PRESETS,
+  DRAWING_INK_PALETTE,
   EMPTY_BOARD_OVERLAY,
   NEXUS_IMAGE_MIME,
   STAGE_COLORS,
   emptyOverlay,
   normalizeBoardOverlay,
+  resolveStickyCardSurface,
   type AlignKind,
   type BoardCanvasBg,
   type BoardCanvasTint,
@@ -56,6 +64,9 @@ export {
   type BoardSourceAnchor,
   type BoardStack,
   type BoardStageZone,
+  type BoardStroke,
+  type BoardStrokeKind,
+  type BoardViewMode,
   type BoxItem,
   type DroppedImagePayload,
   type GraphBoardOverlay,
@@ -182,11 +193,13 @@ type BoardStoreState = {
       x?: number;
       y?: number;
       width?: number;
-      kind?: "note" | "excerpt" | "image";
+      collapsed?: boolean;
+      kind?: "note" | "excerpt" | "image" | "link";
       heading?: "normal" | "h1" | "h2";
       stackId?: string | null;
       imageUrl?: string;
       imageAlt?: string;
+      linkUrl?: string;
       sourceAnchor?: BoardSourceAnchor;
     },
   ) => BoardPinnedNote;
@@ -196,14 +209,45 @@ type BoardStoreState = {
     patch: Partial<
       Pick<
         BoardPinnedNote,
-        "title" | "body" | "color" | "width" | "kind" | "heading" | "imageUrl" | "imageAlt" | "sourceAnchor"
+        | "title"
+        | "body"
+        | "color"
+        | "width"
+        | "collapsed"
+        | "kind"
+        | "heading"
+        | "imageUrl"
+        | "imageAlt"
+        | "linkUrl"
+        | "sourceAnchor"
       >
     >,
   ) => void;
   setCanvasAppearance: (
     graphId: string,
-    patch: { canvasBg?: BoardCanvasBg; canvasTint?: BoardCanvasTint },
+    patch: {
+      canvasBg?: BoardCanvasBg;
+      canvasTint?: BoardCanvasTint;
+      snapToGrid?: boolean;
+      defaultCardColor?: string;
+      viewMode?: BoardViewMode;
+    },
   ) => void;
+  addStroke: (
+    graphId: string,
+    input: {
+      points: Array<[number, number]>;
+      color: string;
+      width: number;
+      kind: BoardStrokeKind;
+      opacity?: number;
+    },
+  ) => BoardStroke | null;
+  removeStroke: (graphId: string, strokeId: string) => void;
+  clearStrokes: (graphId: string) => void;
+  hideNodes: (graphId: string, nodeIds: string[]) => void;
+  showNodes: (graphId: string, nodeIds: string[], targetPos?: BoardPoint) => void;
+  showAllHiddenNodes: (graphId: string) => void;
   movePinnedNote: (graphId: string, noteId: string, pos: BoardPoint) => void;
   removePinnedNote: (graphId: string, noteId: string) => void;
   addStack: (
@@ -220,12 +264,12 @@ type BoardStoreState = {
   attachNoteToStack: (graphId: string, noteId: string, stackId: string | null) => void;
   addDivider: (
     graphId: string,
-    input?: { title?: string; color?: string; y?: number },
+    input?: { title?: string; color?: string; x?: number; y?: number },
   ) => BoardDivider;
   updateDivider: (
     graphId: string,
     dividerId: string,
-    patch: Partial<Pick<BoardDivider, "title" | "color" | "y">>,
+    patch: Partial<Pick<BoardDivider, "title" | "color" | "x" | "y">>,
   ) => void;
   removeDivider: (graphId: string, dividerId: string) => void;
   undo: (graphId: string) => boolean;
@@ -820,33 +864,41 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       {
         title,
         body,
-        color = "#d97706",
+        color,
         x,
         y,
         width,
+        collapsed,
         kind,
         heading,
         stackId,
         imageUrl,
         imageAlt,
+        linkUrl,
         sourceAnchor,
       },
     ) => {
       const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
       const idx = cur.pinnedNotes.length;
+      const resolvedColor = color || cur.defaultCardColor || CARD_COLOR_PALETTE[0].value;
+      const snap = cur.snapToGrid !== false;
+      const posX = x ?? 80 + (idx % 3) * 260;
+      const posY = y ?? 80 + Math.floor(idx / 3) * 160;
       const note: BoardPinnedNote = {
         id: `pnote-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         title: title.trim(),
         body: body.trim(),
-        color,
-        x: snapToGridValue(x ?? 80 + (idx % 3) * 260),
-        y: snapToGridValue(y ?? 80 + Math.floor(idx / 3) * 160),
-        ...(width ? { width: Math.max(180, Math.min(480, Math.round(width))) } : {}),
+        color: resolvedColor,
+        x: snap ? snapToGridValue(posX) : Math.round(posX),
+        y: snap ? snapToGridValue(posY) : Math.round(posY),
+        ...(width ? { width: Math.max(148, Math.min(520, Math.round(width))) } : {}),
+        ...(collapsed ? { collapsed: true } : {}),
         ...(kind ? { kind } : {}),
         ...(heading ? { heading } : {}),
         ...(stackId ? { stackId } : {}),
         ...(imageUrl?.trim() ? { imageUrl: imageUrl.trim() } : {}),
         ...(imageAlt?.trim() ? { imageAlt: imageAlt.trim() } : {}),
+        ...(linkUrl?.trim() ? { linkUrl: linkUrl.trim() } : {}),
         ...(sourceAnchor ? { sourceAnchor } : {}),
       };
       patchGraph(graphId, (c) => ({
@@ -865,9 +917,15 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
 
     updatePinnedNote: (graphId, noteId, patch) => {
       if (!graphId || !noteId) return;
+      const nextPatch = {
+        ...patch,
+        ...(patch.width !== undefined
+          ? { width: Math.max(148, Math.min(520, Math.round(patch.width))) }
+          : {}),
+      };
       patchGraph(graphId, (cur) => ({
         ...cur,
-        pinnedNotes: cur.pinnedNotes.map((n) => (n.id === noteId ? { ...n, ...patch } : n)),
+        pinnedNotes: cur.pinnedNotes.map((n) => (n.id === noteId ? { ...n, ...nextPatch } : n)),
       }));
     },
 
@@ -879,9 +937,89 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
           ...cur,
           ...(patch.canvasBg !== undefined ? { canvasBg: patch.canvasBg } : {}),
           ...(patch.canvasTint !== undefined ? { canvasTint: patch.canvasTint } : {}),
+          ...(patch.snapToGrid !== undefined ? { snapToGrid: patch.snapToGrid } : {}),
+          ...(patch.defaultCardColor !== undefined
+            ? { defaultCardColor: patch.defaultCardColor }
+            : {}),
+          ...(patch.viewMode !== undefined ? { viewMode: patch.viewMode } : {}),
         }),
         false,
       );
+    },
+
+    addStroke: (graphId, { points, color, width, kind, opacity }) => {
+      if (!graphId || points.length < 2) return null;
+      const simplified = simplifyStrokePoints(points, kind === "highlighter" ? 4 : 2.2);
+      if (simplified.length < 2) return null;
+      const stroke: BoardStroke = {
+        id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        points: simplified,
+        color,
+        width: Math.max(1, Math.min(36, width)),
+        kind,
+        ...(opacity !== undefined ? { opacity } : {}),
+      };
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        strokes: [...(cur.strokes ?? []), stroke],
+      }));
+      return stroke;
+    },
+
+    removeStroke: (graphId, strokeId) => {
+      if (!graphId || !strokeId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        strokes: (cur.strokes ?? []).filter((s) => s.id !== strokeId),
+      }));
+    },
+
+    clearStrokes: (graphId) => {
+      if (!graphId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        strokes: [],
+      }));
+    },
+
+    hideNodes: (graphId, nodeIds) => {
+      if (!graphId || nodeIds.length === 0) return;
+      const hideSet = new Set(nodeIds);
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        hiddenNodeIds: Array.from(new Set([...(cur.hiddenNodeIds ?? []), ...nodeIds])),
+        pinnedKnowledgeIds: (cur.pinnedKnowledgeIds ?? []).filter((id) => !hideSet.has(id)),
+      }));
+    },
+
+    showNodes: (graphId, nodeIds, targetPos) => {
+      if (!graphId || nodeIds.length === 0) return;
+      const showSet = new Set(nodeIds);
+      patchGraph(graphId, (cur) => {
+        const nextPositions = { ...cur.positions };
+        if (targetPos) {
+          nodeIds.forEach((id, idx) => {
+            nextPositions[id] = {
+              x: snapToGridValue(targetPos.x + (idx % 3) * 240),
+              y: snapToGridValue(targetPos.y + Math.floor(idx / 3) * 116),
+            };
+          });
+        }
+        return {
+          ...cur,
+          positions: nextPositions,
+          hiddenNodeIds: (cur.hiddenNodeIds ?? []).filter((id) => !showSet.has(id)),
+          pinnedKnowledgeIds: Array.from(new Set([...(cur.pinnedKnowledgeIds ?? []), ...nodeIds])),
+        };
+      });
+    },
+
+    showAllHiddenNodes: (graphId) => {
+      if (!graphId) return;
+      patchGraph(graphId, (cur) => ({
+        ...cur,
+        hiddenNodeIds: [],
+      }));
     },
 
     movePinnedNote: (graphId, noteId, pos) => {
@@ -1014,6 +1152,7 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
         id: `div-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         title: input?.title?.trim() || `章节 ${idx + 1}`,
         color: input?.color || STAGE_COLORS[(idx + 1) % STAGE_COLORS.length],
+        ...(input?.x !== undefined ? { x: snapToGridValue(input.x) } : {}),
         y: snapToGridValue(input?.y ?? 260 + idx * 360),
       };
       patchGraph(graphId, (c) => ({ ...c, dividers: [...c.dividers, divider] }));
@@ -1029,6 +1168,7 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
             ? {
                 ...d,
                 ...patch,
+                ...(patch.x !== undefined ? { x: snapToGridValue(patch.x) } : {}),
                 y: patch.y !== undefined ? snapToGridValue(patch.y) : d.y,
               }
             : d,

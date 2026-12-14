@@ -41,6 +41,7 @@ import {
 } from "lucide-react";
 import { api } from "../../../api";
 import type { GraphDetail, GraphNode } from "../../../types";
+import { cleanKnowledgeNodePreview } from "../../lib/boardOverlayUtils";
 import {
   queryKeys,
   useConceptAlignmentReviewsQuery,
@@ -1841,9 +1842,9 @@ export default function KnowledgePage() {
                         {locatedPassage ? "已高亮定位原文" : "全文对照"}
                       </span>
                     </div>
-                    {selectedNode.note ? (
+                    {cleanKnowledgeNodePreview(selectedNode.note) ? (
                       <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                        {selectedNode.note}
+                        {cleanKnowledgeNodePreview(selectedNode.note)}
                       </p>
                     ) : null}
                   </div>
