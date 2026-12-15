@@ -7,7 +7,11 @@ import threading
 from pathlib import Path
 
 from app.config import config
-from app.memory.models import CONCEPT_REVIEW_DECISIONS_DDL, DDL_STATEMENTS
+from app.memory.models import (
+    CONCEPT_REVIEW_DECISIONS_DDL,
+    DDL_STATEMENTS,
+    WORKSPACE_SEARCH_FTS_DDL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +186,7 @@ def init_db(database_path: str | Path | None = None) -> None:
             from app.memory.repos.galaxy_snapshot_repo import ensure_schema as _ensure_galaxy_snapshot_schema
 
             _ensure_galaxy_snapshot_schema(conn)
+            _ensure_workspace_search_fts(conn)
             conn.commit()
             sv_row = conn.execute("PRAGMA schema_version").fetchone()
             schema_version = int(sv_row[0]) if sv_row is not None else None
@@ -312,6 +317,148 @@ def _ensure_source_index_fts(conn: sqlite3.Connection) -> bool:
             "SQLite FTS5 is unavailable; source-index search will scan all active lexical candidates"
         )
         return False
+
+
+def workspace_fts_available(conn: sqlite3.Connection) -> bool:
+    """Return whether the workspace_search_fts virtual table is present."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_search_fts'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _workspace_fts_tokens(text: str | None) -> str:
+    if not text:
+        return ""
+    from app.services.source_index import _lexical_tokens
+
+    return " ".join(_lexical_tokens(str(text)))
+
+
+def delete_workspace_fts(
+    conn: sqlite3.Connection,
+    entity_type: str,
+    entity_id: str,
+) -> None:
+    """Delete an entity's FTS5 row inside the caller's active transaction."""
+    if not entity_type or not entity_id or not workspace_fts_available(conn):
+        return
+    conn.execute(
+        "DELETE FROM workspace_search_fts WHERE entity_type = ? AND entity_id = ?",
+        (entity_type, entity_id),
+    )
+
+
+def upsert_workspace_fts(
+    conn: sqlite3.Connection,
+    entity_type: str,
+    entity_id: str,
+    title: str | None,
+    body: str | None = "",
+) -> None:
+    """Upsert tokenized title/body into workspace_search_fts inside the caller's transaction."""
+    if not entity_type or not entity_id or not workspace_fts_available(conn):
+        return
+    title_tokens = _workspace_fts_tokens(title)
+    body_tokens = _workspace_fts_tokens(body)
+    conn.execute(
+        "DELETE FROM workspace_search_fts WHERE entity_type = ? AND entity_id = ?",
+        (entity_type, entity_id),
+    )
+    conn.execute(
+        """INSERT INTO workspace_search_fts
+               (entity_type, entity_id, title_tokens, body_tokens)
+           VALUES (?, ?, ?, ?)""",
+        (entity_type, entity_id, title_tokens, body_tokens),
+    )
+
+
+def backfill_workspace_fts(conn: sqlite3.Connection, *, force: bool = False) -> int:
+    """Idempotently populate workspace_search_fts with all active workspace entities."""
+    if not workspace_fts_available(conn):
+        return 0
+    if not force:
+        has_rows = conn.execute("SELECT 1 FROM workspace_search_fts LIMIT 1").fetchone()
+        if has_rows is not None:
+            return 0
+    else:
+        conn.execute("DELETE FROM workspace_search_fts")
+
+    rows_to_insert: list[tuple[str, str, str, str]] = []
+
+    for row in conn.execute(
+        "SELECT id, title, content FROM standalone_notes WHERE deleted_at IS NULL"
+    ).fetchall():
+        rows_to_insert.append(
+            (
+                "note",
+                str(row["id"]),
+                _workspace_fts_tokens(row["title"]),
+                _workspace_fts_tokens(row["content"]),
+            )
+        )
+
+    for row in conn.execute(
+        "SELECT id, quote, note FROM source_annotations WHERE deleted_at IS NULL"
+    ).fetchall():
+        rows_to_insert.append(
+            (
+                "annotation",
+                str(row["id"]),
+                _workspace_fts_tokens(row["quote"]),
+                _workspace_fts_tokens(row["note"]),
+            )
+        )
+
+    for row in conn.execute(
+        "SELECT id, title FROM knowledge_graphs WHERE archived_at IS NULL"
+    ).fetchall():
+        rows_to_insert.append(
+            (
+                "graph",
+                str(row["id"]),
+                _workspace_fts_tokens(row["title"]),
+                "",
+            )
+        )
+
+    for row in conn.execute(
+        "SELECT id, name FROM spaces WHERE deleted_at IS NULL"
+    ).fetchall():
+        rows_to_insert.append(
+            (
+                "space",
+                str(row["id"]),
+                _workspace_fts_tokens(row["name"]),
+                "",
+            )
+        )
+
+    if rows_to_insert:
+        conn.executemany(
+            """INSERT INTO workspace_search_fts
+                   (entity_type, entity_id, title_tokens, body_tokens)
+               VALUES (?, ?, ?, ?)""",
+            rows_to_insert,
+        )
+    return len(rows_to_insert)
+
+
+def _ensure_workspace_search_fts(conn: sqlite3.Connection) -> bool:
+    """Create and idempotently backfill the unified workspace FTS5 virtual table."""
+    try:
+        conn.execute(WORKSPACE_SEARCH_FTS_DDL)
+    except sqlite3.OperationalError as exc:
+        if "no such module: fts5" not in str(exc).lower():
+            raise
+        logger.warning(
+            "SQLite FTS5 is unavailable; workspace object search will fall back to LIKE scan"
+        )
+        return False
+    backfill_workspace_fts(conn)
+    return True
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:

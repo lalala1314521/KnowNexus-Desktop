@@ -9,7 +9,8 @@ use crate::sidecar::{
     SidecarManager, SidecarStatus, StorageDirOverrides,
 };
 use crate::window::{
-    hide_quick_capture_window, open_detached_window, validate_safe_route, MAIN_WINDOW_LABEL,
+    hide_quick_capture_window, open_detached_window, validate_safe_route, CloseCoordinator,
+    MAIN_WINDOW_LABEL,
 };
 use crate::window_state::WindowStateStore;
 use serde::Serialize;
@@ -858,6 +859,20 @@ pub fn restore_backup(
     });
 
     Ok(())
+}
+
+#[tauri::command]
+pub fn confirm_close_ready(
+    window: tauri::WebviewWindow,
+    coordinator: State<'_, Arc<CloseCoordinator>>,
+    label: Option<String>,
+) -> bool {
+    let target = label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| window.label());
+    coordinator.confirm_ready(target)
 }
 
 /// Shut the Sidecar down off the caller thread, then exit the whole application.

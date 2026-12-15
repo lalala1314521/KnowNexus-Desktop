@@ -31,6 +31,7 @@ import {
   toggleChecklistLine,
   undoBoardHistory,
 } from "../src/v2/lib/boardOverlayUtils.ts";
+import { computeSmartSnap } from "../src/v2/lib/boardSnapUtils.ts";
 
 test("normalizeBoardOverlay preserves v1 overlays without groups or node_meta", () => {
   const v1 = {
@@ -617,4 +618,76 @@ test("gaussianSmoothStrokePoints and convex-hull B-spline buildSmoothCubicSegmen
     assert.ok(cy2 >= 44 && cy2 <= 56, `Control point cy2=${cy2} overshot convex hull`);
     assert.ok(y >= 44 && y <= 56, `Endpoint y=${y} overshot convex hull`);
   }
+});
+
+test("computeSmartSnap aligns left/center/right and top/middle/bottom within 6px threshold and emits hairline guides", () => {
+  const peerA = { id: "peer-a", x: 100, y: 80, width: 200, height: 80 }; // centerX=200, right=300, centerY=120, bottom=160
+  const peerB = { id: "peer-b", x: 500, y: 300, width: 160, height: 100 }; // centerX=580, right=660, centerY=350, bottom=400
+
+  // 1. Left edge snap (+4px off -> snaps to 100), Y intentionally clear of both peers
+  const leftSnap = computeSmartSnap(
+    { id: "drag", x: 104, y: 210, width: 140, height: 60 },
+    [peerA, peerB],
+    6,
+  );
+  assert.equal(leftSnap.snappedX, true);
+  assert.equal(leftSnap.snappedY, false);
+  assert.equal(leftSnap.x, 100);
+  assert.equal(leftSnap.y, 210);
+  assert.equal(leftSnap.guides.length, 1);
+  assert.equal(leftSnap.guides[0].orientation, "vertical");
+  assert.equal(leftSnap.guides[0].coord, 100);
+  assert.ok(leftSnap.guides[0].from < 80 && leftSnap.guides[0].to > 270);
+
+  // 2. CenterX + CenterY simultaneous snap
+  const centerSnap = computeSmartSnap(
+    { id: "drag", x: 145, y: 317, width: 100, height: 60 }, // centerX=195 (5px from 200), centerY=347 (3px from 350)
+    [peerA, peerB],
+    6,
+  );
+  assert.equal(centerSnap.snappedX, true);
+  assert.equal(centerSnap.snappedY, true);
+  assert.equal(centerSnap.x, 150); // new centerX = 200
+  assert.equal(centerSnap.y, 320); // new centerY = 350
+  assert.equal(centerSnap.guides.length, 2);
+  assert.equal(centerSnap.guides[0].orientation, "vertical");
+  assert.equal(centerSnap.guides[0].coord, 200);
+  assert.equal(centerSnap.guides[1].orientation, "horizontal");
+  assert.equal(centerSnap.guides[1].coord, 350);
+
+  // 3. Right-edge to right-edge + bottom-edge to bottom-edge snap
+  const rightBottomSnap = computeSmartSnap(
+    { id: "drag", x: 165, y: 114, width: 140, height: 50 }, // right=305 (5px from 300), bottom=164 (4px from 160)
+    [peerA],
+    6,
+  );
+  assert.equal(rightBottomSnap.snappedX, true);
+  assert.equal(rightBottomSnap.snappedY, true);
+  assert.equal(rightBottomSnap.x, 160); // right = 300
+  assert.equal(rightBottomSnap.y, 110); // bottom = 160
+
+  // 4. Top-edge snap within threshold (exact 6px boundary, centerY=146 / bottom=206 far from peerA)
+  const topBoundarySnap = computeSmartSnap(
+    { id: "drag", x: 750, y: 86, width: 120, height: 120 },
+    [peerA],
+    6,
+  );
+  assert.equal(topBoundarySnap.snappedX, false);
+  assert.equal(topBoundarySnap.snappedY, true);
+  assert.equal(topBoundarySnap.y, 80);
+  assert.equal(topBoundarySnap.guides.length, 1);
+  assert.equal(topBoundarySnap.guides[0].orientation, "horizontal");
+  assert.equal(topBoundarySnap.guides[0].coord, 80);
+});
+
+test("computeSmartSnap ignores self and peers beyond threshold", () => {
+  const selfBox = { id: "card-1", x: 200, y: 200, width: 200, height: 80 };
+  const farPeer = { id: "card-2", x: 215, y: 215, width: 200, height: 80 }; // 15px > 6px
+
+  const result = computeSmartSnap(selfBox, [selfBox, farPeer], 6);
+  assert.equal(result.snappedX, false);
+  assert.equal(result.snappedY, false);
+  assert.equal(result.x, 200);
+  assert.equal(result.y, 200);
+  assert.deepEqual(result.guides, []);
 });

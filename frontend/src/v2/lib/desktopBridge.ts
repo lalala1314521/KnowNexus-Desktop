@@ -131,6 +131,11 @@ export type StateSyncEvent = {
   ts: number;
 };
 
+export type PrepareCloseEvent = {
+  label: string;
+  reason: "quit" | "close";
+};
+
 interface TauriCurrentWindowApi {
   minimize?: () => Promise<void>;
   toggleMaximize?: () => Promise<void>;
@@ -362,8 +367,8 @@ function ensureSyncTransport(): void {
         .then((unlisten) => {
           tauriUnlisten = unlisten;
         })
-        .catch(() => {
-          // Non-fatal if event plugin is not active in test contexts.
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] state-sync listener unavailable", err);
         });
     }
     return;
@@ -514,7 +519,9 @@ export const desktopBridge = {
           if (disposed) fn();
           else unlisten = fn;
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] backup-progress listener unavailable", err);
+        });
       return () => {
         disposed = true;
         if (unlisten) {
@@ -537,7 +544,9 @@ export const desktopBridge = {
           if (disposed) fn();
           else unlisten = fn;
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] restore-finished listener unavailable", err);
+        });
       return () => {
         disposed = true;
         if (unlisten) {
@@ -582,8 +591,8 @@ export const desktopBridge = {
           if (disposed) fn();
           else unlisten = fn;
         })
-        .catch(() => {
-          // Non-fatal when the event plugin is unavailable in test contexts.
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] sidecar-status listener unavailable", err);
         });
       return () => {
         disposed = true;
@@ -757,8 +766,8 @@ export const desktopBridge = {
           if (disposed) fn();
           else unlisten = fn;
         })
-        .catch(() => {
-          // Non-fatal when the event plugin is unavailable in test contexts.
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] navigate listener unavailable", err);
         });
       return () => {
         disposed = true;
@@ -767,6 +776,53 @@ export const desktopBridge = {
           unlisten = null;
         }
       };
+    },
+
+    /** Listen for Rust-initiated close handshake so pending store writes flush before exit. */
+    onPrepareClose(cb: (ev: PrepareCloseEvent) => void): () => void {
+      const win = globals();
+      if (!isTauriDesktop() || !win.__TAURI__?.event?.listen) return () => {};
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      void win.__TAURI__.event
+        .listen<Partial<PrepareCloseEvent> | string>("knownexus://prepare-close", (ev) => {
+          const payload = ev.payload;
+          if (typeof payload === "string" && payload.trim()) {
+            cb({ label: payload.trim(), reason: "close" });
+            return;
+          }
+          if (payload && typeof payload === "object" && typeof payload.label === "string") {
+            cb({
+              label: payload.label,
+              reason: payload.reason === "quit" ? "quit" : "close",
+            });
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] prepare-close listener unavailable", err);
+        });
+      return () => {
+        disposed = true;
+        if (unlisten) {
+          unlisten();
+          unlisten = null;
+        }
+      };
+    },
+
+    async confirmCloseReady(label?: string): Promise<boolean> {
+      if (!isTauriDesktop()) return false;
+      try {
+        await tauriInvoke("confirm_close_ready", { label: label ?? null });
+        return true;
+      } catch (err) {
+        console.debug("[KnowNexus][bridge] confirm_close_ready failed", err);
+        return false;
+      }
     },
 
     async hideQuickCapture(): Promise<void> {
@@ -795,8 +851,8 @@ export const desktopBridge = {
           domain,
           sourceWindowId: CURRENT_WINDOW_ID,
           entityId: entityId ?? null,
-        }).catch(() => {
-          // Non-fatal in environments without custom event handler.
+        }).catch((err) => {
+          console.debug("[KnowNexus][bridge] emit_state_sync unavailable", err);
         });
         return;
       }
@@ -967,7 +1023,9 @@ export const desktopBridge = {
           if (disposed) fn();
           else unlisten = fn;
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] open-staged listener unavailable", err);
+        });
       trackFsListenerRegistration(registration);
       return () => {
         disposed = true;
@@ -991,7 +1049,9 @@ export const desktopBridge = {
           if (disposed) fn();
           else unlisten = fn;
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] open-staged-error listener unavailable", err);
+        });
       trackFsListenerRegistration(registration);
       return () => {
         disposed = true;
@@ -1017,7 +1077,9 @@ export const desktopBridge = {
           if (disposed) fn();
           else unlisten = fn;
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.debug("[KnowNexus][bridge] deep-link listener unavailable", err);
+        });
       trackFsListenerRegistration(registration);
       return () => {
         disposed = true;

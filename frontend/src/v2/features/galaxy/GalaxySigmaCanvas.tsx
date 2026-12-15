@@ -29,7 +29,7 @@ import type {
   LabelAttachmentContext,
 } from "sigma/types";
 import type { Concept, GalaxyData } from "../../../types";
-import { masteryLabel, relationTypeLabel } from "../../lib/format";
+import { relationTypeLabel } from "../../lib/format";
 import { motionDuration } from "../../lib/motion";
 
 export interface GalaxyCanvasHandle {
@@ -48,6 +48,8 @@ export interface CommunitySummary {
   isIsolatedGroup?: boolean;
 }
 
+export type ConceptInsightTier = "hub" | "settled" | "collected";
+
 interface GalaxySigmaCanvasProps {
   data: GalaxyData;
   dark: boolean;
@@ -60,6 +62,7 @@ interface GalaxySigmaCanvasProps {
   selectedId: string | null;
   pathNodeIds: string[];
   pathEdgeIds: string[];
+  insightTierById?: Record<string, ConceptInsightTier>;
   onSelect: (concept: Concept | null) => void;
   onCommunitiesChange?: (communities: CommunitySummary[]) => void;
   onConceptCommunityMapChange?: (
@@ -155,46 +158,52 @@ function resolveZoomLabelProfile(
 
 type NodeStatus = "normal" | "active";
 type EdgeStatus = "normal" | "direct" | "indirect" | "path";
-type MasteryTier = "needs_review" | "mastered" | "learning" | "unseen";
 
-function classifyMastery(mastery?: Concept["mastery"]): MasteryTier {
-  const level = mastery?.mastery;
-  if (level === "weak" || level === "forgotten") return "needs_review";
-  if (level === "stable" || level === "strong") return "mastered";
-  if (level === "new" || level === "learning" || level === "medium") return "learning";
-  if (typeof mastery?.retrievability === "number" && Number.isFinite(mastery.retrievability)) {
-    if (mastery.retrievability < 0.5) return "needs_review";
-    if (mastery.retrievability >= 0.8) return "mastered";
-    return "learning";
-  }
-  return "unseen";
+const INSIGHT_TIER_LABELS: Record<ConceptInsightTier, string> = {
+  hub: "跨资料枢纽",
+  settled: "已沉淀",
+  collected: "已收录",
+};
+
+function resolveDefaultInsightTier(mentions: number, degree: number): ConceptInsightTier {
+  if (mentions >= 2 || degree >= 3) return "hub";
+  return "collected";
 }
 
-function masteryBorderSpec(
-  tier: MasteryTier,
+function buildConceptMetaText(
+  sourceTag: string,
+  tier: ConceptInsightTier,
+  mentions: number,
+  degree: number,
+): string {
+  return [
+    sourceTag || undefined,
+    INSIGHT_TIER_LABELS[tier],
+    `${mentions} 次出现`,
+    degree > 0 ? `${degree} 条连线` : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function insightBorderSpec(
+  tier: ConceptInsightTier,
   dark: boolean,
-  surface: string,
 ): { borderColor: string; borderSize: number; dotColor: string } {
   switch (tier) {
-    case "needs_review":
+    case "hub":
       return {
         borderColor: dark ? "#fbbf24" : "#d97706",
         borderSize: 0.19,
         dotColor: dark ? "#fbbf24" : "#d97706",
       };
-    case "mastered":
+    case "settled":
       return {
-        borderColor: dark ? "#34d399" : "#16794c",
-        borderSize: 0.14,
-        dotColor: dark ? "#34d399" : "#16794c",
+        borderColor: dark ? "#34d399" : "#0d9488",
+        borderSize: 0.15,
+        dotColor: dark ? "#34d399" : "#0d9488",
       };
-    case "learning":
-      return {
-        borderColor: surface,
-        borderSize: 0.08,
-        dotColor: dark ? "#60a5fa" : "#1e56a0",
-      };
-    case "unseen":
+    case "collected":
     default:
       return {
         borderColor: dark ? "#333845" : "#d6dbe5",
@@ -211,16 +220,17 @@ interface NodeAttrs {
   rank: number;
   label: string;
   fullLabel: string;
+  sourceTag: string;
   metaText: string;
   modularityClass: number;
   communityId: string;
   domainId: string;
   degree: number;
   mentions: number;
-  masteryTier: MasteryTier;
+  insightTier: ConceptInsightTier;
   color: string;
   surfaceColor: string;
-  masteryDotColor: string;
+  statusDotColor: string;
   borderColor: string;
   borderSize: number;
 }
@@ -246,6 +256,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       selectedId,
       pathNodeIds,
       pathEdgeIds,
+      insightTierById,
       onSelect,
       onCommunitiesChange,
       onConceptCommunityMapChange,
@@ -307,23 +318,11 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       const initialSurface = initialDark ? "#1b1d23" : "#ffffff";
 
       concepts.forEach((c, idx) => {
-        const tier = classifyMastery(c.mastery);
-        const border = masteryBorderSpec(tier, initialDark, initialSurface);
-        const hasRealMastery =
-          Boolean(c.mastery?.mastery && c.mastery.mastery !== "unseen") ||
-          (typeof c.mastery?.retrievability === "number" && Number.isFinite(c.mastery.retrievability)) ||
-          Boolean(c.mastery?.review_count && c.mastery.review_count > 0);
-        const retPct =
-          typeof c.mastery?.retrievability === "number" && Number.isFinite(c.mastery.retrievability)
-            ? Math.round(Math.max(0, Math.min(1, c.mastery.retrievability)) * 100)
-            : null;
-        const masteryText = hasRealMastery
-          ? retPct != null
-            ? `${masteryLabel(c.mastery?.mastery)} ${retPct}%`
-            : masteryLabel(c.mastery?.mastery)
-          : "已收录";
-        const sourceTag = c.source_graph_title || (c.domain_id ? domainNameMap.get(c.domain_id) : undefined);
-        const metaParts = [sourceTag, masteryText, `${c.mention_count ?? 1} 次提及`].filter(Boolean);
+        const mentions = c.mention_count ?? 1;
+        const sourceTag =
+          c.source_graph_title || (c.domain_id ? domainNameMap.get(c.domain_id) : undefined) || "";
+        const initialTier = resolveDefaultInsightTier(mentions, 0);
+        const border = insightBorderSpec(initialTier, initialDark);
 
         g.addNode(c.id, {
           x: 0,
@@ -332,16 +331,17 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           rank: idx,
           label: truncateGalaxyLabel(c.canonical_label, 18),
           fullLabel: c.canonical_label,
-          metaText: metaParts.join(" · "),
+          sourceTag,
+          metaText: buildConceptMetaText(sourceTag, initialTier, mentions, 0),
           modularityClass: 0,
           communityId: c.domain_id || "unassigned",
           domainId: c.domain_id || "unassigned",
           degree: 0,
-          mentions: c.mention_count ?? 1,
-          masteryTier: tier,
+          mentions,
+          insightTier: initialTier,
           color: initialPalette[0],
           surfaceColor: initialSurface,
-          masteryDotColor: border.dotColor,
+          statusDotColor: border.dotColor,
           borderColor: border.borderColor,
           borderSize: border.borderSize,
         });
@@ -398,8 +398,19 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           (deg > 0 ? 3.5 : 0) +
           deg * 1.65 +
           Math.log1p(Math.max(0, attrs.mentions)) * 1.4;
+        const tier = resolveDefaultInsightTier(attrs.mentions, deg);
+        const border = insightBorderSpec(tier, initialDark);
         g.setNodeAttribute(id, "degree", deg);
         g.setNodeAttribute(id, "score", sc);
+        g.setNodeAttribute(id, "insightTier", tier);
+        g.setNodeAttribute(id, "statusDotColor", border.dotColor);
+        g.setNodeAttribute(id, "borderColor", border.borderColor);
+        g.setNodeAttribute(id, "borderSize", border.borderSize);
+        g.setNodeAttribute(
+          id,
+          "metaText",
+          buildConceptMetaText(attrs.sourceTag, tier, attrs.mentions, deg),
+        );
         if (sc < sMin) sMin = sc;
         if (sc > sMax) sMax = sc;
       });
@@ -481,8 +492,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         if (!meta) return null;
         const activeTextColor = textColorRef.current;
         const dotColor =
-          typeof attributes.masteryDotColor === "string" && attributes.masteryDotColor
-            ? attributes.masteryDotColor
+          typeof attributes.statusDotColor === "string" && attributes.statusDotColor
+            ? attributes.statusDotColor
             : activeTextColor;
         const fontSize = 11;
         let width = meta.length * 10 + 22;
@@ -807,25 +818,30 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       };
     }, [graph, minScore, maxScore, graphSpan, conceptMap]);
 
-    // Hot-swap theme colors on existing nodes & renderer without destroying WebGL or re-running ForceAtlas2
+    // Hot-swap theme colors & knowledge-graph insight rings without destroying WebGL or re-running ForceAtlas2
     useEffect(() => {
       graph.forEachNode((id, attrs) => {
-        const border = masteryBorderSpec(attrs.masteryTier, dark, surface);
+        const nextTier =
+          insightTierById?.[id] ?? resolveDefaultInsightTier(attrs.mentions, attrs.degree);
+        const border = insightBorderSpec(nextTier, dark);
         const nextColor = palette[attrs.modularityClass % 6];
+        const nextMeta = buildConceptMetaText(attrs.sourceTag, nextTier, attrs.mentions, attrs.degree);
+        if (attrs.insightTier !== nextTier) graph.setNodeAttribute(id, "insightTier", nextTier);
         if (attrs.color !== nextColor) graph.setNodeAttribute(id, "color", nextColor);
         if (attrs.surfaceColor !== surface) graph.setNodeAttribute(id, "surfaceColor", surface);
         if (attrs.borderColor !== border.borderColor) graph.setNodeAttribute(id, "borderColor", border.borderColor);
         if (attrs.borderSize !== border.borderSize) graph.setNodeAttribute(id, "borderSize", border.borderSize);
-        if (attrs.masteryDotColor !== border.dotColor) {
-          graph.setNodeAttribute(id, "masteryDotColor", border.dotColor);
+        if (attrs.statusDotColor !== border.dotColor) {
+          graph.setNodeAttribute(id, "statusDotColor", border.dotColor);
         }
+        if (attrs.metaText !== nextMeta) graph.setNodeAttribute(id, "metaText", nextMeta);
       });
       const renderer = sigmaRef.current;
       if (renderer) {
         renderer.setGraphState({ isDark: dark });
         renderer.refresh({ skipIndexation: true });
       }
-    }, [graph, dark, palette, surface]);
+    }, [graph, dark, palette, surface, insightTierById]);
 
     // Sync declarative GPU node/edge/graph state & overlay veil whenever focus, filter, search, ego, timelapse, or path changes
     useEffect(() => {

@@ -1,10 +1,210 @@
 use crate::window_state::WindowStateStore;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const QUICK_CAPTURE_LABEL: &str = "quick-capture";
+pub const PREPARE_CLOSE_EVENT: &str = "knownexus://prepare-close";
+pub const CLOSE_FLUSH_TIMEOUT_MS: u64 = 2200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseIntent {
+    QuitApp,
+    DestroyWindow,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrepareClosePayload {
+    label: String,
+    reason: &'static str,
+}
+
+pub(crate) struct PendingCloseToken {
+    done: Mutex<bool>,
+    cvar: Condvar,
+    finalized: AtomicBool,
+}
+
+impl PendingCloseToken {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cvar: Condvar::new(),
+            finalized: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Coordinates per-window exit-flush handshakes so pending frontend writes flush cleanly
+/// before quit/close, bounded by a hard timeout so a frozen WebView can never hang exit.
+pub struct CloseCoordinator {
+    pending: Mutex<HashMap<String, Arc<PendingCloseToken>>>,
+    bypass_labels: Mutex<HashSet<String>>,
+}
+
+impl CloseCoordinator {
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(HashMap::new()),
+            bypass_labels: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn is_bypassed(&self, label: &str) -> bool {
+        self.bypass_labels
+            .lock()
+            .map(|set| set.contains(label))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn begin_prepare_close(&self, label: &str) -> Option<Arc<PendingCloseToken>> {
+        let mut guard = self.pending.lock().ok()?;
+        if guard.contains_key(label) {
+            return None;
+        }
+        let token = Arc::new(PendingCloseToken::new());
+        guard.insert(label.to_string(), Arc::clone(&token));
+        Some(token)
+    }
+
+    pub fn confirm_ready(&self, label: &str) -> bool {
+        let token = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(label).cloned());
+        let Some(token) = token else {
+            return false;
+        };
+        let notified = if let Ok(mut done) = token.done.lock() {
+            *done = true;
+            token.cvar.notify_all();
+            true
+        } else {
+            false
+        };
+        notified
+    }
+
+    pub(crate) fn wait_for_ready_or_timeout(
+        token: &Arc<PendingCloseToken>,
+        timeout: Duration,
+    ) -> bool {
+        let Ok(guard) = token.done.lock() else {
+            return false;
+        };
+        if *guard {
+            return true;
+        }
+        match token.cvar.wait_timeout_while(guard, timeout, |done| !*done) {
+            Ok((done_guard, _)) => *done_guard,
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn claim_finalization(
+        &self,
+        label: &str,
+        token: &Arc<PendingCloseToken>,
+        mark_bypass: bool,
+    ) -> bool {
+        if token.finalized.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if let Ok(mut guard) = self.pending.lock() {
+            let matches = guard
+                .get(label)
+                .map(|cur| Arc::ptr_eq(cur, token))
+                .unwrap_or(false);
+            if matches {
+                guard.remove(label);
+            }
+        }
+        if mark_bypass {
+            if let Ok(mut bypass) = self.bypass_labels.lock() {
+                bypass.insert(label.to_string());
+            }
+        }
+        true
+    }
+
+    pub fn clear_label(&self, label: &str) {
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(label);
+        }
+        if let Ok(mut bypass) = self.bypass_labels.lock() {
+            bypass.remove(label);
+        }
+    }
+}
+
+fn finalize_window_close(app: AppHandle, label: &str, intent: CloseIntent) {
+    match intent {
+        CloseIntent::QuitApp => crate::commands::quit_app(app),
+        CloseIntent::DestroyWindow => {
+            if let Some(webview) = app.get_webview_window(label) {
+                if webview.destroy().is_err() {
+                    let _ = webview.close();
+                }
+            }
+        }
+    }
+}
+
+/// Emit `knownexus://prepare-close` to `label` once, wait up to `CLOSE_FLUSH_TIMEOUT_MS`
+/// for frontend `confirm_close_ready`, then proceed cleanly with quit or window destroy.
+pub fn request_window_close_with_flush(app: AppHandle, label: String, intent: CloseIntent) {
+    let Some(coord_state) = app.try_state::<Arc<CloseCoordinator>>() else {
+        finalize_window_close(app, &label, intent);
+        return;
+    };
+    let coordinator = Arc::clone(coord_state.inner());
+    let Some(token) = coordinator.begin_prepare_close(&label) else {
+        return;
+    };
+
+    let reason = match intent {
+        CloseIntent::QuitApp => "quit",
+        CloseIntent::DestroyWindow => "close",
+    };
+
+    if let Err(err) = app.emit_to(
+        &label,
+        PREPARE_CLOSE_EVENT,
+        PrepareClosePayload {
+            label: label.clone(),
+            reason,
+        },
+    ) {
+        eprintln!("[KnowNexus] 发送退出前刷盘事件失败 ({label}): {err}，直接继续关闭");
+        if coordinator.claim_finalization(&label, &token, intent == CloseIntent::DestroyWindow) {
+            finalize_window_close(app, &label, intent);
+        }
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let confirmed = CloseCoordinator::wait_for_ready_or_timeout(
+            &token,
+            Duration::from_millis(CLOSE_FLUSH_TIMEOUT_MS),
+        );
+        if !confirmed {
+            eprintln!(
+                "[KnowNexus] 窗口 {label} 退出前刷盘超过 {}ms 未确认，继续安全关闭",
+                CLOSE_FLUSH_TIMEOUT_MS
+            );
+        }
+        if coordinator.claim_finalization(&label, &token, intent == CloseIntent::DestroyWindow) {
+            finalize_window_close(app, &label, intent);
+        }
+    });
+}
 
 static ACTIVE_WEBVIEW_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -71,6 +271,10 @@ fn current_webview_data_dir(app: &AppHandle) -> PathBuf {
 }
 
 fn build_main_window_with_dir(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
+    if let Some(coord) = app.try_state::<Arc<CloseCoordinator>>() {
+        coord.clear_label(MAIN_WINDOW_LABEL);
+    }
+
     let restored = app
         .try_state::<Arc<WindowStateStore>>()
         .map(|store| store.restore_for(app, MAIN_WINDOW_LABEL, 1360.0, 860.0, 960.0, 640.0));
@@ -245,6 +449,10 @@ pub fn open_detached_window(
         return Ok(resolved_label);
     }
 
+    if let Some(coord) = app.try_state::<Arc<CloseCoordinator>>() {
+        coord.clear_label(&resolved_label);
+    }
+
     let restored = app
         .try_state::<Arc<WindowStateStore>>()
         .map(|store| store.restore_for(app, &resolved_label, safe_w, safe_h, 480.0, 360.0));
@@ -345,7 +553,58 @@ fn sanitize_window_label(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_window_label, validate_safe_route};
+    use super::{sanitize_window_label, validate_safe_route, CloseCoordinator};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn close_coordinator_wakes_immediately_on_confirm_and_finalizes_once() {
+        let coord = Arc::new(CloseCoordinator::new());
+        let token = coord.begin_prepare_close("main").expect("first begin succeeds");
+        assert!(
+            coord.begin_prepare_close("main").is_none(),
+            "duplicate close request while pending must be ignored"
+        );
+
+        let coord_bg = Arc::clone(&coord);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(coord_bg.confirm_ready("main"));
+        });
+
+        let started = Instant::now();
+        let confirmed = CloseCoordinator::wait_for_ready_or_timeout(&token, Duration::from_secs(2));
+        handle.join().unwrap();
+
+        assert!(confirmed, "expected early confirmation before timeout");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "confirm_ready must wake immediately without waiting full timeout"
+        );
+        assert!(coord.claim_finalization("main", &token, true));
+        assert!(
+            !coord.claim_finalization("main", &token, true),
+            "finalization must execute at most once"
+        );
+        assert!(coord.is_bypassed("main"));
+
+        coord.clear_label("main");
+        assert!(!coord.is_bypassed("main"));
+    }
+
+    #[test]
+    fn close_coordinator_times_out_cleanly_without_hanging() {
+        let coord = CloseCoordinator::new();
+        let token = coord
+            .begin_prepare_close("workspace-doc")
+            .expect("begin succeeds");
+
+        let confirmed =
+            CloseCoordinator::wait_for_ready_or_timeout(&token, Duration::from_millis(40));
+        assert!(!confirmed, "unconfirmed window must time out cleanly");
+        assert!(coord.claim_finalization("workspace-doc", &token, true));
+        assert!(!coord.confirm_ready("workspace-doc"));
+    }
 
     #[test]
     fn validates_safe_routes_and_blocks_injection() {

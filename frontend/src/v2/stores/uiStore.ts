@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api } from "../../api";
 import { desktopBridge, type CloseAction } from "../lib/desktopBridge";
+import { registerPendingFlush } from "../lib/flushRegistry";
 
 export type ThemePreference = "light" | "dark" | "system";
 export type ReaderFont = "sans" | "serif";
@@ -239,6 +240,51 @@ export const COLLECTION_COLORS = [
 ] as const;
 
 let prefsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let prefsSyncInFlight: Promise<void> | null = null;
+let prefsDirty = false;
+
+const writeErrorCooldowns = new Map<string, number>();
+
+/**
+ * Structured write-failure reporter shared across all frontend stores.
+ * Always emits a structured `console.warn`, and surfaces a debounced/deduped
+ * user-visible error toast with an optional one-click retry action.
+ */
+export function reportWriteFailure(options: {
+  scope: string;
+  title: string;
+  error: unknown;
+  onRetry?: () => void | Promise<void>;
+  cooldownMs?: number;
+}): void {
+  const { scope, title, error, onRetry, cooldownMs = 5000 } = options;
+  const detail =
+    error instanceof Error && error.message.trim()
+      ? error.message.trim()
+      : typeof error === "string" && error.trim()
+        ? error.trim()
+        : "";
+  console.warn(`[KnowNexus][sync:${scope}] ${title}`, {
+    scope,
+    detail: detail || "unknown",
+    ...(error instanceof Error && error.name ? { name: error.name } : {}),
+  });
+
+  const now = Date.now();
+  const prevAt = writeErrorCooldowns.get(scope) ?? 0;
+  if (now - prevAt < cooldownMs) {
+    return;
+  }
+  writeErrorCooldowns.set(scope, now);
+
+  useUiStore.getState().pushToast({
+    kind: "error",
+    title,
+    description: detail && detail !== title ? `${detail}（已保留本地缓存）` : "已保留本地缓存，请检查本地服务连接。",
+    ...(onRetry ? { action: { label: "重试", onClick: onRetry } } : {}),
+    timeoutMs: 6000,
+  });
+}
 
 type UiState = {
   theme: ThemePreference;
@@ -320,6 +366,7 @@ type UiState = {
   pushToast: (toast: Omit<ToastItem, "id">) => void;
   dismissToast: (id: string) => void;
   exportPrefsPayload: () => Record<string, unknown>;
+  flushPendingSync: () => Promise<void>;
   hydratePrefsFromWorkspace: (payload: Record<string, unknown>) => void;
   hydrateCollectionsFromWorkspace: (collections: SourceCollection[]) => void;
 };
@@ -353,20 +400,45 @@ export const useUiStore = create<UiState>((set, get) => {
     };
   };
 
-  let prefsSyncInFlight = false;
+  const syncPrefsNow = async (rethrow = false): Promise<void> => {
+    if (prefsSyncTimer) {
+      clearTimeout(prefsSyncTimer);
+      prefsSyncTimer = null;
+    }
+    const run = (async () => {
+      try {
+        await api.workspaceUpsertWindowLayout(DESKTOP_PREFS_LAYOUT_KEY, serializePrefs());
+        prefsDirty = false;
+        desktopBridge.window.emitStateSync("layouts", DESKTOP_PREFS_LAYOUT_KEY);
+      } catch (err) {
+        prefsDirty = true;
+        reportWriteFailure({
+          scope: "ui:prefs",
+          title: "保存界面与阅读偏好失败",
+          error: err,
+          onRetry: () => syncPrefsNow(false),
+        });
+        if (rethrow) {
+          throw err;
+        }
+      }
+    })();
+    prefsSyncInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (prefsSyncInFlight === run) {
+        prefsSyncInFlight = null;
+      }
+    }
+  };
 
   const schedulePrefsSync = () => {
+    prefsDirty = true;
     if (prefsSyncTimer) clearTimeout(prefsSyncTimer);
     prefsSyncTimer = setTimeout(() => {
       prefsSyncTimer = null;
-      prefsSyncInFlight = true;
-      void api
-        .workspaceUpsertWindowLayout(DESKTOP_PREFS_LAYOUT_KEY, serializePrefs())
-        .then(() => desktopBridge.window.emitStateSync("layouts", DESKTOP_PREFS_LAYOUT_KEY))
-        .catch(() => {})
-        .finally(() => {
-          prefsSyncInFlight = false;
-        });
+      void syncPrefsNow(false);
     }, 350);
   };
 
@@ -816,8 +888,15 @@ export const useUiStore = create<UiState>((set, get) => {
 
     pushToast: (toast) => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      set((s) => ({ toasts: [...s.toasts.slice(-3), { ...toast, id }] }));
-      window.setTimeout(() => {
+      set((s) => {
+        const filtered =
+          toast.kind === "error"
+            ? s.toasts.filter((t) => !(t.kind === "error" && t.title === toast.title))
+            : s.toasts;
+        return { toasts: [...filtered.slice(-3), { ...toast, id }] };
+      });
+      const schedule = typeof window !== "undefined" ? window.setTimeout : globalThis.setTimeout;
+      schedule(() => {
         set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
       }, toast.timeoutMs ?? 4200);
     },
@@ -826,8 +905,18 @@ export const useUiStore = create<UiState>((set, get) => {
 
     exportPrefsPayload: () => serializePrefs(),
 
+    flushPendingSync: async () => {
+      if (prefsSyncTimer || prefsDirty) {
+        await syncPrefsNow(true);
+        return;
+      }
+      if (prefsSyncInFlight) {
+        await prefsSyncInFlight;
+      }
+    },
+
     hydratePrefsFromWorkspace: (payload) => {
-      if (prefsSyncTimer || prefsSyncInFlight || !payload || typeof payload !== "object") return;
+      if (prefsSyncTimer || prefsSyncInFlight || prefsDirty || !payload || typeof payload !== "object") return;
       const patch: Partial<UiState> = {};
       if (payload.theme === "light" || payload.theme === "dark" || payload.theme === "system") {
         writeStorage(THEME_KEY, payload.theme);
@@ -953,3 +1042,5 @@ export const useUiStore = create<UiState>((set, get) => {
     },
   };
 });
+
+registerPendingFlush("ui-prefs", () => useUiStore.getState().flushPendingSync());

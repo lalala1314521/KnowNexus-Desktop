@@ -9,9 +9,11 @@ import type {
   SourceSummary,
 } from "../../types";
 import { desktopBridge } from "../lib/desktopBridge";
+import { registerPendingFlush } from "../lib/flushRegistry";
 import { resolveAskSessionTitle, sanitizeAskTurnRecord } from "../lib/askTelemetry";
 import { selectDefaultAskSession } from "../lib/citationPreview";
 import { errorMessage } from "../lib/format";
+import { reportWriteFailure } from "./uiStore";
 
 export { selectDefaultAskSession };
 
@@ -230,22 +232,29 @@ function persistSessions(sessions: Record<string, V2AskSession>): void {
 
 const sessionSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightSyncThreads = new Set<string>();
+const inFlightSyncPromises = new Map<string, Promise<void>>();
+const failedSyncThreads = new Set<string>();
 const activeRunControllers = new Map<
   string,
   { controller: AbortController; requestId: string; userCancelled: boolean }
 >();
 
-function scheduleAskSessionSync(session: V2AskSession): void {
-  const prev = sessionSyncTimers.get(session.threadId);
-  if (prev) clearTimeout(prev);
-  const threadId = session.threadId;
-  const timer = setTimeout(() => {
+async function syncAskSessionNow(threadId: string, options?: { rethrow?: boolean }): Promise<void> {
+  const rethrow = options?.rethrow === true;
+  const pendingTimer = sessionSyncTimers.get(threadId);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
     sessionSyncTimers.delete(threadId);
-    const latest = useAskSessionStore.getState().sessions[threadId];
-    if (!latest) return;
-    inFlightSyncThreads.add(threadId);
-    void api
-      .workspaceUpsertAskSession(latest.threadId, {
+  }
+  const latest = useAskSessionStore.getState().sessions[threadId];
+  if (!latest) {
+    failedSyncThreads.delete(threadId);
+    return;
+  }
+  inFlightSyncThreads.add(threadId);
+  const run = (async () => {
+    try {
+      await api.workspaceUpsertAskSession(latest.threadId, {
         title: sessionDisplayTitle(latest).slice(0, 180),
         scope: {
           ...latest.scope,
@@ -256,12 +265,41 @@ function scheduleAskSessionSync(session: V2AskSession): void {
           ...(latest.customTitle ? { customTitle: latest.customTitle } : {}),
         },
         messages: latest.turns as unknown as Array<Record<string, unknown>>,
-      })
-      .then(() => desktopBridge.window.emitStateSync("ask", latest.threadId))
-      .catch(() => {})
-      .finally(() => {
-        inFlightSyncThreads.delete(threadId);
       });
+      failedSyncThreads.delete(threadId);
+      desktopBridge.window.emitStateSync("ask", latest.threadId);
+    } catch (err) {
+      failedSyncThreads.add(threadId);
+      reportWriteFailure({
+        scope: "ask:save",
+        title: "保存问答会话失败",
+        error: err,
+        onRetry: () => syncAskSessionNow(threadId),
+      });
+      if (rethrow) {
+        throw err;
+      }
+    } finally {
+      inFlightSyncThreads.delete(threadId);
+    }
+  })();
+  inFlightSyncPromises.set(threadId, run);
+  try {
+    await run;
+  } finally {
+    if (inFlightSyncPromises.get(threadId) === run) {
+      inFlightSyncPromises.delete(threadId);
+    }
+  }
+}
+
+function scheduleAskSessionSync(session: V2AskSession): void {
+  const prev = sessionSyncTimers.get(session.threadId);
+  if (prev) clearTimeout(prev);
+  const threadId = session.threadId;
+  const timer = setTimeout(() => {
+    sessionSyncTimers.delete(threadId);
+    void syncAskSessionNow(threadId);
   }, 350);
   sessionSyncTimers.set(threadId, timer);
 }
@@ -442,6 +480,7 @@ type AskStoreState = {
   renameSession: (threadId: string, title: string) => void;
   togglePinSession: (threadId: string) => void;
   deleteSession: (threadId: string) => void;
+  flushPendingSync: () => Promise<void>;
   hydrateFromWorkspace: (sessions: Record<string, V2AskSession>) => void;
   submitQuestion: (
     threadId: string,
@@ -563,7 +602,9 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         active.userCancelled = true;
         active.controller.abort();
         activeRunControllers.delete(threadId);
-        void api.cancelAskRequest(active.requestId).catch(() => undefined);
+        void api.cancelAskRequest(active.requestId).catch((err) => {
+          console.debug("[KnowNexus][ask] cancelAskRequest best-effort failed", err);
+        });
       }
       const next = { ...get().sessions };
       delete next[threadId];
@@ -580,10 +621,54 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         clearTimeout(pending);
         sessionSyncTimers.delete(threadId);
       }
-      void api
-        .workspaceDeleteAskSession(threadId)
-        .then(() => desktopBridge.window.emitStateSync("ask", threadId))
-        .catch(() => {});
+      failedSyncThreads.delete(threadId);
+      const syncDelete = (): Promise<void> =>
+        api
+          .workspaceDeleteAskSession(threadId)
+          .then(() => {
+            desktopBridge.window.emitStateSync("ask", threadId);
+          })
+          .catch((err) => {
+            reportWriteFailure({
+              scope: "ask:delete",
+              title: "删除问答会话同步失败",
+              error: err,
+              onRetry: () => syncDelete(),
+            });
+          });
+      void syncDelete();
+    },
+
+    flushPendingSync: async () => {
+      const threadIds = new Set<string>([
+        ...sessionSyncTimers.keys(),
+        ...failedSyncThreads.values(),
+        ...inFlightSyncThreads.values(),
+      ]);
+      if (threadIds.size === 0) return;
+      const results = await Promise.allSettled(
+        Array.from(threadIds).map(async (threadId) => {
+          const pendingTimer = sessionSyncTimers.get(threadId);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            sessionSyncTimers.delete(threadId);
+            await syncAskSessionNow(threadId, { rethrow: true });
+            return;
+          }
+          if (failedSyncThreads.has(threadId)) {
+            await syncAskSessionNow(threadId, { rethrow: true });
+            return;
+          }
+          const inFlight = inFlightSyncPromises.get(threadId);
+          if (inFlight) {
+            await inFlight;
+          }
+        }),
+      );
+      const rejected = results.find((r) => r.status === "rejected");
+      if (rejected && rejected.status === "rejected") {
+        throw rejected.reason;
+      }
     },
 
     hydrateFromWorkspace: (serverSessions) => {
@@ -592,6 +677,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       const pendingSyncIds = new Set<string>([
         ...sessionSyncTimers.keys(),
         ...inFlightSyncThreads.values(),
+        ...failedSyncThreads.values(),
       ]);
       const merged = mergeHydratedAskSessions(
         serverSessions,
@@ -627,7 +713,9 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       }));
       active.controller.abort();
       if (active.requestId) {
-        void api.cancelAskRequest(active.requestId).catch(() => undefined);
+        void api.cancelAskRequest(active.requestId).catch((err) => {
+          console.debug("[KnowNexus][ask] cancelAskRequest best-effort failed", err);
+        });
       }
     },
 
@@ -833,3 +921,5 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
     },
   };
 });
+
+registerPendingFlush("ask-sessions", () => useAskSessionStore.getState().flushPendingSync());

@@ -980,7 +980,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         pushToast({
           kind: "info",
           title: side === "left" ? "未获取到左栏内容" : "未获取到右栏内容",
-          description: "请先在对应文档中划词，或等待正文章节加载完成。",
+          description: "请先在对应资料中划词，或等待正文章节加载完成。",
         });
         return;
       }
@@ -999,10 +999,10 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       compareLeftExcerpt.trim() || extractCompareSideText(readerMeta, leftDocPaneRef.current);
     const rightText =
       compareRightExcerpt.trim() || extractCompareSideText(compareReaderMeta, rightComparePaneRef.current);
-    const leftTitle = cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧文档");
+    const leftTitle = cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧资料");
     const rightTitle = cleanDisplayTitle(
       compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name,
-      "右侧文档",
+      "右侧资料",
     );
     return { leftText, rightText, leftTitle, rightTitle };
   }, [
@@ -1066,8 +1066,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     setParallelBoardOpen(true);
     pushToast({
       kind: "success",
-      title: "已合成对比卡并写入空间白板",
-      description: "已在右侧并行空间白板展开展示。",
+      title: "已合成对比卡并写入线索白板",
+      description: "已在右侧并行线索白板展开展示。",
     });
   }, [resolveComparePair, parallelBoardId, docTarget, closeCompareSource, pushToast]);
 
@@ -1091,7 +1091,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     const body = [
       `| 对比维度 | 左栏 · ${formatCompareTableCell(leftTitle, 60)} | 右栏 · ${formatCompareTableCell(rightTitle, 60)} |`,
       "| --- | --- | --- |",
-      `| 来源文档 | ${leftRef} | ${rightRef} |`,
+      `| 来源资料 | ${leftRef} | ${rightRef} |`,
       `| 摘录要点 | ${formatCompareTableCell(leftText, 140)} | ${formatCompareTableCell(rightText, 140)} |`,
       "",
       `### 左栏观点 · ${leftTitle}`,
@@ -1108,16 +1108,16 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     const created = useNotesExtensionStore.getState().addStandaloneNote({
       title: `对照对比：${leftTitle} vs ${rightTitle}`,
       body,
-      tags: ["双文档对照", "对比卡片"],
+      tags: ["双资料对照", "对比摘录"],
       color: "sky",
       sourceId: docTarget?.sourceId,
     });
 
     pushToast({
       kind: "success",
-      title: "已合成双文档对比笔记",
+      title: "已合成双资料对比随记",
       action: {
-        label: "打开笔记",
+        label: "打开随记",
         onClick: () => navigate(`/notes?id=${encodeURIComponent(created.id)}`),
       },
     });
@@ -1141,24 +1141,31 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const renderIslandBody = (id: IslandPluginId) => {
     if (id === "ask") {
       return activeSession ? (
-        <AskPane
-          session={activeSession}
-          sources={sources}
-          compactIsland
-          onSelectSession={handleSelectSession}
-          onNewSession={handleNewSession}
-          onOpenCitation={handleOpenCitation}
-          incomingPrompt={selectionAsk}
-          onConsumeIncomingPrompt={() => setSelectionAsk(null)}
-          activeDoc={
-            docTarget
-              ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
-              : null
-          }
-          activeSectionContext={askSectionContext}
-          activeSelectionText={askSelectionText}
-          onBoardCardsCreated={handleAskBoardCardsCreated}
-        />
+        <ErrorBoundary
+          variant="panel"
+          title="伴读面板渲染异常"
+          resetKey={activeSession.threadId}
+          onClosePanel={() => closeIsland("ask")}
+        >
+          <AskPane
+            session={activeSession}
+            sources={sources}
+            compactIsland
+            onSelectSession={handleSelectSession}
+            onNewSession={handleNewSession}
+            onOpenCitation={handleOpenCitation}
+            incomingPrompt={selectionAsk}
+            onConsumeIncomingPrompt={() => setSelectionAsk(null)}
+            activeDoc={
+              docTarget
+                ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
+                : null
+            }
+            activeSectionContext={askSectionContext}
+            activeSelectionText={askSelectionText}
+            onBoardCardsCreated={handleAskBoardCardsCreated}
+          />
+        </ErrorBoundary>
       ) : null;
     }
     if (id === "notes") {
@@ -1230,9 +1237,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     IslandPluginId,
     { title: string; icon: typeof Sparkles; badge?: number }
   > = {
-    ask: { title: "AI 伴读浮空岛", icon: Sparkles },
+    ask: { title: "伴读", icon: Sparkles },
     notes: {
-      title: "随记与串联板",
+      title: "划线批注与随记",
       icon: StickyNote,
       badge: readerMeta?.annotations.length ?? 0,
     },
@@ -1266,7 +1273,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 className="v2-pressable inline-flex items-center gap-1 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                资料库
+                书架
               </button>
               <AnimatedTabs<"doc" | "ask">
                 value={mobileTab}
@@ -1292,21 +1299,28 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   mobileTab === "doc" ? "w-full flex flex-col" : "hidden",
                 )}
               >
-                <DocumentPane
-                  sourceId={docTarget.sourceId}
-                  versionId={docTarget.versionId}
-                  locator={docTarget.locator}
-                  zenMode={zenActive}
-                  showPageHeader={false}
-                  onToggleZen={toggleZenMode}
-                  onVersionChange={(nextVer) =>
-                    setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur))
-                  }
-                  onClearLocator={() => setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur))}
-                  onAskSelection={handleAskSelection}
-                  onReaderMetaChange={setReaderMeta}
-                  onClose={() => setShowDocPane(false)}
-                />
+                <ErrorBoundary
+                  variant="panel"
+                  title="资料阅读面板渲染异常"
+                  resetKey={`${docTarget.sourceId}:${docTarget.versionId ?? ""}`}
+                  onClosePanel={() => setShowDocPane(false)}
+                >
+                  <DocumentPane
+                    sourceId={docTarget.sourceId}
+                    versionId={docTarget.versionId}
+                    locator={docTarget.locator}
+                    zenMode={zenActive}
+                    showPageHeader={false}
+                    onToggleZen={toggleZenMode}
+                    onVersionChange={(nextVer) =>
+                      setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur))
+                    }
+                    onClearLocator={() => setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur))}
+                    onAskSelection={handleAskSelection}
+                    onReaderMetaChange={setReaderMeta}
+                    onClose={() => setShowDocPane(false)}
+                  />
+                </ErrorBoundary>
               </div>
             ) : null}
 
@@ -1329,25 +1343,31 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               )}
             >
               {activeSession ? (
-                <AskPane
-                  session={activeSession}
-                  sources={sources}
-                  onSelectSession={handleSelectSession}
-                  onNewSession={handleNewSession}
-                  onOpenCitation={handleOpenCitation}
-                  incomingPrompt={selectionAsk}
-                  onConsumeIncomingPrompt={() => setSelectionAsk(null)}
-                  showSourceToggle={hasDoc}
-                  sourcePaneOpen={showDocPane}
-                  onToggleSourcePane={() => setShowDocPane((v) => !v)}
-                  activeDoc={
-                    splitActive && docTarget
-                      ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
-                      : null
-                  }
-                  activeSectionContext={splitActive ? askSectionContext : null}
-                  activeSelectionText={splitActive ? askSelectionText : null}
-                />
+                <ErrorBoundary
+                  variant="panel"
+                  title="伴读面板渲染异常"
+                  resetKey={activeSession.threadId}
+                >
+                  <AskPane
+                    session={activeSession}
+                    sources={sources}
+                    onSelectSession={handleSelectSession}
+                    onNewSession={handleNewSession}
+                    onOpenCitation={handleOpenCitation}
+                    incomingPrompt={selectionAsk}
+                    onConsumeIncomingPrompt={() => setSelectionAsk(null)}
+                    showSourceToggle={hasDoc}
+                    sourcePaneOpen={showDocPane}
+                    onToggleSourcePane={() => setShowDocPane((v) => !v)}
+                    activeDoc={
+                      splitActive && docTarget
+                        ? { sourceId: docTarget.sourceId, versionId: docTarget.versionId }
+                        : null
+                    }
+                    activeSectionContext={splitActive ? askSectionContext : null}
+                    activeSelectionText={splitActive ? askSelectionText : null}
+                  />
+                </ErrorBoundary>
               ) : null}
             </div>
           </div>
@@ -1409,44 +1429,50 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 dockedPluginId || parallelBoardOpen || compareSourceId ? "v2-split-left md:shrink-0 w-full" : "w-full",
               )}
             >
-              <DocumentPane
-                sourceId={docTarget.sourceId}
-                versionId={docTarget.versionId}
-                locator={docTarget.locator}
-                zenMode={zenActive}
-                showPageHeader
-                jumpToHighlightSignal={jumpHlSignal}
-                jumpToSectionSignal={jumpSecSignal}
-                squeezeTriggerNonce={squeezeNonce}
-                onToggleZen={toggleZenMode}
-                onReaderMetaChange={setReaderMeta}
-                onVersionChange={(nextVer) => {
-                  setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur));
-                  const next = new URLSearchParams(params);
-                  next.set("version_id", nextVer);
-                  next.delete("chunk");
-                  next.delete("start");
-                  next.delete("end");
-                  next.delete("snippet");
-                  setParams(next, { replace: true });
-                }}
-                onClearLocator={() => {
-                  setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur));
-                  const next = new URLSearchParams(params);
-                  next.delete("chunk");
-                  next.delete("start");
-                  next.delete("end");
-                  next.delete("snippet");
-                  setParams(next, { replace: true });
-                }}
-                onAskSelection={handleAskSelection}
-                onSendExcerptToBoard={handleSendExcerptToParallelBoard}
-                onSendImageToBoard={handleSendImageToParallelBoard}
-                onOpenNotesIsland={(createdId) => {
-                  if (createdId) setActiveNoteId(createdId);
-                  openIsland("notes");
-                }}
-              />
+              <ErrorBoundary
+                variant="panel"
+                title="资料阅读面板渲染异常"
+                resetKey={`${docTarget.sourceId}:${docTarget.versionId ?? ""}`}
+              >
+                <DocumentPane
+                  sourceId={docTarget.sourceId}
+                  versionId={docTarget.versionId}
+                  locator={docTarget.locator}
+                  zenMode={zenActive}
+                  showPageHeader
+                  jumpToHighlightSignal={jumpHlSignal}
+                  jumpToSectionSignal={jumpSecSignal}
+                  squeezeTriggerNonce={squeezeNonce}
+                  onToggleZen={toggleZenMode}
+                  onReaderMetaChange={setReaderMeta}
+                  onVersionChange={(nextVer) => {
+                    setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur));
+                    const next = new URLSearchParams(params);
+                    next.set("version_id", nextVer);
+                    next.delete("chunk");
+                    next.delete("start");
+                    next.delete("end");
+                    next.delete("snippet");
+                    setParams(next, { replace: true });
+                  }}
+                  onClearLocator={() => {
+                    setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur));
+                    const next = new URLSearchParams(params);
+                    next.delete("chunk");
+                    next.delete("start");
+                    next.delete("end");
+                    next.delete("snippet");
+                    setParams(next, { replace: true });
+                  }}
+                  onAskSelection={handleAskSelection}
+                  onSendExcerptToBoard={handleSendExcerptToParallelBoard}
+                  onSendImageToBoard={handleSendImageToParallelBoard}
+                  onOpenNotesIsland={(createdId) => {
+                    if (createdId) setActiveNoteId(createdId);
+                    openIsland("notes");
+                  }}
+                />
+              </ErrorBoundary>
             </div>
           ) : null}
 
@@ -1470,14 +1496,14 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 <div className="flex items-center gap-2 min-w-0">
                   <Columns2 className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                   <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
-                    对照研读 · {cleanDisplayTitle(compareSourceObj?.title || compareSourceObj?.source_name, "对照文档")}
+                    对照研读 · {cleanDisplayTitle(compareSourceObj?.title || compareSourceObj?.source_name, "对照资料")}
                   </span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <SimpleTooltip label="交换左右文档">
+                  <SimpleTooltip label="交换左右资料">
                     <button
                       type="button"
-                      aria-label="交换左右文档"
+                      aria-label="交换左右资料"
                       onClick={swapCompareSources}
                       className="h-6 px-2 rounded-md text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 transition-colors"
                     >
@@ -1504,7 +1530,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               </div>
               {/* Dual-Document Compare Capture & Card Synthesis Strip */}
               <div
-                aria-label="双文档对比采集工具条"
+                aria-label="双资料对比采集工具条"
                 className="px-3 py-1.5 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 shrink-0"
               >
                 <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -1599,21 +1625,28 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     className="v2-pressable inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[var(--bg-subtle)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] text-[11px] font-medium transition-colors"
                   >
                     <StickyNote className="h-3 w-3 text-[var(--warm)]" />
-                    <span>合成对比笔记</span>
+                    <span>合成对比随记</span>
                   </button>
                 </div>
               </div>
               <div ref={rightComparePaneRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <DocumentPane
-                  key={`compare:${compareSourceId}`}
-                  sourceId={compareSourceId}
-                  versionId={compareSourceObj?.latest_version_id ?? undefined}
-                  showPageHeader={false}
-                  onAskSelection={handleAskSelection}
-                  onReaderMetaChange={setCompareReaderMeta}
-                  onSendExcerptToBoard={handleSendExcerptToParallelBoard}
-                  onSendImageToBoard={handleSendImageToParallelBoard}
-                />
+                <ErrorBoundary
+                  variant="panel"
+                  title="对照资料面板渲染异常"
+                  resetKey={compareSourceId}
+                  onClosePanel={closeCompareSource}
+                >
+                  <DocumentPane
+                    key={`compare:${compareSourceId}`}
+                    sourceId={compareSourceId}
+                    versionId={compareSourceObj?.latest_version_id ?? undefined}
+                    showPageHeader={false}
+                    onAskSelection={handleAskSelection}
+                    onReaderMetaChange={setCompareReaderMeta}
+                    onSendExcerptToBoard={handleSendExcerptToParallelBoard}
+                    onSendImageToBoard={handleSendImageToParallelBoard}
+                  />
+                </ErrorBoundary>
               </div>
             </div>
           ) : null}
@@ -1625,10 +1658,10 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 <div className="flex items-center gap-2 min-w-0">
                   <Network className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                   <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
-                    空间阅读白板
+                    线索白板
                   </span>
                   <span className="text-[11px] text-[var(--ink-muted)] truncate hidden xl:inline">
-                    划词拖放或点「摘录到白板」生成活摘录卡
+                    划词拖放或点「摘录到白板」生成带定位摘录
                   </span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -1643,7 +1676,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   ) : null}
                   <button
                     type="button"
-                    aria-label="收起空间白板"
+                    aria-label="收起线索白板"
                     onClick={() => setParallelBoardOpen(false)}
                     className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                   >
@@ -1654,7 +1687,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               <div className="flex-1 min-h-0">
                 <ErrorBoundary
                   variant="panel"
-                  title="空间阅读白板暂时遇到异常"
+                  title="线索白板渲染异常"
                   resetKey={parallelBoardId}
                   onClosePanel={() => setParallelBoardOpen(false)}
                 >
@@ -1662,7 +1695,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     fallback={
                       <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
                         <Loader2 className="h-4 w-4 animate-spin" />
-                        正在加载空间白板…
+                        正在加载线索白板…
                       </div>
                     }
                   >
@@ -1814,12 +1847,12 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           <aside aria-label="阅读插件浮空岛坞" className="v2-glass-surface v2-plugin-dock">
             <SimpleTooltip
               side="left"
-              label={parallelBoardOpen ? "收起并行空间白板" : "展开并行空间白板（边读边摘录连线）"}
+              label={parallelBoardOpen ? "收起并行线索白板" : "展开并行线索白板（边读边摘录连线）"}
             >
               <button
                 type="button"
                 data-active={parallelBoardOpen ? "true" : "false"}
-                aria-label="空间阅读白板"
+                aria-label="线索白板"
                 onClick={() => {
                   setParallelBoardOpen((v) => {
                     if (!v) setCompareSourceId(null);
@@ -1834,13 +1867,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             <Popover open={comparePickerOpen} onOpenChange={setComparePickerOpen}>
               <SimpleTooltip
                 side="left"
-                label={compareSourceId ? "切换或收起双文档对照精读" : "双文档左右对照精读"}
+                label={compareSourceId ? "切换或收起双资料对照精读" : "双资料左右对照精读"}
               >
                 <PopoverTrigger asChild>
                   <button
                     type="button"
                     data-active={compareSourceId ? "true" : "false"}
-                    aria-label="双文档对照精读"
+                    aria-label="双资料对照精读"
                     className="v2-plugin-dock-btn v2-pressable"
                   >
                     <Columns2 className="h-4 w-4" />
@@ -1855,7 +1888,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               >
                 <div className="flex items-center justify-between gap-2 px-0.5">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-xs font-semibold text-[var(--ink-primary)]">选择对照文档</span>
+                    <span className="text-xs font-semibold text-[var(--ink-primary)]">选择对照资料</span>
                     <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
                       共 {compareCandidates.length} 份
                     </span>
@@ -2048,7 +2081,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 type="button"
                 aria-label="拆出独立阅读窗口"
                 onClick={() => {
-                  const title = currentSourceTitle || "文档研读";
+                  const title = currentSourceTitle || "资料研读";
                   void desktopBridge.window
                     .openDetached(`${location.pathname}${location.search}`, title)
                     .then((ok) => {

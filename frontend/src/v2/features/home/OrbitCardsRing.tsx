@@ -172,11 +172,34 @@ export function OrbitCardsRing({
       const h = container.clientHeight;
       if (w <= 0 || h <= 0) return;
 
-      // Wide elliptical ring framing the central search stage
-      const rx = w * 0.415;
-      const ry = h * 0.365;
+      // Wide elliptical perimeter ring framing the central hero stack
+      // (title + search capsule + quick actions + resume reading/ask card)
+      const rx = w * 0.445;
+      const ry = h * 0.43;
       const cx = w * 0.5;
       const cy = h * 0.5;
+
+      // Measure the actual central hero/resume container so orbiting cards never
+      // overlap or clip behind the title, search capsule, actions, or 「继续研读」 card.
+      const containerRect = container.getBoundingClientRect();
+      const safeEl = container.parentElement?.querySelector<HTMLElement>(
+        '[data-orbit-safe-zone="true"]',
+      );
+      let safeLeft = cx - Math.min(w * 0.25, 290);
+      let safeRight = cx + Math.min(w * 0.25, 290);
+      let safeTop = cy - Math.min(h * 0.28, 165);
+      let safeBottom = cy + Math.min(h * 0.3, 185);
+      if (safeEl) {
+        const sr = safeEl.getBoundingClientRect();
+        if (sr.width > 0 && sr.height > 0) {
+          safeLeft = sr.left - containerRect.left;
+          safeRight = sr.right - containerRect.left;
+          safeTop = sr.top - containerRect.top;
+          safeBottom = sr.bottom - containerRect.top;
+        }
+      }
+      const safeCenterX = (safeLeft + safeRight) * 0.5;
+      const safeCenterY = (safeTop + safeBottom) * 0.5;
 
       for (let idx = 0; idx < count; idx += 1) {
         const el = anchorRefs.current[idx];
@@ -189,21 +212,70 @@ export function OrbitCardsRing({
 
         // Gentle orbital breathing creates subtle convergence/overlap and separation
         const radialBreath = node.radiusScale + Math.sin(theta * 2 + idx) * 0.045;
-        const x = cx + cosT * rx * radialBreath;
-        const y = cy + sinT * ry * (0.94 + Math.cos(theta) * 0.06) + (node.yJitter / 100) * h;
+        let x = cx + cosT * rx * radialBreath;
+        let y = cy + sinT * ry * (0.95 + Math.cos(theta) * 0.05) + (node.yJitter / 100) * h;
 
-        // Cards crossing directly over/under the central search axis recede smoothly in depth
+        // Account for actual card dimensions + ~6deg tilt margin + breathing gap
+        const cardHalfW = Math.max(82, ((el.offsetWidth || 176) * 0.54));
+        const cardHalfH = Math.max(88, ((el.offsetHeight || 186) * 0.54));
+        const pad = 18;
+        const exLeft = safeLeft - cardHalfW - pad;
+        const exRight = safeRight + cardHalfW + pad;
+        const exTop = safeTop - cardHalfH - pad;
+        const exBottom = safeBottom + cardHalfH + pad;
+
+        const minX = Math.min(w * 0.5, Math.max(64, cardHalfW * 0.65));
+        const maxX = Math.max(w * 0.5, w - Math.max(64, cardHalfW * 0.65));
+        const minY = Math.min(h * 0.5, 42);
+        const maxY = Math.max(h * 0.5, h - 42);
+
+        x = Math.min(maxX, Math.max(minX, x));
+        y = Math.min(maxY, Math.max(minY, y));
+
+        let hiddenBehindCenter = false;
+        if (x > exLeft && x < exRight && y > exTop && y < exBottom) {
+          const candidates: Array<{ nx: number; ny: number; dist: number }> = [];
+          if (exLeft >= minX) {
+            candidates.push({ nx: exLeft, ny: y, dist: Math.abs(x - exLeft) });
+          }
+          if (exRight <= maxX) {
+            candidates.push({ nx: exRight, ny: y, dist: Math.abs(exRight - x) });
+          }
+          if (exTop >= minY) {
+            candidates.push({ nx: x, ny: exTop, dist: Math.abs(y - exTop) });
+          }
+          if (exBottom <= maxY) {
+            candidates.push({ nx: x, ny: exBottom, dist: Math.abs(exBottom - y) });
+          }
+          if (candidates.length > 0) {
+            candidates.sort((a, b) => a.dist - b.dist);
+            x = candidates[0].nx;
+            y = candidates[0].ny;
+          } else {
+            // Viewport too narrow to clear the safe box without clipping; push out horizontally & fade
+            x = x < safeCenterX ? minX : maxX;
+            y = y < safeCenterY ? minY : maxY;
+            hiddenBehindCenter = true;
+          }
+        }
+
+        // Cards crossing near the central vertical axis gently recede in visual weight
         const flankFactor = Math.abs(cosT);
-        const depthScale = 0.86 + flankFactor * 0.16;
-        const depthOpacity = flankFactor < 0.24 ? 0.26 + flankFactor * 2.2 : Math.min(1, 0.72 + flankFactor * 0.28);
-        const zLayer = flankFactor < 0.28 ? 1 : node.zBase + Math.round(sinT * 3);
+        const nearCenterAxis = hiddenBehindCenter || Math.abs(x - safeCenterX) < (safeRight - safeLeft) * 0.5 + cardHalfW * 0.6;
+        const depthScale = 0.86 + flankFactor * 0.15;
+        const depthOpacity = hiddenBehindCenter
+          ? 0
+          : nearCenterAxis
+            ? Math.min(0.42, 0.2 + flankFactor * 0.8)
+            : Math.min(1, 0.74 + flankFactor * 0.26);
+        const zLayer = nearCenterAxis ? 1 : node.zBase + Math.round(sinT * 3);
 
         el.style.setProperty("--ox", `${x.toFixed(1)}px`);
         el.style.setProperty("--oy", `${y.toFixed(1)}px`);
         el.style.setProperty("--oscale", depthScale.toFixed(3));
         el.style.opacity = depthOpacity.toFixed(3);
         el.style.zIndex = String(zLayer);
-        el.dataset.center = flankFactor < 0.26 ? "true" : "false";
+        el.dataset.center = nearCenterAxis ? "true" : "false";
       }
     };
 
@@ -257,31 +329,31 @@ export function OrbitCardsRing({
   return (
     <div
       ref={layerRef}
-      aria-label="探索星环卡片"
-      className="v2-orbit-layer hidden xl:block"
+      aria-label="书桌环绕资料与随记"
+      className="v2-orbit-layer v2-orbit-layer-xl"
     >
       {/* Subtle orbital ring guide curves */}
       <svg
         aria-hidden="true"
-        viewBox="0 0 1440 540"
+        viewBox="0 0 1440 620"
         fill="none"
         preserveAspectRatio="none"
         className="v2-orbit-track-svg"
       >
         <ellipse
           cx="720"
-          cy="270"
-          rx="595"
-          ry="198"
+          cy="310"
+          rx="626"
+          ry="262"
           stroke="var(--border-strong)"
           strokeDasharray="3 9"
           opacity="0.35"
         />
         <ellipse
           cx="720"
-          cy="270"
-          rx="500"
-          ry="164"
+          cy="310"
+          rx="542"
+          ry="226"
           stroke="var(--border-default)"
           strokeDasharray="2 10"
           opacity="0.45"

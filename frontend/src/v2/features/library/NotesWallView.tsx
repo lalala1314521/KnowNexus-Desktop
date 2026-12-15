@@ -17,7 +17,7 @@ import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Button } from "../../components/ui/Button";
 import { CompactSelect, type SelectOption } from "../../components/ui/Select";
 import { cn } from "../../lib/cn";
-import { cleanDisplayTitle, formatShortDate } from "../../lib/format";
+import { cleanDisplayTitle, cleanPlainSummary, formatShortDate } from "../../lib/format";
 import { useFlipList } from "../../lib/motion";
 import {
   extractNoteTags,
@@ -85,7 +85,7 @@ const STYLE_LABELS: Record<string, string> = {
 };
 
 const COLOR_FILTER_OPTIONS: ReadonlyArray<SelectOption<NoteColorFilter>> = [
-  { value: "all", label: "全部标记" },
+  { value: "all", label: "全部颜色" },
   ...HIGHLIGHT_COLORS.map((c) => ({ value: c.id, label: c.label })),
 ];
 
@@ -93,22 +93,6 @@ const SORT_OPTIONS: ReadonlyArray<SelectOption<NoteSortMode>> = [
   { value: "updated", label: "最近更新" },
   { value: "pinned", label: "置顶优先" },
 ];
-
-function cleanCardMarkdownPreview(text: string): string {
-  if (!text) return "";
-  return text
-    .replace(/\r\n/g, "\n")
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, "$1")
-    .replace(/(^|\n)\s*[-*+]\s+/g, "$1· ")
-    .replace(/(^|\n)\s*>\s*/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-}
 
 function renderInlineRichText(
   text: string,
@@ -245,13 +229,13 @@ export function NotesWallView({
         kind: "standalone",
         id: sn.id,
         color: sn.color,
-        styleLabel: "独立随记",
+        styleLabel: "随记",
         primaryText: sn.title || sn.body,
         secondaryText: sn.title ? sn.body : "",
         tags,
         pinned: Boolean(sn.pinned),
         linkCount: linkCountById.get(sn.id) ?? 0,
-        sourceTitle: src ? cleanDisplayTitle(src.title || src.source_name) : "随手记录",
+        sourceTitle: src ? cleanDisplayTitle(src.title || src.source_name) : "随记",
         updatedAt: sn.updatedAt,
         raw: sn,
       });
@@ -396,7 +380,7 @@ export function NotesWallView({
   const tagOrganizerTarget = tagOrganizerCard
     ? {
         id: tagOrganizerCard.id,
-        title: cleanCardMarkdownPreview(tagOrganizerCard.primaryText).slice(0, 48) || "未命名笔记",
+        title: cleanPlainSummary(tagOrganizerCard.primaryText, 48) || "未命名笔记",
         tags: tagOrganizerCard.tags,
       }
     : null;
@@ -441,7 +425,7 @@ export function NotesWallView({
         card.kind === "standalone"
           ? {
               id: "open-studio",
-              label: "在笔记工作坊中编辑",
+              label: "在笔记库中编辑",
               onSelect: () => navigate(`/notes?id=${encodeURIComponent(card.id)}`),
             }
           : {
@@ -452,7 +436,7 @@ export function NotesWallView({
         { id: "sep-del", separator: true },
         {
           id: "delete-card",
-          label: card.kind === "standalone" ? "删除此随记" : "删除此划线",
+          label: card.kind === "standalone" ? "删除此随记" : "删除此划线批注",
           danger: true,
           onSelect: () => {
             if (card.kind === "annotation") {
@@ -464,13 +448,13 @@ export function NotesWallView({
             } else {
               void deleteNoteWithUndo({
                 id: card.id,
-                title: cleanCardMarkdownPreview(card.primaryText).slice(0, 40),
+                title: cleanPlainSummary(card.primaryText, 40),
               });
             }
           },
         },
       ],
-      cleanCardMarkdownPreview(card.primaryText).slice(0, 32) || "笔记操作",
+      cleanPlainSummary(card.primaryText, 32) || "笔记操作",
     );
   };
 
@@ -482,10 +466,10 @@ export function NotesWallView({
           <div className="v2-serendipity-card text-center space-y-3">
             <StickyNote className="h-6 w-6 mx-auto text-[var(--accent)]" />
             <h2 className="text-lg font-semibold text-[var(--ink-primary)]">
-              随机重温还没有素材
+              随机重温还没有内容
             </h2>
             <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-              在阅读文档时划下重点，或在笔记库写下灵感；这里会在安静画布中为你随机唤醒旧日笔记。
+              在阅读资料时划线批注，或在笔记库写下随记；这里会为你随机唤醒旧日随记与摘录。
             </p>
             <Button size="sm" variant="primary" onClick={() => navigate("/notes")}>
               去笔记库写第一条
@@ -501,8 +485,8 @@ export function NotesWallView({
     const standaloneTitle =
       current.kind === "standalone"
         ? current.raw.title.trim() ||
-          cleanCardMarkdownPreview(current.raw.body.split(/\r?\n/)[0] || "").slice(0, 48) ||
-          "随手记录"
+          cleanPlainSummary(current.raw.body.split(/\r?\n/)[0] || "", 48) ||
+          "随记"
         : "";
     const markdownBody =
       current.kind === "standalone" ? current.raw.body.trim() : current.secondaryText.trim();
@@ -598,7 +582,7 @@ export function NotesWallView({
                 className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline font-medium"
               >
                 <PenLine className="h-3.5 w-3.5" />
-                打开笔记精编
+                在笔记库中编辑
               </button>
             )}
             <button
@@ -613,13 +597,13 @@ export function NotesWallView({
               type="button"
               onClick={() =>
                 navigate(
-                  `/ask?question=${encodeURIComponent(`请结合我的资料库延伸解读这段笔记：\n\n> ${cleanCardMarkdownPreview(current.primaryText).slice(0, 260)}`)}`,
+                  `/ask?question=${encodeURIComponent(`请结合我的资料库延伸解读这段笔记：\n\n> ${cleanPlainSummary(current.primaryText, 260)}`)}`,
                 )
               }
               className="inline-flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              问 AI 延伸
+              伴读延伸
             </button>
           </div>
         </div>
@@ -831,7 +815,7 @@ export function NotesWallView({
           </p>
           <p className="text-xs text-[var(--ink-secondary)]">
             {allCards.length === 0
-              ? "在上方直接写一条随记，或在阅读资料时划词高亮、拖入串联板。"
+              ? "在上方直接写一条随记，或在阅读资料时划线批注、拖入线索白板。"
               : "尝试清空颜色、标签或关键词筛选条件。"}
           </p>
         </div>
@@ -881,7 +865,7 @@ export function NotesWallView({
                           } else {
                             void deleteNoteWithUndo({
                               id: card.id,
-                              title: card.primaryText.slice(0, 40),
+                              title: cleanPlainSummary(card.primaryText, 40),
                             });
                           }
                         }}
@@ -894,7 +878,7 @@ export function NotesWallView({
 
                   <p className="pl-3 border-l-2 border-[var(--border-strong)] text-sm leading-relaxed text-[var(--ink-primary)] line-clamp-5">
                     {renderInlineRichText(
-                      cleanCardMarkdownPreview(card.primaryText),
+                      cleanPlainSummary(card.primaryText),
                       handleEmbedClick,
                       applyTagFilter,
                     )}
@@ -903,7 +887,7 @@ export function NotesWallView({
                   {card.secondaryText ? (
                     <p className="text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-4">
                       {renderInlineRichText(
-                        cleanCardMarkdownPreview(card.secondaryText),
+                        cleanPlainSummary(card.secondaryText),
                         handleEmbedClick,
                         applyTagFilter,
                       )}

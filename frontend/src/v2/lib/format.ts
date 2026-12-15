@@ -124,18 +124,60 @@ export function extractSourceLocation(sourceName?: string | null): {
   return { fileName, folderName };
 }
 
-/** Strip raw Markdown/RST tokens so card & list excerpts read as clean prose. */
-export function cleanExcerptText(raw?: string | null): string {
+/**
+ * Strip Markdown images (including truncated URLs), scraped anchor links,
+ * regular Markdown links, `[[kind:id|label]]` embeds, HTML tags, fenced code
+ * markers, heading prefixes, quote/table pipes, and inline emphasis syntax so
+ * cards, excerpts, and previews always read as clean plain prose.
+ */
+export function cleanPlainSummary(raw?: string | null, maxLen?: number): string {
   if (!raw) return "";
-  return raw
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/```[\s\S]*?```/g, " ")
+  const cleaned = raw
+    // Complete and truncated Markdown images: ![alt](url) or ![alt](https://cdn...
+    .replace(/!\[[^\]]*\]\((?:[^()\s]|\([^)]*\))*\)/g, " ")
+    .replace(/!\[[^\]]*\]\([^\s)]*/g, " ")
+    .replace(/!\[[^\]]*$/g, "")
+    // Complete and truncated scraped empty / anchor links: [#](url), [](url)
+    .replace(/\[(?:[#¶§🔗\s]*)\]\((?:[^()\s]|\([^)]*\))*\)/g, " ")
+    .replace(/\[(?:[#¶§🔗\s]*)\]\([^\s)]*/g, " ")
+    // Unwrap regular Markdown links (complete or truncated): [label](url) -> label
+    .replace(/\[([^\]]+)\]\((?:[^()\s]|\([^)]*\))*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^\s)]*/g, "$1")
+    // Strip Markdown task checkboxes (- [x] / - [ ])
+    .replace(/(^|\s)[-*+]\s+\[[ xX]\]\s+/g, "$1")
+    // Unwrap object embeds & wikilinks: [[source|concept|note:id|label]] -> label
+    .replace(/\[\[(?:source|concept|note):[^\]|]+\\?\|([^\]]+)\]\]/gi, "$1")
+    .replace(/\[\[(?:source|concept|note):([^\]]+)\]\]/gi, "$1")
+    .replace(/\[\[[^\]|]+\\?\|([^\]]+)\]\]/g, "$1")
+    .replace(/\[\[([^\]]+)\]\]/g, "$1")
+    // Strip fenced code markers (e.g. ```ts / ```)
+    .replace(/```[a-zA-Z0-9_+-]*/g, " ")
+    // Strip HTML tags (complete and truncated trailing tag)
+    .replace(/<\/?[a-zA-Z][^>]*>/g, " ")
+    .replace(/<\/?[a-zA-Z][^>]*$/g, "")
+    // Strip Markdown table separator rows & pipes
+    .replace(/\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?/g, " ")
+    // Strip heading prefixes and RST underline runs
     .replace(/(^|\s)#{1,6}\s+/g, "$1")
-    .replace(/[*=~^#]{4,}/g, " ")
-    .replace(/[*_`~>]+/g, "")
+    .replace(/[*=~^#-]{4,}/g, " ")
+    // Strip blockquote prefixes, table pipes, and inline emphasis / code syntax
+    .replace(/(^|\s)>\s*/g, "$1")
+    .replace(/[|>]/g, " ")
+    .replace(/\*\*|__|~~|`/g, "")
+    .replace(/\*/g, "")
+    .replace(/(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])/g, "")
     .replace(/\s+/g, " ")
     .trim();
+
+  if (typeof maxLen === "number" && maxLen > 0 && cleaned.length > maxLen) {
+    return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  }
+  return cleaned;
+}
+
+/** Strip raw Markdown/RST tokens so card & list excerpts read as clean prose. */
+export function cleanExcerptText(raw?: string | null): string {
+  return cleanPlainSummary(raw);
 }
 
 /**
@@ -167,19 +209,31 @@ export function extractSourceDisplayMeta(
   if (isBareSlugTitle && rawSummary.startsWith("#")) {
     const headingMatch = rawSummary.match(/^#{1,4}\s+([^\r\n#]{2,42})(?:\s+([\s\S]*))?$/);
     if (headingMatch) {
-      const candidateHeading = headingMatch[1].trim();
+      const candidateHeading = cleanPlainSummary(headingMatch[1]);
       // If heading has clear CJK or human words followed by body separated by space, split cleanly
       const splitIdx = candidateHeading.search(/\s{2,}|[。！？]/);
       const cleanHeading =
         splitIdx > 1 ? candidateHeading.slice(0, splitIdx).trim() : candidateHeading;
       if (cleanHeading.length >= 2 && cleanHeading.length <= 36 && cleanHeading !== baseTitle) {
         displayTitle = cleanHeading;
-        excerptSource = rawSummary.slice(rawSummary.indexOf(cleanHeading) + cleanHeading.length).trim();
+        const headingPos = rawSummary.indexOf(cleanHeading);
+        excerptSource =
+          headingPos >= 0 ? rawSummary.slice(headingPos + cleanHeading.length).trim() : rawSummary;
       }
     }
   }
 
-  const excerpt = cleanExcerptText(excerptSource || rawSummary);
+  let excerpt = cleanPlainSummary(excerptSource || rawSummary);
+  if (excerpt && displayTitle) {
+    const lowerExcerpt = excerpt.toLowerCase();
+    const lowerTitle = displayTitle.toLowerCase();
+    if (lowerExcerpt === lowerTitle) {
+      excerpt = "";
+    } else if (lowerExcerpt.startsWith(lowerTitle)) {
+      const rest = excerpt.slice(displayTitle.length).replace(/^[\s:：\-—·|]+/, "").trim();
+      if (rest !== excerpt) excerpt = rest;
+    }
+  }
   return { displayTitle, excerpt, fileName, folderName, format, formatTint };
 }
 
@@ -400,22 +454,6 @@ const RELATION_TYPE_LABELS: Record<string, string> = {
 export function relationTypeLabel(type?: string | null): string {
   if (!type) return "关联";
   return RELATION_TYPE_LABELS[type] ?? type;
-}
-
-const MASTERY_LABELS: Record<string, string> = {
-  unseen: "未学习",
-  new: "初识",
-  learning: "学习中",
-  weak: "薄弱",
-  medium: "一般",
-  stable: "稳固",
-  strong: "熟练",
-  forgotten: "待巩固",
-};
-
-export function masteryLabel(value?: string | null): string {
-  if (!value) return "未学习";
-  return MASTERY_LABELS[value] ?? value;
 }
 
 export function errorMessage(reason: unknown, fallback = "操作失败，请稍后重试"): string {

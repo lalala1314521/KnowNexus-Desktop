@@ -924,5 +924,428 @@ class SearchApiTestCase(unittest.TestCase):
         )
 
 
+class WorkspaceFtsSearchTestCase(unittest.TestCase):
+    """Unified workspace_search_fts (note/annotation/graph/space) indexing & search tests."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="kn-workspace-fts-")
+        self.db_path = str(Path(self.temp_dir.name) / "workspace_fts.db")
+        self._original_database_path = config.DATABASE_PATH
+        config.DATABASE_PATH = self.db_path
+        self._vector_patch = mock.patch(
+            "app.services.source_index.ensure_source_vector_index",
+            return_value={"semantic_status": "unavailable"},
+        )
+        self._vector_patch.start()
+        from app.memory.database import reset_init_cache
+
+        reset_init_cache(self.db_path)
+        init_db()
+
+    def tearDown(self):
+        from app.memory.database import reset_init_cache
+
+        self._vector_patch.stop()
+        reset_init_cache(self.db_path)
+        config.DATABASE_PATH = self._original_database_path
+        self.temp_dir.cleanup()
+
+    def _fts_keys(self) -> set[tuple[str, str]]:
+        from app.memory.database import get_connection
+
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT entity_type, entity_id FROM workspace_search_fts"
+            ).fetchall()
+            return {(str(r["entity_type"]), str(r["entity_id"])) for r in rows}
+        finally:
+            conn.close()
+
+    def _fts_count(self) -> int:
+        from app.memory.database import get_connection
+
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM workspace_search_fts").fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            conn.close()
+
+    def _group_ids(self, payload: dict, type_name: str) -> list[str]:
+        groups = {group["type"]: group["items"] for group in payload["groups"]}
+        return [item["id"] for item in groups[type_name]]
+
+    def _persist_source(self, name: str, content: str) -> dict:
+        return persist_source(
+            source_type="text",
+            source_name=name,
+            title=name,
+            content=content,
+            parse_status="ready",
+            parse_error="",
+        )
+
+    def test_cjk_and_english_fts5_hits_across_all_workspace_types(self):
+        from app.services import search as search_service
+
+        source = self._persist_source("量子资料", "量子计算基础与 Quantum Entanglement 概览。")
+        note_title = workspace_repo.create_standalone_note(
+            "背景记录", title="量子计算 Quantum 标题随记"
+        )
+        note_body = workspace_repo.create_standalone_note(
+            "正文探讨量子计算与 Quantum 算法实现", title="普通随记"
+        )
+        # Bigram false positive: contains bigrams '量子', '子计', '计算' separately, not '量子计算'.
+        note_false_positive = workspace_repo.create_standalone_note(
+            "量子世界与粒子计划和计算框架", title="误召回对照"
+        )
+        ann = annotation_repo.create_source_annotation(
+            source["source"]["id"],
+            source["version"]["id"],
+            "量子计算核心摘录",
+            note="补充 Quantum 批注说明",
+        )
+        graph_id = repository.create_graph(title="量子计算 Quantum 脉络白板")
+        space = workspace_repo.create_space("量子计算 Quantum 专题")
+
+        cjk_res = search_service.search(
+            "量子计算", types=("note", "annotation", "graph", "space")
+        )
+        self.assertFalse(cjk_res["degraded"])
+        note_ids = self._group_ids(cjk_res, "note")
+        self.assertEqual(note_ids[0], note_title["id"])
+        self.assertEqual(set(note_ids), {note_title["id"], note_body["id"]})
+        self.assertNotIn(note_false_positive["id"], note_ids)
+        self.assertEqual(self._group_ids(cjk_res, "annotation"), [ann["id"]])
+        self.assertEqual(self._group_ids(cjk_res, "graph"), [graph_id])
+        self.assertEqual(self._group_ids(cjk_res, "space"), [space["id"]])
+
+        en_res = search_service.search(
+            "quantum", types=("note", "annotation", "graph", "space")
+        )
+        self.assertFalse(en_res["degraded"])
+        en_note_ids = self._group_ids(en_res, "note")
+        self.assertEqual(en_note_ids[0], note_title["id"])
+        self.assertEqual(set(en_note_ids), {note_title["id"], note_body["id"]})
+        self.assertEqual(self._group_ids(en_res, "annotation"), [ann["id"]])
+        self.assertEqual(self._group_ids(en_res, "graph"), [graph_id])
+        self.assertEqual(self._group_ids(en_res, "space"), [space["id"]])
+
+    def test_title_only_space_id_and_time_range_work_with_fts5(self):
+        from datetime import datetime, timedelta, timezone
+        from app.memory.database import get_connection
+        from app.services import search as search_service
+
+        space_a = workspace_repo.create_space("神经符号专题甲")
+        space_b = workspace_repo.create_space("神经符号专题乙")
+        src_a = self._persist_source("神经符号资料甲", "正文内容。")
+        src_b = self._persist_source("神经符号资料乙", "正文内容。")
+
+        note_title_recent = workspace_repo.create_standalone_note(
+            "普通正文", title="神经符号标题近"
+        )
+        note_body_recent = workspace_repo.create_standalone_note(
+            "正文提及神经符号推理机制", title="普通标题近"
+        )
+        note_title_old = workspace_repo.create_standalone_note(
+            "普通正文", title="神经符号标题旧"
+        )
+        ann_quote_a = annotation_repo.create_source_annotation(
+            src_a["source"]["id"],
+            src_a["version"]["id"],
+            "神经符号摘录甲",
+            note="普通批注",
+        )
+        ann_note_a = annotation_repo.create_source_annotation(
+            src_a["source"]["id"],
+            src_a["version"]["id"],
+            "普通摘录",
+            note="神经符号批注甲",
+        )
+        ann_quote_b = annotation_repo.create_source_annotation(
+            src_b["source"]["id"],
+            src_b["version"]["id"],
+            "神经符号摘录乙",
+            note="",
+        )
+        graph_a = repository.create_graph(
+            title="神经符号白板甲", source_id=src_a["source"]["id"]
+        )
+        graph_b = repository.create_graph(
+            title="神经符号白板乙", source_id=src_b["source"]["id"]
+        )
+
+        workspace_repo.replace_space_items(
+            space_a["id"],
+            [
+                {"item_type": "source", "item_id": src_a["source"]["id"]},
+                {"item_type": "note", "item_id": note_title_recent["id"]},
+                {"item_type": "note", "item_id": note_body_recent["id"]},
+                {"item_type": "note", "item_id": note_title_old["id"]},
+            ],
+        )
+        workspace_repo.replace_space_items(
+            space_b["id"],
+            [{"item_type": "source", "item_id": src_b["source"]["id"]}],
+        )
+
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%d %H:%M:%S")
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE standalone_notes SET created_at = ?, updated_at = ? WHERE id = ?",
+                (old_ts, old_ts, note_title_old["id"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # title_only + space_id + time_range='7d' all via FTS5 (degraded=False)
+        res = search_service.search(
+            "神经符号",
+            types=("note", "annotation", "graph", "space"),
+            space_id=space_a["id"],
+            time_range="7d",
+            title_only=True,
+        )
+        self.assertFalse(res["degraded"])
+        self.assertEqual(self._group_ids(res, "note"), [note_title_recent["id"]])
+        self.assertEqual(self._group_ids(res, "annotation"), [ann_quote_a["id"]])
+        self.assertEqual(self._group_ids(res, "graph"), [graph_a])
+        self.assertEqual(self._group_ids(res, "space"), [space_a["id"]])
+        self.assertNotIn(ann_quote_b["id"], self._group_ids(res, "annotation"))
+        self.assertNotIn(graph_b, self._group_ids(res, "graph"))
+
+        # Without title_only and with time_range='all', body matches & older notes return
+        full = search_service.search(
+            "神经符号",
+            types=("note", "annotation"),
+            space_id=space_a["id"],
+            time_range="all",
+            title_only=False,
+        )
+        self.assertFalse(full["degraded"])
+        self.assertEqual(
+            set(self._group_ids(full, "note")),
+            {note_title_recent["id"], note_body_recent["id"], note_title_old["id"]},
+        )
+        self.assertEqual(
+            set(self._group_ids(full, "annotation")),
+            {ann_quote_a["id"], ann_note_a["id"]},
+        )
+
+    def test_realtime_fts5_sync_on_update_delete_archive_restore_and_migration(self):
+        from app.memory.repos import graph_repo
+        from app.services import search as search_service
+
+        source = self._persist_source("同步资料", "正文用于同步测试。")
+        note = workspace_repo.create_standalone_note("初代随记正文", title="初代随记标题")
+        ann = annotation_repo.create_source_annotation(
+            source["source"]["id"], source["version"]["id"], "初代划线摘录", note="初代批注说明"
+        )
+        graph_id = repository.create_graph(title="初代白板标题")
+        space = workspace_repo.create_space("初代空间名称")
+
+        self.assertTrue(
+            {
+                ("note", note["id"]),
+                ("annotation", ann["id"]),
+                ("graph", graph_id),
+                ("space", space["id"]),
+            }.issubset(self._fts_keys())
+        )
+
+        # 1. Updates re-index immediately; old tokens stop matching and new tokens hit.
+        workspace_repo.update_standalone_note(note["id"], title="修订随记标题", content="修订随记正文")
+        annotation_repo.update_source_annotation(ann["id"], note="修订批注说明")
+        repository.update_graph(graph_id, title="修订白板标题")
+        workspace_repo.update_space(space["id"], name="修订空间名称")
+
+        old_res = search_service.search("初代", types=("note", "graph", "space"))
+        self.assertFalse(old_res["degraded"])
+        self.assertEqual(old_res["total"], 0)
+        old_ann_note = search_service.search("初代批注", types=("annotation",))
+        self.assertEqual(old_ann_note["total"], 0)
+
+        new_res = search_service.search("修订", types=("note", "annotation", "graph", "space"))
+        self.assertFalse(new_res["degraded"])
+        self.assertEqual(self._group_ids(new_res, "note"), [note["id"]])
+        self.assertEqual(self._group_ids(new_res, "annotation"), [ann["id"]])
+        self.assertEqual(self._group_ids(new_res, "graph"), [graph_id])
+        self.assertEqual(self._group_ids(new_res, "space"), [space["id"]])
+
+        # 2. Soft-delete / archive IMMEDIATELY removes rows from workspace_search_fts.
+        self.assertTrue(workspace_repo.delete_standalone_note(note["id"]))
+        self.assertTrue(annotation_repo.delete_source_annotation(ann["id"]))
+        self.assertTrue(repository.archive_graph(graph_id))
+        self.assertTrue(workspace_repo.delete_space(space["id"]))
+
+        fts_keys = self._fts_keys()
+        self.assertNotIn(("note", note["id"]), fts_keys)
+        self.assertNotIn(("annotation", ann["id"]), fts_keys)
+        self.assertNotIn(("graph", graph_id), fts_keys)
+        self.assertNotIn(("space", space["id"]), fts_keys)
+
+        after_del = search_service.search("修订", types=("note", "annotation", "graph", "space"))
+        self.assertEqual(after_del["total"], 0)
+
+        # 3. Restore IMMEDIATELY re-indexes into workspace_search_fts.
+        self.assertTrue(workspace_repo.restore_standalone_note(note["id"]))
+        self.assertTrue(annotation_repo.restore_source_annotation(ann["id"]))
+        self.assertTrue(graph_repo.restore_archived_graph(graph_id))
+        self.assertTrue(workspace_repo.restore_space(space["id"]))
+
+        fts_keys = self._fts_keys()
+        self.assertIn(("note", note["id"]), fts_keys)
+        self.assertIn(("annotation", ann["id"]), fts_keys)
+        self.assertIn(("graph", graph_id), fts_keys)
+        self.assertIn(("space", space["id"]), fts_keys)
+
+        after_restore = search_service.search("修订", types=("note", "annotation", "graph", "space"))
+        self.assertFalse(after_restore["degraded"])
+        self.assertEqual(self._group_ids(after_restore, "note"), [note["id"]])
+        self.assertEqual(self._group_ids(after_restore, "annotation"), [ann["id"]])
+        self.assertEqual(self._group_ids(after_restore, "graph"), [graph_id])
+        self.assertEqual(self._group_ids(after_restore, "space"), [space["id"]])
+
+        # Verify graph_repo.restore_graph also re-indexes after archive.
+        self.assertTrue(repository.archive_graph(graph_id))
+        self.assertNotIn(("graph", graph_id), self._fts_keys())
+        self.assertTrue(repository.restore_graph(graph_id))
+        self.assertIn(("graph", graph_id), self._fts_keys())
+
+        # 4. Permanent delete_graph also removes from workspace_search_fts.
+        self.assertTrue(repository.delete_graph(graph_id))
+        self.assertNotIn(("graph", graph_id), self._fts_keys())
+
+        # 5. Local migration indexes imported spaces and standalone notes.
+        stats = workspace_repo.migrate_local_payload({
+            "spaces": [{"id": "spc_migrated_1", "name": "迁移专题空间"}],
+            "standalone_notes": [
+                {"id": "note_migrated_1", "title": "迁移独立随记", "content": "迁移正文内容"}
+            ],
+        })
+        self.assertEqual(stats["spaces_imported"], 1)
+        self.assertEqual(stats["notes_imported"], 1)
+        migrated_res = search_service.search("迁移", types=("note", "space"))
+        self.assertFalse(migrated_res["degraded"])
+        self.assertEqual(self._group_ids(migrated_res, "note"), ["note_migrated_1"])
+        self.assertEqual(self._group_ids(migrated_res, "space"), ["spc_migrated_1"])
+
+    def test_backfill_on_existing_db_is_idempotent_and_skips_inactive(self):
+        from app.memory.database import get_connection, reset_init_cache
+        from app.services import search as search_service
+
+        source = self._persist_source("回填资料", "正文用于回填测试。")
+        active_note = workspace_repo.create_standalone_note("回填有效正文", title="回填有效随记")
+        deleted_note = workspace_repo.create_standalone_note("回填删除正文", title="回填删除随记")
+        workspace_repo.delete_standalone_note(deleted_note["id"])
+
+        active_ann = annotation_repo.create_source_annotation(
+            source["source"]["id"], source["version"]["id"], "回填有效划线", note="回填批注"
+        )
+        deleted_ann = annotation_repo.create_source_annotation(
+            source["source"]["id"], source["version"]["id"], "回填删除划线"
+        )
+        annotation_repo.delete_source_annotation(deleted_ann["id"])
+
+        active_graph = repository.create_graph(title="回填有效白板")
+        archived_graph = repository.create_graph(title="回填归档白板")
+        repository.archive_graph(archived_graph)
+
+        active_space = workspace_repo.create_space("回填有效空间")
+        deleted_space = workspace_repo.create_space("回填删除空间")
+        workspace_repo.delete_space(deleted_space["id"])
+
+        # Simulate an upgraded legacy DB that did not previously have workspace_search_fts.
+        conn = get_connection()
+        try:
+            conn.execute("DROP TABLE workspace_search_fts")
+            conn.commit()
+        finally:
+            conn.close()
+
+        reset_init_cache(self.db_path)
+        init_db()
+
+        expected_keys = {
+            ("note", active_note["id"]),
+            ("annotation", active_ann["id"]),
+            ("graph", active_graph),
+            ("space", active_space["id"]),
+        }
+        self.assertEqual(self._fts_keys(), expected_keys)
+        self.assertEqual(self._fts_count(), 4)
+
+        # Repeated init_db() calls must be idempotent and never duplicate rows.
+        reset_init_cache(self.db_path)
+        init_db()
+        self.assertEqual(self._fts_count(), 4)
+
+        res = search_service.search("回填", types=("note", "annotation", "graph", "space"))
+        self.assertFalse(res["degraded"])
+        self.assertEqual(self._group_ids(res, "note"), [active_note["id"]])
+        self.assertEqual(self._group_ids(res, "annotation"), [active_ann["id"]])
+        self.assertEqual(self._group_ids(res, "graph"), [active_graph])
+        self.assertEqual(self._group_ids(res, "space"), [active_space["id"]])
+
+    def test_graceful_degradation_when_workspace_fts_dropped_or_short_query(self):
+        import sqlite3
+        from app.memory import database
+        from app.services import search as search_service
+
+        source = self._persist_source("降级回退资料", "正文用于降级测试。")
+        note = workspace_repo.create_standalone_note("星图降级随记 AI 说明", title="星图降级标题")
+        ann = annotation_repo.create_source_annotation(
+            source["source"]["id"], source["version"]["id"], "星图降级划线 AI", note="批注"
+        )
+        graph_id = repository.create_graph(title="星图降级白板 AI")
+        space = workspace_repo.create_space("星图降级空间 AI")
+
+        # 1. Short CJK (1 char) & short Latin (2 chars) fall back to LIKE with degraded=True.
+        single_cjk = search_service.search("星", types=("note", "annotation", "graph", "space"))
+        self.assertTrue(single_cjk["degraded"])
+        self.assertEqual(self._group_ids(single_cjk, "note"), [note["id"]])
+        self.assertEqual(self._group_ids(single_cjk, "annotation"), [ann["id"]])
+        self.assertEqual(self._group_ids(single_cjk, "graph"), [graph_id])
+        self.assertEqual(self._group_ids(single_cjk, "space"), [space["id"]])
+
+        short_latin = search_service.search("AI", types=("note", "annotation", "graph", "space"))
+        self.assertTrue(short_latin["degraded"])
+        self.assertEqual(self._group_ids(short_latin, "note"), [note["id"]])
+        self.assertEqual(self._group_ids(short_latin, "annotation"), [ann["id"]])
+        self.assertEqual(self._group_ids(short_latin, "graph"), [graph_id])
+        self.assertEqual(self._group_ids(short_latin, "space"), [space["id"]])
+
+        # 2. Dropping workspace_search_fts degrades cleanly without failing search or mutations.
+        conn = database.get_connection()
+        try:
+            conn.execute("DROP TABLE workspace_search_fts")
+            conn.commit()
+        finally:
+            conn.close()
+
+        dropped_res = search_service.search(
+            "星图降级", types=("note", "annotation", "graph", "space")
+        )
+        self.assertTrue(dropped_res["degraded"])
+        self.assertEqual(self._group_ids(dropped_res, "note"), [note["id"]])
+        self.assertEqual(self._group_ids(dropped_res, "annotation"), [ann["id"]])
+        self.assertEqual(self._group_ids(dropped_res, "graph"), [graph_id])
+        self.assertEqual(self._group_ids(dropped_res, "space"), [space["id"]])
+
+        # Mutations still succeed safely even when workspace_search_fts is absent.
+        extra = workspace_repo.create_standalone_note("无表写入测试", title="无表随记")
+        self.assertTrue(bool(extra["id"]))
+
+        # 3. _ensure_workspace_search_fts degrades gracefully if SQLite lacks FTS5 module.
+        class _NoFts5Conn:
+            def execute(self, sql, *args, **kwargs):
+                raise sqlite3.OperationalError("no such module: fts5")
+
+        self.assertFalse(database._ensure_workspace_search_fts(_NoFts5Conn()))
+
+
 if __name__ == "__main__":
     unittest.main()

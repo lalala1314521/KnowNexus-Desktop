@@ -46,32 +46,23 @@ import {
   ChevronDown,
   ChevronUp,
   Eraser,
-  FileText,
   Group,
   Highlighter,
-  Image as ImageIcon,
-  ImageDown,
   Layers,
   Lock,
   Magnet,
   Map as MapIcon,
   Maximize2,
   Minimize2,
-  Minus,
   Network,
   Palette,
   PanelRightOpen,
   PenTool,
   Plus,
-  Presentation,
-  Redo2,
-  RotateCcw,
   Search,
   Sparkles,
   Spline,
-  StickyNote,
   Trash2,
-  Undo2,
   Ungroup,
   Unlock,
   X,
@@ -121,6 +112,13 @@ import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import { NEXUS_SELECTION_MIME, type DroppedSelectionPayload } from "../workspace/NotesConnectIsland";
 import { BoardDrawingLayer, type DrawingToolMode } from "./BoardDrawingLayer";
+import {
+  BoardSnapGuides,
+  computeSmartSnap,
+  type SnapBox,
+  type SnapGuideLine,
+} from "./BoardSnapGuides";
+import { BoardToolDock } from "./BoardToolDock";
 import {
   BoardDividerNode,
   BoardGroupNode,
@@ -192,8 +190,19 @@ const LazyPosterPreviewDialog = lazy(() =>
 const RF_FIT_VIEW_OPTIONS = { padding: 0.22 };
 const RF_PAN_ON_DRAG: number[] = [1, 2];
 const RF_DELETE_KEYS = ["Backspace", "Delete"];
-const RF_SNAP_GRID: [number, number] = [8, 8];
 const RF_PRO_OPTIONS = { hideAttribution: true };
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (el.isContentEditable) return true;
+  if (typeof el.closest === "function" && el.closest('[contenteditable="true"], [role="textbox"]')) {
+    return true;
+  }
+  return false;
+}
 
 function resolveCanvasColor(raw: unknown, fallback = "#2563eb"): string {
   if (typeof raw !== "string") return fallback;
@@ -562,6 +571,7 @@ function RelationGraphCanvasInner({
   const setNodeParent = useBoardStore((s) => s.setNodeParent);
   const detachNodesFromGroup = useBoardStore((s) => s.detachNodesFromGroup);
   const updateNodeMeta = useBoardStore((s) => s.updateNodeMeta);
+  const batchRecolorSelection = useBoardStore((s) => s.batchRecolorSelection);
   const adjustNodeLayer = useBoardStore((s) => s.adjustNodeLayer);
   const applyAlignment = useBoardStore((s) => s.applyAlignment);
   const deleteOverlaySelection = useBoardStore((s) => s.deleteOverlaySelection);
@@ -570,6 +580,7 @@ function RelationGraphCanvasInner({
   const reverseCustomEdge = useBoardStore((s) => s.reverseCustomEdge);
   const removeCustomEdge = useBoardStore((s) => s.removeCustomEdge);
   const addPinnedNote = useBoardStore((s) => s.addPinnedNote);
+  const spawnConnectedNote = useBoardStore((s) => s.spawnConnectedNote);
   const updatePinnedNote = useBoardStore((s) => s.updatePinnedNote);
   const removePinnedNote = useBoardStore((s) => s.removePinnedNote);
   const addStack = useBoardStore((s) => s.addStack);
@@ -615,6 +626,10 @@ function RelationGraphCanvasInner({
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
   const [conceptTrayOpen, setConceptTrayOpen] = useState(false);
   const [trayQuery, setTrayQuery] = useState("");
+  const [spacePanning, setSpacePanning] = useState(false);
+  const [spaceGrabbing, setSpaceGrabbing] = useState(false);
+  const [snapGuides, setSnapGuides] = useState<SnapGuideLine[]>([]);
+  const snappedPositionRef = useRef<Map<string, { x: number; y: number }>>(new Map());
   const laidOutSignatureRef = useRef<string | null>(null);
 
   const canvasBg: BoardCanvasBg = overlay.canvasBg ?? "dots";
@@ -648,6 +663,10 @@ function RelationGraphCanvasInner({
     setSearchMatchIdx(0);
     setConceptTrayOpen(false);
     setTrayQuery("");
+    setSpacePanning(false);
+    setSpaceGrabbing(false);
+    setSnapGuides([]);
+    snappedPositionRef.current.clear();
     lastFocusedRef.current = null;
   }, [graphId]);
 
@@ -1070,26 +1089,25 @@ function RelationGraphCanvasInner({
 
   const handleSpawnChildCard = useCallback(
     (parentNote: BoardPinnedNote) => {
-      const child = addPinnedNote(graphId, {
-        title: "",
-        body: "",
-        color: parentNote.color,
-        kind: "note",
-        x: parentNote.x,
-        y: parentNote.y + 136,
-      });
-      addCustomEdge(graphId, {
-        from: parentNote.id,
-        to: child.id,
-        label: "",
-        color: activeCluePreset.color,
-        curve: "bezier",
-        directed: true,
+      const child = spawnConnectedNote(graphId, {
+        fromId: parentNote.id,
+        edgeLabel: "",
+        edgeColor: activeCluePreset.color,
+        edgeCurve: "bezier",
+        edgeDirected: true,
+        note: {
+          title: "",
+          body: "",
+          color: parentNote.color,
+          kind: "note",
+          x: parentNote.x,
+          y: parentNote.y + 136,
+        },
       });
       setSelectedIds(new Set([child.id]));
       setEditingNoteId(child.id);
     },
-    [graphId, addPinnedNote, addCustomEdge, activeCluePreset.color],
+    [graphId, spawnConnectedNote, activeCluePreset.color],
   );
 
   const handleStackAddCard = useCallback(
@@ -1113,17 +1131,15 @@ function RelationGraphCanvasInner({
     (noteId: string) => {
       const note = pinnedNoteMap.get(noteId);
       const stack = note?.stackId ? overlay.stacks.find((s) => s.id === note.stackId) : null;
-      attachNoteToStack(graphId, noteId, null);
-      if (stack) {
-        setBatchPositions(graphId, {
-          pinnedNotePositions: {
-            [noteId]: { x: stack.x + stack.width + 28, y: stack.y + 24 },
-          },
-        });
-      }
+      attachNoteToStack(
+        graphId,
+        noteId,
+        null,
+        stack ? { x: stack.x + stack.width + 28, y: stack.y + 24 } : undefined,
+      );
       setEditingNoteId(noteId);
     },
-    [graphId, pinnedNoteMap, overlay.stacks, attachNoteToStack, setBatchPositions],
+    [graphId, pinnedNoteMap, overlay.stacks, attachNoteToStack],
   );
 
   useEffect(() => {
@@ -1196,26 +1212,25 @@ function RelationGraphCanvasInner({
   const handleSpawnConnectedFromKnowledge = useCallback(
     (nodeId: string) => {
       const center = getNodeAbsoluteCenter(nodeId) ?? viewportCenterFlow();
-      const child = addPinnedNote(graphId, {
-        title: "",
-        body: "",
-        color: activeCluePreset.color,
-        kind: "note",
-        x: center.x + 150,
-        y: center.y - 36,
-      });
-      addCustomEdge(graphId, {
-        from: nodeId,
-        to: child.id,
-        label: activeCluePreset.label,
-        color: activeCluePreset.color,
-        curve: "bezier",
-        directed: true,
+      const child = spawnConnectedNote(graphId, {
+        fromId: nodeId,
+        edgeLabel: activeCluePreset.label,
+        edgeColor: activeCluePreset.color,
+        edgeCurve: "bezier",
+        edgeDirected: true,
+        note: {
+          title: "",
+          body: "",
+          color: activeCluePreset.color,
+          kind: "note",
+          x: center.x + 150,
+          y: center.y - 36,
+        },
       });
       setSelectedIds(new Set([child.id]));
       setEditingNoteId(child.id);
     },
-    [getNodeAbsoluteCenter, viewportCenterFlow, addPinnedNote, addCustomEdge, graphId, activeCluePreset],
+    [getNodeAbsoluteCenter, viewportCenterFlow, spawnConnectedNote, graphId, activeCluePreset],
   );
 
   // Live in-board Ctrl+F spotlight search across visible concepts, free/excerpt/image/link cards, stacks & dividers
@@ -1847,23 +1862,26 @@ function RelationGraphCanvasInner({
   const handleBatchRecolorSelected = useCallback(
     (color: string) => {
       if (selectedCardItems.length === 0) return;
+      const pinnedIdsToRecolor: string[] = [];
       const conceptIds: string[] = [];
       for (const item of selectedCardItems) {
         if (item.isPinned) {
-          updatePinnedNote(graphId, item.id, { color });
+          pinnedIdsToRecolor.push(item.id);
         } else {
           conceptIds.push(item.id);
         }
       }
-      if (conceptIds.length > 0) {
-        updateNodeMeta(graphId, conceptIds, { color });
-      }
+      batchRecolorSelection(
+        graphId,
+        { pinnedNoteIds: pinnedIdsToRecolor, nodeIds: conceptIds },
+        color,
+      );
       pushToast({
         kind: "info",
         title: `已为 ${selectedCardItems.length} 张卡片统一更换配色`,
       });
     },
-    [selectedCardItems, updatePinnedNote, updateNodeMeta, graphId, pushToast],
+    [selectedCardItems, batchRecolorSelection, graphId, pushToast],
   );
 
   const handleExportToStructuredNote = useCallback(() => {
@@ -1948,15 +1966,13 @@ function RelationGraphCanvasInner({
     [graphId, addPinnedNote, defaultCardColor],
   );
 
-  // Canvas-scoped shortcuts: N (new card), D (draw), P (presentation/focus), B (box), L (stack), - (divider), M (minimap), Ctrl+F / Ctrl+Z / Ctrl+G / Esc
+  // Canvas-scoped precision shortcuts:
+  // Space (hold to pan), Arrow/Shift+Arrow (1px/10px nudge), N (new card), D (draw), P (focus),
+  // B (box), L (stack), - (divider), M (minimap), Ctrl+F / Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z / Ctrl+G / Esc
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing) return;
-      const target = e.target as HTMLElement | null;
-      const inEditable = Boolean(
-        target &&
-          (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable),
-      );
+      const inEditable = isEditableTarget(e.target);
       const mod = e.ctrlKey || e.metaKey;
       const lower = e.key.toLowerCase();
 
@@ -1991,6 +2007,15 @@ function RelationGraphCanvasInner({
 
       if (inEditable) return;
 
+      // Hold Space + Drag to hand-pan the canvas smoothly (even over cards or during drawing mode)
+      if ((e.code === "Space" || e.key === " ") && !mod && !e.altKey) {
+        e.preventDefault();
+        if (!e.repeat) {
+          setSpacePanning(true);
+        }
+        return;
+      }
+
       if (mod) {
         if (lower === "z" && !e.shiftKey) {
           if (undo(graphId)) {
@@ -2010,6 +2035,58 @@ function RelationGraphCanvasInner({
       }
 
       if (e.altKey) return;
+
+      // Arrow keys nudge selected nodes 1px (Shift+Arrow: 10px) with atomic undo support
+      if (
+        (e.key === "ArrowUp" ||
+          e.key === "ArrowDown" ||
+          e.key === "ArrowLeft" ||
+          e.key === "ArrowRight") &&
+        selectedIds.size > 0
+      ) {
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        const nodePositions: Record<string, { x: number; y: number }> = {};
+        const stagePositions: Record<string, { x: number; y: number }> = {};
+        const groupPositions: Record<string, { x: number; y: number }> = {};
+        const pinnedNotePositions: Record<string, { x: number; y: number }> = {};
+        const stackPositions: Record<string, { x: number; y: number }> = {};
+        const dividerPositions: Record<string, { x: number; y: number }> = {};
+        let movedCount = 0;
+
+        for (const n of getNodes()) {
+          if (!selectedIds.has(n.id)) continue;
+          if (overlay.node_meta[n.id]?.locked) continue;
+          const nextPt = { x: Math.round(n.position.x + dx), y: Math.round(n.position.y + dy) };
+          movedCount += 1;
+          if (n.id.startsWith("stage-")) stagePositions[n.id] = nextPt;
+          else if (n.id.startsWith("grp-")) groupPositions[n.id] = nextPt;
+          else if (n.id.startsWith("pnote-")) pinnedNotePositions[n.id] = nextPt;
+          else if (n.id.startsWith("stack-")) stackPositions[n.id] = nextPt;
+          else if (n.id.startsWith("div-")) dividerPositions[n.id] = nextPt;
+          else nodePositions[n.id] = nextPt;
+        }
+
+        if (movedCount > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          setBatchPositions(
+            graphId,
+            {
+              nodePositions,
+              stagePositions,
+              groupPositions,
+              pinnedNotePositions,
+              stackPositions,
+              dividerPositions,
+            },
+            { exact: true },
+          );
+        }
+        return;
+      }
+
       if (lower === "d") {
         e.preventDefault();
         setDrawingActive((v) => !v);
@@ -2037,14 +2114,38 @@ function RelationGraphCanvasInner({
         setShowMinimap((v) => !v);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space" || e.key === " ") {
+        setSpacePanning(false);
+        setSpaceGrabbing(false);
+      }
+    };
+
+    const resetSpacePan = () => {
+      setSpacePanning(false);
+      setSpaceGrabbing(false);
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", resetSpacePan);
+    document.addEventListener("visibilitychange", resetSpacePan);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", resetSpacePan);
+      document.removeEventListener("visibilitychange", resetSpacePan);
+    };
   }, [
     graphId,
     undo,
     redo,
     pushToast,
-    selectedIds.size,
+    selectedIds,
+    overlay.node_meta,
+    getNodes,
+    setBatchPositions,
     handleGroupSelected,
     createFreeCardAt,
     viewportCenterFlow,
@@ -2097,26 +2198,25 @@ function RelationGraphCanvasInner({
       if (!clientPoint) return;
 
       const flowPoint = screenToFlowPosition(clientPoint);
-      const created = addPinnedNote(graphId, {
-        title: "",
-        body: "",
-        color: defaultCardColor,
-        kind: "note",
-        x: flowPoint.x - 114,
-        y: flowPoint.y - 36,
-      });
-      addCustomEdge(graphId, {
-        from: fromId,
-        to: created.id,
-        label: activeCluePreset.label,
-        color: activeCluePreset.color,
-        curve: "bezier",
-        directed: true,
+      const created = spawnConnectedNote(graphId, {
+        fromId,
+        edgeLabel: activeCluePreset.label,
+        edgeColor: activeCluePreset.color,
+        edgeCurve: "bezier",
+        edgeDirected: true,
+        note: {
+          title: "",
+          body: "",
+          color: defaultCardColor,
+          kind: "note",
+          x: flowPoint.x - 114,
+          y: flowPoint.y - 36,
+        },
       });
       setSelectedIds(new Set([created.id]));
       setEditingNoteId(created.id);
     },
-    [screenToFlowPosition, addPinnedNote, addCustomEdge, graphId, activeCluePreset, defaultCardColor],
+    [screenToFlowPosition, spawnConnectedNote, graphId, activeCluePreset, defaultCardColor],
   );
 
   const handlePaneDoubleClick = useCallback(
@@ -2169,11 +2269,7 @@ function RelationGraphCanvasInner({
   // Paste images or standalone URLs directly onto the spatial canvas (Ctrl+V)
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
-      ) {
+      if (isEditableTarget(event.target)) {
         return;
       }
       const root = wrapperRef.current;
@@ -2273,13 +2369,14 @@ function RelationGraphCanvasInner({
           const nodeId = typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "";
           if (nodeId) {
             const dropPos = { x: flowPt.x - 110, y: flowPt.y - 40 };
-            showNodes(graphId, [nodeId], dropPos);
             const targetGroup = findContainingGroup(flowPt, overlay.groups);
             if (targetGroup) {
               const rel = toRelativePoint(dropPos, targetGroup);
-              setNodeParent(graphId, nodeId, targetGroup.id, rel, false);
+              showNodes(graphId, [nodeId], rel, targetGroup.id);
             } else if (overlay.node_meta[nodeId]?.parentId) {
-              setNodeParent(graphId, nodeId, null, dropPos, false);
+              showNodes(graphId, [nodeId], dropPos, null);
+            } else {
+              showNodes(graphId, [nodeId], dropPos);
             }
             setSelectedIds(new Set([nodeId]));
             onSelectNode(nodeId);
@@ -2462,7 +2559,6 @@ function RelationGraphCanvasInner({
       showNodes,
       overlay.groups,
       overlay.node_meta,
-      setNodeParent,
       onSelectNode,
       addPinnedNote,
       createImageCardFromFile,
@@ -2605,15 +2701,98 @@ function RelationGraphCanvasInner({
     if (selectedEdgeIdRef.current !== null) onSelectEdgeRef.current(null);
   }, []);
 
+  const handleNodeDrag = useCallback(
+    (_event: unknown, draggedNode: Node, draggedNodes?: Node[]) => {
+      if (
+        !snapToGrid ||
+        (draggedNodes && draggedNodes.length > 1) ||
+        draggedNode.id.startsWith("div-") ||
+        draggedNode.id.startsWith("stage-")
+      ) {
+        snappedPositionRef.current.clear();
+        setSnapGuides((prev) => (prev.length === 0 ? prev : []));
+        return;
+      }
+
+      const targetParentId = draggedNode.parentId ?? null;
+      const getDims = (n: Node): { width: number; height: number } => {
+        const box = nodeBoxMap.get(n.id);
+        return {
+          width: Number(n.measured?.width ?? n.width ?? box?.width ?? 224),
+          height: Number(n.measured?.height ?? n.height ?? box?.height ?? 88),
+        };
+      };
+
+      const dragDims = getDims(draggedNode);
+      const draggingBox: SnapBox = {
+        id: draggedNode.id,
+        x: draggedNode.position.x,
+        y: draggedNode.position.y,
+        width: dragDims.width,
+        height: dragDims.height,
+      };
+
+      const peerBoxes: SnapBox[] = [];
+      for (const n of getNodes()) {
+        if (
+          n.id === draggedNode.id ||
+          n.hidden ||
+          (n.parentId ?? null) !== targetParentId ||
+          n.id.startsWith("div-") ||
+          n.id.startsWith("stage-")
+        ) {
+          continue;
+        }
+        const dims = getDims(n);
+        peerBoxes.push({
+          id: n.id,
+          x: n.position.x,
+          y: n.position.y,
+          width: dims.width,
+          height: dims.height,
+        });
+      }
+
+      const snap = computeSmartSnap(draggingBox, peerBoxes, 6);
+      if (snap.snappedX || snap.snappedY) {
+        snappedPositionRef.current.set(draggedNode.id, { x: snap.x, y: snap.y });
+        const parentGroup = targetParentId ? groupMap.get(targetParentId) : null;
+        const offX = parentGroup ? parentGroup.x : 0;
+        const offY = parentGroup ? parentGroup.y : 0;
+        const absGuides: SnapGuideLine[] = snap.guides.map((g) =>
+          g.orientation === "vertical"
+            ? { ...g, coord: g.coord + offX, from: g.from + offY, to: g.to + offY }
+            : { ...g, coord: g.coord + offY, from: g.from + offX, to: g.to + offX },
+        );
+        setSnapGuides(absGuides);
+        setRfNodesState((prev) =>
+          prev.map((n) =>
+            n.id === draggedNode.id ? { ...n, position: { x: snap.x, y: snap.y } } : n,
+          ),
+        );
+      } else {
+        snappedPositionRef.current.delete(draggedNode.id);
+        setSnapGuides((prev) => (prev.length === 0 ? prev : []));
+      }
+    },
+    [snapToGrid, nodeBoxMap, getNodes, groupMap],
+  );
+
   const handleNodeDragStop = useCallback(
     (_event: unknown, draggedNode: Node, draggedNodes?: Node[]) => {
+      setSnapGuides([]);
+      const snappedMap = new Map(snappedPositionRef.current);
+      snappedPositionRef.current.clear();
+
+      const resolveFinalPos = (n: Node) => snappedMap.get(n.id) ?? n.position;
       const movedList = draggedNodes && draggedNodes.length > 0 ? draggedNodes : [draggedNode];
+      const primaryPos = resolveFinalPos(draggedNode);
 
       // 1. Dropping a free/excerpt card onto a Card Stack snaps it into the stack!
       if (movedList.length === 1 && draggedNode.id.startsWith("pnote-") && !draggedNode.parentId) {
         const box = nodeBoxMap.get(draggedNode.id);
-        const cx = draggedNode.position.x + (box?.width ?? 228) / 2;
-        const cy = draggedNode.position.y + (box?.height ?? 92) / 2;
+        const cx = primaryPos.x + (box?.width ?? 228) / 2;
+        const cy = primaryPos.y + (box?.height ?? 92) / 2;
         const targetStack = overlay.stacks.find((st) => {
           const stackH = st.collapsed ? 52 : Math.max(140, 88 + st.itemIds.length * 84);
           return cx >= st.x && cx <= st.x + st.width && cy >= st.y && cy <= st.y + stackH;
@@ -2638,12 +2817,12 @@ function RelationGraphCanvasInner({
         const w = box?.width ?? 220;
         const h = box?.height ?? 86;
         const center = {
-          x: draggedNode.position.x + w / 2,
-          y: draggedNode.position.y + h / 2,
+          x: primaryPos.x + w / 2,
+          y: primaryPos.y + h / 2,
         };
         const targetGroup = findContainingGroup(center, overlay.groups);
         if (targetGroup) {
-          const rel = toRelativePoint(draggedNode.position, targetGroup);
+          const rel = toRelativePoint(primaryPos, targetGroup);
           setNodeParent(
             graphId,
             draggedNode.id,
@@ -2661,30 +2840,39 @@ function RelationGraphCanvasInner({
       const groupPositions: Record<string, { x: number; y: number }> = {};
       const pinnedNotePositions: Record<string, { x: number; y: number }> = {};
       const stackPositions: Record<string, { x: number; y: number }> = {};
+      const dividerPositions: Record<string, { x: number; y: number }> = {};
+      let usedSmartSnap = false;
 
       for (const n of movedList) {
+        if (snappedMap.has(n.id)) usedSmartSnap = true;
+        const pos = resolveFinalPos(n);
         if (n.id.startsWith("stage-")) {
-          stagePositions[n.id] = n.position;
+          stagePositions[n.id] = pos;
         } else if (n.id.startsWith("grp-")) {
-          groupPositions[n.id] = n.position;
+          groupPositions[n.id] = pos;
         } else if (n.id.startsWith("pnote-")) {
-          pinnedNotePositions[n.id] = n.position;
+          pinnedNotePositions[n.id] = pos;
         } else if (n.id.startsWith("stack-")) {
-          stackPositions[n.id] = n.position;
+          stackPositions[n.id] = pos;
         } else if (n.id.startsWith("div-")) {
-          updateDivider(graphId, n.id, { x: n.position.x, y: n.position.y });
+          dividerPositions[n.id] = pos;
         } else {
-          nodePositions[n.id] = n.position;
+          nodePositions[n.id] = pos;
         }
       }
 
-      setBatchPositions(graphId, {
-        nodePositions,
-        stagePositions,
-        groupPositions,
-        pinnedNotePositions,
-        stackPositions,
-      });
+      setBatchPositions(
+        graphId,
+        {
+          nodePositions,
+          stagePositions,
+          groupPositions,
+          pinnedNotePositions,
+          stackPositions,
+          dividerPositions,
+        },
+        usedSmartSnap ? { exact: true } : undefined,
+      );
     },
     [
       graphId,
@@ -2694,7 +2882,6 @@ function RelationGraphCanvasInner({
       attachNoteToStack,
       setNodeParent,
       setBatchPositions,
-      updateDivider,
       pushToast,
     ],
   );
@@ -2720,7 +2907,8 @@ function RelationGraphCanvasInner({
         groupIds.length > 0 ||
         pinnedIdsToDelete.length > 0 ||
         stackIds.length > 0 ||
-        dividerIds.length > 0
+        dividerIds.length > 0 ||
+        knowledgeIdsToHide.length > 0
       ) {
         deleteOverlaySelection(graphId, {
           stageIds,
@@ -2728,10 +2916,10 @@ function RelationGraphCanvasInner({
           pinnedNoteIds: pinnedIdsToDelete,
           stackIds,
           dividerIds,
+          hideNodeIds: knowledgeIdsToHide,
         });
       }
       if (knowledgeIdsToHide.length > 0) {
-        hideNodes(graphId, knowledgeIdsToHide);
         pushToast({
           kind: "info",
           title: `已将 ${knowledgeIdsToHide.length} 张概念卡收进概念抽屉`,
@@ -2739,7 +2927,7 @@ function RelationGraphCanvasInner({
         });
       }
     },
-    [graphId, deleteOverlaySelection, hideNodes, pushToast],
+    [graphId, deleteOverlaySelection, pushToast],
   );
 
   const handleEdgesDelete = useCallback(
@@ -2786,10 +2974,246 @@ function RelationGraphCanvasInner({
     return items;
   }, [overlay.dividers, overlay.groups, overlay.stacks]);
 
+  const handleDockCreateNote = useCallback(() => {
+    setDrawingActive(false);
+    createFreeCardAt(viewportCenterFlow());
+  }, [createFreeCardAt, viewportCenterFlow]);
+
+  const handleDockToggleDrawing = useCallback(() => {
+    setDrawingActive((v) => !v);
+  }, []);
+
+  const handleDockInsertImage = useCallback(() => {
+    imageInputRef.current?.click();
+  }, []);
+
+  const handleDockToggleSearch = useCallback(() => {
+    setSearchOpen((v) => {
+      const next = !v;
+      if (next) {
+        window.requestAnimationFrame(() => searchInputRef.current?.focus());
+      } else {
+        setSearchQuery("");
+      }
+      return next;
+    });
+  }, []);
+
+  const handleDockUndo = useCallback(() => {
+    if (undo(graphId)) pushToast({ kind: "info", title: "已撤销白板操作" });
+  }, [graphId, undo, pushToast]);
+
+  const handleDockRedo = useCallback(() => {
+    if (redo(graphId)) pushToast({ kind: "info", title: "已重做白板操作" });
+  }, [graphId, redo, pushToast]);
+
+  const handleDockAddGroup = useCallback(() => {
+    const grp = addGroup(graphId);
+    pushToast({ kind: "info", title: `已添加分组「${grp.title}」，可将卡片拖入其中` });
+  }, [graphId, addGroup, pushToast]);
+
+  const handleDockAddDivider = useCallback(() => {
+    const center = viewportCenterFlow();
+    const div = addDivider(graphId, { x: center.x - 220, y: center.y });
+    pushToast({ kind: "info", title: `已添加分隔线「${div.title}」` });
+  }, [graphId, viewportCenterFlow, addDivider, pushToast]);
+
+  const handleDockRequestAutoLayout = useCallback(() => {
+    setConfirmAutoLayout(true);
+  }, []);
+
+  const handleDockResetLayout = useCallback(() => {
+    resetNodePositions(graphId, false);
+    setAutoLayoutTrigger((v) => v + 1);
+    pushToast({ kind: "info", title: "已重置全部卡片布局（可 Ctrl+Z 撤销）" });
+  }, [graphId, resetNodePositions, pushToast]);
+
+  const handleDockEnterFocusMode = useCallback(() => {
+    setFocusMode(true);
+  }, []);
+
+  const handleExportPoster = useCallback(async () => {
+    try {
+      const exportDark = useUiStore.getState().resolvedTheme === "dark";
+      const rfNodes = getNodes().filter((n) => !n.hidden);
+      const rfEdgesList = getEdges();
+      const absPosById = new Map<string, { x: number; y: number }>();
+      for (const n of rfNodes) {
+        absPosById.set(n.id, toAbsolutePoint(n.position, n.parentId, overlay.groups));
+      }
+      const nodeMap = new Map(rfNodes.map((n) => [n.id, n]));
+      const posterNodes: BoardPosterNode[] = rfNodes.map((n) => {
+        const abs = absPosById.get(n.id) ?? n.position;
+        const w = Number(n.measured?.width ?? n.width ?? 228);
+        const h = Number(n.measured?.height ?? n.height ?? 96);
+        if (n.type === "knowledgeCard") {
+          const d = n.data as KnowledgeCardNodeData;
+          const customSurface = d.customColor
+            ? resolveStickyCardSurface(d.customColor, exportDark)
+            : null;
+          return {
+            id: n.id,
+            label: d.node?.label || "未命名概念",
+            subtext:
+              (d.customNote?.trim() || cleanKnowledgeNodePreview(d.node?.note))
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 96) || undefined,
+            x: abs.x,
+            y: abs.y,
+            width: w,
+            height: h,
+            accent: resolveCanvasColor(customSurface?.accent ?? d.spec?.accent, "#0f766e"),
+            ...(customSurface ? { surfaceBg: customSurface.bg } : {}),
+            kind: "concept",
+          };
+        }
+        if (n.type === "spatialCard") {
+          const d = n.data as SpatialCardNodeData;
+          const note = d.note;
+          const isImage = note?.kind === "image" && Boolean(note?.imageUrl);
+          const isLink = note?.kind === "link" && Boolean(note?.linkUrl);
+          const isExcerpt = !isImage && (note?.kind === "excerpt" || Boolean(note?.sourceAnchor));
+          const surface = resolveStickyCardSurface(note?.color, exportDark);
+          const label = isImage
+            ? note?.title || note?.imageAlt || note?.sourceAnchor?.sourceTitle || "图片卡片"
+            : isLink
+              ? note?.title || note?.linkUrl || "网页链接"
+              : (isExcerpt ? note?.sourceAnchor?.sourceTitle : note?.title) ||
+                note?.title ||
+                note?.sourceAnchor?.sourceTitle ||
+                "随记卡片";
+          const rawSub = isExcerpt
+            ? [note?.sourceAnchor?.quote, note?.body].filter(Boolean).join(" — ")
+            : isLink
+              ? note?.body || note?.linkUrl || ""
+              : note?.body || "";
+          return {
+            id: n.id,
+            label,
+            subtext: rawSub.replace(/\s+/g, " ").trim().slice(0, 110) || undefined,
+            x: abs.x,
+            y: abs.y,
+            width: w,
+            height: isImage ? Math.max(h, 176) : h,
+            accent: resolveCanvasColor(surface.accent, "#d97706"),
+            surfaceBg: surface.bg,
+            kind: isImage ? "image" : isLink ? "link" : isExcerpt ? "excerpt" : "note",
+            ...(isImage && note?.imageUrl ? { imageUrl: note.imageUrl } : {}),
+          };
+        }
+        if (n.type === "boardGroup") {
+          const d = n.data as GroupNodeData;
+          return {
+            id: n.id,
+            label: d.group?.title || "分组",
+            x: abs.x,
+            y: abs.y,
+            width: d.group?.width ?? w,
+            height: d.group?.collapsed ? 48 : (d.group?.height ?? h),
+            accent: resolveCanvasColor(d.group?.color, "#2563eb"),
+            kind: "group",
+          };
+        }
+        if (n.type === "boardStack") {
+          const d = n.data as BoardStackNodeData;
+          const preview = (d.items ?? [])
+            .slice(0, 2)
+            .map((it) => it.title || it.sourceAnchor?.quote || it.body)
+            .filter(Boolean)
+            .join(" · ");
+          return {
+            id: n.id,
+            label: d.stack?.title || "卡片栈",
+            subtext: preview.slice(0, 96) || undefined,
+            x: abs.x,
+            y: abs.y,
+            width: d.stack?.width ?? w,
+            height: h,
+            accent: resolveCanvasColor(d.stack?.color, "#0f766e"),
+            kind: "group",
+          };
+        }
+        if (n.type === "boardDivider") {
+          const d = n.data as BoardDividerNodeData;
+          return {
+            id: n.id,
+            label: d.divider?.title || "章节分隔",
+            x: abs.x,
+            y: abs.y,
+            width: Math.min(w, 320),
+            height: 44,
+            accent: resolveCanvasColor(d.divider?.color, "#0f766e"),
+            kind: "group",
+          };
+        }
+        const dataObj = (n.data ?? {}) as Record<string, unknown>;
+        const label =
+          typeof dataObj.title === "string" && dataObj.title.trim() ? dataObj.title : "白板卡片";
+        return {
+          id: n.id,
+          label,
+          x: abs.x,
+          y: abs.y,
+          width: w,
+          height: h,
+          accent: resolveCanvasColor(dataObj.color, "#2563eb"),
+          kind: "concept",
+        };
+      });
+      const posterEdges = rfEdgesList
+        .map((e) => {
+          const src = nodeMap.get(e.source);
+          const dst = nodeMap.get(e.target);
+          if (!src || !dst) return null;
+          const srcAbs = absPosById.get(src.id) ?? src.position;
+          const dstAbs = absPosById.get(dst.id) ?? dst.position;
+          const sw = Number(src.measured?.width ?? src.width ?? 220);
+          const sh = Number(src.measured?.height ?? src.height ?? 96);
+          const dw = Number(dst.measured?.width ?? dst.width ?? 220);
+          const dh = Number(dst.measured?.height ?? dst.height ?? 96);
+          return {
+            fromX: srcAbs.x + sw / 2,
+            fromY: srcAbs.y + sh / 2,
+            toX: dstAbs.x + dw / 2,
+            toY: dstAbs.y + dh / 2,
+            label: typeof e.label === "string" ? e.label : undefined,
+            color:
+              typeof e.style?.stroke === "string" ? resolveCanvasColor(e.style.stroke) : undefined,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null);
+      const { renderBoardPoster } = await import("../../lib/posterExport");
+      const rendered = await renderBoardPoster({
+        title:
+          boardTitle?.trim() ||
+          (graphId.startsWith("source-board:") ? "空间阅读白板" : "线索白板"),
+        nodes: posterNodes,
+        edges: posterEdges,
+        strokes: strokes.map((st) => ({
+          points: st.points,
+          color: st.color,
+          width: st.width,
+          kind: st.kind,
+          opacity: st.opacity,
+        })),
+        dark: exportDark,
+      });
+      setPreviewPoster(rendered);
+    } catch {
+      pushToast({ kind: "error", title: "白板海报生成失败" });
+    }
+  }, [getNodes, getEdges, overlay.groups, boardTitle, graphId, strokes, pushToast]);
+
+  const currentDefaultPalette = useMemo(
+    () => CARD_COLOR_PALETTE.find((c) => c.value === defaultCardColor) ?? CARD_COLOR_PALETTE[0],
+    [defaultCardColor],
+  );
+
   if (!layoutReady) {
     return (
       <div className="h-full flex items-center justify-center text-sm text-[var(--ink-muted)] bg-[var(--bg-app)]">
-        正在排布空间白板…
+        正在排布线索白板…
       </div>
     );
   }
@@ -2803,12 +3227,20 @@ function RelationGraphCanvasInner({
         onDragLeave={handleCanvasDragLeave}
         onDrop={handleCanvasDrop}
         onMouseLeave={handleNodeMouseLeave}
+        onPointerDownCapture={() => {
+          if (spacePanning) setSpaceGrabbing(true);
+        }}
+        onPointerUpCapture={() => {
+          if (spaceGrabbing) setSpaceGrabbing(false);
+        }}
         className={cn(
           "relative h-full w-full bg-[var(--bg-app)]",
           canvasTint === "warm" && "v2-board-tint-warm",
           canvasTint === "mist" && "v2-board-tint-mist",
           canvasTint === "sage" && "v2-board-tint-sage",
           dropActive && "v2-board-drop-active",
+          spacePanning && "v2-board-space-pan",
+          spacePanning && spaceGrabbing && "is-grabbing",
         )}
       >
         <input
@@ -3248,355 +3680,29 @@ function RelationGraphCanvasInner({
           </div>
         ) : null}
 
-        {/* Left Vertical Floating Glass Tool Dock */}
+        {/* Compact Progressive-Disclosure Left Tool Dock */}
         {!focusMode ? (
-          <aside aria-label="白板工具坞" className="v2-glass-island v2-board-dock">
-            <SimpleTooltip label="新建自由卡片（双击空白或按 N）" side="right">
-              <button
-                type="button"
-                aria-label="新建自由卡片"
-                onClick={() => {
-                  setDrawingActive(false);
-                  createFreeCardAt(viewportCenterFlow());
-                }}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <StickyNote className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label={drawingActive ? "退出手绘涂鸦 (D / Esc)" : "自由手绘涂鸦 / 画箭头 (D)"} side="right">
-              <button
-                type="button"
-                aria-label="切换自由手绘涂鸦"
-                data-active={drawingActive}
-                onClick={() => setDrawingActive((v) => !v)}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <PenTool className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="白板内搜索聚光 (Ctrl+F)" side="right">
-              <button
-                type="button"
-                aria-label="白板内搜索"
-                data-active={searchOpen}
-                onClick={() => {
-                  setSearchOpen((v) => {
-                    const next = !v;
-                    if (next) {
-                      window.requestAnimationFrame(() => searchInputRef.current?.focus());
-                    } else {
-                      setSearchQuery("");
-                    }
-                    return next;
-                  });
-                }}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <Search className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            {onRequestAddNode ? (
-              <SimpleTooltip label="新增结构化知识节点" side="right">
-                <button
-                  type="button"
-                  aria-label="新增知识卡片"
-                  onClick={onRequestAddNode}
-                  className="v2-pressable v2-board-dock-btn"
-                >
-                  <Plus className="h-4 w-4" />
-                </button>
-              </SimpleTooltip>
-            ) : null}
-            <SimpleTooltip label="插入本地图片卡片（支持原文拖拽或 Ctrl+V 粘贴图片/网址）" side="right">
-              <button
-                type="button"
-                aria-label="插入图片卡片"
-                onClick={() => imageInputRef.current?.click()}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <ImageIcon className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="新建分组框（B）" side="right">
-              <button
-                type="button"
-                aria-label="新建分组框"
-                onClick={() => {
-                  const grp = addGroup(graphId);
-                  pushToast({ kind: "info", title: `已添加分组「${grp.title}」，可将卡片拖入其中` });
-                }}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <Group className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="新建卡片栈（L，拖拽摘录自动堆叠）" side="right">
-              <button
-                type="button"
-                aria-label="新建卡片栈"
-                onClick={handleStackSelected}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <Layers className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="添加水平章节分隔线（-）" side="right">
-              <button
-                type="button"
-                aria-label="添加章节分隔线"
-                onClick={() => {
-                  const center = viewportCenterFlow();
-                  const div = addDivider(graphId, { x: center.x - 220, y: center.y });
-                  pushToast({ kind: "info", title: `已添加分隔线「${div.title}」` });
-                }}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <Minus className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <span className="h-px w-5 bg-[var(--border-default)] mx-auto my-0.5" />
-            <SimpleTooltip label="撤销（Ctrl+Z）" side="right">
-              <button
-                type="button"
-                aria-label="撤销白板操作"
-                disabled={!canUndo}
-                onClick={() => {
-                  if (undo(graphId)) pushToast({ kind: "info", title: "已撤销白板操作" });
-                }}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <Undo2 className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="重做（Ctrl+Shift+Z）" side="right">
-              <button
-                type="button"
-                aria-label="重做白板操作"
-                disabled={!canRedo}
-                onClick={() => {
-                  if (redo(graphId)) pushToast({ kind: "info", title: "已重做白板操作" });
-                }}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <Redo2 className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="自动整理（重新排布未锁定卡片）" side="right">
-              <button
-                type="button"
-                aria-label="自动整理"
-                onClick={() => setConfirmAutoLayout(true)}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <RotateCcw className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="专注 / 演示模式（P 键隐藏全部工具栏）" side="right">
-              <button
-                type="button"
-                aria-label="切换专注演示模式"
-                onClick={() => setFocusMode(true)}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <Presentation className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="一键导出为结构化 Markdown 笔记" side="right">
-              <button
-                type="button"
-                aria-label="导出为结构化笔记"
-                onClick={handleExportToStructuredNote}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <FileText className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="导出高清 PNG 水彩脉络海报（含涂鸦与图片）" side="right">
-              <button
-                type="button"
-                aria-label="导出水彩脉络海报"
-                onClick={async () => {
-                  try {
-                    const exportDark = useUiStore.getState().resolvedTheme === "dark";
-                    const rfNodes = getNodes().filter((n) => !n.hidden);
-                    const rfEdges = getEdges();
-                    const absPosById = new Map<string, { x: number; y: number }>();
-                    for (const n of rfNodes) {
-                      absPosById.set(n.id, toAbsolutePoint(n.position, n.parentId, overlay.groups));
-                    }
-                    const nodeMap = new Map(rfNodes.map((n) => [n.id, n]));
-                    const posterNodes: BoardPosterNode[] = rfNodes.map((n) => {
-                      const abs = absPosById.get(n.id) ?? n.position;
-                      const w = Number(n.measured?.width ?? n.width ?? 228);
-                      const h = Number(n.measured?.height ?? n.height ?? 96);
-                      if (n.type === "knowledgeCard") {
-                        const d = n.data as KnowledgeCardNodeData;
-                        const customSurface = d.customColor
-                          ? resolveStickyCardSurface(d.customColor, exportDark)
-                          : null;
-                        return {
-                          id: n.id,
-                          label: d.node?.label || "未命名概念",
-                          subtext:
-                            (d.customNote?.trim() || cleanKnowledgeNodePreview(d.node?.note))
-                              .replace(/\s+/g, " ")
-                              .trim()
-                              .slice(0, 96) || undefined,
-                          x: abs.x,
-                          y: abs.y,
-                          width: w,
-                          height: h,
-                          accent: resolveCanvasColor(
-                            customSurface?.accent ?? d.spec?.accent,
-                            "#0f766e",
-                          ),
-                          ...(customSurface ? { surfaceBg: customSurface.bg } : {}),
-                          kind: "concept",
-                        };
-                      }
-                      if (n.type === "spatialCard") {
-                        const d = n.data as SpatialCardNodeData;
-                        const note = d.note;
-                        const isImage = note?.kind === "image" && Boolean(note?.imageUrl);
-                        const isLink = note?.kind === "link" && Boolean(note?.linkUrl);
-                        const isExcerpt = !isImage && (note?.kind === "excerpt" || Boolean(note?.sourceAnchor));
-                        const surface = resolveStickyCardSurface(note?.color, exportDark);
-                        const label = isImage
-                          ? note?.title || note?.imageAlt || note?.sourceAnchor?.sourceTitle || "图片卡片"
-                          : isLink
-                            ? note?.title || note?.linkUrl || "网页链接"
-                            : (isExcerpt ? note?.sourceAnchor?.sourceTitle : note?.title) ||
-                              note?.title ||
-                              note?.sourceAnchor?.sourceTitle ||
-                              "自由卡片";
-                        const rawSub = isExcerpt
-                          ? [note?.sourceAnchor?.quote, note?.body].filter(Boolean).join(" — ")
-                          : isLink
-                            ? note?.body || note?.linkUrl || ""
-                            : note?.body || "";
-                        return {
-                          id: n.id,
-                          label,
-                          subtext: rawSub.replace(/\s+/g, " ").trim().slice(0, 110) || undefined,
-                          x: abs.x,
-                          y: abs.y,
-                          width: w,
-                          height: isImage ? Math.max(h, 176) : h,
-                          accent: resolveCanvasColor(surface.accent, "#d97706"),
-                          surfaceBg: surface.bg,
-                          kind: isImage ? "image" : isLink ? "link" : isExcerpt ? "excerpt" : "note",
-                          ...(isImage && note?.imageUrl ? { imageUrl: note.imageUrl } : {}),
-                        };
-                      }
-                      if (n.type === "boardGroup") {
-                        const d = n.data as GroupNodeData;
-                        return {
-                          id: n.id,
-                          label: d.group?.title || "分组",
-                          x: abs.x,
-                          y: abs.y,
-                          width: d.group?.width ?? w,
-                          height: d.group?.collapsed ? 48 : (d.group?.height ?? h),
-                          accent: resolveCanvasColor(d.group?.color, "#2563eb"),
-                          kind: "group",
-                        };
-                      }
-                      if (n.type === "boardStack") {
-                        const d = n.data as BoardStackNodeData;
-                        const preview = (d.items ?? [])
-                          .slice(0, 2)
-                          .map((it) => it.title || it.sourceAnchor?.quote || it.body)
-                          .filter(Boolean)
-                          .join(" · ");
-                        return {
-                          id: n.id,
-                          label: d.stack?.title || "卡片栈",
-                          subtext: preview.slice(0, 96) || undefined,
-                          x: abs.x,
-                          y: abs.y,
-                          width: d.stack?.width ?? w,
-                          height: h,
-                          accent: resolveCanvasColor(d.stack?.color, "#0f766e"),
-                          kind: "group",
-                        };
-                      }
-                      if (n.type === "boardDivider") {
-                        const d = n.data as BoardDividerNodeData;
-                        return {
-                          id: n.id,
-                          label: d.divider?.title || "章节分隔",
-                          x: abs.x,
-                          y: abs.y,
-                          width: Math.min(w, 320),
-                          height: 44,
-                          accent: resolveCanvasColor(d.divider?.color, "#0f766e"),
-                          kind: "group",
-                        };
-                      }
-                      const dataObj = (n.data ?? {}) as Record<string, unknown>;
-                      const label = typeof dataObj.title === "string" && dataObj.title.trim()
-                        ? dataObj.title
-                        : "白板卡片";
-                      return {
-                        id: n.id,
-                        label,
-                        x: abs.x,
-                        y: abs.y,
-                        width: w,
-                        height: h,
-                        accent: resolveCanvasColor(dataObj.color, "#2563eb"),
-                        kind: "concept",
-                      };
-                    });
-                    const posterEdges = rfEdges
-                      .map((e) => {
-                        const src = nodeMap.get(e.source);
-                        const dst = nodeMap.get(e.target);
-                        if (!src || !dst) return null;
-                        const srcAbs = absPosById.get(src.id) ?? src.position;
-                        const dstAbs = absPosById.get(dst.id) ?? dst.position;
-                        const sw = Number(src.measured?.width ?? src.width ?? 220);
-                        const sh = Number(src.measured?.height ?? src.height ?? 96);
-                        const dw = Number(dst.measured?.width ?? dst.width ?? 220);
-                        const dh = Number(dst.measured?.height ?? dst.height ?? 96);
-                        return {
-                          fromX: srcAbs.x + sw / 2,
-                          fromY: srcAbs.y + sh / 2,
-                          toX: dstAbs.x + dw / 2,
-                          toY: dstAbs.y + dh / 2,
-                          label: typeof e.label === "string" ? e.label : undefined,
-                          color: typeof e.style?.stroke === "string" ? resolveCanvasColor(e.style.stroke) : undefined,
-                        };
-                      })
-                      .filter((item): item is NonNullable<typeof item> => item !== null);
-                    const { renderBoardPoster } = await import("../../lib/posterExport");
-                    const rendered = await renderBoardPoster({
-                      title:
-                        boardTitle?.trim() ||
-                        (graphId.startsWith("source-board:") ? "空间阅读白板" : "线索脉络白板"),
-                      nodes: posterNodes,
-                      edges: posterEdges,
-                      strokes: strokes.map((st) => ({
-                        points: st.points,
-                        color: st.color,
-                        width: st.width,
-                        kind: st.kind,
-                        opacity: st.opacity,
-                      })),
-                      dark: exportDark,
-                    });
-                    setPreviewPoster(rendered);
-                  } catch {
-                    pushToast({ kind: "error", title: "白板海报生成失败" });
-                  }
-                }}
-                className="v2-pressable v2-board-dock-btn"
-              >
-                <ImageDown className="h-4 w-4" />
-              </button>
-            </SimpleTooltip>
-        </aside>
+          <BoardToolDock
+            drawingActive={drawingActive}
+            searchOpen={searchOpen}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onCreateNote={handleDockCreateNote}
+            onToggleDrawing={handleDockToggleDrawing}
+            onInsertImage={handleDockInsertImage}
+            onToggleSearch={handleDockToggleSearch}
+            onUndo={handleDockUndo}
+            onRedo={handleDockRedo}
+            onRequestAddNode={onRequestAddNode}
+            onAddGroup={handleDockAddGroup}
+            onAddStack={handleStackSelected}
+            onAddDivider={handleDockAddDivider}
+            onRequestAutoLayout={handleDockRequestAutoLayout}
+            onResetLayout={handleDockResetLayout}
+            onEnterFocusMode={handleDockEnterFocusMode}
+            onExportStructuredNote={handleExportToStructuredNote}
+            onExportPoster={() => void handleExportPoster()}
+          />
         ) : null}
 
         {/* Right-Side Concept Curation Drawer: search & pull off-board concepts onto the canvas on demand */}
@@ -3745,59 +3851,101 @@ function RelationGraphCanvasInner({
           </nav>
         ) : null}
 
-        {/* Bottom-Left Quick Studio Bar: Default Card Color + Snap Toggle + Freehand Status */}
+        {/* Ultra-Compact Bottom-Left Studio Pill: Single Color-Dot Popover + Snap + Drawing Indicator */}
         {!focusMode ? (
           <div aria-label="画布快捷偏好" className="v2-glass-bar v2-board-bottom-left-bar">
-            <div className="inline-flex items-center gap-1" title="新建卡片默认配色">
-              {CARD_COLOR_PALETTE.map((c) => (
-                <button
-                  key={c.value}
-                  type="button"
-                  title={`新建卡片默认色：${c.label}`}
-                  aria-label={`默认卡片色 ${c.label}`}
-                  onClick={() => setCanvasAppearance(graphId, { defaultCardColor: c.value })}
-                  className={cn(
-                    "h-3.5 w-3.5 rounded-full border border-black/15 transition-transform hover:scale-110",
-                    defaultCardColor === c.value &&
-                      "ring-2 ring-[var(--ink-primary)] ring-offset-1 ring-offset-[var(--bg-surface)]",
-                  )}
-                  style={{ backgroundColor: isDark ? c.border : c.lightBg }}
-                />
-              ))}
-            </div>
-            <span className="h-3.5 w-px bg-[var(--border-default)]" />
-            <SimpleTooltip label={snapToGrid ? "关闭网格吸附" : "开启 8px 网格吸附"} side="top">
+            <Popover>
+              <SimpleTooltip
+                label={`新建卡片默认色：${currentDefaultPalette.label}（点击切换）`}
+                side="top"
+              >
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label="切换新建卡片默认配色"
+                    className="h-5 w-5 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-hover)] transition-colors"
+                  >
+                    <span
+                      className="h-3.5 w-3.5 rounded-full border border-black/20 shadow-xs"
+                      style={{
+                        backgroundColor: isDark
+                          ? currentDefaultPalette.border
+                          : currentDefaultPalette.lightBg,
+                      }}
+                    />
+                  </button>
+                </PopoverTrigger>
+              </SimpleTooltip>
+              <PopoverContent
+                align="start"
+                side="top"
+                sideOffset={10}
+                className="w-auto p-2 rounded-2xl"
+              >
+                <p className="text-[10px] font-medium text-[var(--ink-muted)] px-1 pb-1.5">
+                  新建卡片默认配色
+                </p>
+                <div className="flex items-center gap-1.5">
+                  {CARD_COLOR_PALETTE.map((c) => (
+                    <button
+                      key={c.value}
+                      type="button"
+                      title={c.label}
+                      aria-label={`默认卡片色 ${c.label}`}
+                      onClick={() => setCanvasAppearance(graphId, { defaultCardColor: c.value })}
+                      className={cn(
+                        "h-4.5 w-4.5 rounded-full border border-black/15 transition-transform hover:scale-110",
+                        defaultCardColor === c.value &&
+                          "ring-2 ring-[var(--ink-primary)] ring-offset-1 ring-offset-[var(--bg-surface)]",
+                      )}
+                      style={{ backgroundColor: isDark ? c.border : c.lightBg }}
+                    />
+                  ))}
+                </div>
+              </PopoverContent>
+            </Popover>
+
+            <span className="h-3.5 w-px bg-[var(--border-default)]" aria-hidden="true" />
+
+            <SimpleTooltip
+              label={snapToGrid ? "智能对齐与网格吸附已开启（点击关闭）" : "开启智能对齐与网格吸附"}
+              side="top"
+            >
               <button
                 type="button"
-                aria-label="切换网格吸附"
+                aria-label="切换智能对齐与网格吸附"
+                aria-pressed={snapToGrid}
                 onClick={() => setCanvasAppearance(graphId, { snapToGrid: !snapToGrid })}
                 className={cn(
-                  "h-6 px-2 rounded-full text-[11px] inline-flex items-center gap-1 transition-colors",
+                  "h-6 w-6 rounded-full inline-flex items-center justify-center transition-colors",
                   snapToGrid
-                    ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                     : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                 )}
               >
-                <Magnet className="h-3 w-3" />
-                Snap
+                <Magnet className="h-3.5 w-3.5" />
               </button>
             </SimpleTooltip>
-            <SimpleTooltip label="自由手绘涂鸦 (D)" side="top">
-              <button
-                type="button"
-                aria-label="快捷切换手绘模式"
-                onClick={() => setDrawingActive((v) => !v)}
-                className={cn(
-                  "h-6 px-2 rounded-full text-[11px] inline-flex items-center gap-1 transition-colors",
-                  drawingActive
-                    ? "bg-[var(--accent)] text-[var(--accent-ink)] font-medium"
-                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                <PenTool className="h-3 w-3" />
-                {strokes.length > 0 ? `涂鸦 ${strokes.length}` : "手绘"}
-              </button>
-            </SimpleTooltip>
+
+            {drawingActive || strokes.length > 0 ? (
+              <SimpleTooltip label={drawingActive ? "退出手绘 (D)" : "自由手绘 (D)"} side="top">
+                <button
+                  type="button"
+                  aria-label="手绘状态切换"
+                  aria-pressed={drawingActive}
+                  onClick={() => setDrawingActive((v) => !v)}
+                  className={cn(
+                    "h-6 px-1.5 rounded-full text-[11px] inline-flex items-center gap-1 tabular-nums transition-colors",
+                    drawingActive
+                      ? "bg-[var(--accent)] text-[var(--accent-ink)] font-medium"
+                      : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                  )}
+                >
+                  <PenTool className="h-3 w-3" />
+                  {strokes.length > 0 ? <span>{strokes.length}</span> : null}
+                </button>
+              </SimpleTooltip>
+            ) : null}
           </div>
         ) : null}
 
@@ -4038,15 +4186,15 @@ function RelationGraphCanvasInner({
           fitViewOptions={RF_FIT_VIEW_OPTIONS}
           minZoom={0.25}
           maxZoom={1.8}
+          zoomOnScroll
           zoomOnDoubleClick={false}
-          nodesDraggable
-          nodesConnectable
-          selectionOnDrag
-          panOnDrag={RF_PAN_ON_DRAG}
+          nodesDraggable={!spacePanning}
+          nodesConnectable={!spacePanning}
+          selectionOnDrag={!spacePanning}
+          panOnDrag={spacePanning ? true : RF_PAN_ON_DRAG}
           multiSelectionKeyCode="Shift"
-          deleteKeyCode={RF_DELETE_KEYS}
-          snapToGrid={snapToGrid}
-          snapGrid={RF_SNAP_GRID}
+          deleteKeyCode={editingNoteId ? null : RF_DELETE_KEYS}
+          snapToGrid={false}
           elevateNodesOnSelect
           onNodesChange={handleNodesChange}
           onSelectionChange={handleSelectionChange}
@@ -4054,6 +4202,7 @@ function RelationGraphCanvasInner({
           onConnect={handleConnect}
           onConnectEnd={handleConnectEnd}
           onNodeDragStart={handleNodeMouseLeave}
+          onNodeDrag={handleNodeDrag}
           onNodeDragStop={handleNodeDragStop}
           onMoveStart={handleNodeMouseLeave}
           onNodesDelete={handleNodesDelete}
@@ -4074,9 +4223,10 @@ function RelationGraphCanvasInner({
               color="var(--border-strong)"
             />
           ) : null}
+          <BoardSnapGuides guides={snapGuides} />
           <BoardDrawingLayer
             strokes={strokes}
-            active={drawingActive}
+            active={drawingActive && !spacePanning}
             tool={drawingTool}
             color={drawingColor}
             strokeWidth={drawingWidth}

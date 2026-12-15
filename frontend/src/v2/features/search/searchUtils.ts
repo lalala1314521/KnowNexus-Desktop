@@ -184,3 +184,53 @@ export function sliceSnippetRanges(
   if (cursor < length) segments.push({ text: text.slice(cursor), highlighted: false });
   return segments;
 }
+
+/**
+ * Highlight matched terms (extracted from backend highlight ranges or fallback query)
+ * inside an already-cleaned plain-text search snippet.
+ */
+export function highlightCleanSnippet(
+  cleanedText: string,
+  rawText: string,
+  ranges: SearchSnippet["ranges"] | undefined,
+  fallbackQuery?: string,
+  cleanToken?: (raw: string) => string,
+): SnippetSegment[] {
+  const cleaned = cleanedText.trim();
+  if (!cleaned) return [];
+
+  const termSet = new Set<string>();
+  for (const seg of sliceSnippetRanges(rawText, ranges)) {
+    if (!seg.highlighted) continue;
+    const token = (cleanToken ? cleanToken(seg.text) : seg.text).trim();
+    if (token.length > 0) termSet.add(token);
+  }
+  if (termSet.size === 0 && fallbackQuery) {
+    for (const part of fallbackQuery.trim().split(/\s+/)) {
+      if (part.length > 0) termSet.add(part);
+    }
+  }
+  if (termSet.size === 0) {
+    return [{ text: cleaned, highlighted: false }];
+  }
+
+  // Prefer longer matched phrases first so multi-word highlights don't fragment
+  const terms = Array.from(termSet).sort((a, b) => b.length - a.length);
+  const lowerClean = cleaned.toLowerCase();
+  const matchedRanges: Array<[number, number]> = [];
+  for (const term of terms) {
+    const needle = term.toLowerCase();
+    if (!needle) continue;
+    let from = 0;
+    while (from < lowerClean.length) {
+      const hit = lowerClean.indexOf(needle, from);
+      if (hit < 0) break;
+      matchedRanges.push([hit, hit + needle.length]);
+      from = hit + needle.length;
+    }
+  }
+  if (matchedRanges.length === 0) {
+    return [{ text: cleaned, highlighted: false }];
+  }
+  return sliceSnippetRanges(cleaned, matchedRanges);
+}

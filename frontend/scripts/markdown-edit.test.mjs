@@ -2,11 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   autoLinkPaste,
+  computeMinimalTextPatch,
   continueList,
+  createFallbackUndoBuffer,
   indentLines,
   toggleLinePrefix,
   wrapSelection,
 } from "../src/v2/lib/markdownEdit.ts";
+import {
+  hasRichHtmlSemantics,
+  htmlToCleanMarkdown,
+} from "../src/v2/lib/richPasteToMarkdown.ts";
 import { normalizeDisplayMarkdown } from "../src/v2/lib/markdownNormalize.ts";
 import {
   formatCompactSourcePath,
@@ -272,4 +278,106 @@ test("normalizeDisplayMarkdown converts HTML <img> tags and <Frame> wrappers whi
   assert.match(out, /!\[Inline SVG\]\(data:image\/svg\+xml,%3Csvg%20width='10'%20height='10'\/%3E\)/);
   assert.doesNotMatch(out, /<Frame>/);
   assert.match(out, /<img src="https:\/\/example\.com\/keep-raw\.png" alt="Raw" \/>/);
+});
+
+test("htmlToCleanMarkdown converts headings, emphasis, links, lists, blockquotes, code blocks and strips empty anchor links", () => {
+  const html = [
+    "<!--StartFragment-->",
+    "<style>.hidden { display: none; }</style>",
+    '<h1>系统架构 <a href="#arch">#</a></h1>',
+    '<h3>细节说明<a href="#details"></a><a href="#p">¶</a></h3>',
+    '<p>支持 <strong>加粗</strong>、<em>斜体</em>、<code>inline_code</code> 以及 <a href="https://example.com/docs">官方文档</a>。</p>',
+    '<p>忽略危险链接 <a href="javascript:alert(1)">安全文本</a> 和 1x1 像素 <img src="https://track.example/p.gif" width="1" height="1" alt="px" />，保留正文图 <img src="https://img.example/a.png" alt="架构图" />。</p>',
+    "<blockquote><p>这是一段引用内容。</p></blockquote>",
+    "<ul><li>第一条<ul><li>子项 A</li></ul></li><li>第二条</li></ul>",
+    "<ol><li>步骤一</li><li>步骤二</li></ol>",
+    '<pre><code class="language-ts">const x = 1;\n  return x + 2;</code></pre>',
+    "<!--EndFragment-->",
+  ].join("");
+
+  const md = htmlToCleanMarkdown(html);
+  assert.match(md, /^# 系统架构$/m);
+  assert.match(md, /^### 细节说明$/m);
+  assert.doesNotMatch(md, /\[#\]\(/);
+  assert.doesNotMatch(md, /\[\]\(/);
+  assert.doesNotMatch(md, /display: none/);
+  assert.match(md, /\*\*加粗\*\*、\*斜体\*、`inline_code` 以及 \[官方文档\]\(https:\/\/example\.com\/docs\)/);
+  assert.match(md, /忽略危险链接 安全文本/);
+  assert.doesNotMatch(md, /javascript:/);
+  assert.doesNotMatch(md, /track\.example/);
+  assert.match(md, /!\[架构图\]\(https:\/\/img\.example\/a\.png\)/);
+  assert.match(md, /^> 这是一段引用内容。$/m);
+  assert.match(md, /^- 第一条\n  - 子项 A\n- 第二条$/m);
+  assert.match(md, /^1\. 步骤一\n2\. 步骤二$/m);
+  assert.match(md, /```ts\nconst x = 1;\n  return x \+ 2;\n```/);
+});
+
+test("htmlToCleanMarkdown converts HTML tables to clean GFM tables and detects rich HTML semantics", () => {
+  const tableHtml = [
+    "<table>",
+    "<thead><tr><th>字段</th><th>说明</th><th>示例</th></tr></thead>",
+    "<tbody>",
+    "<tr><td><code>id</code></td><td>唯一标识</td><td>note_1</td></tr>",
+    "<tr><td><strong>title</strong></td><td>标题 | 别名</td><td>随记</td></tr>",
+    "</tbody>",
+    "</table>",
+  ].join("");
+
+  const md = htmlToCleanMarkdown(tableHtml);
+  assert.equal(
+    md,
+    [
+      "| 字段 | 说明 | 示例 |",
+      "| --- | --- | --- |",
+      "| `id` | 唯一标识 | note_1 |",
+      "| **title** | 标题 \\| 别名 | 随记 |",
+    ].join("\n"),
+  );
+
+  assert.equal(hasRichHtmlSemantics(tableHtml), true);
+  assert.equal(hasRichHtmlSemantics("<div><span>const a = 1;</span></div>"), false);
+  assert.equal(
+    hasRichHtmlSemantics('<span style="font-weight: 700">加粗文本</span>'),
+    true,
+  );
+  assert.equal(
+    htmlToCleanMarkdown('<span style="font-weight: 700">加粗文本</span>'),
+    "**加粗文本**",
+  );
+});
+
+test("computeMinimalTextPatch and createFallbackUndoBuffer support minimal diffs and 40-snapshot ring undo/redo", () => {
+  const patch = computeMinimalTextPatch("hello world!", "hello **world**!");
+  assert.deepEqual(patch, { start: 6, oldEnd: 11, inserted: "**world**" });
+
+  const buf = createFallbackUndoBuffer(3);
+  buf.push("n1", {
+    before: { text: "a", selectionStart: 1, selectionEnd: 1 },
+    after: { text: "ab", selectionStart: 2, selectionEnd: 2 },
+  });
+  buf.push("n1", {
+    before: { text: "ab", selectionStart: 2, selectionEnd: 2 },
+    after: { text: "abc", selectionStart: 3, selectionEnd: 3 },
+  });
+  buf.push("n1", {
+    before: { text: "abc", selectionStart: 3, selectionEnd: 3 },
+    after: { text: "abcd", selectionStart: 4, selectionEnd: 4 },
+  });
+  buf.push("n1", {
+    before: { text: "abcd", selectionStart: 4, selectionEnd: 4 },
+    after: { text: "abcde", selectionStart: 5, selectionEnd: 5 },
+  });
+
+  // Does not intercept if current text diverged (leaves native Ctrl+Z untouched)
+  assert.equal(buf.undo("n1", "user-typed-else"), null);
+
+  // Undoes up to ring limit (3 snapshots: abcd, abc, ab)
+  assert.equal(buf.undo("n1", "abcde")?.text, "abcd");
+  assert.equal(buf.undo("n1", "abcd")?.text, "abc");
+  assert.equal(buf.undo("n1", "abc")?.text, "ab");
+  assert.equal(buf.undo("n1", "ab"), null);
+
+  // Redo restores forward
+  assert.equal(buf.redo("n1", "ab")?.text, "abc");
+  assert.equal(buf.redo("n1", "abc")?.text, "abcd");
 });

@@ -19,6 +19,7 @@ import {
   remapAnnotationReferences,
 } from "../src/v2/lib/noteSyntax.ts";
 import { normalizeDisplayMarkdown } from "../src/v2/lib/markdownNormalize.ts";
+import { cleanPlainSummary, extractSourceDisplayMeta } from "../src/v2/lib/format.ts";
 import { sanitizeDetachedRoute } from "../src/v2/lib/desktopBridge.ts";
 import {
   buildNestedTagTree,
@@ -310,4 +311,42 @@ test("locateClueParagraph handles fenced code blocks, Markdown syntax, and dupli
   assert.match(dupHit.match, /第三段补充结论/);
 
   assert.equal(locateClueParagraph(doc, ["完全不存在的句子"]), null);
+});
+
+test("cleanPlainSummary strips markdown images, truncated CDN URLs, anchor links, embeds, HTML, and formatting", () => {
+  // Real-world scraped heading + truncated CDN image URL
+  assert.equal(
+    cleanPlainSummary("# Java虚拟机面试题 ![](https://cdn.xiaolincoding.com//pic..."),
+    "Java虚拟机面试题",
+  );
+  // Complete image + empty anchor link + regular link + wikilink embed + HTML + emphasis + table pipes
+  const noisy =
+    "![架构图](https://cdn.example.com/a(1).png) ## [#](https://example.com#sec) " +
+    "[Spring Boot](https://spring.io) 与 [[source:src-1|JVM 调优指南]]、[[concept:c-2\\|双亲委派]] " +
+    "<span>核心</span> **原理** `code_var` > 引用 | 列一 | 列二\n```java\nint x = 1;\n```";
+  const cleaned = cleanPlainSummary(noisy);
+  assert.equal(cleaned.includes("http"), false);
+  assert.equal(cleaned.includes("!["), false);
+  assert.equal(cleaned.includes("<span>"), false);
+  assert.equal(cleaned.includes("[[source:"), false);
+  assert.equal(cleaned.includes("**"), false);
+  assert.equal(cleaned.includes("```"), false);
+  assert.ok(cleaned.includes("Spring Boot"));
+  assert.ok(cleaned.includes("JVM 调优指南"));
+  assert.ok(cleaned.includes("双亲委派"));
+  assert.ok(cleaned.includes("code_var"));
+
+  // Truncation respects maxLen cleanly with ellipsis
+  assert.equal(cleanPlainSummary("一二三四五六七八九十", 6), "一二三四五…");
+  assert.equal(cleanPlainSummary(null), "");
+
+  // extractSourceDisplayMeta strips duplicate heading + truncated image cleanly
+  const meta = extractSourceDisplayMeta({
+    type: "md",
+    title: "Java虚拟机面试题",
+    source_name: "docs/jvm.md",
+    summary: "# Java虚拟机面试题 ![](https://cdn.xiaolincoding.com//pic... 内存模型与垃圾回收机制详解",
+  });
+  assert.equal(meta.displayTitle, "Java虚拟机面试题");
+  assert.equal(meta.excerpt, "内存模型与垃圾回收机制详解");
 });

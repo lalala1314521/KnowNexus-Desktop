@@ -3,6 +3,7 @@ import { api, ApiHttpError } from "../../api";
 import { desktopBridge } from "../lib/desktopBridge";
 import { remapAnnotationReferences } from "../lib/noteSyntax";
 import { registerAnnotationIdReconciler, type HighlightColor } from "./annotationStore";
+import { reportWriteFailure } from "./uiStore";
 
 export type HighlightStyle =
   | "highlight"
@@ -132,15 +133,38 @@ function syncAnnotationExtension(id: string, ext: AnnotationExtension): void {
       tags: ext.tags,
       pinned: Boolean(ext.pinned),
     })
-    .then(() => desktopBridge.window.emitStateSync("notes", id))
-    .catch(() => {
-      // Offline/local cache already holds the update.
+    .then(() => {
+      desktopBridge.window.emitStateSync("notes", id);
+    })
+    .catch((err) => {
+      reportWriteFailure({
+        scope: `notes:ext:${id}`,
+        title: "保存标注样式与标签失败",
+        error: err,
+        onRetry: () => syncAnnotationExtension(id, ext),
+      });
     });
 }
 
 const dirtyStandaloneNoteIds = new Set<string>();
 const pendingStandaloneSaves = new Map<string, number>();
 const inFlightTempLinkIds = new Set<string>();
+
+function deleteServerNoteLinkWithRetry(linkId: string, scope: string, title: string): void {
+  void api
+    .workspaceDeleteNoteLink(linkId)
+    .then(() => {
+      desktopBridge.window.emitStateSync("notes", linkId);
+    })
+    .catch((err) => {
+      reportWriteFailure({
+        scope,
+        title,
+        error: err,
+        onRetry: () => deleteServerNoteLinkWithRetry(linkId, scope, title),
+      });
+    });
+}
 
 function persistNoteLinkToServer(
   item: NoteRelationLink,
@@ -166,7 +190,7 @@ function persistNoteLinkToServer(
       if (!stillPresent) {
         // The link was removed locally before POST finished; delete the server copy too.
         if (saved.id) {
-          void api.workspaceDeleteNoteLink(saved.id).catch(() => {});
+          deleteServerNoteLinkWithRetry(saved.id, "notes:link:cleanup", "清理已移除笔记关联失败");
         }
         return;
       }
@@ -181,7 +205,19 @@ function persistNoteLinkToServer(
       }
       desktopBridge.window.emitStateSync("notes", saved.id);
     })
-    .catch(() => {})
+    .catch((err) => {
+      reportWriteFailure({
+        scope: "notes:link:create",
+        title: "保存笔记关联失败",
+        error: err,
+        onRetry: () => {
+          const latest = get().links.find((l) => l.id === item.id);
+          if (latest) {
+            persistNoteLinkToServer(latest, get, set);
+          }
+        },
+      });
+    })
     .finally(() => {
       inFlightTempLinkIds.delete(item.id);
     });
@@ -322,15 +358,26 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       savePersisted({ extensionsById: nextExt, standaloneNotes, links: nextLinks });
       set({ extensionsById: nextExt, links: nextLinks });
       if (persist && !isTemporaryAnnotationId(id)) {
-        void api
-          .workspaceDeleteAnnotationExtension(id)
-          .then(() => desktopBridge.window.emitStateSync("notes", id))
-          .catch(() => {});
+        const deleteExt = (): Promise<void> =>
+          api
+            .workspaceDeleteAnnotationExtension(id)
+            .then(() => {
+              desktopBridge.window.emitStateSync("notes", id);
+            })
+            .catch((err) => {
+              reportWriteFailure({
+                scope: "notes:ext:delete",
+                title: "删除标注扩展元数据失败",
+                error: err,
+                onRetry: () => deleteExt(),
+              });
+            });
+        void deleteExt();
       }
       if (persist) {
         for (const link of removedLinks) {
           if (!link.id.startsWith("nlink-")) {
-            void api.workspaceDeleteNoteLink(link.id).catch(() => {});
+            deleteServerNoteLinkWithRetry(link.id, "notes:link:delete", "删除标注关联失败");
           }
         }
       }
@@ -338,37 +385,57 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
 
     addStandaloneNote: (input) => {
       const note = createLocalNote(input);
-      void api
-        .workspaceCreateNote({
-          id: note.id,
-          title: note.title,
-          content: note.body,
-          color: note.color,
-          tags: note.tags,
-          pinned: Boolean(note.pinned),
-          source_id: note.sourceId ?? null,
-        })
-        .then(() => desktopBridge.window.emitStateSync("notes", note.id))
-        .catch(() => {});
+      const persistCreated = (): Promise<void> =>
+        api
+          .workspaceCreateNote({
+            id: note.id,
+            title: note.title,
+            content: note.body,
+            color: note.color,
+            tags: note.tags,
+            pinned: Boolean(note.pinned),
+            source_id: note.sourceId ?? null,
+          })
+          .then(() => {
+            desktopBridge.window.emitStateSync("notes", note.id);
+          })
+          .catch((err) => {
+            reportWriteFailure({
+              scope: "notes:create",
+              title: "保存新建笔记失败",
+              error: err,
+              onRetry: () => persistCreated(),
+            });
+          });
+      void persistCreated();
       return note;
     },
 
     addStandaloneNoteAsync: async (input) => {
       const note = createLocalNote(input);
+      const createPayload = {
+        id: note.id,
+        title: note.title,
+        content: note.body,
+        color: note.color,
+        tags: note.tags,
+        pinned: Boolean(note.pinned),
+        source_id: note.sourceId ?? null,
+        ...(input.spaceId ? { space_id: input.spaceId } : {}),
+      };
       try {
-        await api.workspaceCreateNote({
-          id: note.id,
-          title: note.title,
-          content: note.body,
-          color: note.color,
-          tags: note.tags,
-          pinned: Boolean(note.pinned),
-          source_id: note.sourceId ?? null,
-          ...(input.spaceId ? { space_id: input.spaceId } : {}),
-        });
+        await api.workspaceCreateNote(createPayload);
         desktopBridge.window.emitStateSync(input.spaceId ? "all" : "notes", note.id);
-      } catch {
-        // Local cache still holds the note if backend is temporarily offline.
+      } catch (err) {
+        reportWriteFailure({
+          scope: "notes:create",
+          title: "保存新建笔记失败",
+          error: err,
+          onRetry: async () => {
+            await api.workspaceCreateNote(createPayload);
+            desktopBridge.window.emitStateSync(input.spaceId ? "all" : "notes", note.id);
+          },
+        });
       }
       return note;
     },
@@ -425,7 +492,13 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
         }
         desktopBridge.window.emitStateSync("notes", id);
         return true;
-      } catch {
+      } catch (err) {
+        reportWriteFailure({
+          scope: `notes:update:${id}`,
+          title: "保存笔记修改失败",
+          error: err,
+          onRetry: () => void get().updateStandaloneNote(id, patch),
+        });
         return false;
       } finally {
         const remaining = (pendingStandaloneSaves.get(id) ?? 1) - 1;
@@ -444,7 +517,13 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       // Persist first: a failed request must not make the note vanish locally.
       try {
         await api.workspaceDeleteNote(id);
-      } catch {
+      } catch (err) {
+        reportWriteFailure({
+          scope: "notes:delete",
+          title: "删除笔记失败",
+          error: err,
+          onRetry: () => void get().removeStandaloneNote(id),
+        });
         return false;
       }
       const { extensionsById, standaloneNotes, links } = get();
@@ -488,10 +567,7 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       savePersisted({ extensionsById, standaloneNotes, links: nextLinks });
       set({ links: nextLinks });
       if (!linkId.startsWith("nlink-")) {
-        void api
-          .workspaceDeleteNoteLink(linkId)
-          .then(() => desktopBridge.window.emitStateSync("notes", linkId))
-          .catch(() => {});
+        deleteServerNoteLinkWithRetry(linkId, "notes:link:delete", "删除笔记关联失败");
       }
     },
 

@@ -6,6 +6,7 @@ type ErrorBoundaryProps = {
   children: ReactNode;
   variant?: "app" | "panel";
   title?: string;
+  onReset?: () => void;
   onClosePanel?: () => void;
   resetKey?: string | number | null;
 };
@@ -39,6 +40,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   private handleReset = () => {
     this.setState({ hasError: false, error: null });
+    this.props.onReset?.();
   };
 
   private handleGoHome = () => {
@@ -60,14 +62,14 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
     if (variant === "panel") {
       return (
-        <div className="h-full w-full flex flex-col items-center justify-center p-6 text-center bg-[var(--bg-app)]">
-          <div className="max-w-sm rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-sm space-y-3">
-            <span className="mx-auto h-10 w-10 rounded-full bg-[var(--danger-soft)] text-[var(--danger)] inline-flex items-center justify-center">
-              <AlertTriangle className="h-5 w-5" />
+        <div className="h-full w-full flex flex-col items-center justify-center p-4 text-center bg-[var(--bg-app)]">
+          <div className="max-w-sm w-full rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-sm space-y-3">
+            <span className="mx-auto h-9 w-9 rounded-full bg-[var(--danger-soft)] text-[var(--danger)] inline-flex items-center justify-center">
+              <AlertTriangle className="h-4 w-4" />
             </span>
             <div className="space-y-1">
               <p className="text-sm font-semibold text-[var(--ink-primary)]">
-                {title || "白板面板暂时遇到异常"}
+                {title || "本区域渲染异常"}
               </p>
               <p className="text-xs text-[var(--ink-muted)] break-words leading-relaxed">
                 {msg}
@@ -80,7 +82,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 className="h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 hover:opacity-90 transition-opacity"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                重新加载
+                重试加载
               </button>
               {onClosePanel ? (
                 <button

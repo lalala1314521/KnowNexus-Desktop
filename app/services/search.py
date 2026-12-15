@@ -1,10 +1,11 @@
-"""统一检索服务：版本化资料正文 + 随记/划线/白板/空间标题。
+"""统一检索服务：版本化资料正文 + 随记/划线/白板/空间全文索引。
 
 资料正文复用既有 ``source_index`` 的 CJK 二元组分词与 ``source_index_fts``
-（BM25 排序）。FTS 候选必须再经过归一化子串后验，避免 bigram 误召回；FTS
-不可用或查询过短时退回有界 ``instr`` 扫描，并在响应中如实标记
-``degraded=True``。其他类型只做参数化 LIKE 标题/正文匹配，并统一排除软删除
-数据。
+（BM25 排序）；随记、划线、白板与空间复用同一分词器写入统一虚表
+``workspace_search_fts``（BM25 标题加权，支持 ``title_only`` 列限定）。
+FTS 候选统一经过归一化子串后验，避免 bigram 误召回；FTS 不可用或查询过短
+（如单字 CJK、1–2 字符拉丁词）时自动退回有界扫描 / 参数化 LIKE 扫描，并在
+响应中如实标记 ``degraded=True``，同时始终排除软删除与归档数据。
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
+from app.memory import database
 from app.memory.database import get_connection
 from app.memory.repos import source_index_repo
 from app.services import source_index
@@ -54,6 +56,7 @@ SNIPPET_CONTEXT_CHARS = 40
 MAX_SNIPPETS_PER_ITEM = 2
 MAX_RANGES_PER_SNIPPET = 8
 TITLE_BONUS = 0.8
+MAX_BM25_BONUS = 0.5
 FILENAME_EXACT_BONUS = 2.6
 FILENAME_PREFIX_BONUS = 1.8
 FILENAME_SUBSTRING_BONUS = 1.2
@@ -200,15 +203,16 @@ def search(
     results: dict[str, list[dict]] = {name: [] for name in SEARCH_TYPES}
     degraded = False
     if "source" in selected:
-        results["source"], degraded = _search_sources(
+        results["source"], part_degraded = _search_sources(
             clean_query,
             normalized_query,
             space_scope=space_scope,
             cutoff_ts=cutoff_ts,
             title_only=clean_title_only,
         )
+        degraded = degraded or part_degraded
     if "note" in selected:
-        results["note"] = _search_notes(
+        results["note"], part_degraded = _search_notes(
             clean_query,
             normalized_query,
             space_scope=space_scope,
@@ -216,8 +220,9 @@ def search(
             sql_floor=sql_floor,
             title_only=clean_title_only,
         )
+        degraded = degraded or part_degraded
     if "annotation" in selected:
-        results["annotation"] = _search_annotations(
+        results["annotation"], part_degraded = _search_annotations(
             clean_query,
             normalized_query,
             space_scope=space_scope,
@@ -225,22 +230,25 @@ def search(
             sql_floor=sql_floor,
             title_only=clean_title_only,
         )
+        degraded = degraded or part_degraded
     if "graph" in selected:
-        results["graph"] = _search_graphs(
+        results["graph"], part_degraded = _search_graphs(
             clean_query,
             normalized_query,
             space_scope=space_scope,
             cutoff_ts=cutoff_ts,
             sql_floor=sql_floor,
         )
+        degraded = degraded or part_degraded
     if "space" in selected:
-        results["space"] = _search_spaces(
+        results["space"], part_degraded = _search_spaces(
             clean_query,
             normalized_query,
             space_scope=space_scope,
             cutoff_ts=cutoff_ts,
             sql_floor=sql_floor,
         )
+        degraded = degraded or part_degraded
 
     entries: list[tuple[str, dict]] = [
         (type_name, item)
@@ -1036,8 +1044,56 @@ def _occurrence_count(text: str, normalized_query: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 随记 / 划线 / 白板 / 空间
+# 随记 / 划线 / 白板 / 空间（统一 workspace_search_fts + 降级 LIKE 扫描）
 # ---------------------------------------------------------------------------
+
+
+def _workspace_fts_token_expr(token: str) -> str:
+    escaped = '"' + token.replace('"', '""') + '"'
+    if len(token) >= 3 and not _CJK_RUN.fullmatch(token):
+        return f"{escaped}*"
+    return escaped
+
+
+def _workspace_fts_match_query(tokens: list[str], *, title_only: bool) -> str:
+    terms = [_workspace_fts_token_expr(token) for token in tokens[:MAX_FTS_QUERY_TOKENS]]
+    if title_only:
+        return " AND ".join(f"title_tokens : {term}" for term in terms)
+    return " AND ".join(terms)
+
+
+def _has_significant_symbol(query: str) -> bool:
+    """判断查询是否包含除空白外的非字母数字字符（如 %、_、标点）。"""
+    normalized = unicodedata.normalize("NFKC", query or "").casefold()
+    return any(not ch.isalnum() and not ch.isspace() for ch in normalized)
+
+
+def _nfkc_casefold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text or "").casefold()
+
+
+def _matches_query_text(
+    text: str,
+    query: str,
+    normalized_query: str,
+    *,
+    has_symbol: bool,
+) -> bool:
+    if not text:
+        return False
+    if has_symbol:
+        return _nfkc_casefold(query) in _nfkc_casefold(text)
+    if not normalized_query:
+        return False
+    return normalized_query in _normalize_text(text)
+
+
+def _can_use_workspace_fts(query: str, tokens: list[str]) -> bool:
+    return (
+        bool(tokens)
+        and len(tokens) <= MAX_FTS_QUERY_TOKENS
+        and not _is_short_query(query)
+    )
 
 
 def _search_notes(
@@ -1048,61 +1104,120 @@ def _search_notes(
     cutoff_ts: float | None = None,
     sql_floor: str | None = None,
     title_only: bool = False,
-) -> list[dict]:
+) -> tuple[list[dict], bool]:
     if space_scope is not None:
         if not space_scope["exists"]:
-            return []
+            return [], False
         if not space_scope["note_ids"] and not space_scope["source_ids"]:
-            return []
+            return [], False
 
-    pattern = _like_pattern(query)
-    clauses = ["deleted_at IS NULL"]
-    params: list[Any] = []
-    if title_only:
-        clauses.append("title LIKE ? ESCAPE '!'")
-        params.append(pattern)
+    tokens = source_index._lexical_tokens(query)
+    has_symbol = _has_significant_symbol(query)
+    rows: list[Any] | None = None
+    used_fts = False
+    degraded = False
+
+    if _can_use_workspace_fts(query, tokens):
+        match_expr = _workspace_fts_match_query(tokens, title_only=title_only)
+        clauses = [
+            "workspace_search_fts MATCH ?",
+            "workspace_search_fts.entity_type = 'note'",
+            "n.deleted_at IS NULL",
+        ]
+        params: list[Any] = [match_expr]
+        if space_scope is not None:
+            space_parts: list[str] = []
+            if space_scope["note_ids"]:
+                sorted_note_ids = sorted(space_scope["note_ids"])
+                space_parts.append(f"n.id IN ({','.join('?' for _ in sorted_note_ids)})")
+                params.extend(sorted_note_ids)
+            if space_scope["source_ids"]:
+                sorted_source_ids = sorted(space_scope["source_ids"])
+                space_parts.append(f"n.source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+                params.extend(sorted_source_ids)
+            clauses.append(f"({' OR '.join(space_parts)})")
+        if sql_floor:
+            clauses.append("COALESCE(n.updated_at, n.created_at) >= ?")
+            params.append(sql_floor)
+        params.append(FTS_CANDIDATE_LIMIT)
+
+        conn = get_connection()
+        try:
+            if database.workspace_fts_available(conn):
+                rows = conn.execute(
+                    f"""SELECT n.id, n.title, n.content, n.created_at, n.updated_at,
+                               -bm25(workspace_search_fts, 0.0, 0.0, 3.0, 1.0) AS fts_score
+                        FROM workspace_search_fts
+                        JOIN standalone_notes n
+                          ON n.id = workspace_search_fts.entity_id
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY bm25(workspace_search_fts, 0.0, 0.0, 3.0, 1.0),
+                                 n.updated_at DESC, n.id ASC
+                        LIMIT ?""",
+                    params,
+                ).fetchall()
+                used_fts = True
+            else:
+                degraded = True
+        except Exception:
+            logger.exception("随记 FTS5 检索失败，退回 LIKE 扫描")
+            rows = None
+            degraded = True
+        finally:
+            conn.close()
     else:
-        clauses.append("(title LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')")
-        params.extend((pattern, pattern))
+        degraded = True
 
-    if space_scope is not None:
-        space_parts: list[str] = []
-        if space_scope["note_ids"]:
-            sorted_note_ids = sorted(space_scope["note_ids"])
-            space_parts.append(f"id IN ({','.join('?' for _ in sorted_note_ids)})")
-            params.extend(sorted_note_ids)
-        if space_scope["source_ids"]:
-            sorted_source_ids = sorted(space_scope["source_ids"])
-            space_parts.append(f"source_id IN ({','.join('?' for _ in sorted_source_ids)})")
-            params.extend(sorted_source_ids)
-        clauses.append(f"({' OR '.join(space_parts)})")
+    if rows is None:
+        degraded = True
+        pattern = _like_pattern(query)
+        clauses = ["deleted_at IS NULL"]
+        params = []
+        if title_only:
+            clauses.append("title LIKE ? ESCAPE '!'")
+            params.append(pattern)
+        else:
+            clauses.append("(title LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')")
+            params.extend((pattern, pattern))
 
-    if sql_floor:
-        clauses.append("COALESCE(updated_at, created_at) >= ?")
-        params.append(sql_floor)
+        if space_scope is not None:
+            space_parts = []
+            if space_scope["note_ids"]:
+                sorted_note_ids = sorted(space_scope["note_ids"])
+                space_parts.append(f"id IN ({','.join('?' for _ in sorted_note_ids)})")
+                params.extend(sorted_note_ids)
+            if space_scope["source_ids"]:
+                sorted_source_ids = sorted(space_scope["source_ids"])
+                space_parts.append(f"source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+                params.extend(sorted_source_ids)
+            clauses.append(f"({' OR '.join(space_parts)})")
 
-    sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
-    order_clause = (
-        "ORDER BY updated_at DESC, id ASC"
-        if title_only
-        else "ORDER BY (CASE WHEN title LIKE ? ESCAPE '!' THEN 0 ELSE 1 END), updated_at DESC, id ASC"
-    )
-    if not title_only:
-        params.append(pattern)
-    params.append(sql_limit)
+        if sql_floor:
+            clauses.append("COALESCE(updated_at, created_at) >= ?")
+            params.append(sql_floor)
 
-    conn = get_connection()
-    try:
-        rows = conn.execute(
-            f"""SELECT id, title, content, created_at, updated_at
-                FROM standalone_notes
-                WHERE {' AND '.join(clauses)}
-                {order_clause}
-                LIMIT ?""",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
+        sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
+        order_clause = (
+            "ORDER BY updated_at DESC, id ASC"
+            if title_only
+            else "ORDER BY (CASE WHEN title LIKE ? ESCAPE '!' THEN 0 ELSE 1 END), updated_at DESC, id ASC"
+        )
+        if not title_only:
+            params.append(pattern)
+        params.append(sql_limit)
+
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                f"""SELECT id, title, content, created_at, updated_at
+                    FROM standalone_notes
+                    WHERE {' AND '.join(clauses)}
+                    {order_clause}
+                    LIMIT ?""",
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
 
     items: list[dict] = []
     for row in rows:
@@ -1110,8 +1225,14 @@ def _search_notes(
             continue
         title = str(row["title"] or "").strip()
         content = row["content"] or ""
-        title_hit = bool(normalized_query) and normalized_query in _normalize_text(title)
-        content_hit = False if title_only else (bool(normalized_query) and normalized_query in _normalize_text(content))
+        title_hit = _matches_query_text(title, query, normalized_query, has_symbol=has_symbol)
+        content_hit = (
+            False
+            if title_only
+            else _matches_query_text(content, query, normalized_query, has_symbol=has_symbol)
+        )
+        if used_fts and not title_hit and not content_hit:
+            continue
         display_title = title or _preview(content, 60) or "未命名随记"
         snippets: list[dict] = []
         if content_hit:
@@ -1120,18 +1241,19 @@ def _search_notes(
             snippets = _text_snippets(title, normalized_query)
         if not snippets:
             snippets = [{"text": display_title, "ranges": _find_occurrences(display_title, normalized_query, MAX_RANGES_PER_SNIPPET)}]
+        bm25_score = float(row["fts_score"]) if used_fts else None
         items.append(
             {
                 "id": row["id"],
                 "title": display_title,
                 "subtitle": "随记",
-                "score": _item_score("note", row["updated_at"], title_hit),
+                "score": _item_score("note", row["updated_at"], title_hit, bm25_score=bm25_score),
                 "updated_at": row["updated_at"],
                 "snippets": snippets,
             }
         )
     items.sort(key=_item_sort_key)
-    return items[:PER_TYPE_LIMIT]
+    return items[:PER_TYPE_LIMIT], degraded
 
 
 def _search_annotations(
@@ -1142,64 +1264,126 @@ def _search_annotations(
     cutoff_ts: float | None = None,
     sql_floor: str | None = None,
     title_only: bool = False,
-) -> list[dict]:
+) -> tuple[list[dict], bool]:
     if space_scope is not None:
         if not space_scope["exists"]:
-            return []
+            return [], False
         if not space_scope["annotation_ids"] and not space_scope["source_ids"]:
-            return []
+            return [], False
 
-    pattern = _like_pattern(query)
-    clauses = ["a.deleted_at IS NULL"]
-    params: list[Any] = []
-    if title_only:
-        clauses.append("a.quote LIKE ? ESCAPE '!'")
-        params.append(pattern)
+    tokens = source_index._lexical_tokens(query)
+    has_symbol = _has_significant_symbol(query)
+    rows: list[Any] | None = None
+    used_fts = False
+    degraded = False
+
+    if _can_use_workspace_fts(query, tokens):
+        match_expr = _workspace_fts_match_query(tokens, title_only=title_only)
+        clauses = [
+            "workspace_search_fts MATCH ?",
+            "workspace_search_fts.entity_type = 'annotation'",
+            "a.deleted_at IS NULL",
+        ]
+        params: list[Any] = [match_expr]
+        if space_scope is not None:
+            space_parts: list[str] = []
+            if space_scope["annotation_ids"]:
+                sorted_ann_ids = sorted(space_scope["annotation_ids"])
+                space_parts.append(f"a.id IN ({','.join('?' for _ in sorted_ann_ids)})")
+                params.extend(sorted_ann_ids)
+            if space_scope["source_ids"]:
+                sorted_source_ids = sorted(space_scope["source_ids"])
+                space_parts.append(f"a.source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+                params.extend(sorted_source_ids)
+            clauses.append(f"({' OR '.join(space_parts)})")
+        if sql_floor:
+            clauses.append("COALESCE(a.updated_at, a.created_at) >= ?")
+            params.append(sql_floor)
+        params.append(FTS_CANDIDATE_LIMIT)
+
+        conn = get_connection()
+        try:
+            if database.workspace_fts_available(conn):
+                rows = conn.execute(
+                    f"""SELECT a.id, a.source_id, a.source_version_id, a.quote, a.note,
+                               a.char_start, a.char_end, a.created_at, a.updated_at,
+                               d.title AS source_title, d.source_name,
+                               -bm25(workspace_search_fts, 0.0, 0.0, 3.0, 1.0) AS fts_score
+                        FROM workspace_search_fts
+                        JOIN source_annotations a
+                          ON a.id = workspace_search_fts.entity_id
+                        LEFT JOIN source_documents d ON d.id = a.source_id
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY bm25(workspace_search_fts, 0.0, 0.0, 3.0, 1.0),
+                                 a.updated_at DESC, a.id ASC
+                        LIMIT ?""",
+                    params,
+                ).fetchall()
+                used_fts = True
+            else:
+                degraded = True
+        except Exception:
+            logger.exception("划线批注 FTS5 检索失败，退回 LIKE 扫描")
+            rows = None
+            degraded = True
+        finally:
+            conn.close()
     else:
-        clauses.append("(a.quote LIKE ? ESCAPE '!' OR a.note LIKE ? ESCAPE '!')")
-        params.extend((pattern, pattern))
+        degraded = True
 
-    if space_scope is not None:
-        space_parts: list[str] = []
-        if space_scope["annotation_ids"]:
-            sorted_ann_ids = sorted(space_scope["annotation_ids"])
-            space_parts.append(f"a.id IN ({','.join('?' for _ in sorted_ann_ids)})")
-            params.extend(sorted_ann_ids)
-        if space_scope["source_ids"]:
-            sorted_source_ids = sorted(space_scope["source_ids"])
-            space_parts.append(f"a.source_id IN ({','.join('?' for _ in sorted_source_ids)})")
-            params.extend(sorted_source_ids)
-        clauses.append(f"({' OR '.join(space_parts)})")
+    if rows is None:
+        degraded = True
+        pattern = _like_pattern(query)
+        clauses = ["a.deleted_at IS NULL"]
+        params = []
+        if title_only:
+            clauses.append("a.quote LIKE ? ESCAPE '!'")
+            params.append(pattern)
+        else:
+            clauses.append("(a.quote LIKE ? ESCAPE '!' OR a.note LIKE ? ESCAPE '!')")
+            params.extend((pattern, pattern))
 
-    if sql_floor:
-        clauses.append("COALESCE(a.updated_at, a.created_at) >= ?")
-        params.append(sql_floor)
+        if space_scope is not None:
+            space_parts = []
+            if space_scope["annotation_ids"]:
+                sorted_ann_ids = sorted(space_scope["annotation_ids"])
+                space_parts.append(f"a.id IN ({','.join('?' for _ in sorted_ann_ids)})")
+                params.extend(sorted_ann_ids)
+            if space_scope["source_ids"]:
+                sorted_source_ids = sorted(space_scope["source_ids"])
+                space_parts.append(f"a.source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+                params.extend(sorted_source_ids)
+            clauses.append(f"({' OR '.join(space_parts)})")
 
-    sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
-    order_clause = (
-        "ORDER BY a.updated_at DESC, a.id ASC"
-        if title_only
-        else "ORDER BY (CASE WHEN a.quote LIKE ? ESCAPE '!' THEN 0 ELSE 1 END), a.updated_at DESC, a.id ASC"
-    )
-    if not title_only:
-        params.append(pattern)
-    params.append(sql_limit)
+        if sql_floor:
+            clauses.append("COALESCE(a.updated_at, a.created_at) >= ?")
+            params.append(sql_floor)
 
-    conn = get_connection()
-    try:
-        rows = conn.execute(
-            f"""SELECT a.id, a.source_id, a.source_version_id, a.quote, a.note,
-                       a.char_start, a.char_end, a.created_at, a.updated_at,
-                       d.title AS source_title, d.source_name
-                FROM source_annotations a
-                LEFT JOIN source_documents d ON d.id = a.source_id
-                WHERE {' AND '.join(clauses)}
-                {order_clause}
-                LIMIT ?""",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
+        sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
+        order_clause = (
+            "ORDER BY a.updated_at DESC, a.id ASC"
+            if title_only
+            else "ORDER BY (CASE WHEN a.quote LIKE ? ESCAPE '!' THEN 0 ELSE 1 END), a.updated_at DESC, a.id ASC"
+        )
+        if not title_only:
+            params.append(pattern)
+        params.append(sql_limit)
+
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                f"""SELECT a.id, a.source_id, a.source_version_id, a.quote, a.note,
+                           a.char_start, a.char_end, a.created_at, a.updated_at,
+                           d.title AS source_title, d.source_name
+                    FROM source_annotations a
+                    LEFT JOIN source_documents d ON d.id = a.source_id
+                    WHERE {' AND '.join(clauses)}
+                    {order_clause}
+                    LIMIT ?""",
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
 
     items: list[dict] = []
     for row in rows:
@@ -1207,8 +1391,14 @@ def _search_annotations(
             continue
         quote = row["quote"] or ""
         note = row["note"] or ""
-        quote_hit = bool(normalized_query) and normalized_query in _normalize_text(quote)
-        note_hit = False if title_only else (bool(normalized_query) and normalized_query in _normalize_text(note))
+        quote_hit = _matches_query_text(quote, query, normalized_query, has_symbol=has_symbol)
+        note_hit = (
+            False
+            if title_only
+            else _matches_query_text(note, query, normalized_query, has_symbol=has_symbol)
+        )
+        if used_fts and not quote_hit and not note_hit:
+            continue
         title = _preview(quote, 60) or "划线摘录"
         snippets: list[dict] = []
         if quote_hit:
@@ -1223,18 +1413,19 @@ def _search_annotations(
         if not snippets:
             snippets = [{"text": title, "ranges": _find_occurrences(title, normalized_query, MAX_RANGES_PER_SNIPPET)}]
         subtitle = str(row["source_title"] or row["source_name"] or "").strip() or "资料划线"
+        bm25_score = float(row["fts_score"]) if used_fts else None
         items.append(
             {
                 "id": row["id"],
                 "title": title,
                 "subtitle": subtitle,
-                "score": _item_score("annotation", row["updated_at"], quote_hit),
+                "score": _item_score("annotation", row["updated_at"], quote_hit, bm25_score=bm25_score),
                 "updated_at": row["updated_at"],
                 "snippets": snippets,
             }
         )
     items.sort(key=_item_sort_key)
-    return items[:PER_TYPE_LIMIT]
+    return items[:PER_TYPE_LIMIT], degraded
 
 
 def _attach_annotation_span(snippet: dict, row: dict) -> None:
@@ -1254,48 +1445,107 @@ def _search_graphs(
     space_scope: dict[str, Any] | None = None,
     cutoff_ts: float | None = None,
     sql_floor: str | None = None,
-) -> list[dict]:
+) -> tuple[list[dict], bool]:
     if space_scope is not None:
         if not space_scope["exists"]:
-            return []
+            return [], False
         if not space_scope["graph_ids"] and not space_scope["source_ids"]:
-            return []
+            return [], False
 
-    pattern = _like_pattern(query)
-    clauses = ["archived_at IS NULL", "title LIKE ? ESCAPE '!'"]
-    params: list[Any] = [pattern]
+    tokens = source_index._lexical_tokens(query)
+    has_symbol = _has_significant_symbol(query)
+    rows: list[Any] | None = None
+    used_fts = False
+    degraded = False
 
-    if space_scope is not None:
-        space_parts: list[str] = []
-        if space_scope["graph_ids"]:
-            sorted_graph_ids = sorted(space_scope["graph_ids"])
-            space_parts.append(f"id IN ({','.join('?' for _ in sorted_graph_ids)})")
-            params.extend(sorted_graph_ids)
-        if space_scope["source_ids"]:
-            sorted_source_ids = sorted(space_scope["source_ids"])
-            space_parts.append(f"source_id IN ({','.join('?' for _ in sorted_source_ids)})")
-            params.extend(sorted_source_ids)
-        clauses.append(f"({' OR '.join(space_parts)})")
+    if _can_use_workspace_fts(query, tokens):
+        match_expr = _workspace_fts_match_query(tokens, title_only=True)
+        clauses = [
+            "workspace_search_fts MATCH ?",
+            "workspace_search_fts.entity_type = 'graph'",
+            "g.archived_at IS NULL",
+        ]
+        params: list[Any] = [match_expr]
+        if space_scope is not None:
+            space_parts: list[str] = []
+            if space_scope["graph_ids"]:
+                sorted_graph_ids = sorted(space_scope["graph_ids"])
+                space_parts.append(f"g.id IN ({','.join('?' for _ in sorted_graph_ids)})")
+                params.extend(sorted_graph_ids)
+            if space_scope["source_ids"]:
+                sorted_source_ids = sorted(space_scope["source_ids"])
+                space_parts.append(f"g.source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+                params.extend(sorted_source_ids)
+            clauses.append(f"({' OR '.join(space_parts)})")
+        if sql_floor:
+            clauses.append("COALESCE(g.updated_at, g.created_at) >= ?")
+            params.append(sql_floor)
+        params.append(FTS_CANDIDATE_LIMIT)
 
-    if sql_floor:
-        clauses.append("COALESCE(updated_at, created_at) >= ?")
-        params.append(sql_floor)
+        conn = get_connection()
+        try:
+            if database.workspace_fts_available(conn):
+                rows = conn.execute(
+                    f"""SELECT g.id, g.title, g.created_at, g.updated_at,
+                               -bm25(workspace_search_fts, 0.0, 0.0, 3.0, 1.0) AS fts_score
+                        FROM workspace_search_fts
+                        JOIN knowledge_graphs g
+                          ON g.id = workspace_search_fts.entity_id
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY bm25(workspace_search_fts, 0.0, 0.0, 3.0, 1.0),
+                                 g.updated_at DESC, g.id ASC
+                        LIMIT ?""",
+                    params,
+                ).fetchall()
+                used_fts = True
+            else:
+                degraded = True
+        except Exception:
+            logger.exception("白板 FTS5 检索失败，退回 LIKE 扫描")
+            rows = None
+            degraded = True
+        finally:
+            conn.close()
+    else:
+        degraded = True
 
-    sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
-    params.append(sql_limit)
+    if rows is None:
+        degraded = True
+        pattern = _like_pattern(query)
+        clauses = ["archived_at IS NULL", "title LIKE ? ESCAPE '!'"]
+        params = [pattern]
 
-    conn = get_connection()
-    try:
-        rows = conn.execute(
-            f"""SELECT id, title, created_at, updated_at
-                FROM knowledge_graphs
-                WHERE {' AND '.join(clauses)}
-                ORDER BY updated_at DESC, id ASC
-                LIMIT ?""",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
+        if space_scope is not None:
+            space_parts = []
+            if space_scope["graph_ids"]:
+                sorted_graph_ids = sorted(space_scope["graph_ids"])
+                space_parts.append(f"id IN ({','.join('?' for _ in sorted_graph_ids)})")
+                params.extend(sorted_graph_ids)
+            if space_scope["source_ids"]:
+                sorted_source_ids = sorted(space_scope["source_ids"])
+                space_parts.append(f"source_id IN ({','.join('?' for _ in sorted_source_ids)})")
+                params.extend(sorted_source_ids)
+            clauses.append(f"({' OR '.join(space_parts)})")
+
+        if sql_floor:
+            clauses.append("COALESCE(updated_at, created_at) >= ?")
+            params.append(sql_floor)
+
+        sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
+        params.append(sql_limit)
+
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                f"""SELECT id, title, created_at, updated_at
+                    FROM knowledge_graphs
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY updated_at DESC, id ASC
+                    LIMIT ?""",
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
 
     items: list[dict] = []
     for row in rows:
@@ -1303,22 +1553,25 @@ def _search_graphs(
             continue
         title = str(row["title"] or "").strip()
         display_title = title or "未命名白板"
-        title_hit = bool(normalized_query) and normalized_query in _normalize_text(title)
+        title_hit = _matches_query_text(title, query, normalized_query, has_symbol=has_symbol)
+        if used_fts and not title_hit:
+            continue
         snippets = _text_snippets(title, normalized_query) if title else []
         if not snippets:
             snippets = [{"text": display_title, "ranges": _find_occurrences(display_title, normalized_query, MAX_RANGES_PER_SNIPPET)}]
+        bm25_score = float(row["fts_score"]) if used_fts else None
         items.append(
             {
                 "id": row["id"],
                 "title": display_title,
                 "subtitle": "白板",
-                "score": _item_score("graph", row["updated_at"], title_hit),
+                "score": _item_score("graph", row["updated_at"], title_hit, bm25_score=bm25_score),
                 "updated_at": row["updated_at"],
                 "snippets": snippets,
             }
         )
     items.sort(key=_item_sort_key)
-    return items[:PER_TYPE_LIMIT]
+    return items[:PER_TYPE_LIMIT], degraded
 
 
 def _search_spaces(
@@ -1328,37 +1581,88 @@ def _search_spaces(
     space_scope: dict[str, Any] | None = None,
     cutoff_ts: float | None = None,
     sql_floor: str | None = None,
-) -> list[dict]:
+) -> tuple[list[dict], bool]:
     if space_scope is not None and not space_scope["exists"]:
-        return []
+        return [], False
 
-    pattern = _like_pattern(query)
-    clauses = ["deleted_at IS NULL", "name LIKE ? ESCAPE '!'"]
-    params: list[Any] = [pattern]
+    tokens = source_index._lexical_tokens(query)
+    has_symbol = _has_significant_symbol(query)
+    rows: list[Any] | None = None
+    used_fts = False
+    degraded = False
 
-    if space_scope is not None:
-        clauses.append("id = ?")
-        params.append(space_scope["id"])
+    if _can_use_workspace_fts(query, tokens):
+        match_expr = _workspace_fts_match_query(tokens, title_only=True)
+        clauses = [
+            "workspace_search_fts MATCH ?",
+            "workspace_search_fts.entity_type = 'space'",
+            "s.deleted_at IS NULL",
+        ]
+        params: list[Any] = [match_expr]
+        if space_scope is not None:
+            clauses.append("s.id = ?")
+            params.append(space_scope["id"])
+        if sql_floor:
+            clauses.append("COALESCE(s.updated_at, s.created_at) >= ?")
+            params.append(sql_floor)
+        params.append(FTS_CANDIDATE_LIMIT)
 
-    if sql_floor:
-        clauses.append("COALESCE(updated_at, created_at) >= ?")
-        params.append(sql_floor)
+        conn = get_connection()
+        try:
+            if database.workspace_fts_available(conn):
+                rows = conn.execute(
+                    f"""SELECT s.id, s.name, s.created_at, s.updated_at,
+                               -bm25(workspace_search_fts, 0.0, 0.0, 3.0, 1.0) AS fts_score
+                        FROM workspace_search_fts
+                        JOIN spaces s
+                          ON s.id = workspace_search_fts.entity_id
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY bm25(workspace_search_fts, 0.0, 0.0, 3.0, 1.0),
+                                 s.updated_at DESC, s.id ASC
+                        LIMIT ?""",
+                    params,
+                ).fetchall()
+                used_fts = True
+            else:
+                degraded = True
+        except Exception:
+            logger.exception("空间 FTS5 检索失败，退回 LIKE 扫描")
+            rows = None
+            degraded = True
+        finally:
+            conn.close()
+    else:
+        degraded = True
 
-    sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
-    params.append(sql_limit)
+    if rows is None:
+        degraded = True
+        pattern = _like_pattern(query)
+        clauses = ["deleted_at IS NULL", "name LIKE ? ESCAPE '!'"]
+        params = [pattern]
 
-    conn = get_connection()
-    try:
-        rows = conn.execute(
-            f"""SELECT id, name, created_at, updated_at
-                FROM spaces
-                WHERE {' AND '.join(clauses)}
-                ORDER BY updated_at DESC, id ASC
-                LIMIT ?""",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
+        if space_scope is not None:
+            clauses.append("id = ?")
+            params.append(space_scope["id"])
+
+        if sql_floor:
+            clauses.append("COALESCE(updated_at, created_at) >= ?")
+            params.append(sql_floor)
+
+        sql_limit = PER_TYPE_LIMIT * 2 if cutoff_ts is not None else PER_TYPE_LIMIT
+        params.append(sql_limit)
+
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                f"""SELECT id, name, created_at, updated_at
+                    FROM spaces
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY updated_at DESC, id ASC
+                    LIMIT ?""",
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
 
     items: list[dict] = []
     for row in rows:
@@ -1366,22 +1670,25 @@ def _search_spaces(
             continue
         name = str(row["name"] or "").strip()
         display_title = name or "未命名空间"
-        title_hit = bool(normalized_query) and normalized_query in _normalize_text(name)
+        title_hit = _matches_query_text(name, query, normalized_query, has_symbol=has_symbol)
+        if used_fts and not title_hit:
+            continue
         snippets = _text_snippets(name, normalized_query) if name else []
         if not snippets:
             snippets = [{"text": display_title, "ranges": _find_occurrences(display_title, normalized_query, MAX_RANGES_PER_SNIPPET)}]
+        bm25_score = float(row["fts_score"]) if used_fts else None
         items.append(
             {
                 "id": row["id"],
                 "title": display_title,
                 "subtitle": "空间",
-                "score": _item_score("space", row["updated_at"], title_hit),
+                "score": _item_score("space", row["updated_at"], title_hit, bm25_score=bm25_score),
                 "updated_at": row["updated_at"],
                 "snippets": snippets,
             }
         )
     items.sort(key=_item_sort_key)
-    return items[:PER_TYPE_LIMIT]
+    return items[:PER_TYPE_LIMIT], degraded
 
 
 # ---------------------------------------------------------------------------
@@ -1510,10 +1817,26 @@ def _freshness_bonus(updated_at: Any) -> float:
     return MAX_FRESHNESS_BONUS / (1.0 + age_days / FRESHNESS_HALF_LIFE_DAYS)
 
 
-def _item_score(type_name: str, updated_at: Any, title_hit: bool) -> float:
+def _bm25_bonus(bm25_score: float | None) -> float:
+    if bm25_score is None:
+        return 0.0
+    positive = max(0.0, float(bm25_score))
+    if positive <= 0.0:
+        return 0.0
+    return MAX_BM25_BONUS * (positive / (1.0 + positive))
+
+
+def _item_score(
+    type_name: str,
+    updated_at: Any,
+    title_hit: bool,
+    *,
+    bm25_score: float | None = None,
+) -> float:
     score = TYPE_WEIGHTS[type_name]
     if title_hit:
         score += TITLE_BONUS
+    score += _bm25_bonus(bm25_score)
     score += _freshness_bonus(updated_at)
     return round(score, 6)
 

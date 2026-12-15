@@ -36,6 +36,7 @@ import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
 import {
   cleanDisplayTitle,
+  cleanPlainSummary,
   extractSourceDisplayMeta,
   formatCompactSourcePath,
   formatShortDate,
@@ -201,22 +202,28 @@ export default function HomePage() {
         return {
           id: `hl-${hl.id}`,
           kind: "note",
-          title: hl.quote.slice(0, 56),
-          excerpt: hl.note || cleanDisplayTitle(src?.title || src?.source_name, "原文摘录"),
+          title: cleanPlainSummary(hl.quote, 56) || "原文摘录",
+          excerpt: hl.note
+            ? cleanPlainSummary(hl.note, 90)
+            : cleanDisplayTitle(src?.title || src?.source_name, "原文摘录"),
           accent: "var(--accent)",
-          badge: "摘录随记",
+          badge: "摘录",
           onClick: () => openHighlight(hl),
         };
       }),
-      ...standaloneNotes.map((sn): OrbitCardItem => ({
-        id: `sn-${sn.id}`,
-        kind: "note",
-        title: sn.title || sn.body.slice(0, 48),
-        excerpt: sn.title ? sn.body : "",
-        accent: "var(--ink-muted)",
-        badge: "随手记",
-        onClick: () => navigate(`/notes?id=${encodeURIComponent(sn.id)}`),
-      })),
+      ...standaloneNotes.map((sn): OrbitCardItem => {
+        const cleanTitle = cleanPlainSummary(sn.title, 48);
+        const cleanBody = cleanPlainSummary(sn.body, 90);
+        return {
+          id: `sn-${sn.id}`,
+          kind: "note",
+          title: cleanTitle || cleanPlainSummary(sn.body, 48) || "未命名随记",
+          excerpt: cleanTitle ? cleanBody : "",
+          accent: "var(--ink-muted)",
+          badge: "随记",
+          onClick: () => navigate(`/notes?id=${encodeURIComponent(sn.id)}`),
+        };
+      }),
     ];
     return {
       orbitItems: selectOrbitBatch(sourceCards, noteCards, orbitBatch, ORBIT_SLOT_COUNT),
@@ -254,8 +261,8 @@ export default function HomePage() {
       const src = sourceById.get(hl.sourceId);
       out.push({
         id: hl.id,
-        text: hl.quote,
-        subtext: hl.note,
+        text: cleanPlainSummary(hl.quote, 180) || hl.quote,
+        subtext: cleanPlainSummary(hl.note, 120),
         isHighlight: true,
         updatedAt: hl.updatedAt,
         sourceLabel: cleanDisplayTitle(src?.title || src?.source_name, "原文摘录"),
@@ -263,13 +270,15 @@ export default function HomePage() {
       });
     }
     for (const sn of standaloneNotes.slice(0, 6)) {
+      const cleanTitle = cleanPlainSummary(sn.title, 60);
+      const cleanBody = cleanPlainSummary(sn.body, 160);
       out.push({
         id: sn.id,
-        text: sn.title ? `${sn.title} — ${sn.body}` : sn.body,
+        text: cleanTitle && cleanBody ? `${cleanTitle} — ${cleanBody}` : cleanTitle || cleanBody || "未命名随记",
         subtext: sn.tags.map((t) => `#${t}`).join(" "),
         isHighlight: false,
         updatedAt: sn.updatedAt,
-        sourceLabel: "独立随记",
+        sourceLabel: "随记",
         onOpen: () => navigate(`/notes?id=${encodeURIComponent(sn.id)}`),
       });
     }
@@ -339,17 +348,14 @@ export default function HomePage() {
     if (!preferred) return null;
 
     const lastTurn = preferred.turns[preferred.turns.length - 1];
-    const previewRaw = (lastTurn?.text || "")
-      .replace(/[#>*`[\]()]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
+    const previewRaw = cleanPlainSummary(lastTurn?.text, 120);
     const rolePrefix = lastTurn?.role === "user" ? "问：" : "答：";
     const userRounds = preferred.turns.filter((t) => t.role === "user").length;
     const roundCount = Math.max(1, userRounds || Math.ceil(preferred.turns.length / 2));
 
     return {
       threadId: preferred.threadId,
-      title: cleanDisplayTitle(sessionDisplayTitle(preferred), "AI 伴读会话"),
+      title: cleanDisplayTitle(sessionDisplayTitle(preferred), "伴读会话"),
       preview: previewRaw ? `${rolePrefix}${previewRaw}` : "点击接续当前伴读对话",
       roundCount,
     };
@@ -403,7 +409,7 @@ export default function HomePage() {
     addStandaloneNote({ body, color: "sky" });
     setQuickNoteBody("");
     setQuickNoteOpen(false);
-    pushToast({ kind: "success", title: "已收入随记墙" });
+    pushToast({ kind: "success", title: "已收入笔记库" });
   };
 
   return (
@@ -432,21 +438,24 @@ export default function HomePage() {
             ref={heroRef}
             onPointerMove={handleHeroPointerMove}
             onPointerLeave={handleHeroPointerLeave}
-            className="v2-home-hero px-6 sm:px-10 pt-8 pb-10"
+            className="v2-home-hero"
           >
             <div className="absolute inset-0 pointer-events-none">
               <WatercolorHeroWash tone="explore" />
             </div>
             <OrbitCardsRing items={orbitItems} batchKey={orbitBatch} />
 
-            <div className="relative z-10 w-full max-w-xl mx-auto flex flex-col items-center text-center space-y-5">
+            <div
+              data-orbit-safe-zone="true"
+              className="relative z-10 w-full max-w-xl mx-auto flex flex-col items-center text-center space-y-5"
+            >
               <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink-primary)] leading-tight">
                 探索下一个灵感脉络
               </h2>
 
               {/* Expressive Omni Search Dock */}
               <form onSubmit={handleSearchSubmit} className="w-full max-w-xl">
-                <div className="v2-cosmos-pill px-4 rounded-full flex items-center gap-2.5">
+                <div className="v2-search-capsule px-4 rounded-full flex items-center gap-2.5">
                   {searchFetching && searchQuery.trim() ? (
                     <Loader2 className="h-4 w-4 text-[var(--accent)] animate-spin shrink-0" />
                   ) : (
@@ -459,7 +468,7 @@ export default function HomePage() {
                       window.setTimeout(() => setSearchFocused(false), 160);
                     }}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="搜索文件名、正文、随记或划线… 支持模糊匹配"
+                    placeholder="搜索资料标题、正文、随记或划线… 支持模糊匹配"
                     aria-label="检索知识库，回车查看全部搜索结果"
                     className="flex-1 min-w-0 bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
                   />
@@ -482,15 +491,15 @@ export default function HomePage() {
                       ⌘K
                     </kbd>
                   )}
-                  <SimpleTooltip label="向 AI 伴读提问">
+                  <SimpleTooltip label="向伴读提问">
                     <button
                       type="button"
-                      aria-label="向 AI 提问"
+                      aria-label="向伴读提问"
                       onClick={askWithQuery}
                       className="v2-pressable h-8 px-3 rounded-full inline-flex items-center gap-1 bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] text-xs font-medium shrink-0"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span>问 AI</span>
+                      <span>问伴读</span>
                     </button>
                   </SimpleTooltip>
                 </div>
@@ -585,9 +594,10 @@ export default function HomePage() {
                             {cleanDisplayTitle(entry.item.title, "未命名条目")}
                           </p>
                           <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                            {entry.item.snippets[0]?.text ||
-                              entry.item.subtitle ||
-                              "点击打开命中位置"}
+                            {cleanPlainSummary(
+                              entry.item.snippets[0]?.text || entry.item.subtitle,
+                              140,
+                            ) || "点击打开命中位置"}
                           </p>
                         </button>
                       ))}
@@ -600,8 +610,8 @@ export default function HomePage() {
                     <div className="v2-reveal-card rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-4 flex items-center justify-between gap-3">
                       <p className="text-xs text-[var(--ink-secondary)]">
                         {searchError
-                          ? "检索服务暂不可用，按回车进入搜索页重试，或让 AI 语义检索全部资料。"
-                          : "未找到字面匹配的本地条目，按回车进入搜索页，或让 AI 语义检索全部资料。"}
+                          ? "检索服务暂不可用，按回车进入搜索页重试，或让伴读语义检索全部资料。"
+                          : "未找到字面匹配的本地条目，按回车进入搜索页，或让伴读语义检索全部资料。"}
                       </p>
                       <Button size="sm" variant="secondary" onClick={askWithQuery}>
                         语义提问
@@ -643,7 +653,7 @@ export default function HomePage() {
                     进入线索白板
                   </Button>
                   {totalOrbitPool > ORBIT_SLOT_COUNT ? (
-                    <SimpleTooltip label={`共 ${totalOrbitPool} 项，切换下一组环岛卡片`}>
+                    <SimpleTooltip label={`共 ${totalOrbitPool} 项，换一批展示内容`}>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -687,24 +697,21 @@ export default function HomePage() {
                 </form>
               ) : null}
 
-              {/* Compact One-Click Resume Card: Last Reading Progress + Recent AI Companion */}
+              {/* Compact One-Click Resume Card: Last Reading Progress + Recent Companion */}
               {!searchQuery.trim() && (resumeReading || resumeAsk) ? (
                 <div
                   aria-label="继续研读快捷续读卡"
                   className="v2-reveal-card v2-glass-island w-full max-w-xl rounded-2xl border border-[var(--border-default)] text-left overflow-hidden"
                 >
                   <div
-                    className={
-                      resumeReading && resumeAsk
-                        ? "grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-default)]"
-                        : "grid grid-cols-1"
-                    }
+                    className="v2-resume-grid"
+                    data-dual={resumeReading && resumeAsk ? "true" : "false"}
                   >
                     {resumeReading ? (
                       <button
                         type="button"
                         onClick={() => openSource(resumeReading.source)}
-                        className="group p-3.5 text-left hover:bg-[var(--bg-hover)]/60 transition-colors flex flex-col justify-between gap-2 min-w-0"
+                        className="group p-3.5 text-left hover:bg-[var(--bg-hover)] transition-colors flex flex-col justify-between gap-2 min-w-0"
                       >
                         <div className="space-y-1.5 min-w-0">
                           <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -746,13 +753,13 @@ export default function HomePage() {
                       <button
                         type="button"
                         onClick={() => handleResumeAsk(resumeAsk.threadId)}
-                        className="group p-3.5 text-left hover:bg-[var(--bg-hover)]/60 transition-colors flex flex-col justify-between gap-2 min-w-0"
+                        className="group p-3.5 text-left hover:bg-[var(--bg-hover)] transition-colors flex flex-col justify-between gap-2 min-w-0"
                       >
                         <div className="space-y-1 min-w-0">
                           <div className="flex items-center justify-between gap-2 text-[11px]">
                             <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-muted)]">
                               <MessageSquare className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                              <span>最近 AI 伴读</span>
+                              <span>最近伴读</span>
                             </span>
                             <span className="tabular-nums text-[var(--ink-muted)] shrink-0">
                               {resumeAsk.roundCount} 轮对话
@@ -780,7 +787,7 @@ export default function HomePage() {
           </section>
 
           {/* Below-the-Fold Clean Workspace Stream (adaptive up to 27" monitors) */}
-          <div style={{ maxWidth: 1440 }} className="mx-auto px-5 sm:px-8 pb-14 space-y-10">
+          <div className="v2-home-stream mx-auto px-5 sm:px-8">
             {/* Continue Reading */}
             <section className="space-y-3.5">
               <div className="flex items-center justify-between gap-2">
@@ -812,7 +819,7 @@ export default function HomePage() {
                     放入第一份论文、笔记或网页文章
                   </h3>
                   <p className="text-sm text-[var(--ink-secondary)] max-w-md mx-auto leading-relaxed">
-                    支持直接把 PDF、DOCX、Markdown、HTML 或本地 Markdown 笔记库拖进窗口，开启无边框精读与 AI 伴读。
+                    支持直接把 PDF、DOCX、Markdown、HTML 或本地 Markdown 笔记库拖进窗口，开启无边框精读与伴读。
                   </p>
                   <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
                     <Plus className="h-3.5 w-3.5" />
@@ -831,7 +838,7 @@ export default function HomePage() {
                         key={source.id}
                         type="button"
                         onClick={() => openSource(source)}
-                        className="v2-soft-card group p-4 text-left flex flex-col justify-between min-h-36"
+                        className="v2-soft-card v2-home-source-card group p-4 text-left flex flex-col justify-between"
                       >
                         <div className="space-y-2">
                           <div className="flex items-center justify-between gap-2 text-xs">
@@ -879,9 +886,9 @@ export default function HomePage() {
               )}
             </section>
 
-            {/* Bottom 2-Column Row: Recent Notes & Recent Investigation Boards */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-              <section className="lg:col-span-7 space-y-3.5">
+            {/* Bottom 2-Column Row: Recent Notes & Recent Clue Boards */}
+            <div className="v2-home-bottom-grid">
+              <section className="space-y-3.5 min-w-0">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
                     <AssociativeGlyph kind="notes" />
@@ -901,7 +908,7 @@ export default function HomePage() {
                 {recentNotes.length === 0 ? (
                   <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-6 flex flex-wrap items-center justify-between gap-3">
                     <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-                      阅读时划词标注，或点上方「记一条随记」，所有想法会自动汇总于此并支持点击直跳原文。
+                      阅读时划线批注，或点上方「记一条随记」，所有想法会自动汇总于此并支持点击直跳原文。
                     </p>
                     <Button size="sm" variant="secondary" onClick={() => setQuickNoteOpen(true)}>
                       记第一条随记
@@ -941,7 +948,7 @@ export default function HomePage() {
                 )}
               </section>
 
-              <section className="lg:col-span-5 space-y-3.5">
+              <section className="space-y-3.5 min-w-0">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
                     <AssociativeGlyph kind="board" />

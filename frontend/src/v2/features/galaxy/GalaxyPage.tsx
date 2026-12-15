@@ -35,114 +35,91 @@ import { CompactSelect } from "../../components/ui/Select";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { errorMessage, extractSourceDisplayMeta, formatShortDate, masteryLabel, relationTypeLabel } from "../../lib/format";
+import { errorMessage, extractSourceDisplayMeta, formatShortDate, relationTypeLabel } from "../../lib/format";
 import { buildKnowledgeHref } from "../../lib/navigation";
+import { extractObjectEmbeds } from "../../lib/noteSyntax";
+import { useBoardStore } from "../../stores/boardStore";
+import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import {
   EDGE_PALETTE,
   GalaxySigmaCanvas,
   type CommunitySummary,
+  type ConceptInsightTier,
   type GalaxyCanvasHandle,
 } from "./GalaxySigmaCanvas";
 
-interface MasteryPresentation {
-  reviewed: boolean;
+interface ConceptInsightPresentation {
+  tier: ConceptInsightTier;
   badgeLabel: string;
+  shortLabel: string;
   badgeVariant: BadgeVariant;
-  retrievabilityPct: number | null;
-  stageSteps: number;
-  reviewCount: number;
-  toneColor: string;
+  mentionCount: number;
+  sourceCount: number | null;
+  degree: number;
+  noteCiteCount: number;
+  inCuratedBoard: boolean;
   hintText: string;
 }
 
-function describeMastery(mastery?: Concept["mastery"]): MasteryPresentation {
-  const raw = mastery?.mastery;
-  const reviewCount = typeof mastery?.review_count === "number" ? mastery.review_count : 0;
-  const rawRet = mastery?.retrievability;
-  const retPct =
-    typeof rawRet === "number" && Number.isFinite(rawRet)
-      ? Math.round(Math.max(0, Math.min(1, rawRet)) * 100)
-      : null;
-  const hasReviewed = (Boolean(raw) && raw !== "unseen") || retPct != null || reviewCount > 0;
+function describeConceptInsight(input: {
+  mentionCount: number;
+  sourceCount: number | null;
+  degree: number;
+  noteCiteCount: number;
+  inCuratedBoard: boolean;
+}): ConceptInsightPresentation {
+  const { mentionCount, sourceCount, degree, noteCiteCount, inCuratedBoard } = input;
+  const isSettled = noteCiteCount > 0 || inCuratedBoard;
+  const isCrossSourceHub = (sourceCount ?? mentionCount) >= 2 || degree >= 3;
 
-  if (!hasReviewed) {
+  if (isSettled) {
+    const hintText =
+      noteCiteCount > 0 && inCuratedBoard
+        ? `已被 ${noteCiteCount} 条随记双链引用，并纳入线索白板沉淀。`
+        : noteCiteCount > 0
+          ? `已被 ${noteCiteCount} 条随记通过 [[双链]] 引用沉淀。`
+          : "已纳入线索白板并形成整理结构，可结合原文继续深挖。";
     return {
-      reviewed: false,
-      badgeLabel: "已收录",
-      badgeVariant: "neutral",
-      retrievabilityPct: null,
-      stageSteps: 0,
-      reviewCount: 0,
-      toneColor: "var(--ink-muted)",
-      hintText: "已收录入个人概念图谱，可结合原文持续追问梳理",
-    };
-  }
-
-  if (raw === "forgotten" || raw === "weak") {
-    return {
-      reviewed: true,
-      badgeLabel: masteryLabel(raw),
-      badgeVariant: raw === "forgotten" ? "danger" : "warning",
-      retrievabilityPct: retPct,
-      stageSteps: 1,
-      reviewCount,
-      toneColor: "var(--warn)",
-      hintText: "可结合原文证据重新梳理核心脉络",
-    };
-  }
-
-  if (raw === "stable" || raw === "strong") {
-    return {
-      reviewed: true,
-      badgeLabel: masteryLabel(raw),
+      tier: "settled",
+      badgeLabel: "已沉淀",
+      shortLabel: "已沉淀",
       badgeVariant: "success",
-      retrievabilityPct: retPct,
-      stageSteps: raw === "strong" ? 4 : 3,
-      reviewCount,
-      toneColor: "var(--ok)",
-      hintText: raw === "strong" ? "已与多篇资料建立稳固关联" : "理解结构较为稳固",
+      mentionCount,
+      sourceCount,
+      degree,
+      noteCiteCount,
+      inCuratedBoard,
+      hintText,
     };
   }
 
-  if (raw === "new" || raw === "learning" || raw === "medium") {
+  if (isCrossSourceHub) {
     return {
-      reviewed: true,
-      badgeLabel: masteryLabel(raw),
-      badgeVariant: "brand",
-      retrievabilityPct: retPct,
-      stageSteps: raw === "medium" ? 2 : 1,
-      reviewCount,
-      toneColor: "var(--accent)",
-      hintText: "正在形成跨文档联结，可在工作台继续深挖",
+      tier: "hub",
+      badgeLabel: "跨资料枢纽·待整理",
+      shortLabel: "待整理",
+      badgeVariant: "warning",
+      mentionCount,
+      sourceCount,
+      degree,
+      noteCiteCount,
+      inCuratedBoard,
+      hintText: "跨多处脉络高频出现，建议通过随记双链或线索白板系统沉淀。",
     };
   }
-
-  const inferredStage =
-    retPct == null ? 1 : retPct >= 85 ? 4 : retPct >= 70 ? 3 : retPct >= 45 ? 2 : 1;
-  const inferredVariant: BadgeVariant =
-    retPct == null ? "brand" : retPct >= 70 ? "success" : retPct >= 45 ? "brand" : "warning";
-  const inferredTone =
-    retPct == null
-      ? "var(--accent)"
-      : retPct >= 70
-        ? "var(--ok)"
-        : retPct >= 45
-          ? "var(--accent)"
-          : "var(--warn)";
 
   return {
-    reviewed: true,
-    badgeLabel: raw ? masteryLabel(raw) : retPct != null && retPct < 50 ? "待深挖" : "已联结",
-    badgeVariant: inferredVariant,
-    retrievabilityPct: retPct,
-    stageSteps: inferredStage,
-    reviewCount,
-    toneColor: inferredTone,
-    hintText:
-      retPct != null && retPct < 50
-        ? "可结合原文证据继续深化理解"
-        : "已与资料库建立联结，可持续深挖",
+    tier: "collected",
+    badgeLabel: "已收录",
+    shortLabel: "已收录",
+    badgeVariant: "neutral",
+    mentionCount,
+    sourceCount,
+    degree,
+    noteCiteCount,
+    inCuratedBoard,
+    hintText: "已收录入概念星图，可结合伴读追问来龙去脉或核对来源白板。",
   };
 }
 
@@ -153,6 +130,8 @@ export default function GalaxyPage() {
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const pushToast = useUiStore((s) => s.pushToast);
+  const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
+  const boardsByGraph = useBoardStore((s) => s.byGraph);
 
   const selectedId = params.get("concept");
   const { data: conceptDetail, isLoading: detailLoading } = useConceptDetailQuery(selectedId);
@@ -192,21 +171,79 @@ export default function GalaxyPage() {
   const links = data?.links ?? [];
   const domains = data?.domains ?? [];
 
-  const connectedConceptIds = useMemo(() => {
+  const { connectedConceptIds, degreeByConceptId } = useMemo(() => {
     const validIds = new Set(concepts.map((c) => c.id));
     const connected = new Set<string>();
+    const degrees = new Map<string, number>();
+    const seenPairs = new Set<string>();
     for (const l of links) {
       if (
         l.from_concept !== l.to_concept &&
         validIds.has(l.from_concept) &&
         validIds.has(l.to_concept)
       ) {
+        const pairKey = `${l.from_concept}__${l.to_concept}`;
+        if (seenPairs.has(pairKey)) continue;
+        seenPairs.add(pairKey);
         connected.add(l.from_concept);
         connected.add(l.to_concept);
+        degrees.set(l.from_concept, (degrees.get(l.from_concept) ?? 0) + 1);
+        degrees.set(l.to_concept, (degrees.get(l.to_concept) ?? 0) + 1);
       }
     }
-    return connected;
+    return { connectedConceptIds: connected, degreeByConceptId: degrees };
   }, [concepts, links]);
+
+  const { noteCiteCountByConceptId, boardCitedConceptIds, curatedGraphIds } = useMemo(() => {
+    const noteCounts = new Map<string, number>();
+    for (const note of standaloneNotes) {
+      const citedInNote = new Set<string>();
+      for (const embed of extractObjectEmbeds(note.body)) {
+        if (embed.kind === "concept") citedInNote.add(embed.id);
+      }
+      for (const cid of citedInNote) {
+        noteCounts.set(cid, (noteCounts.get(cid) ?? 0) + 1);
+      }
+    }
+    const boardCited = new Set<string>();
+    const curatedGraphs = new Set<string>();
+    for (const [graphId, overlay] of Object.entries(boardsByGraph)) {
+      const hasBoardWork =
+        overlay.groups.length > 0 ||
+        overlay.pinnedNotes.length > 0 ||
+        overlay.customEdges.length > 0 ||
+        overlay.stages.length > 0 ||
+        Object.keys(overlay.positions).length > 0;
+      if (hasBoardWork) curatedGraphs.add(graphId);
+      for (const pinned of overlay.pinnedNotes) {
+        for (const embed of extractObjectEmbeds(pinned.body)) {
+          if (embed.kind === "concept") boardCited.add(embed.id);
+        }
+      }
+    }
+    return {
+      noteCiteCountByConceptId: noteCounts,
+      boardCitedConceptIds: boardCited,
+      curatedGraphIds: curatedGraphs,
+    };
+  }, [standaloneNotes, boardsByGraph]);
+
+  const insightTierById = useMemo<Record<string, ConceptInsightTier>>(() => {
+    const tiers: Record<string, ConceptInsightTier> = {};
+    for (const c of concepts) {
+      const info = describeConceptInsight({
+        mentionCount: c.mention_count ?? 1,
+        sourceCount: null,
+        degree: degreeByConceptId.get(c.id) ?? 0,
+        noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
+        inCuratedBoard:
+          boardCitedConceptIds.has(c.id) ||
+          Boolean(c.source_graph_id && curatedGraphIds.has(c.source_graph_id)),
+      });
+      tiers[c.id] = info.tier;
+    }
+    return tiers;
+  }, [concepts, degreeByConceptId, noteCiteCountByConceptId, boardCitedConceptIds, curatedGraphIds]);
 
   const connectedCount = connectedConceptIds.size;
   const isolatedCount = Math.max(0, concepts.length - connectedCount);
@@ -309,11 +346,32 @@ export default function GalaxyPage() {
     return null;
   }, [selectedConcept, conceptCommunityMap, domainNameById]);
 
-  const selectedMasteryInfo = useMemo(() => {
+  const selectedConceptInsight = useMemo(() => {
     if (!selectedConcept) return null;
-    const activeMastery = conceptDetail?.concept?.mastery ?? selectedConcept.mastery;
-    return describeMastery(activeMastery);
-  }, [selectedConcept, conceptDetail]);
+    const mentions = conceptDetail?.mentions ?? [];
+    const distinctSources =
+      mentions.length > 0
+        ? new Set(mentions.map((m) => m.source_id || m.graph_id)).size
+        : null;
+    const inCuratedBoard =
+      boardCitedConceptIds.has(selectedConcept.id) ||
+      Boolean(selectedConcept.source_graph_id && curatedGraphIds.has(selectedConcept.source_graph_id)) ||
+      mentions.some((m) => curatedGraphIds.has(m.graph_id));
+    return describeConceptInsight({
+      mentionCount: conceptDetail?.concept?.mention_count ?? selectedConcept.mention_count ?? mentions.length,
+      sourceCount: distinctSources,
+      degree: degreeByConceptId.get(selectedConcept.id) ?? conceptDetail?.links.length ?? 0,
+      noteCiteCount: noteCiteCountByConceptId.get(selectedConcept.id) ?? 0,
+      inCuratedBoard,
+    });
+  }, [
+    selectedConcept,
+    conceptDetail,
+    degreeByConceptId,
+    noteCiteCountByConceptId,
+    boardCitedConceptIds,
+    curatedGraphIds,
+  ]);
 
   const filteredConcepts = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -599,11 +657,11 @@ export default function GalaxyPage() {
                   title={librarySources.length > 0 ? "概念星图尚未点亮" : "还没有全局概念"}
                   description={
                     librarySources.length > 0
-                      ? `资料库已有 ${librarySources.length} 份资料，尚未提取跨文档概念脉络。打开任意资料并点击顶栏「提取线索」，即可将核心概念与跨文档关联汇聚到星图中。`
-                      : "导入资料并生成知识脉络后，跨文档的概念网络会自动在这里汇聚成概念星图。"
+                      ? `资料库已有 ${librarySources.length} 份资料，尚未提取跨资料概念脉络。打开任意资料并点击顶栏「提取线索」，即可将核心概念与跨资料关联汇聚到星图中。`
+                      : "导入资料并生成知识脉络后，跨资料的概念网络会自动在这里汇聚成概念星图。"
                   }
                   action={
-                    <div className="flex flex-col items-center gap-3.5 max-w-lg">
+                    <div className="flex flex-col items-center gap-3.5 max-w-xl">
                       {librarySources.length > 0 ? (
                         <div className="flex flex-wrap items-center justify-center gap-1.5">
                           {librarySources.slice(0, 5).map((src) => {
@@ -656,7 +714,7 @@ export default function GalaxyPage() {
             ) : viewMode === "list" ? (
               <div className="h-full overflow-y-auto py-6 px-4 sm:px-8 max-w-4xl mx-auto space-y-3">
             <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
-              <label className="relative flex-1 min-w-48">
+              <label className="relative flex-1 min-w-44">
                 <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   value={query}
@@ -730,7 +788,15 @@ export default function GalaxyPage() {
               ) : (
                 filteredConcepts.map((c) => {
                   const active = c.id === selectedId;
-                  const mastery = describeMastery(c.mastery);
+                  const insight = describeConceptInsight({
+                    mentionCount: c.mention_count ?? 1,
+                    sourceCount: null,
+                    degree: degreeByConceptId.get(c.id) ?? 0,
+                    noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
+                    inCuratedBoard:
+                      boardCitedConceptIds.has(c.id) ||
+                      Boolean(c.source_graph_id && curatedGraphIds.has(c.source_graph_id)),
+                  });
                   return (
                     <button
                       key={c.id}
@@ -752,13 +818,9 @@ export default function GalaxyPage() {
                         ) : null}
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        <Badge variant={mastery.badgeVariant}>
-                          {mastery.retrievabilityPct != null
-                            ? `${mastery.badgeLabel} ${mastery.retrievabilityPct}%`
-                            : mastery.badgeLabel}
-                        </Badge>
+                        <Badge variant={insight.badgeVariant}>{insight.badgeLabel}</Badge>
                         <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-                          {c.mention_count ?? 0} 次提及
+                          {insight.degree} 连线 · {insight.mentionCount} 次出现
                         </span>
                       </div>
                     </button>
@@ -781,6 +843,7 @@ export default function GalaxyPage() {
             selectedId={selectedId}
             pathNodeIds={pathResult?.nodeIds ?? []}
             pathEdgeIds={pathResult?.edgeIds ?? []}
+            insightTierById={insightTierById}
             onSelect={selectConcept}
             onCommunitiesChange={setCommunities}
             onConceptCommunityMapChange={setConceptCommunityMap}
@@ -792,7 +855,7 @@ export default function GalaxyPage() {
         {concepts.length > 0 && viewMode === "canvas" ? (
           <aside
             aria-label="星图图例与搜索"
-            className="absolute top-3.5 right-3.5 z-10 w-64 sm:w-72 v2-glass-bar rounded-2xl text-[var(--ink-primary)] overflow-hidden"
+            className="absolute top-3 right-3 z-10 w-64 sm:w-72 v2-glass-bar rounded-2xl text-[var(--ink-primary)] overflow-hidden"
             style={{
               maxWidth: "calc(100vw - 1.75rem)",
             }}
@@ -886,22 +949,22 @@ export default function GalaxyPage() {
                       className="mt-1 inline-block h-3 w-3 rotate-45 border-2 border-[var(--ink-primary)] bg-transparent shrink-0"
                     />
                     <div className="leading-snug space-y-1">
-                      <p className="font-medium text-[var(--ink-primary)]">知识概念节点</p>
+                      <p className="font-medium text-[var(--ink-primary)]">概念</p>
                       <p className="text-xs text-[var(--ink-muted)]">
-                        矿石色：领域 / 社区 · 大小：关联与提及
+                        矿石色：领域 · 大小：连接度与出现频次
                       </p>
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-xs text-[var(--ink-secondary)]">
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5 text-xs text-[var(--ink-secondary)]">
                         <span className="inline-flex items-center gap-1">
                           <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--warn)] inline-block" />
-                          待深挖
+                          跨资料枢纽
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--ok)] inline-block" />
-                          已稳固
+                          已沉淀
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <i className="h-2.5 w-2.5 rotate-45 border border-[var(--border-strong)] inline-block" />
-                          仅收录
+                          已收录
                         </span>
                       </div>
                     </div>
@@ -1025,7 +1088,7 @@ export default function GalaxyPage() {
                   </label>
 
                   {searchMatches.length > 0 ? (
-                    <ul className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] divide-y divide-[var(--border-default)] max-h-36 overflow-y-auto">
+                    <ul className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] divide-y divide-[var(--border-default)] max-h-40 overflow-y-auto">
                       {searchMatches.map((c) => (
                         <li key={c.id}>
                           <button
@@ -1053,7 +1116,7 @@ export default function GalaxyPage() {
 
         {/* Bottom-Center Cinematic Growth Replay Dock */}
         {timelapseActive && viewMode === "canvas" && chronologicalConcepts.length > 0 ? (
-          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-full max-w-md sm:max-w-lg px-3 pointer-events-none">
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-full max-w-md sm:max-w-xl px-3 pointer-events-none">
             <div className="pointer-events-auto v2-glass-bar rounded-2xl px-4 py-3 space-y-2.5 shadow-lg v2-spotlight-enter">
               {/* Cinematic Real-Time Subtitle */}
               {latestLitConcept ? (
@@ -1248,7 +1311,7 @@ export default function GalaxyPage() {
           </div>
 
           {/* Right Concept Inspector Drawer (Smooth Right-Edge Slide-In) */}
-          {selectedConcept && selectedMasteryInfo ? (
+          {selectedConcept && selectedConceptInsight ? (
             <aside
               aria-label="概念详情"
               data-side="right"
@@ -1286,31 +1349,45 @@ export default function GalaxyPage() {
                         <span className="truncate max-w-36">{selectedCommunity.label}</span>
                       </Badge>
                     ) : null}
-                    <Badge variant={selectedMasteryInfo.badgeVariant}>
-                      {selectedMasteryInfo.badgeLabel}
+                    <Badge variant={selectedConceptInsight.badgeVariant}>
+                      {selectedConceptInsight.badgeLabel}
                     </Badge>
                     <Badge variant="neutral" className="tabular-nums">
-                      提及 {selectedConcept.mention_count ?? 0} 次
+                      连接度 {selectedConceptInsight.degree}
                     </Badge>
                   </div>
                 </div>
 
-                {/* Deep Inquiry & Source Traceability Card (Replaces Legacy Review Redirect) */}
+                {/* Deep-Reader Knowledge-Graph Insights & Inquiry Entry */}
                 <section
-                  aria-label="概念深挖与伴读入口"
+                  aria-label="概念洞察与伴读入口"
                   className="v2-section-group p-3.5 space-y-3"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-[var(--ink-secondary)]">
-                      关联度与研读入口
-                    </span>
-                    <span className="text-xs font-semibold tabular-nums text-[var(--ink-primary)]">
-                      出现 {selectedConcept.mention_count ?? 0} 次
-                    </span>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2 py-1.5">
+                      <p className="text-[11px] text-[var(--ink-muted)]">跨资料频次</p>
+                      <p className="mt-0.5 text-xs font-semibold tabular-nums text-[var(--ink-primary)]">
+                        {selectedConceptInsight.sourceCount != null
+                          ? `${selectedConceptInsight.sourceCount} 篇`
+                          : `${selectedConceptInsight.mentionCount} 次`}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2 py-1.5">
+                      <p className="text-[11px] text-[var(--ink-muted)]">沉淀状态</p>
+                      <p className="mt-0.5 text-xs font-semibold text-[var(--ink-primary)] truncate">
+                        {selectedConceptInsight.shortLabel}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2 py-1.5">
+                      <p className="text-[11px] text-[var(--ink-muted)]">关联连接度</p>
+                      <p className="mt-0.5 text-xs font-semibold tabular-nums text-[var(--ink-primary)]">
+                        {selectedConceptInsight.degree} 条
+                      </p>
+                    </div>
                   </div>
 
                   <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                    在个人资料库中追问该概念的来龙去脉，或直接跳转下方来源白板核对原文证据。
+                    {selectedConceptInsight.hintText}
                   </p>
 
                   <div className="space-y-2">
@@ -1319,7 +1396,7 @@ export default function GalaxyPage() {
                       className="v2-pressable w-full h-9 px-3.5 rounded-full inline-flex items-center justify-center gap-2 text-xs font-semibold bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] transition-colors"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span>AI 伴读深挖此概念</span>
+                      <span>伴读深挖此概念</span>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </Link>
                     {conceptDetail && conceptDetail.mentions.length > 0 ? (
@@ -1340,7 +1417,7 @@ export default function GalaxyPage() {
                 {/* 1-Hop / 2-Hop Ego-Cluster Focus Toggle */}
                 {viewMode === "canvas" ? (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-1.5">
-                    <span className="pl-1.5 text-xs text-[var(--ink-secondary)]">星团聚焦范围</span>
+                    <span className="pl-2 text-xs text-[var(--ink-secondary)]">星团聚焦范围</span>
                     <AnimatedTabs
                       value={String(egoDepth)}
                       onValueChange={(next) => setEgoDepth(Number(next) as 1 | 2)}

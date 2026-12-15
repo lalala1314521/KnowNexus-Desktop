@@ -6,7 +6,11 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from app.memory.database import get_connection
+from app.memory.database import (
+    delete_workspace_fts,
+    get_connection,
+    upsert_workspace_fts,
+)
 from app.memory.repos.base import json_list
 
 
@@ -181,6 +185,7 @@ def create_graph(
             ).rowcount
             if updated != 1:
                 raise RuntimeError("任务fencing检查失败，已回滚图和任务映射")
+        upsert_workspace_fts(conn, "graph", graph_id, title, "")
         conn.commit()
         if generation_job_id is not None and active_job is not None:
             active_job["persisted_graph_id"] = graph_id
@@ -252,6 +257,15 @@ def update_graph(graph_id: str, **kwargs) -> bool:
             f"UPDATE knowledge_graphs SET {set_clause} WHERE id = ?",
             (*updates.values(), graph_id),
         )
+        row = conn.execute(
+            "SELECT title, archived_at FROM knowledge_graphs WHERE id = ?",
+            (graph_id,),
+        ).fetchone()
+        if row is not None:
+            if row["archived_at"] is None:
+                upsert_workspace_fts(conn, "graph", graph_id, row["title"], "")
+            else:
+                delete_workspace_fts(conn, "graph", graph_id)
         conn.commit()
     finally:
         conn.close()
@@ -335,6 +349,8 @@ def archive_graph(graph_id: str) -> bool:
             "UPDATE knowledge_graphs SET archived_at = ?, updated_at = ? WHERE id = ?",
             (archived_at, archived_at, graph_id),
         )
+        if cursor.rowcount > 0:
+            delete_workspace_fts(conn, "graph", graph_id)
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -349,6 +365,13 @@ def restore_graph(graph_id: str) -> bool:
             "UPDATE knowledge_graphs SET archived_at = NULL, updated_at = updated_at WHERE id = ?",
             (graph_id,),
         )
+        if cursor.rowcount > 0:
+            restored = conn.execute(
+                "SELECT title FROM knowledge_graphs WHERE id = ? AND archived_at IS NULL",
+                (graph_id,),
+            ).fetchone()
+            if restored is not None:
+                upsert_workspace_fts(conn, "graph", graph_id, restored["title"], "")
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -379,6 +402,13 @@ def restore_archived_graph(graph_id: str) -> bool:
             "UPDATE knowledge_graphs SET archived_at = NULL WHERE id = ? AND archived_at IS NOT NULL",
             (graph_id,),
         )
+        if cursor.rowcount > 0:
+            restored = conn.execute(
+                "SELECT title FROM knowledge_graphs WHERE id = ? AND archived_at IS NULL",
+                (graph_id,),
+            ).fetchone()
+            if restored is not None:
+                upsert_workspace_fts(conn, "graph", graph_id, restored["title"], "")
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -434,6 +464,7 @@ def purge_archived_graph(graph_id: str) -> bool:
             "DELETE FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
             (graph_id,),
         )
+        delete_workspace_fts(conn, "graph", graph_id)
         _cleanup_orphaned_concepts_for_graph(conn, graph_id, affected_concepts)
         conn.commit()
         return cursor.rowcount > 0
@@ -466,6 +497,7 @@ def purge_expired_archived_graphs(cutoff_iso: str) -> int:
                 "DELETE FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
                 (gid,),
             )
+            delete_workspace_fts(conn, "graph", gid)
             _cleanup_orphaned_concepts_for_graph(conn, gid, affected_concepts)
         conn.commit()
         return len(ids)
@@ -487,6 +519,7 @@ def delete_graph(graph_id: str) -> bool:
             (graph_id, graph_id),
         )
         cursor = conn.execute("DELETE FROM knowledge_graphs WHERE id = ?", (graph_id,))
+        delete_workspace_fts(conn, "graph", graph_id)
         _cleanup_orphaned_concepts_for_graph(conn, graph_id, affected_concepts)
         conn.commit()
         return cursor.rowcount > 0

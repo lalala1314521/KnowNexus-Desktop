@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  highlightCleanSnippet,
   normalizeSearchTypes,
   searchItemHref,
   sliceSnippetRanges,
 } from "../src/v2/features/search/searchUtils.ts";
+import { cleanPlainSummary } from "../src/v2/lib/format.ts";
 
 test("sliceSnippetRanges produces exact highlighted segments and safely clamps malformed/overlapping ranges", () => {
   const segs = sliceSnippetRanges("Hello World Hello", [
@@ -71,4 +73,18 @@ test("searchItemHref builds canonical deep links for all 5 entity types", () => 
 test("normalizeSearchTypes orders valid types canonically and drops invalid values", () => {
   assert.deepEqual(normalizeSearchTypes("space,invalid,source,note,source"), ["source", "note", "space"]);
   assert.deepEqual(normalizeSearchTypes(""), []);
+});
+
+test("highlightCleanSnippet strips raw Markdown noise while preserving matched highlights", () => {
+  const raw = "# Spring 面试题 - **AOP 代理** [Spring面试题](https://xiaolincoding.com/interview/spring) ![img](https://cdn.example/a.png";
+  const segs = highlightCleanSnippet(
+    cleanPlainSummary(raw, 220),
+    raw,
+    [[2, 8]],
+    "Spring",
+    cleanPlainSummary,
+  );
+  const joined = segs.map((s) => s.text).join("");
+  assert.doesNotMatch(joined, /#|!\[|https?:\/\/|\*\*/);
+  assert.ok(segs.some((s) => s.highlighted && s.text.toLowerCase() === "spring"));
 });

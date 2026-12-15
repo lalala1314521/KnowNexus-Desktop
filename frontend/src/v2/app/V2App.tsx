@@ -90,6 +90,7 @@ function LegacyRouteNormalizer() {
 }
 
 export function V2App() {
+  const location = useLocation();
   return (
     <ErrorBoundary variant="app" title="界面渲染遇到意外异常">
       <QueryClientProvider client={queryClient}>
@@ -107,23 +108,25 @@ export function V2App() {
             element={
               <AppShell importModal={<ImportDialog />}>
                 <LegacyRouteNormalizer />
-                <Suspense fallback={<RouteFallback />}>
-                  <Routes>
-                    <Route path="/" element={<HomePage />} />
-                    <Route path="/search" element={<SearchPage />} />
-                    <Route path="/sources" element={<LibraryPage />} />
-                    <Route path="/notes" element={<NotesStudioPage />} />
-                    <Route path="/sources/:sourceId" element={<WorkspacePage mode="source" />} />
-                    <Route path="/ask" element={<WorkspacePage mode="ask" />} />
-                    <Route path="/knowledge" element={<KnowledgePage />} />
-                    <Route path="/galaxy" element={<GalaxyPage />} />
-                    <Route path="/report" element={<ReportPage />} />
-                    <Route path="/settings" element={<SettingsPage />} />
-                    <Route path="/trash" element={<TrashPage />} />
-                    <Route path="/materials" element={<MaterialsRedirect />} />
-                    <Route path="*" element={<NotFoundView />} />
-                  </Routes>
-                </Suspense>
+                <ErrorBoundary variant="panel" resetKey={location.pathname}>
+                  <Suspense fallback={<RouteFallback />}>
+                    <Routes>
+                      <Route path="/" element={<HomePage />} />
+                      <Route path="/search" element={<SearchPage />} />
+                      <Route path="/sources" element={<LibraryPage />} />
+                      <Route path="/notes" element={<NotesStudioPage />} />
+                      <Route path="/sources/:sourceId" element={<WorkspacePage mode="source" />} />
+                      <Route path="/ask" element={<WorkspacePage mode="ask" />} />
+                      <Route path="/knowledge" element={<KnowledgePage />} />
+                      <Route path="/galaxy" element={<GalaxyPage />} />
+                      <Route path="/report" element={<ReportPage />} />
+                      <Route path="/settings" element={<SettingsPage />} />
+                      <Route path="/trash" element={<TrashPage />} />
+                      <Route path="/materials" element={<MaterialsRedirect />} />
+                      <Route path="*" element={<NotFoundView />} />
+                    </Routes>
+                  </Suspense>
+                </ErrorBoundary>
               </AppShell>
             }
           />

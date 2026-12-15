@@ -150,6 +150,7 @@ pub fn run() {
         .manage(ShortcutRegistryState::empty())
         .manage(PendingOpenQueue::empty())
         .manage(commands::ExportedFilesAllowlist::new())
+        .manage(Arc::new(window::CloseCoordinator::new()))
         .plugin(tauri_plugin_single_instance::init(|app_handle, args, _cwd| {
             let forwarded: Vec<String> = args.into_iter().skip(1).collect();
             if has_quit_flag(&forwarded) {
@@ -183,6 +184,7 @@ pub fn run() {
             commands::get_app_preferences,
             commands::set_close_action,
             commands::set_storage_directories,
+            commands::confirm_close_ready,
             commands::quit_app,
         ])
         .on_window_event(|win, event| {
@@ -215,10 +217,32 @@ pub fn run() {
                                 let _ = win.hide();
                             }
                             CloseAction::Quit => {
-                                let _ = win.hide();
-                                commands::quit_app(app);
+                                window::request_window_close_with_flush(
+                                    app,
+                                    win.label().to_string(),
+                                    window::CloseIntent::QuitApp,
+                                );
                             }
                         }
+                    } else if win.label() != window::QUICK_CAPTURE_LABEL {
+                        let bypassed = app
+                            .try_state::<Arc<window::CloseCoordinator>>()
+                            .map(|coord| coord.is_bypassed(win.label()))
+                            .unwrap_or(false);
+                        if !bypassed {
+                            api.prevent_close();
+                            window::request_window_close_with_flush(
+                                app,
+                                win.label().to_string(),
+                                window::CloseIntent::DestroyWindow,
+                            );
+                        }
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    let app = win.app_handle();
+                    if let Some(coord) = app.try_state::<Arc<window::CloseCoordinator>>() {
+                        coord.clear_label(win.label());
                     }
                 }
                 _ => {}

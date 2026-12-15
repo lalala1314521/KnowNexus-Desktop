@@ -12,7 +12,6 @@ import {
   Cpu,
   Crosshair,
   Database,
-  ExternalLink,
   GitBranch,
   Globe,
   History,
@@ -32,12 +31,17 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import type { AskReasoningEffort, SourceSummary } from "../../../types";
 import { useGraphDetailQuery, useGraphsQuery, useModelsQuery } from "../../api/queries";
 import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
-import { MarkdownView } from "../../components/markdown/MarkdownView";
+import {
+  MarkdownView,
+  type CitationContextPreview,
+  type MarkdownCitation,
+} from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
@@ -52,8 +56,11 @@ import {
   getReasoningEffortMeta,
   REASONING_EFFORT_OPTIONS,
 } from "../../lib/askTelemetry";
-import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cn } from "../../lib/cn";
+import {
+  CitationChipWithPreview,
+  resolveWorkspaceCitationContext,
+} from "./CitationMicroPreview";
 import {
   computeAutoTextareaHeight,
   resolveComposerMaxHeight,
@@ -315,6 +322,10 @@ type AskTurnRowProps = {
   onCopy: (turn: V2AskTurn) => void;
   onObjectClick: (embed: NoteObjectEmbed) => void;
   onOpenCitation: (citation: V2Citation) => void;
+  resolveCitationContext: (
+    citation: MarkdownCitation,
+    index: number,
+  ) => Promise<CitationContextPreview | null> | CitationContextPreview | null;
 };
 
 const AskTurnRow = memo(function AskTurnRow({
@@ -336,6 +347,7 @@ const AskTurnRow = memo(function AskTurnRow({
   onCopy,
   onObjectClick,
   onOpenCitation,
+  resolveCitationContext,
 }: AskTurnRowProps) {
   const handleCitationIndexClick = useCallback(
     (idx: number) => {
@@ -412,7 +424,7 @@ const AskTurnRow = memo(function AskTurnRow({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <span className="h-2 w-2 rounded-full bg-[var(--accent)] shrink-0" />
-              <span className="text-xs font-medium text-[var(--ink-secondary)]">脉络 Agent</span>
+              <span className="text-xs font-medium text-[var(--ink-secondary)]">脉络伴读</span>
               <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">{turn.at}</span>
               {turn.webUsed ? <Badge variant="brand">含联网检索</Badge> : null}
             </div>
@@ -471,42 +483,23 @@ const AskTurnRow = memo(function AskTurnRow({
             citations={turn.citations}
             onObjectClick={onObjectClick}
             onCitationClick={handleCitationIndexClick}
+            resolveCitationContext={resolveCitationContext}
           />
 
           {turn.citations && turn.citations.length > 0 ? (
             <div className="pt-2.5 border-t border-[var(--border-default)] space-y-2">
               <p className="text-[11px] font-semibold text-[var(--ink-muted)]">
-                引用出处（{turn.citations.length}）· 点击定位原文
+                引用出处（{turn.citations.length}）· 悬停预览上下文，点击跳至原文
               </p>
               <div className="grid grid-cols-1 gap-1.5">
                 {turn.citations.map((cite, index) => (
-                  <button
+                  <CitationChipWithPreview
                     key={cite.id}
-                    type="button"
-                    onClick={() => onOpenCitation(cite)}
-                    className="w-full text-left p-2.5 rounded-xl bg-[var(--bg-app)] hover:bg-[var(--bg-hover)] transition-colors group"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="inline-flex h-5 min-w-5 px-1 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold tabular-nums shrink-0">
-                        {index + 1}
-                      </span>
-                      <span className="text-xs font-medium text-[var(--ink-primary)] truncate flex-1 group-hover:text-[var(--accent)] transition-colors">
-                        {cleanDisplayTitle(cite.title, cite.title)}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-[11px] text-[var(--ink-muted)] shrink-0">
-                        {cite.locator}
-                      </span>
-                      {cite.external ? <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" /> : null}
-                    </div>
-                    {(() => {
-                      const preview = cleanCitationPreview(cite.snippet);
-                      return preview ? (
-                        <p className="mt-1.5 pl-2.5 border-l-2 border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                          {preview}
-                        </p>
-                      ) : null;
-                    })()}
-                  </button>
+                    citation={cite}
+                    index={index}
+                    onOpenCitation={onOpenCitation}
+                    resolveCitationContext={resolveCitationContext}
+                  />
                 ))}
               </div>
             </div>
@@ -551,6 +544,7 @@ export function AskPane({
   onBoardCardsCreated?: (boardId: string) => void;
 }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const sessions = useAskSessionStore((s) => s.sessions);
   const runtime = useAskSessionStore(
     (s) => s.runtimeByThread[session.threadId] ?? IDLE_ASK_RUNTIME,
@@ -975,10 +969,10 @@ export function AskPane({
       );
       const quote = matchingCite ? (matchingCite.snippet ?? "").trim().slice(0, 260) : cleanAnswer.slice(0, 260);
       const note = matchingCite
-        ? `AI 伴读要点：${cleanAnswer.slice(0, 500)}`
+        ? `伴读要点：${cleanAnswer.slice(0, 500)}`
         : prevQuestion
           ? `提问：${prevQuestion.slice(0, 120)}${cleanAnswer.length > 260 ? `\n${cleanAnswer.slice(260, 620)}` : ""}`
-          : "来自 AI 伴读摘录";
+          : "来自伴读摘录";
 
       addAnnotation({
         sourceId: noteTarget.sourceId,
@@ -1023,7 +1017,7 @@ export function AskPane({
         : null;
       const primarySourceTitle = primarySourceObj
         ? cleanDisplayTitle(primarySourceObj.title || primarySourceObj.source_name, "当前资料")
-        : cleanDisplayTitle(session.scope.label, "AI 伴读");
+        : cleanDisplayTitle(session.scope.label, "伴读");
 
       const centerCard = boardStore.addPinnedNote(targetBoardId, {
         title: group.center.title,
@@ -1123,6 +1117,12 @@ export function AskPane({
     });
   }, []);
 
+  const handleResolveCitationContext = useCallback(
+    (citation: MarkdownCitation) =>
+      resolveWorkspaceCitationContext(citation, sources, queryClient),
+    [sources, queryClient],
+  );
+
   const handleObjectClick = useCallback(
     (embed: NoteObjectEmbed) => {
       if (embed.kind === "source") navigate(`/sources/${encodeURIComponent(embed.id)}`);
@@ -1176,14 +1176,14 @@ export function AskPane({
     const created = addStandaloneNote({
       title: noteTitle,
       body: lines.join("\n").trim(),
-      tags: ["AI伴读"],
+      tags: ["伴读"],
       color: "sky",
     });
     pushToast({
       kind: "success",
-      title: "已将整段对话沉淀为笔记",
+      title: "已将整段伴读沉淀为随记",
       action: {
-        label: "打开笔记",
+        label: "打开随记",
         onClick: () => navigate(`/notes?id=${encodeURIComponent(created.id)}`),
       },
     });
@@ -1387,7 +1387,7 @@ export function AskPane({
 
   return (
     <section
-      aria-label="AI 伴读问答"
+      aria-label="伴读问答"
       className={cn(
         "flex flex-col h-full min-h-0 overflow-hidden",
         compactIsland ? "bg-transparent" : "bg-[var(--bg-surface)]",
@@ -1395,7 +1395,7 @@ export function AskPane({
     >
       {!compactIsland ? (
         <DesktopPageHeader
-          title={session.turns.length > 0 ? sessionDisplayTitle(session) : "AI 伴读工作台"}
+          title={session.turns.length > 0 ? sessionDisplayTitle(session) : "伴读工作台"}
           leading={
             <Button
               size="sm"
@@ -1434,11 +1434,11 @@ export function AskPane({
                   size="sm"
                   variant="ghost"
                   onClick={handleSaveThreadAsNote}
-                  title="将整段伴读对话整理沉淀为一篇独立笔记"
+                  title="将整段伴读对话整理沉淀为一篇随记"
                   className="h-7 px-2.5 text-xs"
                 >
                   <StickyNote className="h-3.5 w-3.5 text-[var(--warm)]" />
-                  <span className="hidden sm:inline">沉淀为笔记</span>
+                  <span className="hidden sm:inline">沉淀为随记</span>
                 </Button>
               ) : null}
               <Button
@@ -1577,7 +1577,7 @@ export function AskPane({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <Badge variant="brand">
                         <Sparkles className="h-3 w-3" />
-                        文献速览 · 核心主线
+                        资料速览 · 核心主线
                       </Badge>
                       <Link
                         to={buildKnowledgeHref({ graph: briefing.graphId })}
@@ -1609,13 +1609,13 @@ export function AskPane({
                   <div className="rounded-2xl bg-[var(--bg-app)] p-5 text-center space-y-2 v2-spotlight-enter">
                     <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent)]">
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span>AI 研读伴侣</span>
+                      <span>伴读</span>
                     </div>
                     <h3 className="text-base font-semibold text-[var(--ink-primary)]">
-                      基于「{cleanScopeLabel}」展开深度问答
+                      基于「{cleanScopeLabel}」展开伴读问答
                     </h3>
                     <p className="text-xs text-[var(--ink-secondary)] max-w-md mx-auto leading-relaxed">
-                      实时展示检索与推理轨迹；回答中的 [1] 引用支持悬停预览与无损定位原文脉冲高亮。
+                      实时展示检索与推理轨迹；回答中的 [1] 引用支持悬停展开原文上下文，点击直达原文位置。
                     </p>
                   </div>
                 )}
@@ -1659,6 +1659,7 @@ export function AskPane({
                   onCopy={handleCopy}
                   onObjectClick={handleObjectClick}
                   onOpenCitation={onOpenCitation}
+                  resolveCitationContext={handleResolveCitationContext}
                 />
               ))
             )}
@@ -1697,7 +1698,7 @@ export function AskPane({
                     <div className="flex items-center gap-2">
                       <span className="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
                       <span className="text-xs font-medium text-[var(--ink-secondary)]">
-                        脉络 Agent · 正在输出
+                        脉络伴读 · 正在输出
                       </span>
                     </div>
                     <MarkdownView content={liveAnswer} onObjectClick={handleObjectClick} />

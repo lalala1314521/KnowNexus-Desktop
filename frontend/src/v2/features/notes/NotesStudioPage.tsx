@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
+  type CompositionEvent,
   type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
@@ -17,8 +18,6 @@ import {
   ArrowLeft,
   ArrowUpRight,
   BookOpen,
-  ChevronDown,
-  ChevronRight,
   Columns2,
   Compass,
   Copy,
@@ -26,7 +25,6 @@ import {
   Eye,
   FileText,
   FolderTree,
-  Hash,
   Highlighter,
   Info,
   LayoutGrid,
@@ -34,7 +32,6 @@ import {
   Network,
   PenLine,
   Pencil,
-  Pin,
   Plus,
   Search,
   SlidersHorizontal,
@@ -47,6 +44,7 @@ import { api } from "../../../api";
 import { queryKeys, useSourcesQuery } from "../../api/queries";
 import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { ErrorBoundary } from "../../components/desktop/ErrorBoundary";
 import { InPageFindBar } from "../../components/desktop/InPageFindBar";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Button } from "../../components/ui/Button";
@@ -57,17 +55,20 @@ import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
 import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
-import { cleanDisplayTitle, formatShortDate } from "../../lib/format";
+import { registerPendingFlush } from "../../lib/flushRegistry";
+import { cleanDisplayTitle, cleanPlainSummary, formatShortDate } from "../../lib/format";
 import { applyDomFindMarks, clearDomFindMarks, findTextRanges } from "../../lib/inPageFind";
 import {
+  applyTextareaEditPreservingUndo,
   autoLinkPaste,
   continueList,
+  createFallbackUndoBuffer,
   indentLines,
   toggleLinePrefix,
   wrapSelection,
   type EditResult,
 } from "../../lib/markdownEdit";
-import { useFlipList } from "../../lib/motion";
+import { hasRichHtmlSemantics, htmlToCleanMarkdown } from "../../lib/richPasteToMarkdown";
 import {
   extractNoteTags,
   extractObjectEmbeds,
@@ -83,7 +84,6 @@ import {
   matchesTitleMention,
   normalizeTagPath,
   stripInlineTag,
-  type TagTreeNode,
   type WikiLinkTrigger,
 } from "../../lib/tagTree";
 import {
@@ -102,11 +102,11 @@ import {
   useNotesExtensionStore,
   type HighlightStyle,
   type NoteRelationKind,
-  type StandaloneNote,
 } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import { deleteAnnotationWithUndo, deleteNoteWithUndo } from "../../lib/trashActions";
 import "../../styles/notes-studio.css";
+import { NoteListPane, type SmartFilter, type StudioNoteItem } from "./NoteListPane";
 import {
   buildWikiLinkCandidates,
   WikiLinkPopover,
@@ -133,40 +133,88 @@ const LazyNotesWallView = lazy(() =>
   import("../library/NotesWallView").then((m) => ({ default: m.NotesWallView })),
 );
 
-type SmartFilter = "all" | "standalone" | "annotation" | "pinned" | "untagged";
 type StudioViewMode = "studio" | "wall";
 type EditorViewMode = "edit" | "split" | "preview";
 type InfoPopoverTab = "overview" | "outline" | "links";
 
-type StudioNoteItem =
-  | {
-      kind: "standalone";
-      id: string;
-      title: string;
-      snippet: string;
-      body: string;
-      color: HighlightColor;
-      tags: string[];
-      pinned: boolean;
-      updatedAt: string;
-      createdAt: string;
-      raw: StandaloneNote;
-    }
-  | {
-      kind: "annotation";
-      id: string;
-      title: string;
-      snippet: string;
-      body: string;
-      color: HighlightColor;
-      style: HighlightStyle;
-      tags: string[];
-      pinned: boolean;
-      sourceTitle: string;
-      updatedAt: string;
-      createdAt: string;
-      raw: DocumentAnnotation;
+type QuickFormatAction =
+  | "h1"
+  | "h2"
+  | "h3"
+  | "bold"
+  | "italic"
+  | "code"
+  | "quote"
+  | "todo"
+  | "bullet"
+  | "codeblock"
+  | "math"
+  | "table"
+  | "hr"
+  | "timestamp";
+
+function computeFormatActionEdit(
+  action: QuickFormatAction,
+  value: string,
+  start: number,
+  end: number,
+): EditResult {
+  if (action === "h1") return toggleLinePrefix(value, start, end, "# ");
+  if (action === "h2") return toggleLinePrefix(value, start, end, "## ");
+  if (action === "h3") return toggleLinePrefix(value, start, end, "### ");
+  if (action === "quote") return toggleLinePrefix(value, start, end, "> ");
+  if (action === "todo") return toggleLinePrefix(value, start, end, "- [ ] ");
+  if (action === "bullet") return toggleLinePrefix(value, start, end, "- ");
+  if (action === "bold") return wrapSelection(value, start, end, "**");
+  if (action === "italic") return wrapSelection(value, start, end, "*");
+  if (action === "code") return wrapSelection(value, start, end, "`");
+
+  const needsLeadingNewline = start > 0 && value[start - 1] !== "\n";
+  const lead = needsLeadingNewline ? "\n\n" : "";
+  if (action === "codeblock") {
+    const snippet = `${lead}\`\`\`\n\n\`\`\`\n`;
+    const caret = start + lead.length + 4;
+    return {
+      text: value.slice(0, start) + snippet + value.slice(end),
+      selectionStart: caret,
+      selectionEnd: caret,
     };
+  }
+  if (action === "math") {
+    const selected = value.slice(start, end) || "E = mc^2";
+    const snippet = `${lead}$$\n${selected}\n$$\n`;
+    const caretStart = start + lead.length + 3;
+    return {
+      text: value.slice(0, start) + snippet + value.slice(end),
+      selectionStart: caretStart,
+      selectionEnd: caretStart + selected.length,
+    };
+  }
+  if (action === "table") {
+    const snippet = `${lead}| 列一 | 列二 | 列三 |\n| --- | --- | --- |\n|  |  |  |\n`;
+    const caret = start + lead.length + 2;
+    return {
+      text: value.slice(0, start) + snippet + value.slice(end),
+      selectionStart: caret,
+      selectionEnd: caret + 2,
+    };
+  }
+  if (action === "hr") {
+    const snippet = `${lead}---\n\n`;
+    const caret = start + snippet.length;
+    return {
+      text: value.slice(0, start) + snippet + value.slice(end),
+      selectionStart: caret,
+      selectionEnd: caret,
+    };
+  }
+  const stamp = formatCurrentTimestamp();
+  return {
+    text: value.slice(0, start) + stamp + value.slice(end),
+    selectionStart: start + stamp.length,
+    selectionEnd: start + stamp.length,
+  };
+}
 
 function colorMeta(color: HighlightColor) {
   return HIGHLIGHT_COLORS.find((c) => c.id === color) ?? HIGHLIGHT_COLORS[0];
@@ -238,84 +286,6 @@ function annotationStyleCss(style: HighlightStyle, swatch: string): CSSPropertie
     textDecorationThickness: "2px",
     textUnderlineOffset: "4px",
   };
-}
-
-function StudioTagBranch({
-  node,
-  depth,
-  activeTag,
-  expanded,
-  onToggleExpand,
-  onSelect,
-}: {
-  node: TagTreeNode;
-  depth: number;
-  activeTag: string | null;
-  expanded: Record<string, boolean>;
-  onToggleExpand: (path: string, currentOpen: boolean) => void;
-  onSelect: (path: string) => void;
-}) {
-  const hasChildren = node.children.length > 0;
-  const isOpen = expanded[node.fullPath] ?? depth === 0;
-  const active = activeTag === node.fullPath;
-
-  return (
-    <div>
-      <div
-        className={cn(
-          "flex items-center gap-1 h-7 rounded-lg pr-2 text-xs transition-colors",
-          active
-            ? "ns-tag-active"
-            : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-        )}
-        style={{ paddingLeft: 8 + depth * 12 }}
-      >
-        {hasChildren ? (
-          <button
-            type="button"
-            aria-label={isOpen ? `折叠 ${node.segment}` : `展开 ${node.segment}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleExpand(node.fullPath, isOpen);
-            }}
-            className="h-4 w-4 inline-flex items-center justify-center rounded opacity-70 hover:opacity-100 shrink-0"
-          >
-            {isOpen ? (
-              <ChevronDown className="h-3 w-3" />
-            ) : (
-              <ChevronRight className="h-3 w-3" />
-            )}
-          </button>
-        ) : (
-          <span className="w-4 shrink-0" />
-        )}
-        <button
-          type="button"
-          onClick={() => onSelect(node.fullPath)}
-          className="flex-1 min-w-0 flex items-center gap-1.5 text-left truncate"
-        >
-          <Hash className="h-3 w-3 opacity-65 shrink-0" />
-          <span className="truncate">{node.segment}</span>
-        </button>
-        <span className="text-[11px] opacity-60 tabular-nums shrink-0">{node.count}</span>
-      </div>
-      {hasChildren && isOpen ? (
-        <div className="space-y-0.5 mt-0.5">
-          {node.children.map((child) => (
-            <StudioTagBranch
-              key={child.fullPath}
-              node={child}
-              depth={depth + 1}
-              activeTag={activeTag}
-              expanded={expanded}
-              onToggleExpand={onToggleExpand}
-              onSelect={onSelect}
-            />
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
 }
 
 /**
@@ -435,7 +405,6 @@ export default function NotesStudioPage() {
 
   const [smartFilter, setSmartFilter] = useState<SmartFilter>("all");
   const [colorFilter, setColorFilter] = useState<HighlightColor | "all">("all");
-  const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(
     () => params.get("id") || paperPrefs.lastSelectedId,
@@ -443,11 +412,9 @@ export default function NotesStudioPage() {
   const [mobilePane, setMobilePane] = useState<"list" | "editor">(() =>
     params.get("id") ? "editor" : "list",
   );
-  const [tagPopoverOpen, setTagPopoverOpen] = useState(false);
   const [presetsOpen, setPresetsOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoTab, setInfoTab] = useState<InfoPopoverTab>("overview");
-  const [expandedTags, setExpandedTags] = useState<Record<string, boolean>>({});
 
   // Buffered local draft state for standalone notes
   const [draftNoteId, setDraftNoteId] = useState<string | null>(null);
@@ -465,8 +432,23 @@ export default function NotesStudioPage() {
   const [annDraftId, setAnnDraftId] = useState<string | null>(null);
   const [annDraftNote, setAnnDraftNote] = useState("");
   const annDirtyRef = useRef(false);
+  const annDraftLatestRef = useRef<{
+    id: string | null;
+    sourceId: string;
+    versionId: string;
+    note: string;
+  }>({
+    id: null,
+    sourceId: "",
+    versionId: "",
+    note: "",
+  });
+  const annSaveTimerRef = useRef<number | null>(null);
   const handledNewRef = useRef(false);
   const lastUrlIdRef = useRef<string | null>(params.get("id"));
+  const isComposingRef = useRef(false);
+  const shiftPasteRef = useRef(false);
+  const fallbackUndoRef = useRef(createFallbackUndoBuffer(40));
 
   const [tagInput, setTagInput] = useState("");
   const [tagOrganizerItemId, setTagOrganizerItemId] = useState<string | null>(null);
@@ -588,13 +570,13 @@ export default function NotesStudioPage() {
       );
       const displayTitle =
         note.title.trim() ||
-        note.body.trim().split(/\r?\n/)[0]?.replace(/^#+\s*/, "").slice(0, 40) ||
+        cleanPlainSummary(note.body.trim().split(/\r?\n/)[0], 40) ||
         "未命名笔记";
       list.push({
         kind: "standalone",
         id: note.id,
         title: displayTitle,
-        snippet: note.body.replace(/\s+/g, " ").trim().slice(0, 110) || "空白随记，点击开始写作…",
+        snippet: cleanPlainSummary(note.body, 110) || "空白随记，点击开始写作…",
         body: note.body,
         color: note.color,
         tags: mergedTags,
@@ -616,8 +598,8 @@ export default function NotesStudioPage() {
       list.push({
         kind: "annotation",
         id: ann.id,
-        title: ann.quote.replace(/\s+/g, " ").trim().slice(0, 48) || "原文划线摘录",
-        snippet: ann.note.trim() || ann.quote.replace(/\s+/g, " ").trim().slice(0, 110),
+        title: cleanPlainSummary(ann.quote, 48) || "原文划线摘录",
+        snippet: cleanPlainSummary(ann.note, 110) || cleanPlainSummary(ann.quote, 110),
         body: ann.note,
         color: ann.color,
         style: getAnnotationStyle(extensionsById, ann.id),
@@ -680,9 +662,6 @@ export default function NotesStudioPage() {
     });
   }, [allItems, smartFilter, colorFilter, activeTagFilter, searchQuery]);
 
-  const filteredItemKeys = useMemo(() => filteredItems.map((item) => item.id), [filteredItems]);
-  const bindNoteCardRef = useFlipList<HTMLDivElement>(filteredItemKeys);
-
   const [saveState, setSaveState] = useState<"idle" | "dirty" | "saving" | "saved" | "error">("idle");
   const [savedAt, setSavedAt] = useState("");
   const saveSeqRef = useRef(0);
@@ -738,35 +717,88 @@ export default function NotesStudioPage() {
   );
 
   const flushDraftNow = useCallback(
-    (targetId: string | null, titleVal: string, bodyVal: string, force = false) => {
+    async (
+      targetId: string | null,
+      titleVal: string,
+      bodyVal: string,
+      force = false,
+    ): Promise<boolean> => {
       if (commitTimerRef.current !== null) {
         window.clearTimeout(commitTimerRef.current);
         commitTimerRef.current = null;
       }
-      if (!targetId || (!dirtyRef.current && !force)) return;
+      if (!targetId || (!dirtyRef.current && !force)) return true;
       dirtyRef.current = false;
       const existing = useNotesExtensionStore
         .getState()
         .standaloneNotes.find((n) => n.id === targetId);
       if (!existing) {
         setStandaloneNoteDirty(targetId, false);
-        return;
+        return true;
       }
-      void commitStandaloneDraft(targetId, titleVal, bodyVal);
+      return commitStandaloneDraft(targetId, titleVal, bodyVal);
     },
     [commitStandaloneDraft, setStandaloneNoteDirty],
   );
+
+  const flushAnnotationDraftNow = useCallback(async (): Promise<boolean> => {
+    if (annSaveTimerRef.current !== null) {
+      window.clearTimeout(annSaveTimerRef.current);
+      annSaveTimerRef.current = null;
+    }
+    const annLatest = annDraftLatestRef.current;
+    if (!annLatest.id || !annDirtyRef.current) return true;
+    annDirtyRef.current = false;
+    updateAnnotationNote(annLatest.sourceId, annLatest.versionId, annLatest.id, annLatest.note);
+    if (mountedRef.current) {
+      setSaveState("saving");
+    }
+    try {
+      await useAnnotationStore.getState().flushPendingSync();
+      if (mountedRef.current && annDraftLatestRef.current.id === annLatest.id) {
+        setSaveState("saved");
+        setSavedAt(formatSaveClock());
+      }
+      return true;
+    } catch {
+      if (annDraftLatestRef.current.id === annLatest.id) {
+        annDirtyRef.current = true;
+      }
+      if (mountedRef.current) {
+        setSaveState("error");
+      }
+      return false;
+    }
+  }, [updateAnnotationNote]);
 
   useEffect(() => {
     draftLatestRef.current = { id: draftNoteId, title: draftTitle, body: draftBody };
   }, [draftNoteId, draftTitle, draftBody]);
 
   useEffect(() => {
+    return registerPendingFlush("notes-studio-draft", async () => {
+      const tasks: Array<Promise<unknown>> = [];
+      const latest = draftLatestRef.current;
+      if (latest.id && (dirtyRef.current || commitTimerRef.current !== null)) {
+        tasks.push(flushDraftNow(latest.id, latest.title, latest.body, true));
+      }
+      const annLatest = annDraftLatestRef.current;
+      if (annLatest.id && (annDirtyRef.current || annSaveTimerRef.current !== null)) {
+        tasks.push(flushAnnotationDraftNow());
+      }
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
+      }
+    });
+  }, [flushDraftNow, flushAnnotationDraftNow]);
+
+  useEffect(() => {
     return () => {
       const latest = draftLatestRef.current;
-      flushDraftNow(latest.id, latest.title, latest.body);
+      void flushDraftNow(latest.id, latest.title, latest.body);
+      void flushAnnotationDraftNow();
     };
-  }, [flushDraftNow]);
+  }, [flushDraftNow, flushAnnotationDraftNow]);
 
   const openDetachedWithFeedback = useCallback(
     (route: string, title: string) => {
@@ -798,7 +830,6 @@ export default function NotesStudioPage() {
       lastUrlIdRef.current = created.id;
       setSelectedId(created.id);
       setMobilePane("editor");
-      setTagPopoverOpen(false);
       setDraftNoteId(created.id);
       setDraftTitle(created.title);
       setDraftBody(created.body);
@@ -870,49 +901,98 @@ export default function NotesStudioPage() {
     if (!activeItem) {
       const latest = draftLatestRef.current;
       if (latest.id && dirtyRef.current) {
-        flushDraftNow(latest.id, latest.title, latest.body);
+        void flushDraftNow(latest.id, latest.title, latest.body);
       }
+      if (annDirtyRef.current) {
+        void flushAnnotationDraftNow();
+      }
+      isComposingRef.current = false;
       setDraftNoteId(null);
       setAnnDraftId(null);
+      annDraftLatestRef.current = { id: null, sourceId: "", versionId: "", note: "" };
       annDirtyRef.current = false;
       setWikiTrigger(null);
+      setSlashTrigger(null);
       return;
     }
     if (activeItem.kind === "standalone") {
+      if (annDirtyRef.current) {
+        void flushAnnotationDraftNow();
+      }
+      annDraftLatestRef.current = { id: null, sourceId: "", versionId: "", note: "" };
       if (draftNoteId !== activeItem.id) {
         const latest = draftLatestRef.current;
         if (latest.id && dirtyRef.current) {
-          flushDraftNow(latest.id, latest.title, latest.body);
+          void flushDraftNow(latest.id, latest.title, latest.body);
         }
+        isComposingRef.current = false;
         setDraftNoteId(activeItem.id);
         setDraftTitle(activeItem.raw.title);
         setDraftBody(activeItem.raw.body);
+        draftLatestRef.current = {
+          id: activeItem.id,
+          title: activeItem.raw.title,
+          body: activeItem.raw.body,
+        };
         dirtyRef.current = false;
         setSaveState("idle");
         setWikiTrigger(null);
+        setSlashTrigger(null);
       } else if (
         !dirtyRef.current &&
         (activeItem.raw.title !== draftTitle || activeItem.raw.body !== draftBody)
       ) {
         setDraftTitle(activeItem.raw.title);
         setDraftBody(activeItem.raw.body);
+        draftLatestRef.current = {
+          id: activeItem.id,
+          title: activeItem.raw.title,
+          body: activeItem.raw.body,
+        };
       }
     } else {
       const latest = draftLatestRef.current;
       if (latest.id && dirtyRef.current) {
-        flushDraftNow(latest.id, latest.title, latest.body);
+        void flushDraftNow(latest.id, latest.title, latest.body);
       }
       setDraftNoteId(null);
       if (annDraftId !== activeItem.id) {
+        if (annDirtyRef.current) {
+          void flushAnnotationDraftNow();
+        }
+        isComposingRef.current = false;
         setAnnDraftId(activeItem.id);
         setAnnDraftNote(activeItem.raw.note);
+        annDraftLatestRef.current = {
+          id: activeItem.id,
+          sourceId: activeItem.raw.sourceId,
+          versionId: activeItem.raw.versionId,
+          note: activeItem.raw.note,
+        };
         annDirtyRef.current = false;
+        setSaveState("idle");
         setWikiTrigger(null);
+        setSlashTrigger(null);
       } else if (!annDirtyRef.current && activeItem.raw.note !== annDraftNote) {
         setAnnDraftNote(activeItem.raw.note);
+        annDraftLatestRef.current = {
+          id: activeItem.id,
+          sourceId: activeItem.raw.sourceId,
+          versionId: activeItem.raw.versionId,
+          note: activeItem.raw.note,
+        };
       }
     }
-  }, [activeItem, draftNoteId, draftTitle, draftBody, annDraftId, annDraftNote, flushDraftNow]);
+  }, [
+    activeItem,
+    draftNoteId,
+    draftTitle,
+    draftBody,
+    annDraftId,
+    annDraftNote,
+    flushDraftNow,
+    flushAnnotationDraftNow,
+  ]);
 
   const scheduleStandaloneSave = useCallback(
     (noteId: string, nextTitle: string, nextBody: string) => {
@@ -969,20 +1049,245 @@ export default function NotesStudioPage() {
     (nextBody: string) => {
       if (!activeItem) return;
       if (activeItem.kind === "standalone") {
+        draftLatestRef.current = {
+          id: activeItem.id,
+          title: draftLatestRef.current.id === activeItem.id ? draftLatestRef.current.title : draftTitle,
+          body: nextBody,
+        };
         setDraftBody(nextBody);
-        scheduleStandaloneSave(activeItem.id, draftTitle, nextBody);
+        scheduleStandaloneSave(activeItem.id, draftLatestRef.current.title, nextBody);
       } else {
         annDirtyRef.current = true;
+        annDraftLatestRef.current = {
+          id: activeItem.id,
+          sourceId: activeItem.raw.sourceId,
+          versionId: activeItem.raw.versionId,
+          note: nextBody,
+        };
         setAnnDraftNote(nextBody);
+        setSaveState("saving");
         updateAnnotationNote(
           activeItem.raw.sourceId,
           activeItem.raw.versionId,
           activeItem.id,
           nextBody,
         );
+        if (annSaveTimerRef.current !== null) {
+          window.clearTimeout(annSaveTimerRef.current);
+        }
+        annSaveTimerRef.current = window.setTimeout(() => {
+          annSaveTimerRef.current = null;
+          void flushAnnotationDraftNow();
+        }, 650);
       }
     },
-    [activeItem, draftTitle, scheduleStandaloneSave, updateAnnotationNote],
+    [activeItem, draftTitle, scheduleStandaloneSave, updateAnnotationNote, flushAnnotationDraftNow],
+  );
+
+  const evaluateEditorTriggers = useCallback(
+    (text: string, selectionStart: number) => {
+      if (isComposingRef.current) return;
+      const nextWiki = detectWikiLinkTrigger(text, selectionStart);
+      setWikiTrigger(nextWiki);
+      setSlashTrigger(
+        nextWiki || activeItem?.kind !== "standalone"
+          ? null
+          : detectSlashCommandTrigger(text, selectionStart),
+      );
+    },
+    [activeItem?.kind],
+  );
+
+  const handleBodyChange = useCallback(
+    (nextVal: string, selectionStart: number) => {
+      updateActiveBody(nextVal);
+      if (!isComposingRef.current) {
+        evaluateEditorTriggers(nextVal, selectionStart);
+      }
+    },
+    [updateActiveBody, evaluateEditorTriggers],
+  );
+
+  const handleCompositionStart = () => {
+    isComposingRef.current = true;
+  };
+
+  const handleCompositionEnd = (e: CompositionEvent<HTMLTextAreaElement>) => {
+    isComposingRef.current = false;
+    const el = e.currentTarget;
+    const caret = el.selectionStart ?? el.value.length;
+    evaluateEditorTriggers(el.value, caret);
+  };
+
+  const applyProgrammaticEdit = useCallback(
+    (
+      result: EditResult,
+      options?: {
+        el?: HTMLTextAreaElement | null;
+        title?: string;
+        preferNative?: boolean;
+        evaluateTriggers?: boolean;
+      },
+    ) => {
+      if (!activeItem) return;
+      const el = options?.el !== undefined ? options.el : bodyTextareaRef.current;
+      const prevText =
+        el !== null
+          ? el.value
+          : activeItem.kind === "standalone"
+            ? draftLatestRef.current.body
+            : annDraftLatestRef.current.note;
+      const prevTitle = activeItem.kind === "standalone" ? draftLatestRef.current.title : undefined;
+      const prevSelStart = el?.selectionStart ?? prevText.length;
+      const prevSelEnd = el?.selectionEnd ?? prevSelStart;
+      const titleChanged =
+        activeItem.kind === "standalone" &&
+        options?.title !== undefined &&
+        options.title !== prevTitle;
+
+      const canUseNative =
+        el !== null && options?.preferNative !== false && !titleChanged;
+
+      if (canUseNative && el) {
+        const appliedNative = applyTextareaEditPreservingUndo(
+          el,
+          result.text,
+          result.selectionStart,
+          result.selectionEnd,
+        );
+        if (appliedNative) {
+          const syncedBody =
+            activeItem.kind === "standalone"
+              ? draftLatestRef.current.body
+              : annDraftLatestRef.current.note;
+          if (syncedBody !== result.text) {
+            updateActiveBody(result.text);
+          }
+          if (options?.evaluateTriggers !== false) {
+            evaluateEditorTriggers(result.text, result.selectionEnd);
+          }
+          return;
+        }
+      }
+
+      // Fallback ring buffer preserves Ctrl+Z even when execCommand is unavailable
+      // (e.g. preview-pane image resize or combined title+body template insert).
+      fallbackUndoRef.current.push(activeItem.id, {
+        before: {
+          text: prevText,
+          title: titleChanged ? prevTitle : undefined,
+          selectionStart: prevSelStart,
+          selectionEnd: prevSelEnd,
+        },
+        after: {
+          text: result.text,
+          title: titleChanged ? options?.title : undefined,
+          selectionStart: result.selectionStart,
+          selectionEnd: result.selectionEnd,
+        },
+      });
+
+      if (titleChanged && activeItem.kind === "standalone" && options?.title !== undefined) {
+        draftLatestRef.current = {
+          id: activeItem.id,
+          title: options.title,
+          body: result.text,
+        };
+        setDraftTitle(options.title);
+        setDraftBody(result.text);
+        scheduleStandaloneSave(activeItem.id, options.title, result.text);
+      } else {
+        updateActiveBody(result.text);
+      }
+
+      if (options?.evaluateTriggers !== false) {
+        evaluateEditorTriggers(result.text, result.selectionEnd);
+      }
+
+      if (el && options?.preferNative !== false) {
+        window.requestAnimationFrame(() => {
+          el.focus();
+          el.setSelectionRange(result.selectionStart, result.selectionEnd);
+        });
+      }
+    },
+    [activeItem, updateActiveBody, evaluateEditorTriggers, scheduleStandaloneSave],
+  );
+
+  const tryFallbackUndoOrRedo = useCallback(
+    (direction: "undo" | "redo"): boolean => {
+      if (!activeItem) return false;
+      const currentText =
+        activeItem.kind === "standalone"
+          ? draftLatestRef.current.body
+          : annDraftLatestRef.current.note;
+      const currentTitle =
+        activeItem.kind === "standalone" ? draftLatestRef.current.title : undefined;
+      const snapshot =
+        direction === "undo"
+          ? fallbackUndoRef.current.undo(activeItem.id, currentText, currentTitle)
+          : fallbackUndoRef.current.redo(activeItem.id, currentText, currentTitle);
+      if (!snapshot) return false;
+
+      if (activeItem.kind === "standalone" && snapshot.title !== undefined) {
+        draftLatestRef.current = {
+          id: activeItem.id,
+          title: snapshot.title,
+          body: snapshot.text,
+        };
+        setDraftTitle(snapshot.title);
+        setDraftBody(snapshot.text);
+        scheduleStandaloneSave(activeItem.id, snapshot.title, snapshot.text);
+      } else {
+        updateActiveBody(snapshot.text);
+      }
+
+      const el = bodyTextareaRef.current;
+      if (el) {
+        window.requestAnimationFrame(() => {
+          el.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd);
+        });
+      }
+      return true;
+    },
+    [activeItem, scheduleStandaloneSave, updateActiveBody],
+  );
+
+  useEffect(() => {
+    if (viewMode !== "studio") return;
+    const onGlobalUndoKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (isComposingRef.current || event.isComposing || event.keyCode === 229) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const mod = event.ctrlKey || event.metaKey;
+      if (!mod || event.altKey) return;
+      const lower = event.key.toLowerCase();
+      if (lower === "z" && !event.shiftKey) {
+        if (tryFallbackUndoOrRedo("undo")) {
+          event.preventDefault();
+        }
+      } else if ((lower === "z" && event.shiftKey) || (lower === "y" && !event.shiftKey)) {
+        if (tryFallbackUndoOrRedo("redo")) {
+          event.preventDefault();
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalUndoKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalUndoKeyDown);
+  }, [viewMode, tryFallbackUndoOrRedo]);
+
+  const applyTextareaEdit = useCallback(
+    (el: HTMLTextAreaElement, result: EditResult) => {
+      applyProgrammaticEdit(result, { el });
+    },
+    [applyProgrammaticEdit],
   );
 
   const handleResizeMarkdownImage = useCallback(
@@ -990,9 +1295,16 @@ export default function NotesStudioPage() {
       if (!activeItem) return;
       const nextBody = updateMarkdownImageWidth(activeTextForEditing, src, nextWidth);
       if (nextBody === activeTextForEditing) return;
-      updateActiveBody(nextBody);
+      applyProgrammaticEdit(
+        {
+          text: nextBody,
+          selectionStart: nextBody.length,
+          selectionEnd: nextBody.length,
+        },
+        { preferNative: false, evaluateTriggers: false },
+      );
     },
-    [activeItem, activeTextForEditing, updateActiveBody],
+    [activeItem, activeTextForEditing, applyProgrammaticEdit],
   );
 
   const handleInsertWikiCandidate = useCallback(
@@ -1004,7 +1316,10 @@ export default function NotesStudioPage() {
       const nextBody = `${before}${embed}${after}`;
       const nextCaret = before.length + embed.length;
 
-      updateActiveBody(nextBody);
+      applyProgrammaticEdit(
+        { text: nextBody, selectionStart: nextCaret, selectionEnd: nextCaret },
+        { evaluateTriggers: false },
+      );
       setWikiTrigger(null);
 
       if (candidate.kind === "note" && candidate.id !== activeItem.id) {
@@ -1015,16 +1330,8 @@ export default function NotesStudioPage() {
           label: "双链引用",
         });
       }
-
-      window.setTimeout(() => {
-        const el = bodyTextareaRef.current;
-        if (el) {
-          el.focus();
-          el.setSelectionRange(nextCaret, nextCaret);
-        }
-      }, 0);
     },
-    [activeItem, wikiTrigger, activeTextForEditing, updateActiveBody, addNoteLink],
+    [activeItem, wikiTrigger, activeTextForEditing, applyProgrammaticEdit, addNoteLink],
   );
 
   const handleTriggerWikiButton = () => {
@@ -1033,8 +1340,11 @@ export default function NotesStudioPage() {
       setEditorMode("split");
       const start = activeTextForEditing.length;
       const next = `${activeTextForEditing}[[`;
-      updateActiveBody(next);
       const caret = start + 2;
+      applyProgrammaticEdit(
+        { text: next, selectionStart: caret, selectionEnd: caret },
+        { el: null, preferNative: false, evaluateTriggers: false },
+      );
       setWikiTrigger({ start, end: caret, query: "" });
       window.setTimeout(() => {
         const el = bodyTextareaRef.current;
@@ -1050,66 +1360,13 @@ export default function NotesStudioPage() {
     const start = el.selectionStart ?? activeTextForEditing.length;
     const end = el.selectionEnd ?? start;
     const next = `${activeTextForEditing.slice(0, start)}[[${activeTextForEditing.slice(end)}`;
-    updateActiveBody(next);
     const caret = start + 2;
+    applyProgrammaticEdit(
+      { text: next, selectionStart: caret, selectionEnd: caret },
+      { el, evaluateTriggers: false },
+    );
     setWikiTrigger({ start, end: caret, query: "" });
-    window.setTimeout(() => {
-      el.focus();
-      el.setSelectionRange(caret, caret);
-    }, 0);
   };
-
-  const applyTextareaEdit = (el: HTMLTextAreaElement, result: EditResult) => {
-    const prev = el.value;
-    if (result.text !== prev) {
-      // Replace only the minimal differing slice via execCommand so native Ctrl+Z undo keeps working.
-      let prefixLen = 0;
-      const minLen = Math.min(prev.length, result.text.length);
-      while (prefixLen < minLen && prev[prefixLen] === result.text[prefixLen]) {
-        prefixLen += 1;
-      }
-      let suffixLen = 0;
-      while (
-        suffixLen < minLen - prefixLen &&
-        prev[prev.length - 1 - suffixLen] === result.text[result.text.length - 1 - suffixLen]
-      ) {
-        suffixLen += 1;
-      }
-      const oldEnd = prev.length - suffixLen;
-      const inserted = result.text.slice(prefixLen, result.text.length - suffixLen);
-      let appliedNative = false;
-      try {
-        el.focus();
-        el.setSelectionRange(prefixLen, oldEnd);
-        appliedNative = document.execCommand("insertText", false, inserted);
-      } catch {
-        appliedNative = false;
-      }
-      if (!appliedNative || el.value !== result.text) {
-        handleBodyChange(result.text, result.selectionEnd);
-      }
-    }
-    window.requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(result.selectionStart, result.selectionEnd);
-    });
-  };
-
-  type QuickFormatAction =
-    | "h1"
-    | "h2"
-    | "h3"
-    | "bold"
-    | "italic"
-    | "code"
-    | "quote"
-    | "todo"
-    | "bullet"
-    | "codeblock"
-    | "math"
-    | "table"
-    | "hr"
-    | "timestamp";
 
   const runFormatAction = (action: QuickFormatAction) => {
     if (!activeItem || activeItem.kind !== "standalone") return;
@@ -1121,61 +1378,7 @@ export default function NotesStudioPage() {
       const value = el.value;
       const start = el.selectionStart ?? value.length;
       const end = el.selectionEnd ?? value.length;
-      if (action === "h1") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "# "));
-      if (action === "h2") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "## "));
-      if (action === "h3") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "### "));
-      if (action === "quote") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "> "));
-      if (action === "todo") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "- [ ] "));
-      if (action === "bullet") return applyTextareaEdit(el, toggleLinePrefix(value, start, end, "- "));
-      if (action === "bold") return applyTextareaEdit(el, wrapSelection(value, start, end, "**"));
-      if (action === "italic") return applyTextareaEdit(el, wrapSelection(value, start, end, "*"));
-      if (action === "code") return applyTextareaEdit(el, wrapSelection(value, start, end, "`"));
-
-      const needsLeadingNewline = start > 0 && value[start - 1] !== "\n";
-      const lead = needsLeadingNewline ? "\n\n" : "";
-      if (action === "codeblock") {
-        const snippet = `${lead}\`\`\`\n\n\`\`\`\n`;
-        const caret = start + lead.length + 4;
-        return applyTextareaEdit(el, {
-          text: value.slice(0, start) + snippet + value.slice(end),
-          selectionStart: caret,
-          selectionEnd: caret,
-        });
-      }
-      if (action === "math") {
-        const selected = value.slice(start, end) || "E = mc^2";
-        const snippet = `${lead}$$\n${selected}\n$$\n`;
-        const caretStart = start + lead.length + 3;
-        return applyTextareaEdit(el, {
-          text: value.slice(0, start) + snippet + value.slice(end),
-          selectionStart: caretStart,
-          selectionEnd: caretStart + selected.length,
-        });
-      }
-      if (action === "table") {
-        const snippet = `${lead}| 列一 | 列二 | 列三 |\n| --- | --- | --- |\n|  |  |  |\n`;
-        const caret = start + lead.length + 2;
-        return applyTextareaEdit(el, {
-          text: value.slice(0, start) + snippet + value.slice(end),
-          selectionStart: caret,
-          selectionEnd: caret + 2,
-        });
-      }
-      if (action === "hr") {
-        const snippet = `${lead}---\n\n`;
-        const caret = start + snippet.length;
-        return applyTextareaEdit(el, {
-          text: value.slice(0, start) + snippet + value.slice(end),
-          selectionStart: caret,
-          selectionEnd: caret,
-        });
-      }
-      const stamp = formatCurrentTimestamp();
-      return applyTextareaEdit(el, {
-        text: value.slice(0, start) + stamp + value.slice(end),
-        selectionStart: start + stamp.length,
-        selectionEnd: start + stamp.length,
-      });
+      applyTextareaEdit(el, computeFormatActionEdit(action, value, start, end));
     };
 
     if (editorMode === "preview") {
@@ -1187,20 +1390,32 @@ export default function NotesStudioPage() {
 
   const handleApplyTemplate = (template: NoteTemplatePreset) => {
     if (!activeItem || activeItem.kind !== "standalone") return;
-    if (editorMode === "preview") setEditorMode("edit");
+    const wasPreview = editorMode === "preview";
+    if (wasPreview) setEditorMode("edit");
     const next = applyNoteTemplate(draftTitle, draftBody, template);
-    setDraftTitle(next.title);
-    setDraftBody(next.body);
-    scheduleStandaloneSave(activeItem.id, next.title, next.body);
+    applyProgrammaticEdit(
+      {
+        text: next.body,
+        selectionStart: next.body.length,
+        selectionEnd: next.body.length,
+      },
+      {
+        title: next.title,
+        preferNative: !wasPreview && next.title === draftTitle,
+        evaluateTriggers: false,
+      },
+    );
     setPresetsOpen(false);
     pushToast({ kind: "success", title: `已应用「${template.label}」模板` });
-    window.setTimeout(() => {
-      const el = bodyTextareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(next.body.length, next.body.length);
-      }
-    }, 0);
+    if (wasPreview) {
+      window.setTimeout(() => {
+        const el = bodyTextareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(next.body.length, next.body.length);
+        }
+      }, 0);
+    }
   };
 
   const handleSelectSlashCommand = (item: SlashCommandEntry) => {
@@ -1215,12 +1430,11 @@ export default function NotesStudioPage() {
 
     if (item.id === "wikilink") {
       const next = `${stripped.slice(0, caret)}[[${stripped.slice(caret)}`;
-      updateActiveBody(next);
+      applyProgrammaticEdit(
+        { text: next, selectionStart: caret + 2, selectionEnd: caret + 2 },
+        { el, evaluateTriggers: false },
+      );
       setWikiTrigger({ start: caret, end: caret + 2, query: "" });
-      window.setTimeout(() => {
-        el.focus();
-        el.setSelectionRange(caret + 2, caret + 2);
-      }, 0);
       return;
     }
 
@@ -1229,26 +1443,33 @@ export default function NotesStudioPage() {
       const tpl = NOTE_TEMPLATE_PRESETS.find((t) => t.id === tplId);
       if (tpl) {
         const next = applyNoteTemplate(draftTitle, stripped, tpl);
-        setDraftTitle(next.title);
-        setDraftBody(next.body);
-        scheduleStandaloneSave(activeItem.id, next.title, next.body);
+        applyProgrammaticEdit(
+          {
+            text: next.body,
+            selectionStart: next.body.length,
+            selectionEnd: next.body.length,
+          },
+          {
+            el,
+            title: next.title,
+            preferNative: next.title === draftTitle,
+            evaluateTriggers: false,
+          },
+        );
         pushToast({ kind: "success", title: `已插入「${tpl.label}」模板` });
-        window.setTimeout(() => {
-          el.focus();
-          el.setSelectionRange(next.body.length, next.body.length);
-        }, 0);
       }
       return;
     }
 
-    // First remove `/query`, then apply the requested formatting action at the caret.
-    applyTextareaEdit(el, { text: stripped, selectionStart: caret, selectionEnd: caret });
-    window.setTimeout(() => {
-      runFormatAction(item.id as QuickFormatAction);
-    }, 0);
+    // Remove `/query` and apply the requested formatting action as a single undoable edit.
+    const formatted = computeFormatActionEdit(item.id as QuickFormatAction, stripped, caret, caret);
+    applyTextareaEdit(el, formatted);
   };
 
   const handleEditorPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const isPlainShiftPaste = shiftPasteRef.current;
+    shiftPasteRef.current = false;
+
     const items = e.clipboardData?.items;
     if (items) {
       for (const item of Array.from(items)) {
@@ -1294,26 +1515,74 @@ export default function NotesStudioPage() {
         }
       }
     }
+
     const el = e.currentTarget;
     const start = el.selectionStart ?? 0;
     const end = el.selectionEnd ?? 0;
-    if (start === end) return;
-    const pasted = e.clipboardData?.getData("text/uri-list") || e.clipboardData?.getData("text/plain") || "";
-    const selected = el.value.slice(start, end);
-    const linked = autoLinkPaste(selected, pasted.split(/\r?\n/)[0] || "");
-    if (!linked) return;
-    e.preventDefault();
-    const nextText = el.value.slice(0, start) + linked + el.value.slice(end);
-    applyTextareaEdit(el, {
-      text: nextText,
-      selectionStart: start,
-      selectionEnd: start + linked.length,
-    });
+    if (start !== end) {
+      const pasted =
+        e.clipboardData?.getData("text/uri-list") || e.clipboardData?.getData("text/plain") || "";
+      const selected = el.value.slice(start, end);
+      const linked = autoLinkPaste(selected, pasted.split(/\r?\n/)[0] || "");
+      if (linked) {
+        e.preventDefault();
+        const nextText = el.value.slice(0, start) + linked + el.value.slice(end);
+        applyTextareaEdit(el, {
+          text: nextText,
+          selectionStart: start,
+          selectionEnd: start + linked.length,
+        });
+        return;
+      }
+    }
+
+    if (!isPlainShiftPaste) {
+      const html = e.clipboardData?.getData("text/html") || "";
+      if (html && hasRichHtmlSemantics(html)) {
+        const cleanedMarkdown = htmlToCleanMarkdown(html);
+        if (cleanedMarkdown.trim()) {
+          e.preventDefault();
+          const nextText = el.value.slice(0, start) + cleanedMarkdown + el.value.slice(end);
+          const nextCaret = start + cleanedMarkdown.length;
+          applyTextareaEdit(el, {
+            text: nextText,
+            selectionStart: nextCaret,
+            selectionEnd: nextCaret,
+          });
+        }
+      }
+    }
   };
 
   const handleEditorKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    // Protect Chinese/CJK IME composition completely.
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    // Protect Chinese/CJK IME composition completely (zero misfires on /, [[, #, Tab, Enter, Ctrl+B/I/K).
+    if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+    const el = e.currentTarget;
+    const mod = e.ctrlKey || e.metaKey;
+
+    if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "v") {
+      shiftPasteRef.current = true;
+      window.setTimeout(() => {
+        shiftPasteRef.current = false;
+      }, 200);
+      return;
+    }
+
+    if (mod && !e.altKey) {
+      const lower = e.key.toLowerCase();
+      if (lower === "z" && !e.shiftKey) {
+        if (tryFallbackUndoOrRedo("undo")) {
+          e.preventDefault();
+          return;
+        }
+      } else if ((lower === "z" && e.shiftKey) || (lower === "y" && !e.shiftKey)) {
+        if (tryFallbackUndoOrRedo("redo")) {
+          e.preventDefault();
+          return;
+        }
+      }
+    }
 
     if (slashTrigger) {
       if (e.key === "Escape") {
@@ -1367,8 +1636,6 @@ export default function NotesStudioPage() {
       }
     }
 
-    const el = e.currentTarget;
-    const mod = e.ctrlKey || e.metaKey;
     const start = el.selectionStart ?? 0;
     const end = el.selectionEnd ?? 0;
     const value = el.value;
@@ -1377,14 +1644,22 @@ export default function NotesStudioPage() {
       const lower = e.key.toLowerCase();
       if (lower === "s") {
         e.preventDefault();
-        const latest = draftLatestRef.current;
-        flushDraftNow(latest.id, latest.title, latest.body, true);
+        if (activeItem?.kind === "annotation") {
+          void flushAnnotationDraftNow();
+        } else {
+          const latest = draftLatestRef.current;
+          void flushDraftNow(latest.id, latest.title, latest.body, true);
+        }
         return;
       }
       if (e.key === "Enter") {
         e.preventDefault();
-        const latest = draftLatestRef.current;
-        flushDraftNow(latest.id, latest.title, latest.body, true);
+        if (activeItem?.kind === "annotation") {
+          void flushAnnotationDraftNow();
+        } else {
+          const latest = draftLatestRef.current;
+          void flushDraftNow(latest.id, latest.title, latest.body, true);
+        }
         el.blur();
         return;
       }
@@ -1398,7 +1673,7 @@ export default function NotesStudioPage() {
         applyTextareaEdit(el, wrapSelection(value, start, end, "*"));
         return;
       }
-      if (e.shiftKey && lower === "k") {
+      if (lower === "k") {
         e.preventDefault();
         applyTextareaEdit(el, wrapSelection(value, start, end, "[", "](https://)"));
         return;
@@ -1450,66 +1725,75 @@ export default function NotesStudioPage() {
     }
   };
 
-  const handleBodyChange = (nextVal: string, selectionStart: number) => {
-    updateActiveBody(nextVal);
-    const nextWiki = detectWikiLinkTrigger(nextVal, selectionStart);
-    setWikiTrigger(nextWiki);
-    setSlashTrigger(
-      nextWiki || activeItem?.kind !== "standalone"
-        ? null
-        : detectSlashCommandTrigger(nextVal, selectionStart),
-    );
-  };
-
-  const handleSelectItem = (id: string) => {
+  const handleRetrySave = useCallback(() => {
+    if (activeItem?.kind === "annotation") {
+      annDirtyRef.current = true;
+      void flushAnnotationDraftNow();
+      return;
+    }
     const latest = draftLatestRef.current;
-    if (latest.id && dirtyRef.current) {
-      flushDraftNow(latest.id, latest.title, latest.body);
-    }
-    lastUrlIdRef.current = id;
-    setSelectedId(id);
-    setMobilePane("editor");
-    setParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.set("id", id);
-        return next;
-      },
-      { replace: true },
-    );
-  };
+    void flushDraftNow(latest.id, latest.title, latest.body, true);
+  }, [activeItem?.kind, flushAnnotationDraftNow, flushDraftNow]);
 
-  const handleDeleteItem = async (item: StudioNoteItem) => {
-    if (commitTimerRef.current !== null && draftLatestRef.current.id === item.id) {
-      window.clearTimeout(commitTimerRef.current);
-      commitTimerRef.current = null;
-    }
-    if (item.kind === "standalone") {
-      if (draftLatestRef.current.id === item.id) dirtyRef.current = false;
-      const removed = await deleteNoteWithUndo({ id: item.id, title: item.title });
-      if (!removed) return;
-    } else {
-      annDirtyRef.current = false;
-      const removed = await deleteAnnotationWithUndo({
-        id: item.id,
-        sourceId: item.raw.sourceId,
-        versionId: item.raw.versionId,
-      });
-      if (!removed) return;
-    }
-    if (selectedId === item.id || params.get("id") === item.id) {
-      lastUrlIdRef.current = null;
-      setSelectedId(null);
+  const handleSelectItem = useCallback(
+    (id: string) => {
+      const latest = draftLatestRef.current;
+      if (latest.id && dirtyRef.current) {
+        void flushDraftNow(latest.id, latest.title, latest.body);
+      }
+      if (annDirtyRef.current) {
+        void flushAnnotationDraftNow();
+      }
+      lastUrlIdRef.current = id;
+      setSelectedId(id);
+      setMobilePane("editor");
       setParams(
         (prev) => {
           const next = new URLSearchParams(prev);
-          if (next.get("id") === item.id) next.delete("id");
+          next.set("id", id);
           return next;
         },
         { replace: true },
       );
-    }
-  };
+    },
+    [flushDraftNow, flushAnnotationDraftNow, setParams],
+  );
+
+  const handleDeleteItem = useCallback(
+    async (item: StudioNoteItem) => {
+      if (commitTimerRef.current !== null && draftLatestRef.current.id === item.id) {
+        window.clearTimeout(commitTimerRef.current);
+        commitTimerRef.current = null;
+      }
+      if (item.kind === "standalone") {
+        if (draftLatestRef.current.id === item.id) dirtyRef.current = false;
+        const removed = await deleteNoteWithUndo({ id: item.id, title: item.title });
+        if (!removed) return;
+      } else {
+        annDirtyRef.current = false;
+        const removed = await deleteAnnotationWithUndo({
+          id: item.id,
+          sourceId: item.raw.sourceId,
+          versionId: item.raw.versionId,
+        });
+        if (!removed) return;
+      }
+      fallbackUndoRef.current.clear(item.id);
+      if (selectedId === item.id || params.get("id") === item.id) {
+        lastUrlIdRef.current = null;
+        setSelectedId(null);
+        setParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            if (next.get("id") === item.id) next.delete("id");
+            return next;
+          },
+          { replace: true },
+        );
+      }
+    },
+    [selectedId, params, setParams],
+  );
 
   const addTagToItem = useCallback(
     (item: StudioNoteItem, rawPath: string) => {
@@ -1606,22 +1890,60 @@ export default function NotesStudioPage() {
     }
   };
 
-  const openAnnotationInReader = (ann: DocumentAnnotation, detached = false) => {
-    const queryParts: string[] = [];
-    if (ann.versionId) queryParts.push(`version_id=${encodeURIComponent(ann.versionId)}`);
-    if (typeof ann.charStart === "number") queryParts.push(`start=${ann.charStart}`);
-    if (typeof ann.charEnd === "number") queryParts.push(`end=${ann.charEnd}`);
-    if (ann.quote) queryParts.push(`snippet=${encodeURIComponent(ann.quote.slice(0, 80))}`);
-    const suffix = queryParts.join("&");
-    const path = `/sources/${encodeURIComponent(ann.sourceId)}${suffix ? `?${suffix}` : ""}`;
-    if (detached) {
-      const src = sourceById.get(ann.sourceId);
-      const label = src ? cleanDisplayTitle(src.title || src.source_name) : "原文对照";
-      openDetachedWithFeedback(path, label);
-    } else {
-      navigate(path);
-    }
-  };
+  const openAnnotationInReader = useCallback(
+    (ann: DocumentAnnotation, detached = false) => {
+      const queryParts: string[] = [];
+      if (ann.versionId) queryParts.push(`version_id=${encodeURIComponent(ann.versionId)}`);
+      if (typeof ann.charStart === "number") queryParts.push(`start=${ann.charStart}`);
+      if (typeof ann.charEnd === "number") queryParts.push(`end=${ann.charEnd}`);
+      if (ann.quote) queryParts.push(`snippet=${encodeURIComponent(ann.quote.slice(0, 80))}`);
+      const suffix = queryParts.join("&");
+      const path = `/sources/${encodeURIComponent(ann.sourceId)}${suffix ? `?${suffix}` : ""}`;
+      if (detached) {
+        const src = sourceById.get(ann.sourceId);
+        const label = src ? cleanDisplayTitle(src.title || src.source_name) : "原文对照";
+        openDetachedWithFeedback(path, label);
+      } else {
+        navigate(path);
+      }
+    },
+    [sourceById, openDetachedWithFeedback, navigate],
+  );
+
+  const handleSmartFilterChange = useCallback((next: SmartFilter) => {
+    setSmartFilter(next);
+    setMobilePane("list");
+  }, []);
+
+  const handleActiveTagFilterFromList = useCallback(
+    (tag: string | null) => {
+      setActiveTagFilter(tag);
+      setMobilePane("list");
+    },
+    [setActiveTagFilter],
+  );
+
+  const handleCreateNoteFromList = useCallback(() => {
+    handleCreateNote(true);
+  }, [handleCreateNote]);
+
+  const handleTogglePinItem = useCallback(
+    (item: StudioNoteItem) => {
+      if (item.kind === "standalone") {
+        toggleStandalonePinned(item.id);
+      } else {
+        toggleAnnotationPinned(item.id);
+      }
+    },
+    [toggleStandalonePinned, toggleAnnotationPinned],
+  );
+
+  const handleDetachItem = useCallback(
+    (item: StudioNoteItem) => {
+      openDetachedWithFeedback(`/notes?id=${encodeURIComponent(item.id)}`, item.title);
+    },
+    [openDetachedWithFeedback],
+  );
 
   const metrics = useMemo(() => {
     if (!activeItem) return computeNoteMetrics("");
@@ -1687,12 +2009,12 @@ export default function NotesStudioPage() {
       seenNoteIds.add(note.id);
       const displayTitle =
         note.title.trim() ||
-        note.body.trim().split(/\r?\n/)[0]?.replace(/^#+\s*/, "").slice(0, 40) ||
+        cleanPlainSummary(note.body.trim().split(/\r?\n/)[0], 40) ||
         "未命名笔记";
       noteBacklinks.push({
         id: note.id,
         title: displayTitle,
-        snippet: note.body.replace(/\s+/g, " ").trim().slice(0, 72),
+        snippet: cleanPlainSummary(note.body, 72),
         reason,
       });
     }
@@ -1716,16 +2038,14 @@ export default function NotesStudioPage() {
         if (!reason) continue;
 
         const boardLabel = boundSource
-          ? cleanDisplayTitle(boundSource.title || boundSource.source_name, "资料空间白板")
+          ? cleanDisplayTitle(boundSource.title || boundSource.source_name, "线索白板")
           : card.sourceAnchor?.sourceTitle
             ? cleanDisplayTitle(card.sourceAnchor.sourceTitle, "线索白板")
-            : isSourceBoard
-              ? "资料空间白板"
-              : "线索白板";
+            : "线索白板";
         const cardTitle =
           (card.title || "").trim() ||
-          (card.body || "").replace(/\s+/g, " ").trim().slice(0, 42) ||
-          "白板便签卡片";
+          cleanPlainSummary(card.body, 42) ||
+          "白板卡片";
 
         boardBacklinks.push({
           key: `${graphId}:${card.id}`,
@@ -1748,7 +2068,7 @@ export default function NotesStudioPage() {
       const sourceTitle = src ? cleanDisplayTitle(src.title || src.source_name) : "关联资料";
       annotationBacklinks.push({
         id: ann.id,
-        title: ann.quote.replace(/\s+/g, " ").trim().slice(0, 44) || "原文划线摘录",
+        title: cleanPlainSummary(ann.quote, 44) || "原文划线摘录",
         sourceTitle,
         reason,
       });
@@ -1894,7 +2214,7 @@ export default function NotesStudioPage() {
           : []),
         ...HIGHLIGHT_COLORS.map((c) => ({
           id: `color-${c.id}`,
-          label: `标记颜色：${c.label}${item.color === c.id ? " ✓" : ""}`,
+          label: `颜色：${c.label}${item.color === c.id ? " ✓" : ""}`,
           onSelect: () => {
             if (item.kind === "standalone") {
               updateStandaloneNote(item.id, { color: c.id });
@@ -1921,7 +2241,7 @@ export default function NotesStudioPage() {
         { id: "sep-del", separator: true },
         {
           id: "delete-note",
-          label: item.kind === "standalone" ? "删除此随记" : "删除此划线",
+          label: item.kind === "standalone" ? "删除此随记" : "删除此划线批注",
           danger: true,
           onSelect: () => handleDeleteItem(item),
         },
@@ -1929,17 +2249,6 @@ export default function NotesStudioPage() {
       item.title,
     );
   };
-
-  const smartFilterOptions = useMemo(
-    () => [
-      { value: "all" as SmartFilter, label: `全部笔记 (${smartCounts.all})` },
-      { value: "standalone" as SmartFilter, label: `独立随记 (${smartCounts.standalone})` },
-      { value: "annotation" as SmartFilter, label: `原文划线 (${smartCounts.annotation})` },
-      { value: "pinned" as SmartFilter, label: `置顶收藏 (${smartCounts.pinned})` },
-      { value: "untagged" as SmartFilter, label: `未加标签 (${smartCounts.untagged})` },
-    ],
-    [smartCounts],
-  );
 
   const relationTargetOptions = useMemo(
     () => [
@@ -2002,7 +2311,7 @@ export default function NotesStudioPage() {
                 onValueChange={setViewMode}
                 ariaLabel="切换笔记视图"
                 items={[
-                  { value: "studio", label: "精编", icon: <PenLine className="h-3 w-3" /> },
+                  { value: "studio", label: "编辑", icon: <PenLine className="h-3 w-3" /> },
                   { value: "wall", label: "卡片墙", icon: <LayoutGrid className="h-3 w-3" /> },
                 ]}
               />
@@ -2014,7 +2323,7 @@ export default function NotesStudioPage() {
                 onClick={() => handleCreateNote(true)}
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">新建笔记</span>
+                <span className="hidden sm:inline">新建随记</span>
               </Button>
             </>
           }
@@ -2036,357 +2345,58 @@ export default function NotesStudioPage() {
                   </button>
                 </div>
               ) : null}
-              <Suspense
-                fallback={
-                  <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
-                    正在加载笔记卡片墙…
-                  </div>
-                }
+              <ErrorBoundary
+                variant="panel"
+                title="笔记卡片墙渲染异常"
+                resetKey={viewMode}
               >
-                <LazyNotesWallView
-                  sources={sources}
-                  searchQuery={searchQuery}
-                  mode="wall"
-                  activeTag={activeTagFilter}
-                  onTagChange={setActiveTagFilter}
-                />
-              </Suspense>
+                <Suspense
+                  fallback={
+                    <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
+                      正在加载笔记卡片墙…
+                    </div>
+                  }
+                >
+                  <LazyNotesWallView
+                    sources={sources}
+                    searchQuery={searchQuery}
+                    mode="wall"
+                    activeTag={activeTagFilter}
+                    onTagChange={setActiveTagFilter}
+                  />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           </div>
         ) : (
           <div className="flex-1 min-h-0 flex overflow-hidden">
-            {/* Pane 1: Pure Crisp White Note Stream with Compact Smart Filter Bar */}
-            <section
-              aria-label="笔记列表"
-              className={cn(
-                "ns-list-pane flex-col shrink-0 h-full border-r border-[var(--border-default)] bg-[var(--bg-surface)]",
-                mobilePane === "editor" ? "hidden md:flex" : "flex",
-              )}
-            >
-              <div className="px-3 pt-2.5 pb-2 space-y-2 border-b border-[var(--border-default)] shrink-0">
-                <div className="flex items-center gap-1.5">
-                  <CompactSelect<SmartFilter>
-                    value={smartFilter}
-                    onValueChange={(next) => {
-                      setSmartFilter(next);
-                      setMobilePane("list");
-                    }}
-                    ariaLabel="按智能分组筛选笔记"
-                    options={smartFilterOptions}
-                    className="h-7 flex-1 min-w-0 px-2.5 text-xs bg-[var(--bg-subtle)] border-transparent shadow-none"
-                  />
-
-                  <Popover open={tagPopoverOpen} onOpenChange={setTagPopoverOpen}>
-                    <SimpleTooltip
-                      label={activeTagFilter ? `标签筛选：#${activeTagFilter}` : "按嵌套标签筛选"}
-                    >
-                      <PopoverTrigger asChild>
-                        <button
-                          type="button"
-                          aria-label="按嵌套标签筛选"
-                          className={cn(
-                            "v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors",
-                            activeTagFilter || tagPopoverOpen
-                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                              : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                          )}
-                        >
-                          <Hash className="h-3.5 w-3.5" />
-                        </button>
-                      </PopoverTrigger>
-                    </SimpleTooltip>
-                    <PopoverContent
-                      align="start"
-                      sideOffset={6}
-                      className="w-60 p-2.5 rounded-xl flex flex-col max-h-80"
-                    >
-                      <div className="flex items-center justify-between gap-2 px-1 pb-2 border-b border-[var(--border-default)] shrink-0">
-                        <span className="text-xs font-semibold text-[var(--ink-primary)]">
-                          嵌套标签树
-                        </span>
-                        {activeTagFilter ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActiveTagFilter(null);
-                              setTagPopoverOpen(false);
-                            }}
-                            className="text-xs text-[var(--accent)] hover:underline"
-                          >
-                            清除
-                          </button>
-                        ) : null}
-                      </div>
-                      <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll pt-1.5 space-y-0.5">
-                        {tagTree.length === 0 ? (
-                          <p className="px-2 py-2 text-xs text-[var(--ink-muted)] leading-relaxed">
-                            在正文写 #主题/子主题# 自动归类
-                          </p>
-                        ) : (
-                          tagTree.map((node) => (
-                            <StudioTagBranch
-                              key={node.fullPath}
-                              node={node}
-                              depth={0}
-                              activeTag={activeTagFilter}
-                              expanded={expandedTags}
-                              onToggleExpand={(path, currentOpen) =>
-                                setExpandedTags((prev) => ({ ...prev, [path]: !currentOpen }))
-                              }
-                              onSelect={(path) => {
-                                setActiveTagFilter(activeTagFilter === path ? null : path);
-                                setTagPopoverOpen(false);
-                                setMobilePane("list");
-                              }}
-                            />
-                          ))
-                        )}
-                      </div>
-                    </PopoverContent>
-                  </Popover>
-
-                  <SimpleTooltip label="搜索笔记">
-                    <button
-                      type="button"
-                      onClick={() => setSearchOpen((v) => !v)}
-                      aria-label="搜索笔记"
-                      className={cn(
-                        "v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors",
-                        searchOpen || searchQuery
-                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                          : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                      )}
-                    >
-                      <Search className="h-3.5 w-3.5" />
-                    </button>
-                  </SimpleTooltip>
-                </div>
-
-                {/* Color Filter Swatches + Active Tag Chip */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    {HIGHLIGHT_COLORS.map((c) => {
-                      const active = colorFilter === c.id;
-                      return (
-                        <SimpleTooltip
-                          key={c.id}
-                          label={active ? `取消${c.label}筛选` : `按${c.label}筛选`}
-                        >
-                          <button
-                            type="button"
-                            aria-label={`按${c.label}筛选`}
-                            onClick={() => setColorFilter(active ? "all" : c.id)}
-                            className={cn(
-                              "h-3.5 w-3.5 rounded-full transition-transform",
-                              active
-                                ? "ring-2 ring-offset-1 ring-[var(--ink-primary)] scale-110"
-                                : "opacity-65 hover:opacity-100",
-                            )}
-                            style={{ backgroundColor: c.swatch }}
-                          />
-                        </SimpleTooltip>
-                      );
-                    })}
-                    {colorFilter !== "all" ? (
-                      <button
-                        type="button"
-                        onClick={() => setColorFilter("all")}
-                        className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] ml-0.5"
-                      >
-                        全部
-                      </button>
-                    ) : null}
-                  </div>
-
-                  {activeTagFilter ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium max-w-36">
-                      <span className="truncate">#{activeTagFilter}</span>
-                      <button
-                        type="button"
-                        aria-label="清除标签过滤"
-                        onClick={() => setActiveTagFilter(null)}
-                        className="hover:opacity-75 shrink-0"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
-                  ) : (
-                    <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
-                      {filteredItems.length} 条
-                    </span>
-                  )}
-                </div>
-
-                {searchOpen || searchQuery ? (
-                  <div className="relative">
-                    <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      autoFocus
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="搜标题、摘录或 #标签…"
-                      aria-label="搜索笔记"
-                      className="w-full h-8 pl-8 pr-7 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
-                    />
-                    {searchQuery ? (
-                      <button
-                        type="button"
-                        aria-label="清空搜索"
-                        onClick={() => setSearchQuery("")}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-2.5 py-2 space-y-1">
-                {filteredItems.length === 0 ? (
-                  <div className="py-12 px-4 text-center space-y-2.5">
-                    <p className="text-xs font-medium text-[var(--ink-secondary)]">
-                      {allItems.length === 0 ? "还没有任何笔记" : "暂无匹配结果"}
-                    </p>
-                    <Button size="sm" variant="secondary" onClick={() => handleCreateNote(true)}>
-                      <Plus className="h-3.5 w-3.5" />
-                      写第一篇笔记
-                    </Button>
-                  </div>
-                ) : (
-                  filteredItems.map((item) => {
-                    const active = activeItem?.id === item.id;
-                    return (
-                      <div
-                        key={item.id}
-                        ref={bindNoteCardRef(item.id)}
-                        role="button"
-                        tabIndex={0}
-                        data-active={active ? "true" : "false"}
-                        onClick={() => handleSelectItem(item.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            handleSelectItem(item.id);
-                          }
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          const itemTagSet = new Set(item.tags.map((t) => normalizeTagPath(t)));
-                          openContextMenu(
-                            e.clientX,
-                            e.clientY,
-                            [
-                              {
-                                id: "organize-tags",
-                                label: "归类到多级标签…",
-                                onSelect: () => setTagOrganizerItemId(item.id),
-                              },
-                              ...quickTagPaths.map((tagPath) => {
-                                const has = itemTagSet.has(tagPath);
-                                return {
-                                  id: `quick-tag-${tagPath}`,
-                                  label: `${has ? "✓ " : "+ "}#${tagPath}`,
-                                  onSelect: () => {
-                                    if (has) removeTagFromItem(item, tagPath);
-                                    else addTagToItem(item, tagPath);
-                                  },
-                                };
-                              }),
-                              { id: "sep-tag", separator: true },
-                              {
-                                id: "pin",
-                                label: item.pinned ? "取消置顶" : "置顶收藏",
-                                onSelect: () => {
-                                  if (item.kind === "standalone") {
-                                    toggleStandalonePinned(item.id);
-                                  } else {
-                                    toggleAnnotationPinned(item.id);
-                                  }
-                                },
-                              },
-                              ...(item.kind === "annotation"
-                                ? [
-                                    {
-                                      id: "open-src",
-                                      label: "跳回原文定位",
-                                      onSelect: () => openAnnotationInReader(item.raw, false),
-                                    },
-                                  ]
-                                : []),
-                              {
-                                id: "copy-link",
-                                label: "复制 [[笔记双链]]",
-                                onSelect: () => {
-                                  void copyPlainText(
-                                    formatObjectEmbed("note", item.id, item.title),
-                                  );
-                                  pushToast({ kind: "success", title: "已复制双链引用" });
-                                },
-                              },
-                              {
-                                id: "detach-note",
-                                label: "在独立桌面窗口打开",
-                                onSelect: () =>
-                                  openDetachedWithFeedback(
-                                    `/notes?id=${encodeURIComponent(item.id)}`,
-                                    item.title,
-                                  ),
-                              },
-                              { id: "sep-del", separator: true },
-                              {
-                                id: "delete",
-                                label: item.kind === "standalone" ? "删除此随记" : "删除此划线",
-                                danger: true,
-                                onSelect: () => handleDeleteItem(item),
-                              },
-                            ],
-                            item.title,
-                          );
-                        }}
-                        className="ns-note-card p-3 pl-4 cursor-pointer select-none"
-                      >
-                        {/* Signature 3px Coral Left Active Bar */}
-                        {active ? (
-                          <span
-                            aria-hidden="true"
-                            className="absolute left-0 top-2.5 bottom-2.5 rounded-r-full"
-                            style={{ width: 3, backgroundColor: "var(--coral)" }}
-                          />
-                        ) : null}
-
-                        <div className="flex items-start justify-between gap-1.5">
-                          <p className="text-[13px] font-semibold text-[var(--ink-primary)] truncate">
-                            {item.title}
-                          </p>
-                          <div className="flex items-center gap-1 shrink-0">
-                            {item.pinned ? <Pin className="h-3 w-3 text-[var(--coral)]" /> : null}
-                            {item.kind === "annotation" ? (
-                              <Highlighter className="h-3 w-3 text-[var(--ink-muted)]" />
-                            ) : null}
-                          </div>
-                        </div>
-                        <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                          {item.snippet}
-                        </p>
-                        <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
-                          <span className="truncate">
-                            {item.kind === "annotation"
-                              ? item.sourceTitle
-                              : item.tags[0]
-                                ? `#${item.tags[0]}`
-                                : "随记"}
-                          </span>
-                          <span className="tabular-nums shrink-0">
-                            {formatShortDate(item.updatedAt || item.createdAt)}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </section>
+            {/* Pane 1: Cohesive Left Note Stream */}
+            <NoteListPane
+              allCount={allItems.length}
+              filteredItems={filteredItems}
+              activeItemId={activeItem?.id ?? null}
+              smartFilter={smartFilter}
+              onSmartFilterChange={handleSmartFilterChange}
+              smartCounts={smartCounts}
+              colorFilter={colorFilter}
+              onColorFilterChange={setColorFilter}
+              activeTagFilter={activeTagFilter}
+              onActiveTagFilterChange={handleActiveTagFilterFromList}
+              tagTree={tagTree}
+              quickTagPaths={quickTagPaths}
+              searchQuery={searchQuery}
+              onSearchQueryChange={setSearchQuery}
+              mobileHidden={mobilePane === "editor"}
+              onSelectItem={handleSelectItem}
+              onCreateNote={handleCreateNoteFromList}
+              onOpenTagOrganizer={setTagOrganizerItemId}
+              onAddTagToItem={addTagToItem}
+              onRemoveTagFromItem={removeTagFromItem}
+              onTogglePin={handleTogglePinItem}
+              onOpenAnnotationInReader={openAnnotationInReader}
+              onDetachItem={handleDetachItem}
+              onDeleteItem={handleDeleteItem}
+            />
 
             {/* Pane 2: Pure Gallery Editorial Writing Canvas */}
             <section
@@ -2398,6 +2408,11 @@ export default function NotesStudioPage() {
               )}
               style={{ backgroundColor: resolveNotePaperBackground(paperPrefs.paper) }}
             >
+              <ErrorBoundary
+                variant="panel"
+                title="笔记编辑区渲染异常"
+                resetKey={activeItem?.id ?? "empty"}
+              >
               <ContentWidthHandles
                 containerRef={paperPaneRef}
                 storageKey="nexus-v2-notes-content-width"
@@ -2497,36 +2512,28 @@ export default function NotesStudioPage() {
                       </SimpleTooltip>
                     ) : null}
 
-                    {activeItem.kind === "standalone" && saveState !== "idle" ? (
-                      saveState === "error" ? (
-                        <button
-                          type="button"
-                          onClick={() => flushDraftNow(draftNoteId, draftTitle, draftBody, true)}
-                          className="v2-pressable h-6 px-2 rounded-full text-xs font-medium text-[var(--danger)] bg-[var(--danger-soft)] hover:opacity-90 transition-opacity"
-                          title="与本地服务同步失败，点击重试保存"
-                        >
-                          保存失败 · 重试
-                        </button>
-                      ) : (
-                        <span
-                          aria-live="polite"
-                          className={cn(
-                            "px-2 text-xs tabular-nums select-none",
-                            saveState === "dirty" || saveState === "saving"
-                              ? "text-[var(--ink-muted)]"
-                              : "text-[var(--ink-secondary)]",
-                          )}
-                        >
-                          {saveState === "dirty"
-                            ? "未保存"
-                            : saveState === "saving"
-                              ? "保存中…"
-                              : savedAt
-                                ? `已保存 ${savedAt}`
-                                : "已保存"}
-                        </span>
-                      )
-                    ) : null}
+                    {saveState === "error" ? (
+                      <button
+                        type="button"
+                        onClick={handleRetrySave}
+                        className="ns-save-pill ns-save-pill--error v2-pressable"
+                        title="与本地服务同步失败，点击重试保存"
+                      >
+                        保存失败 · 点击重试
+                      </button>
+                    ) : saveState === "dirty" || saveState === "saving" ? (
+                      <span aria-live="polite" className="ns-save-pill ns-save-pill--saving">
+                        正在保存…
+                      </span>
+                    ) : (
+                      <span
+                        aria-live="polite"
+                        className="ns-save-pill ns-save-pill--saved"
+                        title={savedAt ? `最近落盘于 ${savedAt}` : "已安全落盘到本地数据库"}
+                      >
+                        已落盘
+                      </span>
+                    )}
 
                     <SimpleTooltip label="在光标处插入 [[知识对象双链]]">
                       <button
@@ -2828,7 +2835,7 @@ export default function NotesStudioPage() {
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-[var(--ink-muted)]">条目类型</span>
                                   <span className="font-medium text-[var(--ink-primary)]">
-                                    {activeItem.kind === "standalone" ? "独立随记" : "原文划线"}
+                                    {activeItem.kind === "standalone" ? "随记" : "划线批注"}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2">
@@ -2838,7 +2845,7 @@ export default function NotesStudioPage() {
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)]">
-                                  <span className="text-[var(--ink-muted)]">色彩标记</span>
+                                  <span className="text-[var(--ink-muted)]">颜色</span>
                                   <div className="flex items-center gap-1.5">
                                     {HIGHLIGHT_COLORS.map((c) => (
                                       <button
@@ -2920,7 +2927,7 @@ export default function NotesStudioPage() {
 
                                 {backlinksData.totalCount === 0 ? (
                                   <p className="text-xs text-[var(--ink-muted)] px-1 leading-relaxed">
-                                    暂无其他笔记、空间白板卡片或资料批注引用此条目
+                                    暂无其他随记、线索白板或划线批注引用此条目
                                   </p>
                                 ) : (
                                   <div className="space-y-2.5">
@@ -2928,7 +2935,7 @@ export default function NotesStudioPage() {
                                       <div className="ns-backlink-group">
                                         <p className="px-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                                           <StickyNote className="h-3 w-3 text-[var(--warm)] shrink-0" />
-                                          <span>其他独立笔记</span>
+                                          <span>其他随记</span>
                                           <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
                                             ({backlinksData.noteBacklinks.length})
                                           </span>
@@ -2962,7 +2969,7 @@ export default function NotesStudioPage() {
                                       <div className="ns-backlink-group">
                                         <p className="px-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                                           <Network className="h-3 w-3 text-[var(--accent)] shrink-0" />
-                                          <span>空间白板卡片</span>
+                                          <span>线索白板</span>
                                           <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
                                             ({backlinksData.boardBacklinks.length})
                                           </span>
@@ -2998,7 +3005,7 @@ export default function NotesStudioPage() {
                                       <div className="ns-backlink-group">
                                         <p className="px-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                                           <Highlighter className="h-3 w-3 text-[var(--coral)] shrink-0" />
-                                          <span>资料随记批注</span>
+                                          <span>划线批注</span>
                                           <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
                                             ({backlinksData.annotationBacklinks.length})
                                           </span>
@@ -3248,12 +3255,17 @@ export default function NotesStudioPage() {
                         value={draftTitle}
                         onChange={(e) => {
                           const v = e.target.value;
+                          draftLatestRef.current = {
+                            id: activeItem.id,
+                            title: v,
+                            body: draftLatestRef.current.id === activeItem.id ? draftLatestRef.current.body : draftBody,
+                          };
                           setDraftTitle(v);
-                          scheduleStandaloneSave(activeItem.id, v, draftBody);
+                          scheduleStandaloneSave(activeItem.id, v, draftLatestRef.current.body);
                         }}
                         onBlur={() => {
                           const latest = draftLatestRef.current;
-                          flushDraftNow(latest.id, latest.title, latest.body);
+                          void flushDraftNow(latest.id, latest.title, latest.body);
                         }}
                         placeholder="无标题笔记…"
                         aria-label="笔记标题"
@@ -3372,14 +3384,13 @@ export default function NotesStudioPage() {
                               e.target.selectionStart ?? e.target.value.length,
                             )
                           }
+                          onCompositionStart={handleCompositionStart}
+                          onCompositionEnd={handleCompositionEnd}
                           onClick={(e) => {
+                            if (isComposingRef.current) return;
                             const el = e.currentTarget;
                             const caret = el.selectionStart ?? 0;
-                            const nextWiki = detectWikiLinkTrigger(el.value, caret);
-                            setWikiTrigger(nextWiki);
-                            setSlashTrigger(
-                              nextWiki ? null : detectSlashCommandTrigger(el.value, caret),
-                            );
+                            evaluateEditorTriggers(el.value, caret);
                           }}
                           onKeyDown={handleEditorKeyDown}
                           onPaste={handleEditorPaste}
@@ -3387,12 +3398,13 @@ export default function NotesStudioPage() {
                             syncSplitScroll("editor", e.currentTarget, previewScrollRef.current)
                           }
                           onBlur={() => {
+                            isComposingRef.current = false;
                             setWikiTrigger(null);
                             setSlashTrigger(null);
                             const latest = draftLatestRef.current;
-                            flushDraftNow(latest.id, latest.title, latest.body);
+                            void flushDraftNow(latest.id, latest.title, latest.body);
                           }}
-                          placeholder="开始记录思考… 输入 / 唤起格式与模板命令，输入 [[ 关联资料或概念，支持直接粘贴本地图片与 LaTeX 公式。"
+                          placeholder="开始记录思考… 输入 / 唤起格式与模板命令，输入 [[ 关联资料或概念，支持直接粘贴网页富文本、本地图片与 LaTeX 公式。"
                           aria-label="笔记正文"
                           style={{
                             fontSize: `${paperPrefs.fontSize}px`,
@@ -3475,7 +3487,7 @@ export default function NotesStudioPage() {
                         onClick={() => openAnnotationInReader(activeItem.raw, false)}
                       >
                         <ArrowUpRight className="h-3.5 w-3.5" />
-                        跳回原文高亮
+                        跳回原文划线
                       </Button>
                       <Button
                         size="sm"
@@ -3548,10 +3560,14 @@ export default function NotesStudioPage() {
                             e.target.selectionStart ?? e.target.value.length,
                           )
                         }
+                        onCompositionStart={handleCompositionStart}
+                        onCompositionEnd={handleCompositionEnd}
                         onKeyDown={handleEditorKeyDown}
+                        onPaste={handleEditorPaste}
                         onBlur={() => {
+                          isComposingRef.current = false;
                           setWikiTrigger(null);
-                          annDirtyRef.current = false;
+                          void flushAnnotationDraftNow();
                         }}
                         placeholder="写下针对这条原文摘录的理解、疑问或 [[双链]]…"
                         className="ns-editor-textarea w-full p-4 rounded-2xl bg-[var(--bg-subtle)] focus:bg-[var(--bg-surface)] border border-transparent focus:border-[var(--border-strong)] focus:outline-none text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
@@ -3574,6 +3590,7 @@ export default function NotesStudioPage() {
             )}
                 </>
               )}
+              </ErrorBoundary>
             </section>
           </div>
         )}

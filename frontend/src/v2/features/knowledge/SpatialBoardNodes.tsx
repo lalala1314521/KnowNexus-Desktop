@@ -564,7 +564,7 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
           {onSpawnConnectedNote ? (
             <button
               type="button"
-              title="延伸一张关联便签卡"
+              title="延伸一张关联随记卡"
               onClick={() => onSpawnConnectedNote(node.id)}
               className="inline-flex items-center gap-0.5 px-1.5 h-5 rounded text-[11px] text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
             >

@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { api } from "../../api";
 import { desktopBridge } from "../lib/desktopBridge";
+import { registerPendingFlush } from "../lib/flushRegistry";
+import { reportWriteFailure } from "./uiStore";
 
 export type IslandPluginId = "ask" | "notes" | "radar" | "typography" | "toc";
 export type IslandDisplayMode = "closed" | "floating" | "docked-right";
@@ -143,6 +145,45 @@ function loadIslands(): Record<IslandPluginId, IslandWindowState> {
 }
 
 let islandSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let islandSyncInFlight: Promise<void> | null = null;
+let islandDirty = false;
+
+async function syncIslandsNow(rethrow = false): Promise<void> {
+  if (islandSyncTimer) {
+    clearTimeout(islandSyncTimer);
+    islandSyncTimer = null;
+  }
+  const latest = useIslandStore.getState().islands;
+  const run = (async () => {
+    try {
+      await api.workspaceUpsertWindowLayout(
+        ISLAND_LAYOUT_KEY,
+        latest as unknown as Record<string, unknown>,
+      );
+      islandDirty = false;
+      desktopBridge.window.emitStateSync("layouts", ISLAND_LAYOUT_KEY);
+    } catch (err) {
+      islandDirty = true;
+      reportWriteFailure({
+        scope: "island:layout",
+        title: "保存浮窗布局失败",
+        error: err,
+        onRetry: () => syncIslandsNow(false),
+      });
+      if (rethrow) {
+        throw err;
+      }
+    }
+  })();
+  islandSyncInFlight = run;
+  try {
+    await run;
+  } finally {
+    if (islandSyncInFlight === run) {
+      islandSyncInFlight = null;
+    }
+  }
+}
 
 function saveIslands(islands: Record<IslandPluginId, IslandWindowState>, syncRemote = true): void {
   try {
@@ -151,16 +192,11 @@ function saveIslands(islands: Record<IslandPluginId, IslandWindowState>, syncRem
     // Ignore storage quota errors.
   }
   if (!syncRemote) return;
+  islandDirty = true;
   if (islandSyncTimer) clearTimeout(islandSyncTimer);
   islandSyncTimer = setTimeout(() => {
     islandSyncTimer = null;
-    void api
-      .workspaceUpsertWindowLayout(
-        ISLAND_LAYOUT_KEY,
-        islands as unknown as Record<string, unknown>,
-      )
-      .then(() => desktopBridge.window.emitStateSync("layouts", ISLAND_LAYOUT_KEY))
-      .catch(() => {});
+    void syncIslandsNow(false);
   }, 300);
 }
 
@@ -181,6 +217,7 @@ type IslandStoreState = {
   commitIslandLayout: () => void;
   bringToFront: (id: IslandPluginId) => void;
   resetLayout: () => void;
+  flushPendingSync: () => Promise<void>;
   hydrateFromWorkspace: (payload: Record<string, unknown>) => void;
 };
 
@@ -288,10 +325,22 @@ export const useIslandStore = create<IslandStoreState>((set, get) => ({
     set({ islands: fresh, nextZ: ISLAND_Z_MAX });
   },
 
+  flushPendingSync: async () => {
+    if (islandSyncTimer || islandDirty) {
+      await syncIslandsNow(true);
+      return;
+    }
+    if (islandSyncInFlight) {
+      await islandSyncInFlight;
+    }
+  },
+
   hydrateFromWorkspace: (payload) => {
-    if (islandSyncTimer) return;
+    if (islandSyncTimer || islandSyncInFlight || islandDirty) return;
     const parsed = parseIslandsRecord(payload);
     saveIslands(parsed, false);
     set({ islands: parsed, nextZ: ISLAND_Z_MAX });
   },
 }));
+
+registerPendingFlush("islands", () => useIslandStore.getState().flushPendingSync());

@@ -34,6 +34,7 @@ import { Button } from "../../components/ui/Button";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
+import { registerPendingFlush } from "../../lib/flushRegistry";
 import { errorMessage } from "../../lib/format";
 import { scrollIntoViewSafe } from "../../lib/motion";
 import {
@@ -67,6 +68,77 @@ function ensurePdfWorker(): void {
     );
   } catch {
     // Fallback gracefully if worker creation fails in restricted environments.
+  }
+}
+
+const PDF_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5] as const;
+const PDF_MIN_SCALE = PDF_ZOOM_STEPS[0];
+const PDF_MAX_SCALE = PDF_ZOOM_STEPS[PDF_ZOOM_STEPS.length - 1];
+const PDF_DEFAULT_SCALE = 1.25;
+const PDF_PAGE_STORAGE_KEY = "nexus-v2-pdf-page-progress";
+const MAX_SAVED_PDF_PAGES = 200;
+
+function stepPdfScale(current: number, direction: -1 | 1): number {
+  if (direction > 0) {
+    for (const s of PDF_ZOOM_STEPS) {
+      if (s > current + 0.005) return s;
+    }
+    return PDF_MAX_SCALE;
+  }
+  for (let i = PDF_ZOOM_STEPS.length - 1; i >= 0; i -= 1) {
+    if (PDF_ZOOM_STEPS[i] < current - 0.005) return PDF_ZOOM_STEPS[i];
+  }
+  return PDF_MIN_SCALE;
+}
+
+function pdfPageStorageKey(sourceId: string, versionId: string): string {
+  return `${sourceId}:${versionId}`;
+}
+
+function readSavedPdfPage(sourceId: string, versionId: string): number | null {
+  try {
+    const raw = window.localStorage.getItem(PDF_PAGE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const exact = parsed[pdfPageStorageKey(sourceId, versionId)];
+    if (typeof exact === "number" && Number.isInteger(exact) && exact >= 1) {
+      return exact;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedPdfPage(sourceId: string, versionId: string, page: number): void {
+  if (!sourceId || !versionId || !Number.isInteger(page) || page < 1) return;
+  try {
+    const raw = window.localStorage.getItem(PDF_PAGE_STORAGE_KEY);
+    const map: Record<string, number> = {};
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "number" && Number.isInteger(v) && v >= 1) {
+            map[k] = v;
+          }
+        }
+      }
+    }
+    const key = pdfPageStorageKey(sourceId, versionId);
+    // Refresh insertion order for LRU eviction.
+    delete map[key];
+    map[key] = page;
+    const keys = Object.keys(map);
+    if (keys.length > MAX_SAVED_PDF_PAGES) {
+      for (const staleKey of keys.slice(0, keys.length - MAX_SAVED_PDF_PAGES)) {
+        delete map[staleKey];
+      }
+    }
+    window.localStorage.setItem(PDF_PAGE_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage failures in restricted contexts.
   }
 }
 
@@ -124,12 +196,25 @@ function PdfPageCard({
   const shellRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
-  const [size, setSize] = useState<{ width: number; height: number }>({
-    width: Math.round(595 * scale),
-    height: Math.round(842 * scale),
-  });
+  const baseDimsRef = useRef<{ width: number; height: number }>({ width: 595, height: 842 });
+  const isRotatedQuarter = rotation === 90 || rotation === 270;
+  const [size, setSize] = useState<{ width: number; height: number }>(() => ({
+    width: (isRotatedQuarter ? 842 : 595) * scale,
+    height: (isRotatedQuarter ? 595 : 842) * scale,
+  }));
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
+
+  // Keep unrendered placeholder cards accurately sized when zoom or rotation changes.
+  useEffect(() => {
+    if (shouldRender) return;
+    const base = baseDimsRef.current;
+    const w = (isRotatedQuarter ? base.height : base.width) * scale;
+    const h = (isRotatedQuarter ? base.width : base.height) * scale;
+    setSize((cur) =>
+      Math.abs(cur.width - w) < 0.5 && Math.abs(cur.height - h) < 0.5 ? cur : { width: w, height: h },
+    );
+  }, [shouldRender, scale, isRotatedQuarter]);
 
   const setRefs = useCallback(
     (el: HTMLDivElement | null) => {
@@ -149,18 +234,21 @@ function PdfPageCard({
       .getPage(pageNumber)
       .then(async (page) => {
         if (cancelled) return;
+        const baseVp = page.getViewport({ scale: 1, rotation: 0 });
+        baseDimsRef.current = { width: baseVp.width, height: baseVp.height };
+
         const viewport = page.getViewport({ scale, rotation });
-        const cssWidth = Math.max(1, Math.round(viewport.width));
-        const cssHeight = Math.max(1, Math.round(viewport.height));
-        setSize({ width: cssWidth, height: cssHeight });
+        const exactWidth = Math.max(1, viewport.width);
+        const exactHeight = Math.max(1, viewport.height);
+        setSize({ width: exactWidth, height: exactHeight });
 
         const canvas = canvasRef.current;
         if (canvas && !cancelled) {
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          canvas.width = Math.max(1, Math.round(viewport.width * dpr));
-          canvas.height = Math.max(1, Math.round(viewport.height * dpr));
-          canvas.style.width = `${cssWidth}px`;
-          canvas.style.height = `${cssHeight}px`;
+          canvas.width = Math.max(1, Math.floor(exactWidth * dpr));
+          canvas.height = Math.max(1, Math.floor(exactHeight * dpr));
+          canvas.style.width = `${exactWidth}px`;
+          canvas.style.height = `${exactHeight}px`;
 
           const ctx = canvas.getContext("2d");
           if (ctx) {
@@ -183,7 +271,15 @@ function PdfPageCard({
         const textContainer = textLayerRef.current;
         if (textContainer) {
           textContainer.replaceChildren();
-          textContainer.style.setProperty("--scale-factor", String(scale));
+          textContainer.style.width = `${exactWidth}px`;
+          textContainer.style.height = `${exactHeight}px`;
+          textContainer.style.transformOrigin = "0 0";
+          const exactScaleStr = String(viewport.scale);
+          textContainer.style.setProperty("--scale-factor", exactScaleStr);
+          textContainer.style.setProperty("--total-scale-factor", exactScaleStr);
+          textContainer.style.setProperty("--user-unit", "1");
+          textContainer.style.setProperty("--scale-round-x", "1px");
+          textContainer.style.setProperty("--scale-round-y", "1px");
           const textContent = await page.getTextContent();
           if (cancelled) return;
           const totalChars = textContent.items.reduce((acc, item) => {
@@ -317,7 +413,7 @@ function PdfPageCard({
                     key={`${ann.id}-${idx}`}
                     type="button"
                     data-active={activeAnnotationId === ann.id ? "true" : undefined}
-                    aria-label={`第 ${pageNumber} 页标注：${ann.quote.slice(0, 30)}`}
+                    aria-label={`第 ${pageNumber} 页划线批注：${ann.quote.slice(0, 30)}`}
                     title={ann.note ? `${ann.quote}\n批注：${ann.note}` : ann.quote}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -398,7 +494,7 @@ export function PdfOriginalViewer({
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [visibleRange, setVisibleRange] = useState<{ min: number; max: number }>({ min: 1, max: 3 });
-  const [scale, setScale] = useState(1.25);
+  const [scale, setScale] = useState<number>(PDF_DEFAULT_SCALE);
   const [rotation, setRotation] = useState<PdfRotation>(0);
   const [toolMode, setToolMode] = useState<"text" | "box">("text");
   const [activeColor, setActiveColor] = useState<HighlightColor>("amber");
@@ -415,6 +511,108 @@ export function PdfOriginalViewer({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const visiblePagesRef = useRef<Set<number>>(new Set([1]));
+  const docKey = pdfPageStorageKey(sourceId, versionId);
+  const restoredPageKeyRef = useRef("");
+  const restoringPageRef = useRef(false);
+  const pageSaveTimerRef = useRef<number | null>(null);
+  const latestPageRef = useRef<{ sourceId: string; versionId: string; page: number } | null>(null);
+  const flushInstanceIdRef = useRef(
+    `pdf-page-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+  );
+  const wheelAccumRef = useRef(0);
+  const wheelLastTimeRef = useRef(0);
+  const wheelCooldownUntilRef = useRef(0);
+  const pendingZoomScrollRatioRef = useRef<number | null>(null);
+
+  const flushSavedPdfPage = useCallback(() => {
+    if (pageSaveTimerRef.current !== null) {
+      window.clearTimeout(pageSaveTimerRef.current);
+      pageSaveTimerRef.current = null;
+    }
+    if (latestPageRef.current) {
+      writeSavedPdfPage(
+        latestPageRef.current.sourceId,
+        latestPageRef.current.versionId,
+        latestPageRef.current.page,
+      );
+      latestPageRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return registerPendingFlush(flushInstanceIdRef.current, () => {
+      flushSavedPdfPage();
+    });
+  }, [flushSavedPdfPage]);
+
+  useEffect(() => {
+    return () => {
+      flushSavedPdfPage();
+    };
+  }, [flushSavedPdfPage]);
+
+  const applyScaleChange = useCallback((computeNext: (cur: number) => number) => {
+    const stage = stageRef.current;
+    if (stage && stage.scrollHeight > stage.clientHeight) {
+      pendingZoomScrollRatioRef.current =
+        stage.scrollTop / Math.max(1, stage.scrollHeight - stage.clientHeight);
+    }
+    setScale((cur) => {
+      const next = computeNext(cur);
+      return Math.min(PDF_MAX_SCALE, Math.max(PDF_MIN_SCALE, next));
+    });
+  }, []);
+
+  // Preserve vertical reading position smoothly across zoom step transitions.
+  useEffect(() => {
+    const ratio = pendingZoomScrollRatioRef.current;
+    if (ratio == null) return;
+    pendingZoomScrollRatioRef.current = null;
+    const frame = window.requestAnimationFrame(() => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const maxTop = Math.max(0, stage.scrollHeight - stage.clientHeight);
+      if (maxTop > 0) {
+        stage.scrollTop = Math.round(ratio * maxTop);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [scale]);
+
+  // Damped Ctrl+Wheel (or Meta+Wheel pinch) zoom stepping smoothly through discrete scale steps.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || numPages === 0 || forceIframe || fallbackReason) return;
+
+    const onWheel = (ev: WheelEvent) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      const now = performance.now();
+      if (now - wheelLastTimeRef.current > 220) {
+        wheelAccumRef.current = 0;
+      }
+      // Reset accumulator on direction reversal so zoom responds crisply.
+      if (
+        (wheelAccumRef.current > 0 && ev.deltaY < 0) ||
+        (wheelAccumRef.current < 0 && ev.deltaY > 0)
+      ) {
+        wheelAccumRef.current = 0;
+      }
+      wheelLastTimeRef.current = now;
+      wheelAccumRef.current += ev.deltaY;
+
+      if (now < wheelCooldownUntilRef.current) return;
+      if (Math.abs(wheelAccumRef.current) < 48) return;
+
+      const direction: -1 | 1 = wheelAccumRef.current < 0 ? 1 : -1;
+      wheelAccumRef.current = 0;
+      wheelCooldownUntilRef.current = now + 95;
+      applyScaleChange((cur) => stepPdfScale(cur, direction));
+    };
+
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
+  }, [numPages, forceIframe, fallbackReason, applyScaleChange]);
 
   // Dismiss PDF draft editor, selected highlight, or annotations drawer cleanly with Escape.
   useEffect(() => {
@@ -474,6 +672,9 @@ export function PdfOriginalViewer({
     let objectUrl: string | null = null;
     let loadingTask: PDFDocumentLoadingTask | null = null;
 
+    flushSavedPdfPage();
+    restoredPageKeyRef.current = "";
+    restoringPageRef.current = false;
     setLoading(true);
     setError("");
     setFallbackReason("");
@@ -511,22 +712,29 @@ export function PdfOriginalViewer({
             await loadingTask.destroy();
             return;
           }
+          const savedPage = readSavedPdfPage(sourceId, versionId);
+          const initialPage =
+            savedPage && savedPage >= 1 && savedPage <= loadedDoc.numPages ? savedPage : 1;
           setPdfDoc(loadedDoc);
           setNumPages(loadedDoc.numPages);
-          setVisibleRange({ min: 1, max: Math.min(loadedDoc.numPages, 3) });
+          setCurrentPage(initialPage);
+          setVisibleRange({
+            min: Math.max(1, initialPage - 1),
+            max: Math.min(loadedDoc.numPages, initialPage + 1),
+          });
         } catch (pdfErr) {
           if (!alive) return;
           const name = (pdfErr as { name?: string })?.name || "";
           setFallbackReason(
             name === "PasswordException"
-              ? "当前 PDF 已加密，当前文件仅支持原样查看。"
-              : "当前文件暂不支持文本层解析，已切换为原样查看。",
+              ? "当前 PDF 已加密，仅支持原样查看。"
+              : "当前资料暂不支持文本层解析，已切换为原样查看。",
           );
         }
       })
       .catch((err) => {
         if (!alive) return;
-        setError(errorMessage(err, "无法加载 PDF 原始文件，可能未保留原件。"));
+        setError(errorMessage(err, "无法加载原件 PDF，可能未保留原件。"));
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -537,7 +745,7 @@ export function PdfOriginalViewer({
       if (loadingTask) void loadingTask.destroy();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [sourceId, versionId]);
+  }, [sourceId, versionId, flushSavedPdfPage]);
 
   // IntersectionObserver to virtualize pages: render visible pages ±1
   useEffect(() => {
@@ -552,6 +760,7 @@ export function PdfOriginalViewer({
           if (entry.isIntersecting) visiblePagesRef.current.add(p);
           else visiblePagesRef.current.delete(p);
         }
+        if (restoringPageRef.current) return;
         if (visiblePagesRef.current.size > 0) {
           const pages = Array.from(visiblePagesRef.current).sort((a, b) => a - b);
           const minVis = pages[0];
@@ -571,6 +780,69 @@ export function PdfOriginalViewer({
     }
     return () => observer.disconnect();
   }, [numPages, forceIframe, fallbackReason]);
+
+  // Restore saved per-source PDF page scroll position cleanly once pages mount.
+  useEffect(() => {
+    if (numPages <= 0 || forceIframe || fallbackReason) return;
+    if (restoredPageKeyRef.current === docKey) return;
+    restoredPageKeyRef.current = docKey;
+
+    if (jumpToPageSignal?.page) return;
+    const savedPage = readSavedPdfPage(sourceId, versionId);
+    if (!savedPage || savedPage <= 1 || savedPage > numPages) return;
+
+    restoringPageRef.current = true;
+    setCurrentPage(savedPage);
+    setVisibleRange({
+      min: Math.max(1, savedPage - 1),
+      max: Math.min(numPages, savedPage + 1),
+    });
+
+    const alignSavedPage = () => {
+      const target = pageElsRef.current.get(savedPage);
+      const stage = stageRef.current;
+      if (!target || !stage) return;
+      target.scrollIntoView({ block: "start", behavior: "auto" });
+    };
+
+    const f1 = window.requestAnimationFrame(() => {
+      alignSavedPage();
+      window.requestAnimationFrame(() => {
+        alignSavedPage();
+      });
+    });
+    const releaseTimer = window.setTimeout(() => {
+      alignSavedPage();
+      restoringPageRef.current = false;
+    }, 320);
+
+    return () => {
+      window.cancelAnimationFrame(f1);
+      window.clearTimeout(releaseTimer);
+      restoringPageRef.current = false;
+    };
+  }, [docKey, sourceId, versionId, numPages, forceIframe, fallbackReason, jumpToPageSignal]);
+
+  // Debounce persist exact per-source PDF page number whenever currentPage changes after restore.
+  useEffect(() => {
+    if (numPages <= 0 || forceIframe || fallbackReason) return;
+    if (restoredPageKeyRef.current !== docKey || restoringPageRef.current) return;
+    latestPageRef.current = { sourceId, versionId, page: currentPage };
+    if (pageSaveTimerRef.current !== null) {
+      window.clearTimeout(pageSaveTimerRef.current);
+    }
+    pageSaveTimerRef.current = window.setTimeout(() => {
+      pageSaveTimerRef.current = null;
+      if (latestPageRef.current) {
+        writeSavedPdfPage(
+          latestPageRef.current.sourceId,
+          latestPageRef.current.versionId,
+          latestPageRef.current.page,
+        );
+        latestPageRef.current = null;
+      }
+    }, 250);
+  }, [currentPage, docKey, sourceId, versionId, numPages, forceIframe, fallbackReason]);
 
   const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
     if (el) pageElsRef.current.set(pageNumber, el);
@@ -627,7 +899,7 @@ export function PdfOriginalViewer({
     });
     window.getSelection()?.removeAllRanges();
     setDraft(null);
-    pushToast({ kind: "success", title: `已在第 ${draft.page} 页保存标注` });
+    pushToast({ kind: "success", title: `已在第 ${draft.page} 页保存划线批注` });
   };
 
   if (loading) {
@@ -645,7 +917,7 @@ export function PdfOriginalViewer({
         <AlertCircle className="h-6 w-6 text-[var(--warn)]" />
         <p className="text-sm font-medium text-[var(--ink-primary)]">无法预览原件 PDF</p>
         <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
-          {error || "当前版本暂无原始 PDF 文件。"}
+          {error || "当前版本暂无原件 PDF。"}
         </p>
         <Button size="sm" variant="primary" onClick={onSwitchToMarkdown}>
           <FileText className="h-3.5 w-3.5" />
@@ -660,7 +932,7 @@ export function PdfOriginalViewer({
     return (
       <div className="flex-1 min-h-0 flex flex-col">
         <div className="px-4 py-1.5 flex items-center justify-between gap-2 bg-[var(--bg-app)] border-b border-[var(--border-default)] text-xs text-[var(--ink-muted)] shrink-0">
-          <span>{fallbackReason || "当前文件仅支持原样查看（可切回智能排版或 PDF 标注模式）"}</span>
+          <span>{fallbackReason || "当前资料仅支持原样查看（可切回智能排版或原件划线视图）"}</span>
           <div className="flex items-center gap-3 shrink-0">
             {pdfDoc && forceIframe ? (
               <button
@@ -668,7 +940,7 @@ export function PdfOriginalViewer({
                 onClick={() => setForceIframe(false)}
                 className="text-[var(--accent)] hover:underline"
               >
-                返回 PDF 标注视图
+                返回原件划线视图
               </button>
             ) : null}
             <a
@@ -725,26 +997,37 @@ export function PdfOriginalViewer({
 
             <span className="mx-1 h-4 w-px bg-[var(--border-default)]" aria-hidden="true" />
 
-            <SimpleTooltip label="缩小页面" disabled={scale <= 0.75}>
+            <SimpleTooltip label="缩小页面（支持 Ctrl+滚轮）" disabled={scale <= PDF_MIN_SCALE + 0.005}>
               <button
                 type="button"
                 aria-label="缩小"
-                disabled={scale <= 0.75}
-                onClick={() => setScale((s) => Math.max(0.75, Math.round((s - 0.25) * 100) / 100))}
+                disabled={scale <= PDF_MIN_SCALE + 0.005}
+                onClick={() => applyScaleChange((s) => stepPdfScale(s, -1))}
                 className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
                 <Minus className="h-3.5 w-3.5" />
               </button>
             </SimpleTooltip>
-            <span className="tabular-nums w-11 text-center text-[var(--ink-secondary)]">
-              {Math.round(scale * 100)}%
-            </span>
-            <SimpleTooltip label="放大页面" disabled={scale >= 2}>
+            <SimpleTooltip label="点击恢复默认缩放（支持 Ctrl+滚轮平滑缩放）">
+              <button
+                type="button"
+                aria-label={`当前缩放 ${Math.round(scale * 100)}%，点击重置缩放`}
+                onClick={() =>
+                  applyScaleChange((s) =>
+                    Math.abs(s - PDF_DEFAULT_SCALE) < 0.01 ? 1 : PDF_DEFAULT_SCALE,
+                  )
+                }
+                className="tabular-nums w-12 h-7 rounded-lg text-center text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                {Math.round(scale * 100)}%
+              </button>
+            </SimpleTooltip>
+            <SimpleTooltip label="放大页面（支持 Ctrl+滚轮）" disabled={scale >= PDF_MAX_SCALE - 0.005}>
               <button
                 type="button"
                 aria-label="放大"
-                disabled={scale >= 2}
-                onClick={() => setScale((s) => Math.min(2, Math.round((s + 0.25) * 100) / 100))}
+                disabled={scale >= PDF_MAX_SCALE - 0.005}
+                onClick={() => applyScaleChange((s) => stepPdfScale(s, 1))}
                 className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -767,7 +1050,7 @@ export function PdfOriginalViewer({
             <AnimatedTabs<"text" | "box">
               value={toolMode}
               onValueChange={setToolMode}
-              ariaLabel="PDF 标注工具模式"
+              ariaLabel="原件划线工具模式"
               items={[
                 { value: "text", label: "划词", icon: <Highlighter className="h-3 w-3" /> },
                 {
@@ -780,10 +1063,10 @@ export function PdfOriginalViewer({
 
             <div className="inline-flex items-center gap-1">
               {HIGHLIGHT_COLORS.map((c) => (
-                <SimpleTooltip key={c.id} label={`默认标注颜色：${c.label}`}>
+                <SimpleTooltip key={c.id} label={`默认划线颜色：${c.label}`}>
                   <button
                     type="button"
-                    aria-label={`默认标注颜色：${c.label}`}
+                    aria-label={`默认划线颜色：${c.label}`}
                     onClick={() => setActiveColor(c.id)}
                     className={cn(
                       "h-4 w-4 rounded-full transition-transform",
@@ -797,7 +1080,7 @@ export function PdfOriginalViewer({
               ))}
             </div>
 
-            <SimpleTooltip label={showAnnDrawer ? "收起页内标注列表" : "展开页内标注列表"}>
+            <SimpleTooltip label={showAnnDrawer ? "收起页内划线批注列表" : "展开页内划线批注列表"}>
               <button
                 type="button"
                 aria-expanded={showAnnDrawer}
@@ -809,7 +1092,7 @@ export function PdfOriginalViewer({
                     : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
                 )}
               >
-                原件标注 ({pdfAnnotations.length})
+                划线批注 ({pdfAnnotations.length})
               </button>
             </SimpleTooltip>
 
@@ -823,7 +1106,7 @@ export function PdfOriginalViewer({
               </button>
             </SimpleTooltip>
 
-            <SimpleTooltip label="下载原始 PDF 文件">
+            <SimpleTooltip label="下载原件 PDF">
               <a
                 href={blobUrl}
                 download={filename || `${sourceId}.pdf`}
@@ -839,10 +1122,10 @@ export function PdfOriginalViewer({
       {/* Scanned PDF Notice */}
       {isLikelyScanned ? (
         <div className="px-4 py-2 bg-[var(--warn-soft)] border-b border-[var(--border-default)] flex items-center justify-between gap-3 text-xs text-[var(--ink-primary)] shrink-0">
-          <span>此文件没有文本层，仅支持框选标注（无法直接划词复制）。</span>
+          <span>此资料没有文本层，仅支持框选划线（无法直接划词复制）。</span>
           {toolMode !== "box" ? (
             <Button size="sm" variant="secondary" onClick={() => setToolMode("box")}>
-              切换到框选标注
+              切换到框选划线
             </Button>
           ) : null}
         </div>
@@ -882,11 +1165,11 @@ export function PdfOriginalViewer({
           <div className="v2-glass-surface v2-spotlight-enter rounded-2xl p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[var(--ink-primary)]">
-                第 {draft.page} 页 · {draft.quote ? "文本标注" : "区域框选标注"}
+                第 {draft.page} 页 · {draft.quote ? "文本划线" : "区域框选划线"}
               </span>
               <button
                 type="button"
-                aria-label="取消标注"
+                aria-label="取消划线"
                 onClick={() => setDraft(null)}
                 className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
               >
@@ -937,7 +1220,7 @@ export function PdfOriginalViewer({
                       onSendExcerptToBoard({
                         sourceId,
                         versionId,
-                        sourceTitle: sourceTitle || filename || "PDF 文档",
+                        sourceTitle: sourceTitle || filename || "PDF 资料",
                         quote,
                         page: draft.page,
                       });
@@ -951,7 +1234,7 @@ export function PdfOriginalViewer({
                   取消
                 </Button>
                 <Button size="sm" variant="primary" onClick={handleConfirmDraft}>
-                  保存标注
+                  保存批注
                 </Button>
               </div>
             </div>
@@ -965,13 +1248,13 @@ export function PdfOriginalViewer({
           <div className="v2-glass-surface v2-spotlight-enter rounded-2xl p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[var(--ink-primary)]">
-                第 {selectedAnn.page ?? "?"} 页标注详情
+                第 {selectedAnn.page ?? "?"} 页划线批注
               </span>
               <div className="flex items-center gap-1">
-                <SimpleTooltip label="删除此标注">
+                <SimpleTooltip label="删除此划线批注">
                   <button
                     type="button"
-                    aria-label="删除此标注"
+                    aria-label="删除此划线批注"
                     onClick={() => {
                       void deleteAnnotationWithUndo({
                         id: selectedAnn.id,
@@ -1030,7 +1313,7 @@ export function PdfOriginalViewer({
                     onSendExcerptToBoard({
                       sourceId,
                       versionId,
-                      sourceTitle: sourceTitle || filename || "PDF 文档",
+                      sourceTitle: sourceTitle || filename || "PDF 资料",
                       quote: selectedAnn.quote || selectedAnn.note || `第 ${selectedAnn.page ?? 1} 页摘录`,
                       page: selectedAnn.page ?? null,
                       annotationId: selectedAnn.id,
@@ -1038,7 +1321,7 @@ export function PdfOriginalViewer({
                     setSelectedAnnId(null);
                   }}
                 >
-                  送上白板
+                  摘录到白板
                 </Button>
               ) : null}
             </div>
@@ -1048,18 +1331,18 @@ export function PdfOriginalViewer({
 
       {/* Slide-over PDF Annotations List Drawer (GPU transform + opacity only) */}
       <aside
-        aria-label="PDF 原件标注列表"
+        aria-label="原件划线批注列表"
         aria-hidden={!showAnnDrawer}
         data-open={showAnnDrawer ? "true" : "false"}
         className="v2-pdf-ann-drawer v2-glass-surface absolute top-12 right-3 bottom-3 w-72 z-20 rounded-2xl flex flex-col overflow-hidden"
       >
         <div className="px-3.5 py-2.5 border-b border-[var(--border-default)] flex items-center justify-between">
           <span className="text-xs font-semibold text-[var(--ink-primary)]">
-            原件页内标注（{pdfAnnotations.length}）
+            原件划线批注（{pdfAnnotations.length}）
           </span>
           <button
             type="button"
-            aria-label="关闭标注列表"
+            aria-label="关闭划线批注列表"
             onClick={() => setShowAnnDrawer(false)}
             className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
           >
@@ -1069,7 +1352,7 @@ export function PdfOriginalViewer({
         <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
           {pdfAnnotations.length === 0 ? (
             <p className="py-8 px-3 text-center text-xs text-[var(--ink-muted)] leading-relaxed">
-              在页面上划选文字，或切到「框选」拖拽矩形即可添加原件标注。
+              在页面上划选文字，或切到「框选」拖拽矩形即可添加原件划线批注。
             </p>
           ) : (
             pdfAnnotations.map((ann) => (

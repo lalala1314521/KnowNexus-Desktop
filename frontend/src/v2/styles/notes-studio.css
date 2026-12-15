@@ -97,3 +97,36 @@
   border: 1px solid var(--border-strong);
   background: var(--bg-elevated);
 }
+
+.ns-save-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 1.5rem;
+  padding: 0 0.5rem;
+  border-radius: 9999px;
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  white-space: nowrap;
+  transition: opacity 140ms ease, background-color 140ms ease;
+}
+
+.ns-save-pill--saved {
+  color: var(--ink-muted);
+}
+
+.ns-save-pill--saving {
+  color: var(--ink-secondary);
+}
+
+.ns-save-pill--error {
+  color: var(--danger);
+  background-color: var(--danger-soft);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ns-save-pill--error:hover {
+  opacity: 0.9;
+}

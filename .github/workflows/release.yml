@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.2)"
+        description: "Release tag (e.g. v0.5.0)"
         required: false
-        default: "v0.4.2"
+        default: "v0.5.0"
 
 permissions:
   contents: write
@@ -93,19 +93,27 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **空间白板手绘曲线彻底消除锯齿与过冲**：将手绘引擎升级为「视口缩放自适应流线采样 + 缩放自适应 RDP 抽稀 + 2 轮端点保真高斯去噪 + 2 轮 Chaikin 细分 + 凸包保形二次 B 样条升阶三次贝塞尔曲线」，并增加缩小视图下的最小屏幕线宽保底（`>= 2.2px`），60% 缩放与鼠标抖动轨迹下也能画出丝滑圆润曲线（同时兼容已保存历史笔迹与海报导出）。
-          - **笔记工作坊视图模式与选中状态持久化**：持久化保存笔记页的编辑模式（纯编辑 / 分栏 / 预览）、页面视图（精编 / 卡片墙）与上次打开的笔记；切换到其他页面后再返回 `笔记库` 将准确还原离开前的视图，不再重置回初始界面（深链参数 `?id=` / `?new=1` / `?view=` 仍保持最高优先级）。
-          - **修复双文档对比笔记「来源文档」错列问题**：新增表格安全对象双链格式 `[[source:id\|标题]]` 与解析兼容，并在渲染前置规范化器中自动转义表格行内历史未转义双链，修复 `[[source:id|标题]]` 的竖线被 Markdown 表格拆列导致右栏来源丢失的问题（所有文档格式及已生成的旧对比笔记均恢复正常）。
-          - **修复双文档对比笔记「摘录要点」网页锚点乱码**：新增 `cleanCompareExcerpt` 与 `formatCompareTableCell`，先剔除抓取网页正文中的 `[#](url)` / `[](url)` 锚点、图片标记与重复章节标题，再安全转义并截断，杜绝 URL 截断残片破坏表格渲染。
+          - **全对象统一 SQLite FTS5 全文检索**：将独立随记、划线批注、线索白板与专题空间一并接入 SQLite `workspace_search_fts` 倒排索引（支持中文二元分词 + BM25 标题加权与自动历史回填），数百篇资料与数千条随记下依然保持瞬时响应，同时统一清洗所有命中片段中的原始 Markdown 噪音并完整保留关键词高亮。
+          - **零静默写失败 + 退出前强制落盘握手**：彻底清理前端写路径中 19 处静默 `.catch(() => {})` 吞错，任何本地持久化失败均弹出可重试提示；新增 Tauri Rust `CloseCoordinator` 与前端 `flushRegistry` 退出握手机制，关闭窗口或退出应用前自动等待笔记、白板与阅读进度落盘至 SQLite（托盘最小化保持瞬时响应），绝不丢失最后一秒的思考。
+          - **模块级容错边界隔离**：为路由工作区、长文阅读器、PDF 原件阅读器、AI 伴读、线索白板、笔记编辑区与卡片墙分别包裹局部 `ErrorBoundary`，单篇异常文档或渲染故障仅支持单区一键恢复，绝不拖垮整个桌面应用。
+          - **首页视觉层级、全站摘要清洗与术语对齐**：统一通过 `cleanPlainSummary` 清洗首页浮空星环、资料库、笔记列表、卡片墙与全局检索预览中的原始 Markdown 图片/链接/标题噪音；扩大首页中央安全排除区确保浮空卡片不再与「继续研读」卡穿模重叠；彻底移除概念星图中的早期掌握度/遗忘率残留，升级为「跨资料枢纽 / 已沉淀 / 已收录 / 关联连接度」等深度研读视角；全站界面术语与 `TERMINOLOGY.md` 对齐（`编辑`、`资料库`、`随记`、`线索白板`）。
+          - **长文精读 60fps、原地引用上下文预览与 PDF 手感升级**：隔离 `MemoizedDocumentBody` 避免划词/切面板触发数万字正文整篇重渲染；划词工具条与批注浮窗自动贴边防裁切；AI 伴读引用角标悬停可原地展开前后文微预览与定位按钮，核对出处无需频繁跳离阅读位置；PDF 原件阅读器升级阻尼缩放与逐资料页码精准恢复。
+          - **笔记工作坊中文 IME 零误触、原生撤销栈与富文本粘贴清洗**：在拼音组合态彻底屏蔽 `/`、`[[`、`#` 与格式快捷键误触；通过最小差异 `execCommand("insertText")` + 40 步回退环保护原生 `Ctrl+Z` 撤销栈；粘贴网页富文本自动转为干净 Markdown，并在顶部提供安静的「正在保存 / 已落盘 / 失败重试」微状态；同步支持右键分级标签整理与更平滑的首页搜索展收动效、资料库「仅显示归档」筛选及随机漫游 Markdown 渲染。
+          - **空间白板视觉减法与直觉级操控精度**：将左侧工具坞收束为 6 个核心按钮 +「更多工具」浮层，左下角配色收拢为紧凑色点浮层，手绘条与多选条按任务态渐进披露，释放 85%+ 纯净画布；全操作接入统一原子级 `Ctrl+Z / Ctrl+Y`（输入框聚焦不冲突），新增按住 `Space` 拖画布、方向键 `1px` / `Shift+方向键 10px` 精准微调与拖拽实时对齐吸附参考线。
+          - **首屏入口 CSS 工程预算减负**：通过路由级样式拆分与精简首屏基础样式，首屏入口 CSS 从 `58.93 KiB` 大幅压降至 `44.99 KiB`（远低于 `60 KiB` 红线），并按子域拆分 `NoteListPane`、`BoardToolDock`、`MemoizedDocumentBody`、`CitationMicroPreview` 等核心模块。
 
           ---
 
           ### English Highlights
 
-          - **Eliminated Freehand Stroke Jaggedness & Overshoot**: Upgraded the spatial whiteboard freehand engine to zoom-adaptive streamline sampling, zoom-scaled RDP simplification, 2-pass endpoint-preserving Gaussian denoising, 2-pass Chaikin subdivision, and convex-hull quadratic B-spline cubic Bezier elevation with a minimum screen-pixel stroke floor (`>= 2.2px`), producing silky-smooth curves even with shaky mouse input at 60% zoom (including existing saved strokes and poster exports).
-          - **Persistent Notes Studio View Modes**: Persisted editor layout (`edit` / `split` / `preview`), view tab (`studio` / `wall`), and last active note selection across route transitions so navigating away and returning to Notes restores your exact workspace state while honoring explicit deep-link query params.
-          - **Fixed Comparison Note Source Column Splitting**: Added table-safe object embed formatting (`[[source:id\|Title]]`), updated `parseNoteTokens` / `extractObjectEmbeds` to parse escaped pipes cleanly, and added automatic table-row embed pipe escaping in `normalizeDisplayMarkdown` so both newly created and existing comparison notes render clickable source pills in both columns.
-          - **Cleaned Scraped Web Anchor Artifacts in Comparison Excerpts**: Added `cleanCompareExcerpt` and `formatCompareTableCell` to strip scraped `[#](url)` / `[](url)` anchor links, inline images, and duplicate section headings before safe truncation, eliminating mid-URL truncation breakage in comparison tables.
+          - **Unified Full-Object SQLite FTS5 Search**: Indexed standalone notes, annotations, spatial whiteboards, and spaces alongside document bodies in `workspace_search_fts` with CJK bigram tokenization, BM25 title boosting, and automatic backfill, plus plain-text snippet cleaning that strips raw Markdown noise while preserving keyword `<mark>` highlights.
+          - **Zero Silent Write Failures & Flush-on-Exit Handshake**: Eliminated all 19 silent `.catch(() => {})` write swallows across frontend stores with deduplicated retryable error toasts, and added a Tauri Rust `CloseCoordinator` + frontend `flushRegistry` close handshake that flushes pending notes, whiteboard overlays, and reading progress into SQLite before exit (keeping tray minimize instant).
+          - **Module-Level Error Isolation**: Wrapped the route workspace, document reader, PDF viewer, AI companion, spatial whiteboard, notes editor, and card wall in panel-scoped `ErrorBoundary` instances with one-click local recovery.
+          - **Unified Plain Summary Cleaning, Floating Ring Safe Zone & Concept Galaxy Insights**: Applied `cleanPlainSummary` across Home floating ring cards, Library, Notes, and Search previews; upgraded Home ring collision handling to a dynamic Minkowski safe zone with zero overlap against the resume card; removed legacy review/mastery remnants from Concept Galaxy in favor of cross-source hub frequency, settled status, and graph degree; aligned UI terminology across the app.
+          - **60fps Long-Document Reader, In-Place Citation Context & PDF Polish**: Isolated `MemoizedDocumentBody` to prevent selection/popover re-renders on long documents, clamped floating selection toolbars inside viewport bounds, added in-place citation context micro-previews for AI companion answers, and upgraded PDF original viewing with damped discrete zoom steps and exact per-source page restoration.
+          - **Notes Studio CJK IME Guard, Native Undo & Smart Rich Paste**: Eliminated CJK IME misfires for `/`, `[[`, `#`, and shortcuts during composition; preserved native `Ctrl+Z` undo via minimal-diff `execCommand("insertText")` + 40-snapshot fallback buffer; added HTML-to-clean-Markdown paste conversion, a quiet save-state indicator, right-click nested tag management, archived-only library filtering, and full Markdown rendering in Serendipity.
+          - **Spatial Whiteboard Visual Subtraction & Precision Controls**: Decluttered the left dock to 6 core actions + a `More Tools` popover and compact color dot trigger with progressive disclosure; added unified atomic `Ctrl+Z / Ctrl+Y` with editable-focus guards, `Space`+drag hand-panning, exact `1px` / `Shift+10px` arrow nudging, and live `6px` smart alignment snap guides.
+          - **Entry CSS Budget Reduction & Modularity**: Reduced first-load entry CSS from `58.93 KiB` down to `44.99 KiB` (`< 60 KiB` budget) and extracted cohesive submodules (`NoteListPane`, `BoardToolDock`, `MemoizedDocumentBody`, `CitationMicroPreview`, `richPasteToMarkdown`, `boardSnapUtils`).
           '@
           $notes = $notes.Replace("__TAG__", $tag)
           $notes | Set-Content -Path release_notes.md -Encoding utf8

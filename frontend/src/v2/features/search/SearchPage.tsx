@@ -32,7 +32,12 @@ import { CompactSelect, type SelectOption } from "../../components/ui/Select";
 import { AnimatedTabs, type AnimatedTabItem } from "../../components/ui/Tabs";
 import { cn } from "../../lib/cn";
 import { desktopBridge } from "../../lib/desktopBridge";
-import { cleanDisplayTitle, errorMessage, formatCompactSourcePath } from "../../lib/format";
+import {
+  cleanDisplayTitle,
+  cleanPlainSummary,
+  errorMessage,
+  formatCompactSourcePath,
+} from "../../lib/format";
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/search.css";
 import {
@@ -40,6 +45,7 @@ import {
   SEARCH_TYPE_LABELS,
   SEARCH_TYPE_ORDER,
   flattenSearchGroups,
+  highlightCleanSnippet,
   parseSearchSpaceParam,
   parseSearchTimeRangeParam,
   parseSearchTitleOnlyParam,
@@ -48,11 +54,11 @@ import {
   readRecentSearches,
   searchEntryKey,
   searchItemHref,
-  sliceSnippetRanges,
   useSearchQuery,
   type SearchResultEntry,
   type SearchTimeRange,
   type SearchType,
+  type SnippetSegment,
 } from "./useSearchQuery";
 
 const PAGE_LIMIT = 20;
@@ -70,7 +76,7 @@ const FILTER_OPTIONS: ReadonlyArray<{ value: SearchType | "all"; label: string }
   ...SEARCH_TYPE_ORDER.map((type) => ({ value: type, label: SEARCH_TYPE_LABELS[type] })),
 ];
 
-function SnippetLine({ segments }: { segments: ReturnType<typeof sliceSnippetRanges> }) {
+function SnippetLine({ segments }: { segments: SnippetSegment[] }) {
   if (segments.length === 0) return null;
   return (
     <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
@@ -78,7 +84,7 @@ function SnippetLine({ segments }: { segments: ReturnType<typeof sliceSnippetRan
         segment.highlighted ? (
           <mark
             key={index}
-            className="rounded-sm bg-[var(--mark-bg)] px-0.5 text-[var(--ink-primary)]"
+            className="rounded bg-[var(--mark-bg)] px-0.5 text-[var(--ink-primary)]"
           >
             {segment.text}
           </mark>
@@ -94,12 +100,14 @@ function SearchResultRow({
   entry,
   index,
   active,
+  query,
   onOpen,
   buttonRef,
 }: {
   entry: SearchResultEntry;
   index: number;
   active: boolean;
+  query: string;
   onOpen: () => void;
   buttonRef: (element: HTMLButtonElement | null) => void;
 }) {
@@ -143,7 +151,7 @@ function SearchResultRow({
             {compactSub ? (
               <span
                 title={item.subtitle || compactSub}
-                className="shrink-0 max-w-52 truncate px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--ink-muted)]"
+                className="shrink-0 max-w-48 truncate px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--ink-muted)]"
               >
                 {compactSub}
               </span>
@@ -151,11 +159,20 @@ function SearchResultRow({
           </span>
           {snippets.length > 0 ? (
             snippets.map((snippet, idx) => (
-              <SnippetLine key={idx} segments={sliceSnippetRanges(snippet.text, snippet.ranges)} />
+              <SnippetLine
+                key={idx}
+                segments={highlightCleanSnippet(
+                  cleanPlainSummary(snippet.text, 220),
+                  snippet.text,
+                  snippet.ranges,
+                  query,
+                  cleanPlainSummary,
+                )}
+              />
             ))
           ) : compactSub ? (
             <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
-              {compactSub}
+              {cleanPlainSummary(compactSub, 140)}
             </p>
           ) : null}
         </span>
@@ -570,14 +587,14 @@ export default function SearchPage() {
                     onValueChange={selectSpace}
                     options={spaceOptions}
                     ariaLabel="按专题空间筛选"
-                    className="h-8 w-auto min-w-[6.75rem] max-w-[11rem] px-2.5 text-xs"
+                    className="h-8 w-auto min-w-28 max-w-44 px-2.5 text-xs"
                   />
                   <CompactSelect<SearchTimeRange>
                     value={timeRange}
                     onValueChange={selectTimeRange}
                     options={SEARCH_TIME_RANGE_OPTIONS}
                     ariaLabel="按时间范围筛选"
-                    className="h-8 w-auto min-w-[6.25rem] px-2.5 text-xs"
+                    className="h-8 w-auto min-w-24 px-2.5 text-xs"
                   />
                   <button
                     type="button"
@@ -633,7 +650,7 @@ export default function SearchPage() {
               ) : null}
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--ink-muted)]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--ink-muted)]">
               <span
                 id="search-status"
                 role="status"
@@ -719,7 +736,7 @@ export default function SearchPage() {
           {loadingFirstPage ? (
             <div className="space-y-2.5" aria-hidden="true">
               {[0, 1, 2, 3].map((index) => (
-                <div key={index} className="h-20 rounded-xl v2-skeleton" />
+                <div key={index} className="h-24 rounded-xl v2-skeleton" />
               ))}
             </div>
           ) : null}
@@ -802,6 +819,7 @@ export default function SearchPage() {
                             entry={entry}
                             index={index}
                             active={index >= 0 && index === selectedIndex}
+                            query={debouncedQuery || queryParam}
                             buttonRef={(element) => {
                               itemRefs.current[index] = element;
                             }}

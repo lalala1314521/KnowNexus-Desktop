@@ -70,6 +70,7 @@ import { cn } from "../../lib/cn";
 import { copyPlainText, desktopBridge, isTauriDesktop } from "../../lib/desktopBridge";
 import {
   cleanDisplayTitle,
+  cleanPlainSummary,
   errorMessage,
   extractSourceDisplayMeta,
   formatShortDate,
@@ -353,7 +354,7 @@ export default function LibraryPage() {
       invalidateWorkspace();
     }
     setSourceCover(target.id, nextCover);
-    pushToast({ kind: "success", title: "已更新文档标题与封面展示" });
+    pushToast({ kind: "success", title: "已更新资料标题与封面展示" });
   };
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
@@ -596,7 +597,7 @@ export default function LibraryPage() {
       },
       {
         value: "collections",
-        label: "专题集合",
+        label: "专题空间",
         icon: <AssociativeGlyph kind="topic" active={activeSpace === "collections"} />,
         badge: <span className="text-xs text-[var(--ink-muted)] tabular-nums">{collections.length}</span>,
       },
@@ -772,7 +773,7 @@ export default function LibraryPage() {
       setStudySelectMode(false);
       openCollectionInLibrary(created.id);
     }
-    pushToast({ kind: "success", title: `已创建专题「${created.name}」` });
+    pushToast({ kind: "success", title: `已创建专题空间「${created.name}」` });
   };
 
   const handleArchiveToggle = async (source: SourceSummary) => {
@@ -1019,9 +1020,9 @@ export default function LibraryPage() {
           <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 max-w-6xl w-full mx-auto space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-[var(--ink-primary)]">专题集合</h2>
+                <h2 className="text-base font-semibold text-[var(--ink-primary)]">专题空间</h2>
                 <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
-                  按研究课题、课程或项目聚合资料，支持一键对整个专题发起 AI 联读问答。
+                  按研究课题、课程或项目聚合资料，支持一键对整个专题空间发起伴读问答。
                 </p>
               </div>
               {creatingCollection ? (
@@ -1035,7 +1036,7 @@ export default function LibraryPage() {
                   <input
                     value={newCollectionName}
                     onChange={(e) => setNewCollectionName(e.target.value)}
-                    placeholder="输入专题名…"
+                    placeholder="输入专题空间名称…"
                     autoFocus
                     className="h-8 w-40 px-3 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] focus:outline-none focus:border-[var(--accent)]"
                   />
@@ -1056,7 +1057,7 @@ export default function LibraryPage() {
               ) : (
                 <Button size="sm" variant="secondary" onClick={() => setCreatingCollection(true)}>
                   <FolderPlus className="h-3.5 w-3.5" />
-                  新建专题
+                  新建专题空间
                 </Button>
               )}
             </div>
@@ -1064,15 +1065,17 @@ export default function LibraryPage() {
             {collections.length === 0 ? (
               <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-10 text-center space-y-3">
                 <div className="flex justify-center text-[var(--ink-muted)]">
-                  <AssociativeGlyph kind="topic" className="scale-150" />
+                  <span style={{ transform: "scale(1.5)", display: "inline-flex" }}>
+                    <AssociativeGlyph kind="topic" />
+                  </span>
                 </div>
-                <p className="text-sm font-medium text-[var(--ink-primary)]">还没有创建专题</p>
+                <p className="text-sm font-medium text-[var(--ink-primary)]">还没有创建专题空间</p>
                 <p className="text-xs text-[var(--ink-secondary)]">
-                  建立“论文综述”“课程精读”或“项目调研”等专题，把分散的资料收束在一起。
+                  建立“论文综述”“课程精读”或“项目调研”等专题空间，把分散的资料收束在一起。
                 </p>
                 <Button size="sm" variant="primary" onClick={() => setCreatingCollection(true)}>
                   <FolderPlus className="h-3.5 w-3.5" />
-                  新建第一个专题
+                  新建第一个专题空间
                 </Button>
               </div>
             ) : (
@@ -1103,15 +1106,15 @@ export default function LibraryPage() {
                               </p>
                             </div>
                           </div>
-                          <SimpleTooltip label={`删除专题「${col.name}」`}>
+                          <SimpleTooltip label={`删除专题空间「${col.name}」`}>
                             <button
                               type="button"
-                              aria-label={`删除专题 ${col.name}`}
+                              aria-label={`删除专题空间 ${col.name}`}
                               onClick={async () => {
                                 const ok = await deleteCollection(col.id);
                                 if (!ok) return;
                                 if (spaceParam === col.id) selectSpaceFilter("");
-                                pushToast({ kind: "info", title: `已删除专题「${col.name}」` });
+                                pushToast({ kind: "info", title: `已删除专题空间「${col.name}」` });
                               }}
                               className="p-1 rounded-lg text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--danger)] transition-colors"
                             >
@@ -1139,7 +1142,7 @@ export default function LibraryPage() {
                           </ul>
                         ) : (
                           <p className="text-xs text-[var(--ink-muted)]">
-                            在资料卡片菜单或「多篇联读」中可将资料加入此专题。
+                            在资料菜单或「多篇联读」中可将资料加入此专题空间。
                           </p>
                         )}
                       </div>
@@ -1158,10 +1161,10 @@ export default function LibraryPage() {
                             size="sm"
                             variant="primary"
                             className="flex-1"
-                            onClick={() => askSources(members, `专题：${col.name}`)}
+                            onClick={() => askSources(members, `空间：${col.name}`)}
                           >
                             <MessageSquare className="h-3.5 w-3.5" />
-                            专题联读
+                            空间伴读
                           </Button>
                         ) : null}
                       </div>
@@ -1239,7 +1242,7 @@ export default function LibraryPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <label className="relative w-44 sm:w-52">
+                <label className="relative w-44 sm:w-56">
                   <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     value={query}
@@ -1404,13 +1407,13 @@ export default function LibraryPage() {
 
             {/* Multi-Select Study & Batch Management Bar */}
             {studySelectMode || selectedIds.length > 0 ? (
-              <div className="mx-5 sm:mx-6 mt-2.5 px-4 py-2 rounded-xl bg-[var(--accent-soft)] flex flex-wrap items-center justify-between gap-3 shrink-0">
-                <div className="flex items-center gap-2 text-xs sm:text-sm text-[var(--accent)]">
+              <div className="mx-4 sm:mx-6 mt-2.5 px-4 py-2 rounded-xl bg-[var(--accent-soft)] flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2 text-xs text-[var(--accent)]">
                   <Layers className="h-4 w-4 shrink-0" />
                   {selectedIds.length > 0 ? (
                     <span className="font-medium tabular-nums">已选择 {selectedIds.length} 份资料</span>
                   ) : (
-                    <span>点选多份资料，发起跨文档 AI 联合问答、批量归入专题或批量归档</span>
+                    <span>点选多份资料，发起跨资料伴读、批量归入专题空间或批量归档</span>
                   )}
                   {filtered.length > 0 ? (
                     <button
@@ -1444,15 +1447,15 @@ export default function LibraryPage() {
                     <PopoverTrigger asChild>
                       <Button size="sm" variant="secondary" disabled={selectedIds.length === 0}>
                         <FolderPlus className="h-3.5 w-3.5" />
-                        归入 / 移出专题
+                        归入 / 移出专题空间
                       </Button>
                     </PopoverTrigger>
-                    <PopoverContent align="end" sideOffset={6} className="w-68 p-2.5 rounded-2xl space-y-2">
+                    <PopoverContent align="end" sideOffset={6} className="w-72 p-2.5 rounded-2xl space-y-2">
                       <p className="px-1 text-xs font-semibold text-[var(--ink-primary)]">
-                        管理所选 {selectedIds.length} 份资料的专题归属
+                        管理所选 {selectedIds.length} 份资料的专题空间归属
                       </p>
                       {collections.length > 0 ? (
-                        <ul className="max-h-48 overflow-y-auto space-y-1">
+                        <ul className="max-h-52 overflow-y-auto space-y-1">
                           {collections.map((col) => {
                             const matchedCount = selectedIds.filter((id) =>
                               col.sourceIds.includes(id),
@@ -1503,7 +1506,7 @@ export default function LibraryPage() {
                           })}
                         </ul>
                       ) : (
-                        <p className="px-1 text-xs text-[var(--ink-muted)]">暂无专题，可在下方新建并直接归入。</p>
+                        <p className="px-1 text-xs text-[var(--ink-muted)]">暂无专题空间，可在下方新建并直接归入。</p>
                       )}
                       <form
                         onSubmit={async (e) => {
@@ -1516,7 +1519,7 @@ export default function LibraryPage() {
                             setBatchSpaceOpen(false);
                             pushToast({
                               kind: "success",
-                              title: `已新建专题「${created.name}」并归入 ${selectedIds.length} 份资料`,
+                              title: `已新建专题空间「${created.name}」并归入 ${selectedIds.length} 份资料`,
                             });
                           }
                         }}
@@ -1525,7 +1528,7 @@ export default function LibraryPage() {
                         <input
                           value={batchSpaceName}
                           onChange={(e) => setBatchSpaceName(e.target.value)}
-                          placeholder="新建专题名…"
+                          placeholder="新建专题空间名称…"
                           className="flex-1 min-w-0 h-7 px-2.5 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                         />
                         <Button size="sm" variant="primary" type="submit" disabled={!batchSpaceName.trim()} className="h-7 px-2.5 text-xs">
@@ -1599,7 +1602,7 @@ export default function LibraryPage() {
                   <EmptyState
                     illustration={<LibraryEmptyArt />}
                     title="资料库还是空的"
-                    description="把 PDF、DOCX、Markdown、网页或本地文件夹放入此处，随时检索、阅读与标注。"
+                    description="把 PDF、DOCX、Markdown、网页或本地文件夹放入此处，随时检索、阅读与划线批注。"
                     action={
                       <Button variant="primary" onClick={() => setImportOpen(true)}>
                         <Plus className="h-4 w-4" />
@@ -1663,7 +1666,7 @@ export default function LibraryPage() {
                             </button>
                           </div>
                           {!collapsed ? (
-                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
+                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
                               {folder.items.map((source) => {
                                 const title = cleanDisplayTitle(source.title || source.source_name);
                                 const isSelected = selectedIds.includes(source.id);
@@ -1707,7 +1710,7 @@ export default function LibraryPage() {
                 ) : (
                 <div
                   style={{ maxWidth: 1680 }}
-                  className="mx-auto px-5 sm:px-8 py-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5"
+                  className="mx-auto px-5 sm:px-8 py-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4"
                 >
                   {filtered.map((source) => {
                     const title = cleanDisplayTitle(source.title || source.source_name);
@@ -1962,7 +1965,7 @@ export default function LibraryPage() {
 
                                 <div className="hidden lg:flex items-center gap-2.5 w-20 justify-end">
                                   {annotationCount > 0 ? (
-                                    <span className="inline-flex items-center gap-0.5" title="划线标注数">
+                                    <span className="inline-flex items-center gap-0.5" title="划线批注数">
                                       <Highlighter className="h-3 w-3" />
                                       {annotationCount}
                                     </span>
@@ -2049,12 +2052,13 @@ export default function LibraryPage() {
         >
           {peekSource ? (() => {
             const pTitle = cleanDisplayTitle(peekSource.title || peekSource.source_name);
+            const pSummary = cleanPlainSummary(peekSource.summary, 320);
             const pChunks = sourceChunkCount(peekSource);
             const pAnnotations = getAnnotationCount(peekSource.id);
             const pReadPct = readingProgress[peekSource.id] ?? 0;
             return (
               <SheetContent side="right" aria-label="资料速览">
-                <SheetHeader className="pr-10">
+                <SheetHeader className="pr-8">
                   <span className="text-xs font-medium text-[var(--accent)]">
                     {sourceTypeLabel(peekSource.type)}
                     {peekSource.archived_at ? " · 已归档" : ""}
@@ -2067,9 +2071,9 @@ export default function LibraryPage() {
                 </SheetHeader>
 
                 <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
-                  {peekSource.summary ? (
+                  {pSummary ? (
                     <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
-                      {peekSource.summary}
+                      {pSummary}
                     </p>
                   ) : null}
 
@@ -2105,7 +2109,7 @@ export default function LibraryPage() {
                         }}
                       >
                         <MessageSquare className="h-3.5 w-3.5" />
-                        发起问答
+                        发起伴读
                       </Button>
                     </div>
                     <Button
@@ -2148,7 +2152,7 @@ export default function LibraryPage() {
 
                   {peekCollections.length > 0 ? (
                     <div className="space-y-2">
-                      <p className="text-xs font-medium text-[var(--ink-secondary)]">所属专题</p>
+                      <p className="text-xs font-medium text-[var(--ink-secondary)]">所属专题空间</p>
                       <div className="flex flex-wrap gap-1.5">
                         {peekCollections.map((col) => (
                           <button

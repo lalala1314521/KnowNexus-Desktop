@@ -44,6 +44,7 @@ import {
   setStoredContentWidth,
 } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { ErrorBoundary } from "../../components/desktop/ErrorBoundary";
 import { InPageFindBar } from "../../components/desktop/InPageFindBar";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
@@ -55,6 +56,7 @@ import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
+import { registerPendingFlush } from "../../lib/flushRegistry";
 import { cleanDisplayTitle, errorMessage, formatDate, indexStatusLabel } from "../../lib/format";
 import { applyDomFindMarks, clearDomFindMarks } from "../../lib/inPageFind";
 import { toggleLinePrefix, wrapSelection, type EditResult } from "../../lib/markdownEdit";
@@ -86,6 +88,7 @@ import {
   type ReaderWidth,
 } from "../../stores/uiStore";
 import { HighlightSqueezeView } from "./MarginNotesRail";
+import { MemoizedDocumentBody } from "./MemoizedDocumentBody";
 import { NEXUS_SELECTION_MIME } from "./NotesConnectIsland";
 import {
   extractDocumentSections,
@@ -109,12 +112,86 @@ export type DocumentLocator = {
 };
 
 type TextRange = { start: number; end: number };
+type AnchorMetrics = {
+  top: number;
+  bottom: number;
+  centerX: number;
+};
 type SelectionPopup = {
   text: string;
+  anchor: AnchorMetrics;
   top: number;
   left: number;
+  placement: "above" | "below";
+};
+type MarkPopoverState = {
+  id: string;
+  anchor: AnchorMetrics;
+  top: number;
+  left: number;
+  placement: "above" | "below";
 };
 type CiteMatchState = "idle" | "markdown" | "raw-fallback" | "unmatched";
+
+const POPOVER_MARGIN_PX = 12;
+const POPOVER_GAP_PX = 10;
+
+function computeClampedPopoverPosition({
+  anchor,
+  containerWidth,
+  containerHeight,
+  scrollTop,
+  popoverWidth,
+  popoverHeight,
+  preferredPlacement,
+}: {
+  anchor: AnchorMetrics;
+  containerWidth: number;
+  containerHeight: number;
+  scrollTop: number;
+  popoverWidth: number;
+  popoverHeight: number;
+  preferredPlacement: "above" | "below";
+}): { top: number; left: number; placement: "above" | "below" } {
+  const safeWidth = Math.max(120, containerWidth - POPOVER_MARGIN_PX * 2);
+  const effectiveWidth = Math.min(popoverWidth, safeWidth);
+  const maxLeft = Math.max(POPOVER_MARGIN_PX, containerWidth - effectiveWidth - POPOVER_MARGIN_PX);
+  const left = Math.round(
+    Math.max(POPOVER_MARGIN_PX, Math.min(maxLeft, anchor.centerX - effectiveWidth / 2)),
+  );
+
+  const visTop = scrollTop + POPOVER_MARGIN_PX;
+  const visBottom = Math.max(visTop, scrollTop + containerHeight - popoverHeight - POPOVER_MARGIN_PX);
+  const aboveTop = anchor.top - popoverHeight - POPOVER_GAP_PX;
+  const belowTop = anchor.bottom + POPOVER_GAP_PX;
+
+  let placement: "above" | "below" = preferredPlacement;
+  let top: number;
+
+  if (preferredPlacement === "above") {
+    if (aboveTop >= visTop) {
+      placement = "above";
+      top = Math.min(visBottom, aboveTop);
+    } else if (belowTop <= visBottom) {
+      placement = "below";
+      top = Math.max(visTop, belowTop);
+    } else {
+      placement = "below";
+      top = visTop;
+    }
+  } else if (belowTop <= visBottom) {
+    placement = "below";
+    top = Math.max(visTop, belowTop);
+  } else if (aboveTop >= visTop) {
+    placement = "above";
+    top = Math.min(visBottom, aboveTop);
+  } else {
+    placement = "above";
+    top = visTop;
+  }
+
+  return { top: Math.round(top), left, placement };
+}
 
 export type ReaderMetaSnapshot = {
   sourceId: string;
@@ -198,7 +275,7 @@ const READER_PRESETS: ReaderPreset[] = [
   { id: "comfort", label: "护眼大字", desc: "衬线 · 18px · 宽幅", font: "serif", fontSize: 18, lineHeight: 1.95, width: "wide" },
 ];
 
-/** Bear-inspired Typography & Theme Island Content */
+/** Reader Typography & Surface Theme Controls */
 export function ReaderTypographyPanel() {
   const readerFont = useUiStore((s) => s.readerFont);
   const readerPaper = useUiStore((s) => s.readerPaper);
@@ -256,7 +333,7 @@ export function ReaderTypographyPanel() {
         </div>
       </div>
 
-      {/* Bear Heading Style */}
+      {/* Heading Style */}
       <div className="space-y-1.5">
         <p className="text-xs font-medium text-[var(--ink-muted)]">标题风格</p>
         <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
@@ -376,7 +453,7 @@ export function ReaderTypographyPanel() {
         </div>
       </div>
 
-      {/* Restrained Bear-like Surface Themes */}
+      {/* Restrained Surface Themes */}
       <div className="space-y-1.5">
         <p className="text-xs font-medium text-[var(--ink-muted)]">阅读底色主题</p>
         <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
@@ -471,11 +548,11 @@ export function ReaderTocPanel({
 
   if (sections.length === 0) {
     return (
-      <div className="p-6 text-center text-xs text-[var(--ink-muted)]">当前文档暂无章节标题</div>
+      <div className="p-6 text-center text-xs text-[var(--ink-muted)]">当前资料暂无章节标题</div>
     );
   }
   return (
-    <nav ref={navRef} aria-label="文档章节目录" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
+    <nav ref={navRef} aria-label="资料章节目录" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
       {sections.map((sec, idx) => {
         const indentLevel = Math.max(0, Math.min(3, (sec.level ?? 2) - 1));
         const isActive = activeOffset === sec.offset;
@@ -799,6 +876,7 @@ function applyHighlights(
   root: HTMLElement,
   items: DocumentAnnotation[],
   extensionsById: Record<string, AnnotationExtension>,
+  sourceTextLength = 0,
 ): void {
   if (items.length === 0) return;
 
@@ -874,6 +952,8 @@ function applyHighlights(
     end: number;
     item: DocumentAnnotation;
     style: HighlightStyle;
+    quoteLen: number;
+    order: number;
   };
   const wrapsByNode = new Map<Text, PlannedWrap[]>();
   const usedFlatMask = new Uint8Array(chars.length);
@@ -881,75 +961,116 @@ function applyHighlights(
   const findUnusedMatch = (
     haystack: string,
     needle: string,
+    expectedRatio: number | null,
     checkFlatIdx?: (idx: number) => boolean,
   ): number => {
+    let best = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
     let from = 0;
     while (from <= haystack.length - needle.length) {
       const hit = haystack.indexOf(needle, from);
-      if (hit < 0) return -1;
-      if (!checkFlatIdx || checkFlatIdx(hit)) return hit;
+      if (hit < 0) break;
+      if (!checkFlatIdx || checkFlatIdx(hit)) {
+        if (expectedRatio == null || haystack.length === 0) return hit;
+        const dist = Math.abs(hit / haystack.length - expectedRatio);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = hit;
+        }
+      }
       from = hit + 1;
     }
-    return -1;
+    return best;
   };
 
   const recordPerNode = (
     perNode: Map<Text, { start: number; end: number }>,
     item: DocumentAnnotation,
     style: HighlightStyle,
+    quoteLen: number,
+    order: number,
   ) => {
     for (const [textNode, span] of perNode.entries()) {
+      const nodeLen = (textNode.nodeValue ?? "").length;
+      const safeStart = Math.max(0, Math.min(span.start, nodeLen));
+      const safeEnd = Math.max(safeStart, Math.min(span.end, nodeLen));
+      if (safeEnd <= safeStart) continue;
       const list = wrapsByNode.get(textNode);
-      const planned: PlannedWrap = { start: span.start, end: span.end, item, style };
+      const planned: PlannedWrap = {
+        start: safeStart,
+        end: safeEnd,
+        item,
+        style,
+        quoteLen,
+        order,
+      };
       if (list) list.push(planned);
       else wrapsByNode.set(textNode, [planned]);
     }
   };
 
-  for (const item of items) {
+  const collectMappedRange = (
+    mapSource: Array<{ node: Text; offset: number } | null>,
+    fromIdx: number,
+    length: number,
+    markUsed: boolean,
+  ): Map<Text, { start: number; end: number }> => {
+    const perNode = new Map<Text, { start: number; end: number }>();
+    for (let k = fromIdx; k < fromIdx + length; k += 1) {
+      if (markUsed) usedFlatMask[k] = 1;
+      const p = mapSource[k];
+      if (!p) continue;
+      const entry = perNode.get(p.node);
+      if (!entry) {
+        perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
+      } else {
+        entry.start = Math.min(entry.start, p.offset);
+        entry.end = Math.max(entry.end, p.offset + 1);
+      }
+    }
+    return perNode;
+  };
+
+  items.forEach((item, order) => {
     const needle = item.quote.replace(/\s+/g, " ").trim();
-    if (needle.length < 2) continue;
+    if (needle.length < 2) return;
 
     const style = getAnnotationStyle(extensionsById, item.id);
-    const matchStart = findUnusedMatch(flat, needle, (hit) => {
+    const expectedRatio =
+      typeof item.charStart === "number" && item.charStart >= 0 && sourceTextLength > 0
+        ? Math.min(1, item.charStart / sourceTextLength)
+        : null;
+
+    // Tier 1a: Prefer unused flat match closest to saved charStart.
+    let matchStart = findUnusedMatch(flat, needle, expectedRatio, (hit) => {
       for (let k = hit; k < hit + needle.length; k += 1) {
         if (usedFlatMask[k]) return false;
       }
       return true;
     });
+    // Tier 1b: Allow exact overlapping match in flat before falling back to compact matching.
+    if (matchStart < 0) {
+      matchStart = findClosestIndex(flat, needle, expectedRatio);
+    }
 
     if (matchStart >= 0) {
-      const perNode = new Map<Text, { start: number; end: number }>();
-      for (let k = matchStart; k < matchStart + needle.length; k += 1) {
-        usedFlatMask[k] = 1;
-        const p = posMap[k];
-        if (!p) continue;
-        const entry = perNode.get(p.node);
-        if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
-        else entry.end = Math.max(entry.end, p.offset + 1);
-      }
-      recordPerNode(perNode, item, style);
-      continue;
+      const perNode = collectMappedRange(posMap, matchStart, needle.length, true);
+      recordPerNode(perNode, item, style, needle.length, order);
+      return;
     }
 
     const compactNeedle = needle.replace(/\s+/g, "");
     if (compactNeedle.length >= 2) {
       ensureCompactIndex();
-      const cStart = compactFlat!.indexOf(compactNeedle);
+      const cStart = findClosestIndex(compactFlat!, compactNeedle, expectedRatio);
       if (cStart >= 0) {
-        const perNode = new Map<Text, { start: number; end: number }>();
-        for (let k = cStart; k < cStart + compactNeedle.length; k += 1) {
-          const p = compactMap![k];
-          const entry = perNode.get(p.node);
-          if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
-          else entry.end = Math.max(entry.end, p.offset + 1);
-        }
-        recordPerNode(perNode, item, style);
-        continue;
+        const perNode = collectMappedRange(compactMap!, cStart, compactNeedle.length, false);
+        recordPerNode(perNode, item, style, needle.length, order);
+        return;
       }
 
       // Tier 3 fallback: strip Markdown artifacts or match the longest clean clause (>=12 chars)
-      // so selections spanning images, links, or code boundaries still highlight & jump reliably.
+      // so multi-paragraph selections spanning images, links, or code boundaries still highlight reliably.
       const fallbackNeedles: string[] = [];
       const stripped = stripMarkdownLight(item.quote).replace(/\s+/g, "");
       if (stripped.length >= 4 && stripped !== compactNeedle) {
@@ -965,31 +1086,81 @@ function applyHighlights(
         if (!fallbackNeedles.includes(clause)) fallbackNeedles.push(clause);
       }
       for (const candidate of fallbackNeedles) {
-        const fStart = compactFlat!.indexOf(candidate);
+        const fStart = findClosestIndex(compactFlat!, candidate, expectedRatio);
         if (fStart >= 0) {
-          const perNode = new Map<Text, { start: number; end: number }>();
-          for (let k = fStart; k < fStart + candidate.length; k += 1) {
-            const p = compactMap![k];
-            const entry = perNode.get(p.node);
-            if (!entry) perNode.set(p.node, { start: p.offset, end: p.offset + 1 });
-            else entry.end = Math.max(entry.end, p.offset + 1);
-          }
-          recordPerNode(perNode, item, style);
+          const perNode = collectMappedRange(compactMap!, fStart, candidate.length, false);
+          recordPerNode(perNode, item, style, needle.length, order);
           break;
         }
       }
     }
-  }
+  });
 
-  // Wrap each Text node's spans right-to-left (descending `start`) so earlier
-  // character offsets remain valid after `surroundContents` splits the node.
+  // Resolve overlapping spans per Text node via sweep-line atomic interval partitioning
+  // so overlapping/nested annotations never crash surroundContents, drop outer spans, or nest duplicate <mark>s.
   for (const [textNode, spans] of wrapsByNode.entries()) {
-    spans.sort((a, b) => b.start - a.start);
-    let lastWrappedStart = Number.POSITIVE_INFINITY;
-    for (const span of spans) {
-      if (span.end > lastWrappedStart) continue;
-      wrapTextNodeSlice(textNode, span.start, span.end, span.item, span.style, root);
-      lastWrappedStart = span.start;
+    if (spans.length === 0) continue;
+    const nodeLen = (textNode.nodeValue ?? "").length;
+    if (nodeLen === 0) continue;
+
+    const boundaries = new Set<number>();
+    for (const s of spans) {
+      const a = Math.max(0, Math.min(s.start, nodeLen));
+      const b = Math.max(a, Math.min(s.end, nodeLen));
+      if (b > a) {
+        boundaries.add(a);
+        boundaries.add(b);
+      }
+    }
+    const sortedPts = Array.from(boundaries).sort((a, b) => a - b);
+    if (sortedPts.length < 2) continue;
+
+    type DisjointSlice = {
+      start: number;
+      end: number;
+      winner: PlannedWrap;
+      overlapIds: string[];
+    };
+    const slices: DisjointSlice[] = [];
+
+    for (let i = 0; i < sortedPts.length - 1; i += 1) {
+      const segStart = sortedPts[i];
+      const segEnd = sortedPts[i + 1];
+      if (segEnd <= segStart) continue;
+
+      const covering = spans.filter((s) => s.start <= segStart && s.end >= segEnd);
+      if (covering.length === 0) continue;
+
+      // Prefer the more specific (shorter quote) annotation, breaking ties by newer order.
+      covering.sort((a, b) => a.quoteLen - b.quoteLen || b.order - a.order);
+      const winner = covering[0];
+      const overlapIds = Array.from(new Set(covering.map((c) => c.item.id)));
+
+      const prev = slices[slices.length - 1];
+      if (
+        prev &&
+        prev.end === segStart &&
+        prev.winner.item.id === winner.item.id &&
+        prev.overlapIds.length === overlapIds.length
+      ) {
+        prev.end = segEnd;
+      } else {
+        slices.push({ start: segStart, end: segEnd, winner, overlapIds });
+      }
+    }
+
+    // Wrap strictly disjoint slices right-to-left (descending start) so earlier offsets stay valid.
+    for (let i = slices.length - 1; i >= 0; i -= 1) {
+      const sl = slices[i];
+      wrapTextNodeSlice(
+        textNode,
+        sl.start,
+        sl.end,
+        sl.winner.item,
+        sl.winner.style,
+        root,
+        sl.overlapIds,
+      );
     }
   }
 }
@@ -1001,6 +1172,7 @@ function wrapTextNodeSlice(
   item: DocumentAnnotation,
   style: HighlightStyle,
   root: HTMLElement,
+  overlapIds?: string[],
 ): void {
   wrapTextNodeRange(
     textNode,
@@ -1008,8 +1180,11 @@ function wrapTextNodeSlice(
     end,
     (mark) => {
       mark.dataset.v2Hl = item.id;
-      mark.className = `v2-hl v2-hl-${item.color} v2-hl-style-${style}`;
-      mark.title = item.note ? `随记：${item.note}` : "点击查看或编辑随记";
+      if (overlapIds && overlapIds.length > 1) {
+        mark.dataset.v2HlIds = overlapIds.join(",");
+      }
+      mark.className = `v2-hl v2-hl-${item.color} v2-hl-style-${style}${overlapIds && overlapIds.length > 1 ? " v2-hl-overlap" : ""}`;
+      mark.title = item.note ? `批注：${item.note}` : "点击查看或编辑划线批注";
     },
     root,
   );
@@ -1127,7 +1302,7 @@ export function DocumentPane({
   const [squeezeMode, setSqueezeMode] = useState(false);
   const [pdfMode, setPdfMode] = useState(false);
   const [activeStyle, setActiveStyle] = useState<HighlightStyle>("highlight");
-  const [markPopover, setMarkPopover] = useState<{ id: string; top: number; left: number } | null>(null);
+  const [markPopover, setMarkPopover] = useState<MarkPopoverState | null>(null);
   const [activeOffset, setActiveOffset] = useState(0);
   const activeOffsetRef = useRef(0);
   activeOffsetRef.current = activeOffset;
@@ -1215,7 +1390,9 @@ export function DocumentPane({
 
   const readerStageRef = useRef<HTMLDivElement>(null);
   const scrollWrapRef = useRef<HTMLDivElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLElement>(null);
+  const selectionBarRef = useRef<HTMLDivElement>(null);
+  const markPopoverRef = useRef<HTMLDivElement>(null);
   const lastScrolledLocatorKeyRef = useRef("");
   const pendingJumpHighlightIdRef = useRef<string | null>(null);
   const pdfAutoInitKeyRef = useRef("");
@@ -1223,6 +1400,45 @@ export function DocumentPane({
   const restoredScrollKeyRef = useRef("");
   const scrollSaveTimerRef = useRef<number | null>(null);
   const latestScrollRatioRef = useRef<{ sourceId: string; ratio: number } | null>(null);
+  const latestReadingProgressRef = useRef<{ sourceId: string; pct: number } | null>(null);
+  const flushInstanceIdRef = useRef<string>(
+    `doc-reading-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+  );
+
+  const flushPendingReadingProgress = useCallback(() => {
+    if (scrollSaveTimerRef.current !== null) {
+      window.clearTimeout(scrollSaveTimerRef.current);
+      scrollSaveTimerRef.current = null;
+    }
+    let wrote = false;
+    if (latestReadingProgressRef.current) {
+      setSourceReadingProgress(
+        latestReadingProgressRef.current.sourceId,
+        latestReadingProgressRef.current.pct,
+      );
+      latestReadingProgressRef.current = null;
+      wrote = true;
+    }
+    if (latestScrollRatioRef.current) {
+      setSourceReadingScroll(
+        latestScrollRatioRef.current.sourceId,
+        latestScrollRatioRef.current.ratio,
+      );
+      latestScrollRatioRef.current = null;
+      wrote = true;
+    }
+    return wrote;
+  }, [setSourceReadingProgress, setSourceReadingScroll]);
+
+  useEffect(() => {
+    return registerPendingFlush(flushInstanceIdRef.current, () => {
+      const wrote = flushPendingReadingProgress();
+      if (wrote) {
+        return useUiStore.getState().flushPendingSync();
+      }
+      return undefined;
+    });
+  }, [flushPendingReadingProgress]);
 
   const stopScrollStabilization = useCallback(() => {
     stabilizeCleanupRef.current?.();
@@ -1510,17 +1726,7 @@ export function DocumentPane({
 
   useEffect(() => {
     stopScrollStabilization();
-    if (scrollSaveTimerRef.current !== null) {
-      window.clearTimeout(scrollSaveTimerRef.current);
-      scrollSaveTimerRef.current = null;
-    }
-    if (latestScrollRatioRef.current) {
-      setSourceReadingScroll(
-        latestScrollRatioRef.current.sourceId,
-        latestScrollRatioRef.current.ratio,
-      );
-      latestScrollRatioRef.current = null;
-    }
+    flushPendingReadingProgress();
     restoredScrollKeyRef.current = "";
     updateProgressBarDom(0);
     setActiveOffset(0);
@@ -1534,7 +1740,7 @@ export function DocumentPane({
     setFallbackRawKey("");
     setCiteMatch({ key: "", state: "idle" });
     lastScrolledLocatorKeyRef.current = "";
-  }, [sourceId, activeVersionId, updateProgressBarDom, stopScrollStabilization, setSourceReadingScroll]);
+  }, [sourceId, activeVersionId, updateProgressBarDom, stopScrollStabilization, flushPendingReadingProgress]);
 
   useEffect(() => {
     if (squeezeMode && annotations.length === 0) setSqueezeMode(false);
@@ -1561,14 +1767,14 @@ export function DocumentPane({
     [docContentKey],
   );
 
-  // Coordinate Bear multi-style highlights & lossless citation pulse mark (safely skipping KaTeX/code/widgets)
+  // Coordinate multi-style highlights & lossless citation pulse mark (safely skipping KaTeX/code/widgets)
   useLayoutEffect(() => {
     const root = bodyRef.current;
     if (!root || !text || squeezeMode || pdfMode) return;
 
     unwrapCitationMarks(root);
     unwrapHighlights(root);
-    applyHighlights(root, annotations, extensionsById);
+    applyHighlights(root, annotations, extensionsById, text.length);
 
     let scrollFrame: number | null = null;
     if (renderMode === "markdown" && hasLocator && !locatorLoading && !mathPending) {
@@ -1624,9 +1830,6 @@ export function DocumentPane({
     pdfMode,
     annotations,
     extensionsById,
-    readerFontSize,
-    readerFont,
-    readerHeadingStyle,
     hasLocator,
     locatorLoading,
     locatorKey,
@@ -1636,6 +1839,7 @@ export function DocumentPane({
     manualViewMode,
     markdownRenderEpoch,
     mathPending,
+    scrollElementStable,
   ]);
 
   const annotationsCountRef = useRef(annotations.length);
@@ -1730,19 +1934,9 @@ export function DocumentPane({
         window.cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = null;
       }
-      if (scrollSaveTimerRef.current !== null) {
-        window.clearTimeout(scrollSaveTimerRef.current);
-        scrollSaveTimerRef.current = null;
-      }
-      if (latestScrollRatioRef.current) {
-        setSourceReadingScroll(
-          latestScrollRatioRef.current.sourceId,
-          latestScrollRatioRef.current.ratio,
-        );
-        latestScrollRatioRef.current = null;
-      }
+      flushPendingReadingProgress();
     };
-  }, [setSourceReadingScroll]);
+  }, [flushPendingReadingProgress]);
 
   // Restore last reading scroll position on document open when no explicit citation/highlight/TOC jump is active.
   useEffect(() => {
@@ -1976,19 +2170,24 @@ export function DocumentPane({
         const ratio = Math.min(1, Math.max(0, el.scrollTop / maxScroll));
         const pct = ratio * 100;
         updateProgressBarDom(pct);
-        setSourceReadingProgress(sourceId, pct);
+        latestReadingProgressRef.current = { sourceId, pct };
         if (restoredScrollKeyRef.current === docContentKey) {
           latestScrollRatioRef.current = { sourceId, ratio };
-          if (scrollSaveTimerRef.current !== null) {
-            window.clearTimeout(scrollSaveTimerRef.current);
-          }
-          scrollSaveTimerRef.current = window.setTimeout(() => {
-            scrollSaveTimerRef.current = null;
-            if (latestScrollRatioRef.current?.sourceId === sourceId) {
-              setSourceReadingScroll(sourceId, latestScrollRatioRef.current.ratio);
-            }
-          }, 250);
         }
+        if (scrollSaveTimerRef.current !== null) {
+          window.clearTimeout(scrollSaveTimerRef.current);
+        }
+        scrollSaveTimerRef.current = window.setTimeout(() => {
+          scrollSaveTimerRef.current = null;
+          if (latestReadingProgressRef.current?.sourceId === sourceId) {
+            setSourceReadingProgress(sourceId, latestReadingProgressRef.current.pct);
+            latestReadingProgressRef.current = null;
+          }
+          if (latestScrollRatioRef.current?.sourceId === sourceId) {
+            setSourceReadingScroll(sourceId, latestScrollRatioRef.current.ratio);
+            latestScrollRatioRef.current = null;
+          }
+        }, 250);
         if (
           pct >= 96 &&
           dwellSecondsRef.current >= 15 &&
@@ -2032,22 +2231,116 @@ export function DocumentPane({
       setSelectionPopup(null);
       return;
     }
-    const rect = range.getBoundingClientRect();
     const wrapRect = container.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) {
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 0.5 || r.height > 0.5,
+    );
+    const visibleRects = clientRects.filter(
+      (r) => r.bottom >= wrapRect.top && r.top <= wrapRect.bottom,
+    );
+    const bounding = range.getBoundingClientRect();
+    if (bounding.width === 0 && bounding.height === 0 && visibleRects.length === 0) {
       setSelectionPopup(null);
       return;
     }
-    const rawTop = rect.top - wrapRect.top + container.scrollTop - 50;
-    const rawLeft = rect.left - wrapRect.left + rect.width / 2;
-    const clampedLeft = Math.max(175, Math.min(wrapRect.width - 175, rawLeft));
+
+    const focusRects = visibleRects.length > 0 ? visibleRects : clientRects;
+    const topClient =
+      focusRects.length > 0 ? Math.min(...focusRects.map((r) => r.top)) : bounding.top;
+    const bottomClient =
+      focusRects.length > 0 ? Math.max(...focusRects.map((r) => r.bottom)) : bounding.bottom;
+    const firstRect = focusRects[0] ?? bounding;
+    const centerClientX =
+      focusRects.length === 1
+        ? firstRect.left + firstRect.width / 2
+        : bounding.left + bounding.width / 2;
+
+    const anchor: AnchorMetrics = {
+      top: topClient - wrapRect.top + container.scrollTop,
+      bottom: bottomClient - wrapRect.top + container.scrollTop,
+      centerX: centerClientX - wrapRect.left,
+    };
+    const pos = computeClampedPopoverPosition({
+      anchor,
+      containerWidth: container.clientWidth || wrapRect.width,
+      containerHeight: container.clientHeight || wrapRect.height,
+      scrollTop: container.scrollTop,
+      popoverWidth: selectionBarRef.current?.offsetWidth || 416,
+      popoverHeight: selectionBarRef.current?.offsetHeight || 42,
+      preferredPlacement: "above",
+    });
+
     setActiveSelectionText(selectedText.slice(0, 1200));
     setSelectionPopup({
       text: selectedText.slice(0, 600),
-      top: Math.max(8, rawTop),
-      left: clampedLeft,
+      anchor,
+      top: pos.top,
+      left: pos.left,
+      placement: pos.placement,
     });
   }, [squeezeMode, pdfMode]);
+
+  // Re-clamp floating selection toolbar against its actual measured DOM dimensions so it never clips.
+  useLayoutEffect(() => {
+    if (!selectionPopup) return;
+    const container = scrollWrapRef.current;
+    const bar = selectionBarRef.current;
+    if (!container || !bar) return;
+    const measuredWidth = bar.offsetWidth;
+    const measuredHeight = bar.offsetHeight;
+    if (measuredWidth <= 0 || measuredHeight <= 0) return;
+    const next = computeClampedPopoverPosition({
+      anchor: selectionPopup.anchor,
+      containerWidth: container.clientWidth,
+      containerHeight: container.clientHeight,
+      scrollTop: container.scrollTop,
+      popoverWidth: measuredWidth,
+      popoverHeight: measuredHeight,
+      preferredPlacement: "above",
+    });
+    if (
+      Math.abs(next.left - selectionPopup.left) > 1 ||
+      Math.abs(next.top - selectionPopup.top) > 1 ||
+      next.placement !== selectionPopup.placement
+    ) {
+      setSelectionPopup((cur) =>
+        cur
+          ? { ...cur, left: next.left, top: next.top, placement: next.placement }
+          : cur,
+      );
+    }
+  }, [selectionPopup]);
+
+  // Re-clamp highlight edit popover against its actual measured DOM dimensions.
+  useLayoutEffect(() => {
+    if (!markPopover) return;
+    const container = scrollWrapRef.current;
+    const pop = markPopoverRef.current;
+    if (!container || !pop) return;
+    const measuredWidth = pop.offsetWidth;
+    const measuredHeight = pop.offsetHeight;
+    if (measuredWidth <= 0 || measuredHeight <= 0) return;
+    const next = computeClampedPopoverPosition({
+      anchor: markPopover.anchor,
+      containerWidth: container.clientWidth,
+      containerHeight: container.clientHeight,
+      scrollTop: container.scrollTop,
+      popoverWidth: measuredWidth,
+      popoverHeight: measuredHeight,
+      preferredPlacement: "below",
+    });
+    if (
+      Math.abs(next.left - markPopover.left) > 1 ||
+      Math.abs(next.top - markPopover.top) > 1 ||
+      next.placement !== markPopover.placement
+    ) {
+      setMarkPopover((cur) =>
+        cur
+          ? { ...cur, left: next.left, top: next.top, placement: next.placement }
+          : cur,
+      );
+    }
+  }, [markPopover]);
 
   const jumpToSection = useCallback(
     (sec: DocumentSection) => {
@@ -2128,7 +2421,7 @@ export function DocumentPane({
     [annotations, text, scrollElementStable],
   );
 
-  // Listen to Orbit jump signals from NotesConnectIsland / TOC Island
+  // Listen to jump signals from NotesConnectIsland / TOC Island
   useEffect(() => {
     if (!jumpToHighlightSignal) return;
     if (squeezeMode || pdfMode) {
@@ -2197,18 +2490,33 @@ export function DocumentPane({
           if (container && mark) {
             const rect = mark.getBoundingClientRect();
             const wrapRect = container.getBoundingClientRect();
-            const top = rect.bottom - wrapRect.top + container.scrollTop + 8;
-            const left = Math.max(
-              150,
-              Math.min(wrapRect.width - 150, rect.left - wrapRect.left + rect.width / 2),
-            );
-            setMarkPopover({ id: created.id, top, left });
+            const anchor: AnchorMetrics = {
+              top: rect.top - wrapRect.top + container.scrollTop,
+              bottom: rect.bottom - wrapRect.top + container.scrollTop,
+              centerX: rect.left - wrapRect.left + rect.width / 2,
+            };
+            const pos = computeClampedPopoverPosition({
+              anchor,
+              containerWidth: container.clientWidth || wrapRect.width,
+              containerHeight: container.clientHeight || wrapRect.height,
+              scrollTop: container.scrollTop,
+              popoverWidth: 288,
+              popoverHeight: 176,
+              preferredPlacement: "below",
+            });
+            setMarkPopover({
+              id: created.id,
+              anchor,
+              top: pos.top,
+              left: pos.left,
+              placement: pos.placement,
+            });
           }
         });
-        pushToast({ kind: "success", title: "已高亮，可直接补充随记" });
+        pushToast({ kind: "success", title: "已划线，可直接补充批注" });
       }
     } else {
-      pushToast({ kind: "success", title: "已标注并同步至随记库" });
+      pushToast({ kind: "success", title: "已保存划线并同步至随记库" });
     }
   };
 
@@ -2399,6 +2707,16 @@ export function DocumentPane({
   };
 
   const offsets = useMemo(() => [...new Set([0, ...sections.map((s) => s.offset)])], [sections]);
+  const resolvedSourceUrl = useMemo(
+    () =>
+      detail?.source_name && /^https?:\/\//i.test(detail.source_name)
+        ? detail.source_name
+        : null,
+    [detail?.source_name],
+  );
+  const rawActiveRange = renderMode === "raw" ? activeRange : null;
+  const rawLocatorKey = renderMode === "raw" ? locatorKey : "";
+  const rawLocatorNonce = renderMode === "raw" ? (locator?.nonce ?? 0) : 0;
   const displayTitle = cleanDisplayTitle(title, "原文阅读");
   const versionOptions = useMemo(
     () =>
@@ -2573,7 +2891,7 @@ export function DocumentPane({
         </SimpleTooltip>
       ) : null}
 
-      <SimpleTooltip label="从当前文档提取线索白板">
+      <SimpleTooltip label="从当前资料提取知识脉络">
         <Button
           size="sm"
           variant="ghost"
@@ -2582,7 +2900,7 @@ export function DocumentPane({
           className="h-7 px-2.5 text-xs"
         >
           <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-          <span className="hidden lg:inline">提取线索</span>
+          <span className="hidden lg:inline">提取脉络</span>
         </Button>
       </SimpleTooltip>
 
@@ -2601,11 +2919,11 @@ export function DocumentPane({
       ) : null}
 
       {canDownload ? (
-        <SimpleTooltip label="下载原始文件">
+        <SimpleTooltip label="下载原件">
           <Button
             size="icon"
             variant="ghost"
-            aria-label="下载原始文件"
+            aria-label="下载原件"
             disabled={busyAction}
             onClick={() => void handleDownload()}
             className="h-7 w-7"
@@ -2646,7 +2964,7 @@ export function DocumentPane({
           title={displayTitle}
           backTo="/sources"
           breadcrumbs={[
-            { label: "资料库", to: "/sources" },
+            { label: "资料", to: "/sources" },
             { label: displayTitle },
           ]}
           onTitleCommit={async (nextTitle) => {
@@ -2715,10 +3033,10 @@ export function DocumentPane({
             {locatorLoading
               ? "正在定位原文引用…"
               : renderMode === "markdown" && citeMatchState === "markdown"
-                ? "已定位并高亮原文对应段落"
+                ? "已定位原文对应段落"
                 : renderMode === "raw" && activeRange
                   ? "已定位至精确字符偏移视图"
-                  : "已打开对应文档"}
+                  : "已打开对应资料"}
           </span>
           <div className="flex items-center gap-2.5 shrink-0">
             {renderMode === "raw" ? (
@@ -2753,25 +3071,32 @@ export function DocumentPane({
 
       {/* Main Content Stage: Native PDF Original OR Borderless Smart Typeset Canvas */}
       {pdfMode && activeVersionId ? (
-        <Suspense
-          fallback={
-            <div className="flex-1 flex items-center justify-center text-xs text-[var(--ink-muted)] p-8">
-              正在加载 PDF 原件阅读器…
-            </div>
-          }
+        <ErrorBoundary
+          variant="panel"
+          title="原件 PDF 阅读器渲染异常"
+          resetKey={`${sourceId}:${activeVersionId}`}
+          onClosePanel={() => setPdfMode(false)}
         >
-          <LazyPdfOriginalViewer
-            sourceId={sourceId}
-            versionId={activeVersionId}
-            filename={version?.original_filename}
-            sourceTitle={title}
-            jumpToPageSignal={
-              locator?.page ? { page: locator.page, nonce: locator.nonce ?? 0 } : null
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-xs text-[var(--ink-muted)] p-8">
+                正在加载原件 PDF 阅读器…
+              </div>
             }
-            onSwitchToMarkdown={() => setPdfMode(false)}
-            onSendExcerptToBoard={onSendExcerptToBoard}
-          />
-        </Suspense>
+          >
+            <LazyPdfOriginalViewer
+              sourceId={sourceId}
+              versionId={activeVersionId}
+              filename={version?.original_filename}
+              sourceTitle={title}
+              jumpToPageSignal={
+                locator?.page ? { page: locator.page, nonce: locator.nonce ?? 0 } : null
+              }
+              onSwitchToMarkdown={() => setPdfMode(false)}
+              onSendExcerptToBoard={onSendExcerptToBoard}
+            />
+          </Suspense>
+        </ErrorBoundary>
       ) : editingContent ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
           {/* Compact Markdown Formatting Bar */}
@@ -2966,7 +3291,7 @@ export function DocumentPane({
             query={findQuery}
             matchCount={findMatchCount}
             activeIndex={findActiveIndex}
-            placeholder="在当前文档中查找…"
+            placeholder="在当前资料中查找…"
             onQueryChange={(next) => {
               setFindQuery(next);
               setFindActiveIndex(0);
@@ -3011,12 +3336,27 @@ export function DocumentPane({
                 if (container) {
                   const rect = mark.getBoundingClientRect();
                   const wrapRect = container.getBoundingClientRect();
-                  const top = Math.max(8, rect.bottom - wrapRect.top + container.scrollTop + 8);
-                  const left = Math.max(
-                    150,
-                    Math.min(wrapRect.width - 150, rect.left - wrapRect.left + rect.width / 2),
-                  );
-                  setMarkPopover({ id: mark.dataset.v2Hl, top, left });
+                  const anchor: AnchorMetrics = {
+                    top: rect.top - wrapRect.top + container.scrollTop,
+                    bottom: rect.bottom - wrapRect.top + container.scrollTop,
+                    centerX: rect.left - wrapRect.left + rect.width / 2,
+                  };
+                  const pos = computeClampedPopoverPosition({
+                    anchor,
+                    containerWidth: container.clientWidth || wrapRect.width,
+                    containerHeight: container.clientHeight || wrapRect.height,
+                    scrollTop: container.scrollTop,
+                    popoverWidth: markPopoverRef.current?.offsetWidth || 288,
+                    popoverHeight: markPopoverRef.current?.offsetHeight || 176,
+                    preferredPlacement: "below",
+                  });
+                  setMarkPopover({
+                    id: mark.dataset.v2Hl,
+                    anchor,
+                    top: pos.top,
+                    left: pos.left,
+                    placement: pos.placement,
+                  });
                 }
               } else if (!(e.target as HTMLElement | null)?.closest("[data-mark-popover]")) {
                 setMarkPopover(null);
@@ -3024,16 +3364,22 @@ export function DocumentPane({
             }}
             className="flex-1 min-w-0 overflow-y-auto px-6 sm:px-12 lg:px-16 py-8 relative kn-width-scrollport"
           >
-          {/* Click Highlight Popover: Edit Note, Change Color/Style, Open Notes Island or Ask AI */}
+          {/* Click Highlight Popover: Edit Note, Change Color/Style, Open Notes Island or Ask */}
           {!squeezeMode && markPopover ? (() => {
             const activeItem = annotations.find((a) => a.id === markPopover.id);
             if (!activeItem) return null;
             const curStyle = getAnnotationStyle(extensionsById, activeItem.id);
             return (
               <div
+                ref={markPopoverRef}
                 data-mark-popover="true"
-                style={{ top: `${markPopover.top}px`, left: `${markPopover.left}px` }}
-                className="v2-glass-surface absolute z-30 -translate-x-1/2 w-72 rounded-2xl p-3 space-y-2.5 v2-spotlight-enter"
+                data-placement={markPopover.placement}
+                style={{
+                  top: `${markPopover.top}px`,
+                  left: `${markPopover.left}px`,
+                  maxWidth: "calc(100% - 24px)",
+                }}
+                className="v2-glass-surface absolute z-30 w-72 rounded-2xl p-3 space-y-2.5 v2-spotlight-enter"
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
@@ -3071,7 +3417,7 @@ export function DocumentPane({
                     ))}
                     <button
                       type="button"
-                      aria-label="删除标注"
+                      aria-label="删除划线批注"
                       onClick={() => {
                         void deleteAnnotationWithUndo({
                           id: activeItem.id,
@@ -3092,7 +3438,7 @@ export function DocumentPane({
                   rows={2}
                   value={activeItem.note}
                   onChange={(e) => updateNote(sourceId, activeVersionId, activeItem.id, e.target.value)}
-                  placeholder="补充随记、#标签# 或 [[source:id|标题]]…"
+                  placeholder="补充划线批注、#标签# 或 [[source:id|标题]]…"
                   className="w-full px-2.5 py-1.5 rounded-xl bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-surface)] focus:outline-none resize-none"
                 />
 
@@ -3118,7 +3464,7 @@ export function DocumentPane({
                       className="flex-1 inline-flex items-center justify-center gap-1 h-7 rounded-xl bg-[var(--accent-soft)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--accent)] transition-colors"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
-                      AI 解释
+                      伴读解释
                     </button>
                   ) : null}
                 </div>
@@ -3126,19 +3472,25 @@ export function DocumentPane({
             );
           })() : null}
 
-          {/* Bear BIU + LiquidText Drag-Handle Floating Glass Selection Bar */}
+          {/* Floating Glass Selection Bar (strictly viewport-clamped) */}
           {!squeezeMode && selectionPopup ? (
             <div
+              ref={selectionBarRef}
               role="toolbar"
-              aria-label="划词标注工具条"
+              aria-label="划词划线工具条"
+              data-placement={selectionPopup.placement}
               onMouseDown={(e) => {
-                // Keep text selection alive unless initiating drag on the LiquidText drag handle
+                // Keep text selection alive unless initiating drag on the excerpt drag handle
                 if (!(e.target as HTMLElement | null)?.closest('[draggable="true"]')) {
                   e.preventDefault();
                 }
               }}
-              style={{ top: `${selectionPopup.top}px`, left: `${selectionPopup.left}px` }}
-              className="v2-glass-surface absolute z-30 -translate-x-1/2 flex items-center gap-1 px-2 py-1.5 rounded-full v2-spotlight-enter"
+              style={{
+                top: `${selectionPopup.top}px`,
+                left: `${selectionPopup.left}px`,
+                maxWidth: "calc(100% - 24px)",
+              }}
+              className="v2-glass-surface absolute z-30 flex flex-wrap items-center gap-1 px-2 py-1.5 rounded-full v2-spotlight-enter"
             >
               {/* 4 Colors */}
               <div className="flex items-center gap-1 pr-1.5 border-r border-[var(--border-default)]">
@@ -3146,8 +3498,8 @@ export function DocumentPane({
                   <button
                     key={c.id}
                     type="button"
-                    aria-label={`用${c.label}标注`}
-                    title={`用${c.label}标注`}
+                    aria-label={`用${c.label}划线`}
+                    title={`用${c.label}划线`}
                     onClick={() => handleHighlightSelection(c.id, false)}
                     className="h-4 w-4 rounded-full hover:scale-110 transition-transform"
                     style={{ backgroundColor: c.swatch }}
@@ -3155,7 +3507,7 @@ export function DocumentPane({
                 ))}
               </div>
 
-              {/* 4 Bear Styles (Highlight / Solid / Wavy / Dashed) */}
+              {/* 4 Highlight Styles (Highlight / Solid / Wavy / Dashed) */}
               <div className="flex items-center gap-0.5 pr-1.5 border-r border-[var(--border-default)]">
                 {HIGHLIGHT_STYLE_OPTIONS.map((opt) => (
                   <button
@@ -3205,8 +3557,8 @@ export function DocumentPane({
                 }}
                 title={
                   onSendExcerptToBoard
-                    ? "点击或拖动到右侧空间白板生成带原文定位的摘录卡"
-                    : "拖动到随记串联岛，或点击直接收入串联板"
+                    ? "点击或拖动到右侧线索白板生成带原文定位的摘录卡"
+                    : "拖动到随记串联岛，或点击直接收入随记"
                 }
                 className="inline-flex items-center gap-1 px-2 h-6 rounded-full text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] whitespace-nowrap cursor-grab"
               >
@@ -3227,7 +3579,7 @@ export function DocumentPane({
                   className="inline-flex items-center gap-1 px-2.5 h-6 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium whitespace-nowrap"
                 >
                   <Sparkles className="h-3 w-3" />
-                  问 AI
+                  问伴读
                 </button>
               ) : null}
 
@@ -3314,83 +3666,27 @@ export function DocumentPane({
               />
             </div>
           ) : (
-            <article
-              ref={bodyRef}
-              style={
-                {
-                  maxWidth: "var(--kn-content-width, 740px)",
-                  "--doc-font-size": `${readerFontSize}px`,
-                  "--doc-line-height": String(readerLineHeight),
-                } as CSSProperties
-              }
-              className={cn(
-                "mx-auto w-full pb-20",
-                readerFont === "serif" && "reader-serif",
-              )}
-            >
-              {renderMode === "markdown" ? (
-                <MarkdownView
-                  key={docContentKey}
-                  content={text}
-                  sourceUrl={
-                    detail?.source_name && /^https?:\/\//i.test(detail.source_name)
-                      ? detail.source_name
-                      : null
-                  }
-                  headingStyle={readerHeadingStyle}
-                  imageSourceContext={imageSourceContext}
-                  onPinImageToBoard={handlePinImageToBoard}
-                  onObjectClick={handleObjectClick}
-                  onRendered={handleMarkdownRendered}
-                  className="selection:bg-[var(--mark-bg)]"
-                />
-              ) : (
-                <div
-                  key={`${sourceId}:${activeVersionId}:${activeRange?.start ?? ""}:${activeRange?.end ?? ""}:${locator?.nonce ?? 0}`}
-                  style={{ fontSize: `${readerFontSize}px`, lineHeight: readerLineHeight }}
-                  className="whitespace-pre-wrap break-words text-[var(--ink-primary)] selection:bg-[var(--mark-bg)]"
-                >
-                  {offsets.map((offset, idx) => {
-                    const limit = offsets[idx + 1] ?? text.length;
-                    const renderSlice = (a: number, b: number) => {
-                      if (!activeRange) return text.slice(a, b);
-                      const from = Math.max(a, activeRange.start);
-                      const to = Math.min(b, activeRange.end);
-                      if (from >= to) return text.slice(a, b);
-                      return (
-                        <>
-                          {text.slice(a, from)}
-                          <mark
-                            key={locatorKey || `${from}-${to}`}
-                            className="doc-cite-mark v2-cite-pulse"
-                          >
-                            {text.slice(from, to)}
-                          </mark>
-                          {text.slice(to, b)}
-                        </>
-                      );
-                    };
-                    const headingMatch = /^#{1,6}[ \t]+/.exec(text.slice(offset, offset + 9));
-                    const newline = headingMatch ? text.indexOf("\n", offset) : -1;
-                    const lineEnd = newline < 0 ? limit : newline;
-                    return (
-                      <span key={offset} data-text-offset={offset}>
-                        {headingMatch ? (
-                          <>
-                            <strong className="block text-base font-semibold text-[var(--ink-primary)] mt-5 mb-1.5 leading-snug">
-                              {renderSlice(offset + headingMatch[0].length, lineEnd)}
-                            </strong>
-                            {renderSlice(lineEnd, limit)}
-                          </>
-                        ) : (
-                          renderSlice(offset, limit)
-                        )}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
-            </article>
+            <MemoizedDocumentBody
+              bodyRef={bodyRef}
+              docContentKey={docContentKey}
+              sourceId={sourceId}
+              versionId={activeVersionId}
+              content={text}
+              viewMode={renderMode}
+              headingStyle={readerHeadingStyle}
+              readerFont={readerFont}
+              readerFontSize={readerFontSize}
+              readerLineHeight={readerLineHeight}
+              sourceUrl={resolvedSourceUrl}
+              imageSourceContext={imageSourceContext}
+              offsets={offsets}
+              rawActiveRange={rawActiveRange}
+              rawLocatorKey={rawLocatorKey}
+              rawLocatorNonce={rawLocatorNonce}
+              onPinImageToBoard={handlePinImageToBoard}
+              onObjectClick={handleObjectClick}
+              onRendered={handleMarkdownRendered}
+            />
           )}
           </div>
         </div>

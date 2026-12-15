@@ -41,7 +41,7 @@ import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cleanHeadingText } from "../../lib/documentToc";
-import { cleanDisplayTitle } from "../../lib/format";
+import { cleanDisplayTitle, cleanPlainSummary } from "../../lib/format";
 import { normalizeDisplayMarkdown } from "../../lib/markdownNormalize";
 import { hasMathSyntax, parseNoteTokens, type NoteObjectEmbed } from "../../lib/noteSyntax";
 import { splitCitationTokens } from "../../lib/studioLogic";
@@ -50,12 +50,26 @@ import "../../styles/markdown.css";
 
 const LazyMathMarkdown = lazy(() => import("./MathMarkdownPlugin"));
 
+export type CitationContextPreview = {
+  before?: string;
+  highlight: string;
+  after?: string;
+  sectionTitle?: string;
+};
+
 export type MarkdownCitation = {
   id: string;
   title: string;
   locator: string;
   snippet?: string;
   external?: boolean;
+  sourceId?: string;
+  versionId?: string;
+  chunkId?: string;
+  start?: number;
+  end?: number;
+  section?: string;
+  url?: string;
 };
 
 export type MarkdownImageSourceContext = {
@@ -74,6 +88,10 @@ export type MarkdownViewProps = {
   onPinImageToBoard?: (payload: { imageUrl: string; alt: string }) => void;
   onResizeImage?: (src: string, nextWidth: string | null) => void;
   onCitationClick?: (index: number) => void;
+  resolveCitationContext?: (
+    citation: MarkdownCitation,
+    index: number,
+  ) => Promise<CitationContextPreview | null> | CitationContextPreview | null;
   onObjectClick?: (embed: NoteObjectEmbed) => void;
   onTagClick?: (tag: string) => void;
   onRendered?: (info: { phase: "plain" | "math" }) => void;
@@ -819,12 +837,20 @@ function InlineCitationBadge({
   index,
   citation,
   onClick,
+  resolveCitationContext,
 }: {
   index: number;
   citation: MarkdownCitation;
   onClick?: (index: number) => void;
+  resolveCitationContext?: (
+    citation: MarkdownCitation,
+    index: number,
+  ) => Promise<CitationContextPreview | null> | CitationContextPreview | null;
 }) {
   const [open, setOpen] = useState(false);
+  const [contextPreview, setContextPreview] = useState<CitationContextPreview | null>(null);
+  const [loadingContext, setLoadingContext] = useState(false);
+  const resolvedKeyRef = useRef<string>("");
   const closeTimerRef = useRef<number | null>(null);
 
   const clearTimer = () => {
@@ -844,13 +870,53 @@ function InlineCitationBadge({
     closeTimerRef.current = window.setTimeout(() => {
       setOpen(false);
       closeTimerRef.current = null;
-    }, 120);
+    }, 150);
   };
 
   useEffect(() => clearTimer, []);
 
+  const citationKey = `${citation.id}:${citation.sourceId ?? ""}:${citation.versionId ?? ""}:${citation.chunkId ?? ""}:${citation.start ?? ""}:${citation.end ?? ""}`;
+
+  useEffect(() => {
+    if (!open || !resolveCitationContext || citation.external) return;
+    if (resolvedKeyRef.current === citationKey) return;
+
+    let alive = true;
+    const maybePromise = resolveCitationContext(citation, index);
+    if (maybePromise && typeof (maybePromise as Promise<CitationContextPreview | null>).then === "function") {
+      setLoadingContext(true);
+      void (maybePromise as Promise<CitationContextPreview | null>)
+        .then((resolved) => {
+          if (!alive) return;
+          resolvedKeyRef.current = citationKey;
+          setContextPreview(resolved);
+        })
+        .catch(() => {
+          if (!alive) return;
+          resolvedKeyRef.current = citationKey;
+        })
+        .finally(() => {
+          if (alive) setLoadingContext(false);
+        });
+    } else {
+      resolvedKeyRef.current = citationKey;
+      setContextPreview(maybePromise as CitationContextPreview | null);
+      setLoadingContext(false);
+    }
+
+    return () => {
+      alive = false;
+    };
+  }, [open, resolveCitationContext, citation, index, citationKey]);
+
   const displayNum = index + 1;
   const displayTitle = cleanDisplayTitle(citation.title, citation.title);
+  const fallbackPreview = useMemo(() => {
+    const cleaned = cleanCitationPreview(citation.snippet);
+    if (cleaned) return cleaned.length > 480 ? `${cleaned.slice(0, 479).trimEnd()}…` : cleaned;
+    return cleanPlainSummary(citation.snippet, 480);
+  }, [citation.snippet]);
+  const sectionLabel = contextPreview?.sectionTitle || citation.section || "";
 
   const handleActivate = () => {
     clearTimer();
@@ -883,13 +949,14 @@ function InlineCitationBadge({
         <Popover.Content
           side="top"
           align="center"
-          sideOffset={6}
+          sideOffset={8}
           collisionPadding={12}
           onOpenAutoFocus={(e) => e.preventDefault()}
           onCloseAutoFocus={(e) => e.preventDefault()}
           onMouseEnter={openNow}
           onMouseLeave={scheduleClose}
-          className="z-50 w-72 v2-glass-island rounded-xl p-3 space-y-2 v2-spotlight-enter"
+          style={{ width: "min(24rem, calc(100vw - 24px))" }}
+          className="z-50 v2-glass-island rounded-xl p-3 space-y-2.5 v2-spotlight-enter"
         >
           <div className="flex items-start gap-2">
             <span className="inline-flex h-5 min-w-5 px-1 mt-0.5 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold tabular-nums shrink-0">
@@ -899,21 +966,51 @@ function InlineCitationBadge({
               <p className="text-[12px] font-semibold text-[var(--ink-primary)] leading-snug line-clamp-2">
                 {displayTitle}
               </p>
-              <span className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-muted)]">
-                {citation.locator}
-                {citation.external ? <ExternalLink className="h-3 w-3 shrink-0" /> : null}
-              </span>
+              <div className="mt-1 flex flex-wrap items-center gap-1">
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-muted)]">
+                  {citation.locator}
+                  {citation.external ? <ExternalLink className="h-3 w-3 shrink-0" /> : null}
+                </span>
+                {sectionLabel ? (
+                  <span
+                    className="inline-flex items-center max-w-44 truncate px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-secondary)]"
+                    title={sectionLabel}
+                  >
+                    § {sectionLabel}
+                  </span>
+                ) : null}
+              </div>
             </div>
           </div>
 
-          {(() => {
-            const preview = cleanCitationPreview(citation.snippet);
-            return preview ? (
-              <p className="text-[12px] text-[var(--ink-secondary)] leading-relaxed line-clamp-3 pl-2.5 border-l-2 border-[var(--accent)]">
-                {preview}
+          {contextPreview ? (
+            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1 text-[12px] leading-relaxed">
+              {contextPreview.before ? (
+                <p className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed">
+                  {contextPreview.before}
+                </p>
+              ) : null}
+              <p className="pl-2.5 py-1 rounded-r-md border-l-2 border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink-primary)] leading-relaxed">
+                {contextPreview.highlight}
               </p>
-            ) : null;
-          })()}
+              {contextPreview.after ? (
+                <p className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed">
+                  {contextPreview.after}
+                </p>
+              ) : null}
+            </div>
+          ) : fallbackPreview ? (
+            <div className="max-h-48 overflow-y-auto pr-1 space-y-1">
+              <p className="text-[12px] text-[var(--ink-secondary)] leading-relaxed pl-2.5 border-l-2 border-[var(--accent)]">
+                {fallbackPreview}
+              </p>
+              {loadingContext ? (
+                <p className="text-[10.5px] text-[var(--ink-muted)] pl-2.5">正在展开原文上下文…</p>
+              ) : null}
+            </div>
+          ) : loadingContext ? (
+            <p className="text-[11px] text-[var(--ink-muted)]">正在载入原文上下文…</p>
+          ) : null}
 
           {onClick ? (
             <button
@@ -929,7 +1026,7 @@ function InlineCitationBadge({
               ) : (
                 <>
                   <BookOpenText className="h-3 w-3" />
-                  点击定位原文高亮
+                  跳至原文位置
                 </>
               )}
             </button>
@@ -976,6 +1073,7 @@ function decoratePlainString(
   text: string,
   citations: MarkdownCitation[] | undefined,
   onCitationClick?: (index: number) => void,
+  resolveCitationContext?: MarkdownViewProps["resolveCitationContext"],
   onObjectClick?: (embed: NoteObjectEmbed) => void,
   onTagClick?: (tag: string) => void,
 ): ReactNode {
@@ -1038,6 +1136,7 @@ function decoratePlainString(
             index={idx}
             citation={citations[idx]}
             onClick={onCitationClick}
+            resolveCitationContext={resolveCitationContext}
           />,
         );
       });
@@ -1051,15 +1150,30 @@ function decorateChildren(
   node: ReactNode,
   citations: MarkdownCitation[] | undefined,
   onCitationClick?: (index: number) => void,
+  resolveCitationContext?: MarkdownViewProps["resolveCitationContext"],
   onObjectClick?: (embed: NoteObjectEmbed) => void,
   onTagClick?: (tag: string) => void,
 ): ReactNode {
   if (typeof node === "string") {
-    return decoratePlainString(node, citations, onCitationClick, onObjectClick, onTagClick);
+    return decoratePlainString(
+      node,
+      citations,
+      onCitationClick,
+      resolveCitationContext,
+      onObjectClick,
+      onTagClick,
+    );
   }
   if (Array.isArray(node)) {
     return node.map((child, idx) => {
-      const decorated = decorateChildren(child, citations, onCitationClick, onObjectClick, onTagClick);
+      const decorated = decorateChildren(
+        child,
+        citations,
+        onCitationClick,
+        resolveCitationContext,
+        onObjectClick,
+        onTagClick,
+      );
       if (Array.isArray(decorated)) {
         return <Fragment key={`cfrag-${idx}`}>{decorated}</Fragment>;
       }
@@ -1095,7 +1209,14 @@ function decorateChildren(
     return cloneElement(
       node,
       undefined,
-      decorateChildren(node.props.children, citations, onCitationClick, onObjectClick, onTagClick),
+      decorateChildren(
+        node.props.children,
+        citations,
+        onCitationClick,
+        resolveCitationContext,
+        onObjectClick,
+        onTagClick,
+      ),
     );
   }
   return node;
@@ -1111,6 +1232,7 @@ export const MarkdownView = memo(function MarkdownView({
   onPinImageToBoard,
   onResizeImage,
   onCitationClick,
+  resolveCitationContext,
   onObjectClick,
   onTagClick,
   onRendered,
@@ -1137,8 +1259,15 @@ export const MarkdownView = memo(function MarkdownView({
       return (children: ReactNode) => children;
     }
     return (children: ReactNode) =>
-      decorateChildren(children, citations, onCitationClick, onObjectClick, onTagClick);
-  }, [citations, displayContent, onCitationClick, onObjectClick, onTagClick]);
+      decorateChildren(
+        children,
+        citations,
+        onCitationClick,
+        resolveCitationContext,
+        onObjectClick,
+        onTagClick,
+      );
+  }, [citations, displayContent, onCitationClick, resolveCitationContext, onObjectClick, onTagClick]);
 
   const components = useMemo<Components>(
     () => ({

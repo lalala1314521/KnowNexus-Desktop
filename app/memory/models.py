@@ -16,6 +16,16 @@ CONCEPT_REVIEW_DECISIONS_DDL = """
     )
 """
 
+WORKSPACE_SEARCH_FTS_DDL = """
+    CREATE VIRTUAL TABLE IF NOT EXISTS workspace_search_fts USING fts5(
+        entity_type UNINDEXED,
+        entity_id UNINDEXED,
+        title_tokens,
+        body_tokens,
+        tokenize='unicode61'
+    )
+"""
+
 DDL_STATEMENTS = [
     """
     CREATE TABLE IF NOT EXISTS model_profiles (

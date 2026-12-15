@@ -596,7 +596,7 @@ export default function KnowledgePage() {
     const body = cardBody.trim();
     if (!title && !body) return;
     addPinnedNote(detail.graph.id, {
-      title: title || "推理便签",
+      title: title || "白板随记",
       body,
       color: cardColor,
     });
@@ -788,7 +788,7 @@ export default function KnowledgePage() {
     return `/sources/${encodeURIComponent(detail.graph.source_id)}${suffix ? `?${suffix}` : ""}`;
   }, [detail?.graph.source_id, splitVersionId, locatedPassage?.matchedQuery, activeClueQueries]);
 
-  // Dismiss detective slide-over drawer cleanly with Escape when no modal/popover/input is active.
+  // Dismiss source/detail slide-over drawer cleanly with Escape when no modal/popover/input is active.
   useEffect(() => {
     if (!drawerOpen || addCardOpen || alignmentOpen || switcherOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -1305,28 +1305,35 @@ export default function KnowledgePage() {
                 </button>
               </div>
               <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <Suspense
-                  fallback={
-                    <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      正在加载原文阅读器…
-                    </div>
-                  }
+                <ErrorBoundary
+                  variant="panel"
+                  title="原文分屏渲染遇到异常"
+                  resetKey={effectiveParallelSourceId}
+                  onClosePanel={() => setParallelReaderOpen(false)}
                 >
-                  <LazyDocumentPane
-                    sourceId={effectiveParallelSourceId}
-                    versionId={effectiveParallelVersionId}
-                    locator={parallelLocator}
-                    showPageHeader={false}
-                    onVersionChange={(nextVer) => {
-                      setParallelVersionId(nextVer);
-                      setParallelLocator(null);
-                    }}
-                    onClearLocator={() => setParallelLocator(null)}
-                    onSendExcerptToBoard={handleSendExcerptToBoard}
-                    onSendImageToBoard={handleSendImageToBoard}
-                  />
-                </Suspense>
+                  <Suspense
+                    fallback={
+                      <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        正在加载原文阅读器…
+                      </div>
+                    }
+                  >
+                    <LazyDocumentPane
+                      sourceId={effectiveParallelSourceId}
+                      versionId={effectiveParallelVersionId}
+                      locator={parallelLocator}
+                      showPageHeader={false}
+                      onVersionChange={(nextVer) => {
+                        setParallelVersionId(nextVer);
+                        setParallelLocator(null);
+                      }}
+                      onClearLocator={() => setParallelLocator(null)}
+                      onSendExcerptToBoard={handleSendExcerptToBoard}
+                      onSendImageToBoard={handleSendImageToBoard}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
               </div>
             </section>
             <div
@@ -1389,7 +1396,7 @@ export default function KnowledgePage() {
               />
             </div>
           ) : detail && view === "graph" ? (
-            <ErrorBoundary variant="panel" title="线索白板画布暂时遇到异常" resetKey={detail.graph.id}>
+            <ErrorBoundary variant="panel" title="线索白板画布暂时遇到异常" resetKey={activeGraphId}>
               <Suspense
                 fallback={
                   <div className="h-full flex items-center justify-center gap-2 text-sm text-[var(--ink-muted)] bg-[var(--bg-app)]">
@@ -1419,6 +1426,7 @@ export default function KnowledgePage() {
               </Suspense>
             </ErrorBoundary>
           ) : detail ? (
+            <ErrorBoundary variant="panel" title="结构大纲渲染遇到异常" resetKey={activeGraphId}>
             <div
               className="h-full overflow-y-auto bg-[var(--bg-app)]"
               onClick={(ev) => {
@@ -1436,7 +1444,7 @@ export default function KnowledgePage() {
                   <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
                     <span className="inline-flex items-center gap-1.5 font-medium text-[var(--accent)]">
                       <BookOpen className="h-3.5 w-3.5" />
-                      结构化知识大纲
+                      结构大纲
                     </span>
                     {detail.graph.source_name ? (
                       <>
@@ -1471,7 +1479,7 @@ export default function KnowledgePage() {
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-secondary)]">
                       <span className="px-2.5 py-1 rounded-full bg-[var(--bg-subtle)] tabular-nums">
-                        {detail.nodes.length} 个知识节点
+                        {detail.nodes.length} 个概念
                       </span>
                       <span className="px-2.5 py-1 rounded-full bg-[var(--bg-subtle)] tabular-nums">
                         {visibleEdges.length} 条语义关系
@@ -1482,7 +1490,7 @@ export default function KnowledgePage() {
                     </div>
                     <Button size="sm" variant="outline" onClick={() => setView("graph")}>
                       <Network className="h-3.5 w-3.5" />
-                      在脉络图中探索
+                      在线索白板中探索
                     </Button>
                   </div>
                 </header>
@@ -1589,7 +1597,7 @@ export default function KnowledgePage() {
                 <section className="space-y-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2 className="reader-serif text-lg font-semibold text-[var(--ink-primary)]">
-                      知识节点
+                      核心概念
                     </h2>
                     <span className="text-xs text-[var(--ink-muted)] tabular-nums">
                       {filteredNodes.length === detail.nodes.length
@@ -1785,15 +1793,27 @@ export default function KnowledgePage() {
                 ) : null}
               </article>
             </div>
+            </ErrorBoundary>
           ) : null}
         </div>
 
-        {/* Unified Floating Slide-Over Detective Evidence & Source Highlight Drawer */}
+        {/* Unified Floating Slide-Over Source & Detail Drawer */}
         {drawerOpen ? (
           <aside
-            aria-label="线索原文高亮与详情抽屉"
+            aria-label="原文抽屉与概念详情"
             className="v2-clue-source-drawer"
           >
+            <ErrorBoundary
+              variant="panel"
+              title="原文抽屉渲染遇到异常"
+              resetKey={activeGraphId}
+              onClosePanel={() => {
+                syncFocusParam(null);
+                setSelectedEdgeId(null);
+                setSourceSplitOpen(false);
+                setForceInspectorOpen(false);
+              }}
+            >
             {/* Top Drawer Header with Seamless Switcher */}
             <div className="h-12 px-4 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
               {detail?.graph.source_id && (selectedNode || selectedEdge) ? (
@@ -2169,6 +2189,7 @@ export default function KnowledgePage() {
                 ) : null}
               </div>
             )}
+            </ErrorBoundary>
           </aside>
         ) : null}
       </div>
@@ -2182,8 +2203,8 @@ export default function KnowledgePage() {
       {/* New Whiteboard Note Card Dialog */}
       <Dialog open={addCardOpen} onOpenChange={setAddCardOpen}>
         <DialogContent
-          title="在白板新增推理卡片"
-          description="创建后可直接拖拽布局，或从卡片边缘拉线连接到任意知识节点。"
+          title="在线索白板新增随记卡片"
+          description="创建后可直接拖拽布局，或从卡片边缘拉线连接到任意概念。"
         >
           <form onSubmit={handleCreateBoardCard} className="space-y-4">
             <div>

@@ -9,7 +9,11 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from app.memory.database import get_connection
+from app.memory.database import (
+    delete_workspace_fts,
+    get_connection,
+    upsert_workspace_fts,
+)
 
 _VALID_COLORS = {"amber", "emerald", "sky", "rose"}
 
@@ -232,6 +236,7 @@ def create_source_annotation(
                 now,
             ),
         )
+        upsert_workspace_fts(conn, "annotation", annotation_id, clean_quote, clean_note)
         conn.commit()
     finally:
         conn.close()
@@ -282,8 +287,8 @@ def update_source_annotation(
             f"UPDATE source_annotations SET {', '.join(updates)} WHERE id = ? AND deleted_at IS NULL",
             params,
         )
-        conn.commit()
         if cursor.rowcount == 0:
+            conn.commit()
             return None
         row = conn.execute(
             """SELECT id, source_id, source_version_id, quote, note, color,
@@ -292,6 +297,9 @@ def update_source_annotation(
                WHERE id = ? AND deleted_at IS NULL""",
             (annotation_id,),
         ).fetchone()
+        if row is not None:
+            upsert_workspace_fts(conn, "annotation", annotation_id, row["quote"], row["note"])
+        conn.commit()
         return _row_to_dict(row) if row else None
     finally:
         conn.close()
@@ -312,6 +320,8 @@ def delete_source_annotation(annotation_id: str, *, source_id: str | None = None
                    WHERE id = ? AND deleted_at IS NULL""",
                 (_now(), _now(), annotation_id),
             )
+        if cursor.rowcount > 0:
+            delete_workspace_fts(conn, "annotation", annotation_id)
         # Extension metadata, links and space membership are preserved; active
         # readers exclude links whose endpoint is soft-deleted.
         conn.commit()
@@ -328,6 +338,15 @@ def restore_source_annotation(annotation_id: str) -> bool:
                WHERE id = ? AND deleted_at IS NOT NULL""",
             (_now(), annotation_id),
         )
+        if cursor.rowcount > 0:
+            restored = conn.execute(
+                "SELECT quote, note FROM source_annotations WHERE id = ? AND deleted_at IS NULL",
+                (annotation_id,),
+            ).fetchone()
+            if restored is not None:
+                upsert_workspace_fts(
+                    conn, "annotation", annotation_id, restored["quote"], restored["note"]
+                )
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -371,6 +390,7 @@ def purge_source_annotation(annotation_id: str) -> bool:
                 "DELETE FROM space_items WHERE item_type = 'annotation' AND item_id = ?",
                 (annotation_id,),
             )
+            delete_workspace_fts(conn, "annotation", annotation_id)
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -395,6 +415,7 @@ def purge_expired_source_annotations(cutoff_iso: str) -> int:
                 "DELETE FROM space_items WHERE item_type = 'annotation' AND item_id = ?",
                 (row["id"],),
             )
+            delete_workspace_fts(conn, "annotation", str(row["id"]))
         cursor = conn.execute(
             "DELETE FROM source_annotations WHERE deleted_at IS NOT NULL AND deleted_at < ?",
             (cutoff_iso,),

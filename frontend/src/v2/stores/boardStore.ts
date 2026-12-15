@@ -40,6 +40,8 @@ import {
   type GraphBoardOverlay,
 } from "../lib/boardOverlayUtils";
 import { desktopBridge } from "../lib/desktopBridge";
+import { registerPendingFlush } from "../lib/flushRegistry";
+import { reportWriteFailure } from "./uiStore";
 
 export {
   BOARD_SCHEMA_VERSION,
@@ -101,10 +103,17 @@ function saveBoards(boards: Record<string, GraphBoardOverlay>): void {
 
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightGraphs = new Set<string>();
+const inFlightPromises = new Map<string, Promise<void>>();
 const dirtyGraphs = new Set<string>();
+const failedGraphs = new Set<string>();
 
 export function hasPendingBoardSync(graphId: string): boolean {
-  return syncTimers.has(graphId) || inFlightGraphs.has(graphId) || dirtyGraphs.has(graphId);
+  return (
+    syncTimers.has(graphId) ||
+    inFlightGraphs.has(graphId) ||
+    dirtyGraphs.has(graphId) ||
+    failedGraphs.has(graphId)
+  );
 }
 
 type BoardStoreState = {
@@ -120,7 +129,9 @@ type BoardStoreState = {
       groupPositions?: Record<string, BoardPoint>;
       pinnedNotePositions?: Record<string, BoardPoint>;
       stackPositions?: Record<string, BoardPoint>;
+      dividerPositions?: Record<string, BoardPoint>;
     },
+    options?: { exact?: boolean },
   ) => void;
   resetNodePositions: (graphId: string, unlockedOnly?: boolean) => void;
   addStage: (graphId: string, title?: string) => BoardStageZone;
@@ -147,6 +158,11 @@ type BoardStoreState = {
     currentPositions: Record<string, BoardPoint>,
   ) => void;
   updateNodeMeta: (graphId: string, nodeIds: string[], patch: Partial<BoardNodeMeta>) => void;
+  batchRecolorSelection: (
+    graphId: string,
+    selection: { pinnedNoteIds?: string[]; nodeIds?: string[] },
+    color: string,
+  ) => void;
   adjustNodeLayer: (graphId: string, nodeIds: string[], direction: "front" | "back") => void;
   applyAlignment: (
     graphId: string,
@@ -163,6 +179,7 @@ type BoardStoreState = {
       customEdgeIds?: string[];
       stackIds?: string[];
       dividerIds?: string[];
+      hideNodeIds?: string[];
     },
   ) => void;
   addCustomEdge: (
@@ -201,6 +218,27 @@ type BoardStoreState = {
       imageAlt?: string;
       linkUrl?: string;
       sourceAnchor?: BoardSourceAnchor;
+    },
+  ) => BoardPinnedNote;
+  spawnConnectedNote: (
+    graphId: string,
+    input: {
+      fromId: string;
+      edgeLabel: string;
+      edgeColor: string;
+      edgeCurve?: "bezier" | "straight";
+      edgeDirected?: boolean;
+      note: {
+        title: string;
+        body: string;
+        color?: string;
+        x?: number;
+        y?: number;
+        width?: number;
+        collapsed?: boolean;
+        kind?: "note" | "excerpt" | "image" | "link";
+        heading?: "normal" | "h1" | "h2";
+      };
     },
   ) => BoardPinnedNote;
   updatePinnedNote: (
@@ -246,7 +284,12 @@ type BoardStoreState = {
   removeStroke: (graphId: string, strokeId: string) => void;
   clearStrokes: (graphId: string) => void;
   hideNodes: (graphId: string, nodeIds: string[]) => void;
-  showNodes: (graphId: string, nodeIds: string[], targetPos?: BoardPoint) => void;
+  showNodes: (
+    graphId: string,
+    nodeIds: string[],
+    targetPos?: BoardPoint,
+    parentGroupId?: string | null,
+  ) => void;
   showAllHiddenNodes: (graphId: string) => void;
   movePinnedNote: (graphId: string, noteId: string, pos: BoardPoint) => void;
   removePinnedNote: (graphId: string, noteId: string) => void;
@@ -261,7 +304,12 @@ type BoardStoreState = {
   ) => void;
   moveStack: (graphId: string, stackId: string, pos: BoardPoint) => void;
   removeStack: (graphId: string, stackId: string) => void;
-  attachNoteToStack: (graphId: string, noteId: string, stackId: string | null) => void;
+  attachNoteToStack: (
+    graphId: string,
+    noteId: string,
+    stackId: string | null,
+    targetPos?: BoardPoint,
+  ) => void;
   addDivider: (
     graphId: string,
     input?: { title?: string; color?: string; x?: number; y?: number },
@@ -274,20 +322,30 @@ type BoardStoreState = {
   removeDivider: (graphId: string, dividerId: string) => void;
   undo: (graphId: string) => boolean;
   redo: (graphId: string) => boolean;
+  flushPendingSync: () => Promise<void>;
   hydrateFromWorkspace: (
     boards: Record<string, { overlay: GraphBoardOverlay; version: number }>,
   ) => void;
 };
 
 export const useBoardStore = create<BoardStoreState>((set, get) => {
-  const flushSync = async (graphId: string): Promise<void> => {
+  const flushSync = async (graphId: string, options?: { rethrow?: boolean }): Promise<void> => {
+    const rethrow = options?.rethrow === true;
     if (inFlightGraphs.has(graphId)) {
       dirtyGraphs.add(graphId);
+      const existing = inFlightPromises.get(graphId);
+      if (rethrow && existing) {
+        await existing;
+        if (dirtyGraphs.has(graphId) || failedGraphs.has(graphId)) {
+          await flushSync(graphId, { rethrow: true });
+        }
+      }
       return;
     }
     const overlay = get().byGraph[graphId];
     if (!overlay) {
       dirtyGraphs.delete(graphId);
+      failedGraphs.delete(graphId);
       return;
     }
 
@@ -295,45 +353,74 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
     dirtyGraphs.delete(graphId);
     const expectedVersion = get().versionByGraph[graphId] ?? 0;
 
-    try {
-      const saved = await api.workspaceUpsertBoardOverlay(
-        graphId,
-        overlay as unknown as Record<string, unknown>,
-        expectedVersion,
-      );
-      set((state) => ({
-        versionByGraph: { ...state.versionByGraph, [graphId]: saved.version },
-      }));
-      desktopBridge.window.emitStateSync("boards", graphId);
-    } catch (err) {
-      if (err instanceof ApiHttpError && err.status === 409) {
-        try {
-          const latest = await api.workspaceGetBoardOverlay(graphId);
-          if (latest) {
-            if (dirtyGraphs.has(graphId)) {
-              set((state) => ({
-                versionByGraph: { ...state.versionByGraph, [graphId]: latest.version },
-              }));
-            } else {
-              const merged = normalizeBoardOverlay(latest.payload);
-              set((state) => {
-                const nextByGraph = { ...state.byGraph, [graphId]: merged };
-                saveBoards(nextByGraph);
-                return {
-                  byGraph: nextByGraph,
+    const run = (async () => {
+      try {
+        const saved = await api.workspaceUpsertBoardOverlay(
+          graphId,
+          overlay as unknown as Record<string, unknown>,
+          expectedVersion,
+        );
+        failedGraphs.delete(graphId);
+        set((state) => ({
+          versionByGraph: { ...state.versionByGraph, [graphId]: saved.version },
+        }));
+        desktopBridge.window.emitStateSync("boards", graphId);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 409) {
+          try {
+            const latest = await api.workspaceGetBoardOverlay(graphId);
+            if (latest) {
+              if (dirtyGraphs.has(graphId)) {
+                set((state) => ({
                   versionByGraph: { ...state.versionByGraph, [graphId]: latest.version },
-                };
-              });
+                }));
+              } else {
+                const merged = normalizeBoardOverlay(latest.payload);
+                set((state) => {
+                  const nextByGraph = { ...state.byGraph, [graphId]: merged };
+                  saveBoards(nextByGraph);
+                  return {
+                    byGraph: nextByGraph,
+                    versionByGraph: { ...state.versionByGraph, [graphId]: latest.version },
+                  };
+                });
+              }
+              failedGraphs.delete(graphId);
             }
+          } catch (readErr) {
+            failedGraphs.add(graphId);
+            reportWriteFailure({
+              scope: `board:${graphId}`,
+              title: "白板版本冲突恢复失败",
+              error: readErr,
+              onRetry: () => flushSync(graphId),
+            });
+            if (rethrow) throw readErr;
           }
-        } catch {
-          // Ignore follow-up read failure cleanly.
+        } else {
+          failedGraphs.add(graphId);
+          reportWriteFailure({
+            scope: `board:${graphId}`,
+            title: "保存白板布局失败",
+            error: err,
+            onRetry: () => flushSync(graphId),
+          });
+          if (rethrow) throw err;
+        }
+      } finally {
+        inFlightGraphs.delete(graphId);
+        if (dirtyGraphs.has(graphId) && !syncTimers.has(graphId)) {
+          void flushSync(graphId);
         }
       }
+    })();
+
+    inFlightPromises.set(graphId, run);
+    try {
+      await run;
     } finally {
-      inFlightGraphs.delete(graphId);
-      if (dirtyGraphs.has(graphId) && !syncTimers.has(graphId)) {
-        void flushSync(graphId);
+      if (inFlightPromises.get(graphId) === run) {
+        inFlightPromises.delete(graphId);
       }
     }
   };
@@ -386,7 +473,7 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       }));
     },
 
-    setBatchPositions: (graphId, updates) => {
+    setBatchPositions: (graphId, updates, options) => {
       if (!graphId) return;
       const hasNodes = updates.nodePositions && Object.keys(updates.nodePositions).length > 0;
       const hasStages = updates.stagePositions && Object.keys(updates.stagePositions).length > 0;
@@ -395,39 +482,50 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
         updates.pinnedNotePositions && Object.keys(updates.pinnedNotePositions).length > 0;
       const hasStacks =
         updates.stackPositions && Object.keys(updates.stackPositions).length > 0;
-      if (!hasNodes && !hasStages && !hasGroups && !hasPinned && !hasStacks) return;
+      const hasDividers =
+        updates.dividerPositions && Object.keys(updates.dividerPositions).length > 0;
+      if (!hasNodes && !hasStages && !hasGroups && !hasPinned && !hasStacks && !hasDividers) return;
 
       patchGraph(graphId, (cur) => {
+        const shouldSnap = options?.exact ? false : cur.snapToGrid !== false;
+        const coord = (v: number) => (shouldSnap ? snapToGridValue(v) : Math.round(v));
+
         const nextPositions = { ...cur.positions };
         if (updates.nodePositions) {
           for (const [id, pt] of Object.entries(updates.nodePositions)) {
-            nextPositions[id] = { x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) };
+            nextPositions[id] = { x: coord(pt.x), y: coord(pt.y) };
           }
         }
         const nextStages = updates.stagePositions
           ? cur.stages.map((s) => {
               const pt = updates.stagePositions?.[s.id];
-              return pt ? { ...s, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : s;
+              return pt ? { ...s, x: coord(pt.x), y: coord(pt.y) } : s;
             })
           : cur.stages;
         const nextGroups = updates.groupPositions
           ? cur.groups.map((g) => {
               const pt = updates.groupPositions?.[g.id];
-              return pt ? { ...g, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : g;
+              return pt ? { ...g, x: coord(pt.x), y: coord(pt.y) } : g;
             })
           : cur.groups;
         const nextPinned = updates.pinnedNotePositions
           ? cur.pinnedNotes.map((n) => {
               const pt = updates.pinnedNotePositions?.[n.id];
-              return pt ? { ...n, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : n;
+              return pt ? { ...n, x: coord(pt.x), y: coord(pt.y) } : n;
             })
           : cur.pinnedNotes;
         const nextStacks = updates.stackPositions
           ? cur.stacks.map((st) => {
               const pt = updates.stackPositions?.[st.id];
-              return pt ? { ...st, x: snapToGridValue(pt.x), y: snapToGridValue(pt.y) } : st;
+              return pt ? { ...st, x: coord(pt.x), y: coord(pt.y) } : st;
             })
           : cur.stacks;
+        const nextDividers = updates.dividerPositions
+          ? cur.dividers.map((d) => {
+              const pt = updates.dividerPositions?.[d.id];
+              return pt ? { ...d, x: coord(pt.x), y: coord(pt.y) } : d;
+            })
+          : cur.dividers;
         return {
           ...cur,
           positions: nextPositions,
@@ -435,6 +533,7 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
           groups: nextGroups,
           pinnedNotes: nextPinned,
           stacks: nextStacks,
+          dividers: nextDividers,
         };
       });
     },
@@ -682,6 +781,28 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       });
     },
 
+    batchRecolorSelection: (graphId, selection, color) => {
+      if (!graphId) return;
+      const pinnedSet = new Set(selection.pinnedNoteIds ?? []);
+      const nodeIds = selection.nodeIds ?? [];
+      if (pinnedSet.size === 0 && nodeIds.length === 0) return;
+      patchGraph(graphId, (cur) => {
+        const nextPinned =
+          pinnedSet.size > 0
+            ? cur.pinnedNotes.map((n) => (pinnedSet.has(n.id) ? { ...n, color } : n))
+            : cur.pinnedNotes;
+        const nextMeta = { ...cur.node_meta };
+        for (const id of nodeIds) {
+          nextMeta[id] = { ...(nextMeta[id] ?? {}), color };
+        }
+        return {
+          ...cur,
+          pinnedNotes: nextPinned,
+          node_meta: nextMeta,
+        };
+      });
+    },
+
     adjustNodeLayer: (graphId, nodeIds, direction) => {
       if (!graphId || nodeIds.length === 0) return;
       patchGraph(graphId, (cur) => {
@@ -735,13 +856,16 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       const edgeSet = new Set(selection.customEdgeIds ?? []);
       const stackSet = new Set(selection.stackIds ?? []);
       const dividerSet = new Set(selection.dividerIds ?? []);
+      const hideIds = selection.hideNodeIds ?? [];
+      const hideSet = new Set(hideIds);
       if (
         stageSet.size === 0 &&
         groupSet.size === 0 &&
         pinnedSet.size === 0 &&
         edgeSet.size === 0 &&
         stackSet.size === 0 &&
-        dividerSet.size === 0
+        dividerSet.size === 0 &&
+        hideSet.size === 0
       ) {
         return;
       }
@@ -808,6 +932,14 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
               !stackSet.has(e.from) &&
               !stackSet.has(e.to),
           ),
+          hiddenNodeIds:
+            hideSet.size > 0
+              ? Array.from(new Set([...(cur.hiddenNodeIds ?? []), ...hideIds]))
+              : cur.hiddenNodeIds,
+          pinnedKnowledgeIds:
+            hideSet.size > 0 && cur.pinnedKnowledgeIds
+              ? cur.pinnedKnowledgeIds.filter((id) => !hideSet.has(id))
+              : cur.pinnedKnowledgeIds,
         };
       });
     },
@@ -915,6 +1047,46 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       return note;
     },
 
+    spawnConnectedNote: (graphId, { fromId, edgeLabel, edgeColor, edgeCurve, edgeDirected, note: input }) => {
+      const cur = normalizeBoardOverlay(get().byGraph[graphId] ?? emptyOverlay());
+      const idx = cur.pinnedNotes.length;
+      const resolvedColor = input.color || cur.defaultCardColor || CARD_COLOR_PALETTE[0].value;
+      const snap = cur.snapToGrid !== false;
+      const posX = input.x ?? 80 + (idx % 3) * 260;
+      const posY = input.y ?? 80 + Math.floor(idx / 3) * 160;
+      const note: BoardPinnedNote = {
+        id: `pnote-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: input.title.trim(),
+        body: input.body.trim(),
+        color: resolvedColor,
+        x: snap ? snapToGridValue(posX) : Math.round(posX),
+        y: snap ? snapToGridValue(posY) : Math.round(posY),
+        ...(input.width ? { width: Math.max(148, Math.min(520, Math.round(input.width))) } : {}),
+        ...(input.collapsed ? { collapsed: true } : {}),
+        ...(input.kind ? { kind: input.kind } : {}),
+        ...(input.heading ? { heading: input.heading } : {}),
+      };
+      const edge: BoardCustomEdge | null =
+        fromId && fromId !== note.id
+          ? {
+              id: `cedge-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              from: fromId,
+              to: note.id,
+              label: edgeLabel.trim(),
+              color: edgeColor,
+              curve: edgeCurve ?? "bezier",
+              directed: edgeDirected ?? true,
+              animated: false,
+            }
+          : null;
+      patchGraph(graphId, (c) => ({
+        ...c,
+        pinnedNotes: [...c.pinnedNotes, note],
+        customEdges: edge ? [...c.customEdges, edge] : c.customEdges,
+      }));
+      return note;
+    },
+
     updatePinnedNote: (graphId, noteId, patch) => {
       if (!graphId || !noteId) return;
       const nextPatch = {
@@ -992,22 +1164,40 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       }));
     },
 
-    showNodes: (graphId, nodeIds, targetPos) => {
+    showNodes: (graphId, nodeIds, targetPos, parentGroupId) => {
       if (!graphId || nodeIds.length === 0) return;
       const showSet = new Set(nodeIds);
       patchGraph(graphId, (cur) => {
+        const shouldSnap = cur.snapToGrid !== false;
+        const coord = (v: number) => (shouldSnap ? snapToGridValue(v) : Math.round(v));
         const nextPositions = { ...cur.positions };
         if (targetPos) {
           nodeIds.forEach((id, idx) => {
             nextPositions[id] = {
-              x: snapToGridValue(targetPos.x + (idx % 3) * 240),
-              y: snapToGridValue(targetPos.y + Math.floor(idx / 3) * 116),
+              x: coord(targetPos.x + (idx % 3) * 240),
+              y: coord(targetPos.y + Math.floor(idx / 3) * 116),
             };
           });
+        }
+        const nextMeta =
+          parentGroupId !== undefined ? { ...cur.node_meta } : cur.node_meta;
+        if (parentGroupId !== undefined) {
+          for (const id of nodeIds) {
+            const existing = { ...(nextMeta[id] ?? {}) };
+            if (parentGroupId) {
+              existing.parentId = parentGroupId;
+              nextMeta[id] = existing;
+            } else {
+              delete existing.parentId;
+              if (Object.keys(existing).length === 0) delete nextMeta[id];
+              else nextMeta[id] = existing;
+            }
+          }
         }
         return {
           ...cur,
           positions: nextPositions,
+          node_meta: nextMeta,
           hiddenNodeIds: (cur.hiddenNodeIds ?? []).filter((id) => !showSet.has(id)),
           pinnedKnowledgeIds: Array.from(new Set([...(cur.pinnedKnowledgeIds ?? []), ...nodeIds])),
         };
@@ -1123,26 +1313,31 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       });
     },
 
-    attachNoteToStack: (graphId, noteId, stackId) => {
+    attachNoteToStack: (graphId, noteId, stackId, targetPos) => {
       if (!graphId || !noteId) return;
-      patchGraph(graphId, (cur) => ({
-        ...cur,
-        stacks: cur.stacks.map((st) => {
-          const filtered = st.itemIds.filter((id) => id !== noteId);
-          if (stackId && st.id === stackId) {
-            return { ...st, itemIds: [...filtered, noteId] };
-          }
-          return { ...st, itemIds: filtered };
-        }),
-        pinnedNotes: cur.pinnedNotes.map((n) => {
-          if (n.id !== noteId) return n;
-          if (!stackId) {
-            const { stackId: _drop, ...rest } = n;
-            return rest;
-          }
-          return { ...n, stackId };
-        }),
-      }));
+      patchGraph(graphId, (cur) => {
+        const shouldSnap = cur.snapToGrid !== false;
+        const coord = (v: number) => (shouldSnap ? snapToGridValue(v) : Math.round(v));
+        return {
+          ...cur,
+          stacks: cur.stacks.map((st) => {
+            const filtered = st.itemIds.filter((id) => id !== noteId);
+            if (stackId && st.id === stackId) {
+              return { ...st, itemIds: [...filtered, noteId] };
+            }
+            return { ...st, itemIds: filtered };
+          }),
+          pinnedNotes: cur.pinnedNotes.map((n) => {
+            if (n.id !== noteId) return n;
+            const posPatch = targetPos ? { x: coord(targetPos.x), y: coord(targetPos.y) } : {};
+            if (!stackId) {
+              const { stackId: _drop, ...rest } = n;
+              return { ...rest, ...posPatch };
+            }
+            return { ...n, ...posPatch, stackId };
+          }),
+        };
+      });
     },
 
     addDivider: (graphId, input) => {
@@ -1211,6 +1406,40 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       return true;
     },
 
+    flushPendingSync: async () => {
+      const graphIds = new Set<string>([
+        ...syncTimers.keys(),
+        ...dirtyGraphs.values(),
+        ...failedGraphs.values(),
+        ...inFlightGraphs.values(),
+      ]);
+      if (graphIds.size === 0) return;
+      for (const graphId of graphIds) {
+        const timer = syncTimers.get(graphId);
+        if (timer) {
+          clearTimeout(timer);
+          syncTimers.delete(graphId);
+        }
+      }
+      const results = await Promise.allSettled(
+        Array.from(graphIds).map(async (graphId) => {
+          if (inFlightGraphs.has(graphId)) {
+            const pending = inFlightPromises.get(graphId);
+            if (pending) await pending;
+            if (dirtyGraphs.has(graphId) || failedGraphs.has(graphId)) {
+              await flushSync(graphId, { rethrow: true });
+            }
+          } else {
+            await flushSync(graphId, { rethrow: true });
+          }
+        }),
+      );
+      const rejected = results.find((r) => r.status === "rejected");
+      if (rejected && rejected.status === "rejected") {
+        throw rejected.reason;
+      }
+    },
+
     hydrateFromWorkspace: (boards) => {
       const current = get();
       const nextByGraph: Record<string, GraphBoardOverlay> = {};
@@ -1233,3 +1462,5 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
     },
   };
 });
+
+registerPendingFlush("boards", () => useBoardStore.getState().flushPendingSync());

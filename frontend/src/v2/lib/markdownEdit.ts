@@ -253,3 +253,193 @@ export function autoLinkPaste(selectedText: string, clipboardText: string): stri
   }
   return `[${selectedText}](${cleanUrl})`;
 }
+
+export type TextPatch = {
+  start: number;
+  oldEnd: number;
+  inserted: string;
+};
+
+/**
+ * Compute the minimal differing slice `[start, oldEnd)` in `prev` that transforms `prev` into `next`.
+ */
+export function computeMinimalTextPatch(prev: string, next: string): TextPatch {
+  let prefixLen = 0;
+  const minLen = Math.min(prev.length, next.length);
+  while (prefixLen < minLen && prev[prefixLen] === next[prefixLen]) {
+    prefixLen += 1;
+  }
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    prev[prev.length - 1 - suffixLen] === next[next.length - 1 - suffixLen]
+  ) {
+    suffixLen += 1;
+  }
+  return {
+    start: prefixLen,
+    oldEnd: prev.length - suffixLen,
+    inserted: next.slice(prefixLen, next.length - suffixLen),
+  };
+}
+
+/**
+ * Apply a programmatic edit to an `<textarea>` by replacing only the minimal changed slice
+ * via `document.execCommand("insertText", false, inserted)` so Chromium/WebView2 keeps the
+ * change inside the native `Ctrl+Z` undo stack. Returns `true` if native insertion succeeded.
+ */
+export function applyTextareaEditPreservingUndo(
+  el: HTMLTextAreaElement,
+  nextValue: string,
+  selStart: number,
+  selEnd: number,
+): boolean {
+  const prev = el.value;
+  const [safeStart, safeEnd] = normalizeRange(nextValue, selStart, selEnd);
+
+  if (prev === nextValue) {
+    try {
+      el.focus();
+      el.setSelectionRange(safeStart, safeEnd);
+    } catch {
+      // Ignore selection errors in detached/non-browser contexts.
+    }
+    return true;
+  }
+
+  const { start, oldEnd, inserted } = computeMinimalTextPatch(prev, nextValue);
+  let appliedNative = false;
+
+  try {
+    el.focus();
+    el.setSelectionRange(start, oldEnd);
+    if (typeof document !== "undefined" && typeof document.execCommand === "function") {
+      appliedNative = document.execCommand("insertText", false, inserted);
+    }
+  } catch {
+    appliedNative = false;
+  }
+
+  const ok = appliedNative && el.value === nextValue;
+  if (ok) {
+    try {
+      el.setSelectionRange(safeStart, safeEnd);
+    } catch {
+      // Ignore selection errors.
+    }
+  }
+
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(() => {
+      try {
+        el.focus();
+        el.setSelectionRange(safeStart, safeEnd);
+      } catch {
+        // Ignore if unmounted before animation frame.
+      }
+    });
+  }
+
+  return ok;
+}
+
+export type FallbackUndoSnapshot = {
+  text: string;
+  title?: string;
+  selectionStart: number;
+  selectionEnd: number;
+};
+
+export type FallbackUndoEntry = {
+  before: FallbackUndoSnapshot;
+  after: FallbackUndoSnapshot;
+};
+
+export type FallbackUndoBuffer = {
+  push: (noteId: string, entry: FallbackUndoEntry) => void;
+  undo: (noteId: string, currentText: string, currentTitle?: string) => FallbackUndoSnapshot | null;
+  redo: (noteId: string, currentText: string, currentTitle?: string) => FallbackUndoSnapshot | null;
+  clear: (noteId?: string) => void;
+};
+
+/**
+ * Lightweight per-note fallback undo/redo ring buffer (default 40 snapshots).
+ * Intervenes ONLY when the current editor content matches the top programmatic snapshot,
+ * leaving Chromium's native typing undo stack completely undisturbed otherwise.
+ */
+export function createFallbackUndoBuffer(maxSnapshots = 40): FallbackUndoBuffer {
+  const limit = Math.max(1, Math.floor(maxSnapshots));
+  const stacks = new Map<string, { undo: FallbackUndoEntry[]; redo: FallbackUndoEntry[] }>();
+
+  const getBucket = (noteId: string) => {
+    let bucket = stacks.get(noteId);
+    if (!bucket) {
+      bucket = { undo: [], redo: [] };
+      stacks.set(noteId, bucket);
+    }
+    return bucket;
+  };
+
+  const trim = (arr: FallbackUndoEntry[]) => {
+    if (arr.length > limit) {
+      arr.splice(0, arr.length - limit);
+    }
+  };
+
+  return {
+    push(noteId, entry) {
+      if (!noteId) return;
+      if (
+        entry.before.text === entry.after.text &&
+        entry.before.title === entry.after.title
+      ) {
+        return;
+      }
+      const bucket = getBucket(noteId);
+      bucket.undo.push(entry);
+      trim(bucket.undo);
+      bucket.redo = [];
+    },
+    undo(noteId, currentText, currentTitle) {
+      const bucket = stacks.get(noteId);
+      if (!bucket || bucket.undo.length === 0) return null;
+      const top = bucket.undo[bucket.undo.length - 1];
+      if (top.after.text !== currentText) return null;
+      if (
+        top.after.title !== undefined &&
+        currentTitle !== undefined &&
+        top.after.title !== currentTitle
+      ) {
+        return null;
+      }
+      bucket.undo.pop();
+      bucket.redo.push(top);
+      trim(bucket.redo);
+      return top.before;
+    },
+    redo(noteId, currentText, currentTitle) {
+      const bucket = stacks.get(noteId);
+      if (!bucket || bucket.redo.length === 0) return null;
+      const top = bucket.redo[bucket.redo.length - 1];
+      if (top.before.text !== currentText) return null;
+      if (
+        top.before.title !== undefined &&
+        currentTitle !== undefined &&
+        top.before.title !== currentTitle
+      ) {
+        return null;
+      }
+      bucket.redo.pop();
+      bucket.undo.push(top);
+      trim(bucket.undo);
+      return top.after;
+    },
+    clear(noteId) {
+      if (noteId) {
+        stacks.delete(noteId);
+      } else {
+        stacks.clear();
+      }
+    },
+  };
+}

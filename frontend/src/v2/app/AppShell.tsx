@@ -22,6 +22,7 @@ import { ThemeToggleIcon } from "../components/ui/ThemeToggleIcon";
 import { Toaster } from "../components/ui/Toaster";
 import { cn } from "../lib/cn";
 import { desktopBridge, isDetachedWindow } from "../lib/desktopBridge";
+import { flushAllPendingWrites } from "../lib/flushRegistry";
 import { useLibraryOverviewQuery } from "../api/queries";
 import { LAST_ROUTE_KEY, shouldPersistLastRoute } from "../lib/lastRoute";
 import { useUiStore } from "../stores/uiStore";
@@ -175,10 +176,36 @@ export function AppShell({
     void desktopBridge.app
       .getPreferences()
       .then((prefs) => hydrateCloseAction(prefs.closeAction))
-      .catch(() => {
-        // Defaults to quit; the setting remains readable but unchanged.
+      .catch((err) => {
+        console.debug("[KnowNexus][shell] getPreferences unavailable", err);
       });
   }, [hydrateCloseAction]);
+
+  useEffect(() => {
+    let flushing = false;
+    const unlistenClose = desktopBridge.window.onPrepareClose((ev) => {
+      if (flushing) return;
+      flushing = true;
+      void (async () => {
+        try {
+          await flushAllPendingWrites(1800);
+        } finally {
+          await desktopBridge.window.confirmCloseReady(ev.label);
+        }
+      })();
+    });
+
+    const onWebExit = () => {
+      void flushAllPendingWrites(1200);
+    };
+    window.addEventListener("pagehide", onWebExit);
+    window.addEventListener("beforeunload", onWebExit);
+    return () => {
+      unlistenClose();
+      window.removeEventListener("pagehide", onWebExit);
+      window.removeEventListener("beforeunload", onWebExit);
+    };
+  }, []);
 
   useEffect(() => {
     if (detached) return;

@@ -2,7 +2,8 @@
 
 .v2-home-hero {
   position: relative;
-  min-height: clamp(470px, 54vh, 590px);
+  min-height: clamp(560px, 64vh, 690px);
+  padding: 2rem 1.5rem 2.75rem;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -12,11 +13,27 @@
   --py: 0;
 }
 
+@media (min-width: 640px) {
+  .v2-home-hero {
+    padding-inline: 2.5rem;
+  }
+}
+
 .v2-orbit-layer {
   position: absolute;
   inset: 0;
   pointer-events: none;
   overflow: hidden;
+}
+
+.v2-orbit-layer-xl {
+  display: none;
+}
+
+@media (min-width: 1280px) {
+  .v2-orbit-layer-xl {
+    display: block;
+  }
 }
 
 .v2-orbit-track-svg {
@@ -277,7 +294,7 @@
 }
 
 /* Expressive Omni Search Capsule */
-.v2-cosmos-pill {
+.v2-search-capsule {
   height: 52px;
   background-color: var(--glass-island-bg);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
@@ -294,7 +311,7 @@
     background-color 360ms ease;
 }
 
-.v2-cosmos-pill:focus-within {
+.v2-search-capsule:focus-within {
   border-color: var(--accent);
   transform: translate3d(0, -1.5px, 0) scale(1.006);
   box-shadow:
@@ -303,11 +320,11 @@
     0 3px 8px rgba(15, 23, 42, 0.045);
 }
 
-[data-theme="dark"] .v2-cosmos-pill {
+[data-theme="dark"] .v2-search-capsule {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
 }
 
-[data-theme="dark"] .v2-cosmos-pill:focus-within {
+[data-theme="dark"] .v2-search-capsule:focus-within {
   box-shadow:
     0 0 0 4px var(--accent-soft),
     0 18px 42px rgba(0, 0, 0, 0.6);
@@ -431,4 +448,48 @@
 
 [data-theme="dark"] .v2-soft-card:hover {
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.42);
+}
+
+/* Home-scoped layout helpers (code-split out of entry CSS) */
+.v2-resume-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+}
+
+.v2-resume-grid[data-dual="true"] > * + * {
+  border-top: 1px solid var(--border-default);
+}
+
+@media (min-width: 640px) {
+  .v2-resume-grid[data-dual="true"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .v2-resume-grid[data-dual="true"] > * + * {
+    border-top: 0;
+    border-left: 1px solid var(--border-default);
+  }
+}
+
+.v2-home-stream {
+  max-width: 1440px;
+  padding-bottom: 3.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 2.5rem;
+}
+
+.v2-home-source-card {
+  min-height: 9rem;
+}
+
+.v2-home-bottom-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2rem;
+}
+
+@media (min-width: 1024px) {
+  .v2-home-bottom-grid {
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  }
 }

@@ -2,6 +2,8 @@ import { create } from "zustand";
 import { api } from "../../api";
 import type { SourceAnnotation, SourceAnnotationColor } from "../../types";
 import { desktopBridge } from "../lib/desktopBridge";
+import { registerPendingFlush } from "../lib/flushRegistry";
+import { reportWriteFailure } from "./uiStore";
 
 export type HighlightColor = SourceAnnotationColor;
 
@@ -26,7 +28,10 @@ export type DocumentAnnotation = {
 type IdReconciler = (tempId: string, serverId: string) => void;
 
 const STORAGE_KEY = "nexus-v2-doc-annotations";
-const noteTimers = new Map<string, number>();
+const noteTimers = new Map<
+  string,
+  { timer: ReturnType<typeof setTimeout>; sourceId: string; versionId: string; id: string }
+>();
 const pendingNoteEdits = new Set<string>();
 const pendingColorEdits = new Set<string>();
 const idReconcilers = new Set<IdReconciler>();
@@ -116,9 +121,180 @@ type AnnotationState = {
   updateNote: (sourceId: string, versionId: string, id: string, note: string) => void;
   updateColor: (sourceId: string, versionId: string, id: string, color: HighlightColor) => void;
   removeAnnotation: (sourceId: string, versionId: string, id: string) => Promise<boolean>;
+  flushPendingSync: () => Promise<void>;
 };
 
-export const useAnnotationStore = create<AnnotationState>((set, get) => ({
+export const useAnnotationStore = create<AnnotationState>((set, get) => {
+  const flushNoteEdit = async (
+    sourceId: string,
+    versionId: string,
+    id: string,
+    rethrow = false,
+  ): Promise<void> => {
+    const key = docKey(sourceId, versionId);
+    const timerKey = `${key}:${id}`;
+    const existing = noteTimers.get(timerKey);
+    if (existing) {
+      clearTimeout(existing.timer);
+      noteTimers.delete(timerKey);
+    }
+    const cur = (get().byDoc[key] ?? []).find((x) => x.id === id);
+    if (!cur || !cur.synced) {
+      pendingNoteEdits.delete(timerKey);
+      return;
+    }
+    const sentNote = cur.note;
+    try {
+      await api.updateSourceAnnotation(sourceId, id, { note: sentNote });
+      const latest = (get().byDoc[key] ?? []).find((x) => x.id === id);
+      if (!latest || latest.note === sentNote) {
+        pendingNoteEdits.delete(timerKey);
+      }
+      desktopBridge.window.emitStateSync("notes", sourceId);
+    } catch (err) {
+      reportWriteFailure({
+        scope: `annotation:note:${sourceId}`,
+        title: "保存标注随记失败",
+        error: err,
+        onRetry: () => flushNoteEdit(sourceId, versionId, id, false),
+      });
+      if (rethrow) {
+        throw err;
+      }
+    }
+  };
+
+  const syncDraftAnnotation = (sourceId: string, versionId: string, tempId: string): void => {
+    const key = docKey(sourceId, versionId);
+    const current = (get().byDoc[key] ?? []).find((x) => x.id === tempId);
+    if (!current || current.synced) return;
+
+    const cleanupServerCopy = (serverId: string): void => {
+      void api
+        .deleteSourceAnnotation(sourceId, serverId)
+        .then(() => {
+          desktopBridge.window.emitStateSync("notes", sourceId);
+        })
+        .catch((err) => {
+          reportWriteFailure({
+            scope: `annotation:cleanup:${sourceId}`,
+            title: "同步删除已撤销标注失败",
+            error: err,
+            onRetry: () => cleanupServerCopy(serverId),
+          });
+        });
+    };
+
+    const applyPendingPatch = (
+      serverId: string,
+      patch: { note?: string; color?: HighlightColor },
+    ): void => {
+      void api
+        .updateSourceAnnotation(sourceId, serverId, patch)
+        .then(() => {
+          desktopBridge.window.emitStateSync("notes", sourceId);
+        })
+        .catch((err) => {
+          reportWriteFailure({
+            scope: `annotation:patch:${sourceId}`,
+            title: "同步标注后续修改失败",
+            error: err,
+            onRetry: () => applyPendingPatch(serverId, patch),
+          });
+        });
+    };
+
+    void api
+      .createSourceAnnotation(sourceId, {
+        source_version_id: versionId,
+        quote: current.quote,
+        note: current.note,
+        color: current.color,
+        char_start: current.charStart ?? null,
+        char_end: current.charEnd ?? null,
+        page: current.page ?? null,
+        rects: current.rects ?? null,
+      })
+      .then((created) => {
+        if (!created?.id) return;
+
+        // If user deleted the optimistic draft while POST was in flight, delete the created server record cleanly.
+        if (deletedDraftIds.has(tempId)) {
+          deletedDraftIds.delete(tempId);
+          cleanupServerCopy(created.id);
+          return;
+        }
+
+        let deletedBeforeSettle = false;
+        let pendingPatch: { note?: string; color?: HighlightColor } | null = null;
+
+        set((state) => {
+          const list = state.byDoc[key];
+          if (!list) {
+            deletedBeforeSettle = true;
+            return state;
+          }
+          const currentDraft = list.find((x) => x.id === tempId);
+          if (!currentDraft) {
+            deletedBeforeSettle = true;
+            return state;
+          }
+          const serverItem = fromServer(created);
+          const latestNote = currentDraft.note;
+          const latestColor = currentDraft.color;
+          const promoted: DocumentAnnotation = {
+            ...serverItem,
+            clientKey: currentDraft.clientKey ?? tempId,
+            note: latestNote,
+            color: latestColor,
+          };
+          const nextList = list.map((x) => (x.id === tempId ? promoted : x));
+          const next = { ...state.byDoc, [key]: nextList };
+          saveAll(next);
+
+          if (latestNote !== serverItem.note || latestColor !== serverItem.color) {
+            pendingPatch = {
+              ...(latestNote !== serverItem.note ? { note: latestNote } : {}),
+              ...(latestColor !== serverItem.color ? { color: latestColor } : {}),
+            };
+          }
+          return { byDoc: next };
+        });
+
+        const tempTimerKey = `${key}:${tempId}`;
+        const prevTempTimer = noteTimers.get(tempTimerKey);
+        if (prevTempTimer) {
+          clearTimeout(prevTempTimer.timer);
+          noteTimers.delete(tempTimerKey);
+        }
+
+        if (deletedBeforeSettle) {
+          cleanupServerCopy(created.id);
+          return;
+        }
+
+        if (pendingPatch) {
+          applyPendingPatch(created.id, pendingPatch);
+        }
+
+        if (created.id !== tempId) {
+          for (const listener of idReconcilers) {
+            listener(tempId, created.id);
+          }
+        }
+        desktopBridge.window.emitStateSync("notes", sourceId);
+      })
+      .catch((err) => {
+        reportWriteFailure({
+          scope: `annotation:create:${sourceId}`,
+          title: "保存文档标注失败",
+          error: err,
+          onRetry: () => syncDraftAnnotation(sourceId, versionId, tempId),
+        });
+      });
+  };
+
+  return {
   byDoc: typeof window !== "undefined" ? loadAll() : {},
   syncingDocs: {},
 
@@ -157,8 +333,8 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
         saveAll(next);
         return { byDoc: next };
       });
-    } catch {
-      // Keep local cache silently if backend is unreachable.
+    } catch (err) {
+      console.warn("[KnowNexus][annotations] loadFromServer failed", { sourceId, versionId, err });
     } finally {
       set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: false } }));
     }
@@ -202,8 +378,8 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
         saveAll(grouped);
         return { byDoc: grouped };
       });
-    } catch {
-      // Keep local cache silently if backend is unreachable.
+    } catch (err) {
+      console.warn("[KnowNexus][annotations] hydrateAllFromServer failed", err);
     }
   },
 
@@ -261,89 +437,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
     });
 
     if (sourceId && versionId) {
-      void api
-        .createSourceAnnotation(sourceId, {
-          source_version_id: versionId,
-          quote: item.quote,
-          note: item.note,
-          color: item.color,
-          char_start: charStart,
-          char_end: charEnd,
-          page,
-          rects,
-        })
-        .then((created) => {
-          if (!created?.id) return;
-
-          // If user deleted the optimistic draft while POST was in flight, delete the created server record cleanly.
-          if (deletedDraftIds.has(tempId)) {
-            deletedDraftIds.delete(tempId);
-            void api.deleteSourceAnnotation(sourceId, created.id).catch(() => {});
-            return;
-          }
-
-          let deletedBeforeSettle = false;
-          let pendingPatch: { note?: string; color?: HighlightColor } | null = null;
-
-          set((state) => {
-            const list = state.byDoc[key];
-            if (!list) {
-              deletedBeforeSettle = true;
-              return state;
-            }
-            const currentDraft = list.find((x) => x.id === tempId);
-            if (!currentDraft) {
-              deletedBeforeSettle = true;
-              return state;
-            }
-            const serverItem = fromServer(created);
-            const latestNote = currentDraft.note;
-            const latestColor = currentDraft.color;
-            const promoted: DocumentAnnotation = {
-              ...serverItem,
-              clientKey: currentDraft.clientKey ?? tempId,
-              note: latestNote,
-              color: latestColor,
-            };
-            const nextList = list.map((x) => (x.id === tempId ? promoted : x));
-            const next = { ...state.byDoc, [key]: nextList };
-            saveAll(next);
-
-            if (latestNote !== serverItem.note || latestColor !== serverItem.color) {
-              pendingPatch = {
-                ...(latestNote !== serverItem.note ? { note: latestNote } : {}),
-                ...(latestColor !== serverItem.color ? { color: latestColor } : {}),
-              };
-            }
-            return { byDoc: next };
-          });
-
-          const tempTimerKey = `${key}:${tempId}`;
-          const prevTempTimer = noteTimers.get(tempTimerKey);
-          if (prevTempTimer) {
-            window.clearTimeout(prevTempTimer);
-            noteTimers.delete(tempTimerKey);
-          }
-
-          if (deletedBeforeSettle) {
-            void api.deleteSourceAnnotation(sourceId, created.id).catch(() => {});
-            return;
-          }
-
-          if (pendingPatch) {
-            void api.updateSourceAnnotation(sourceId, created.id, pendingPatch).catch(() => {});
-          }
-
-          if (created.id !== tempId) {
-            for (const listener of idReconcilers) {
-              listener(tempId, created.id);
-            }
-          }
-          desktopBridge.window.emitStateSync("notes", sourceId);
-        })
-        .catch(() => {
-          // Remain usable locally if offline.
-        });
+      syncDraftAnnotation(sourceId, versionId, tempId);
     }
 
     return item;
@@ -365,29 +459,12 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
     const timerKey = `${key}:${id}`;
     pendingNoteEdits.add(timerKey);
     const prevTimer = noteTimers.get(timerKey);
-    if (prevTimer) window.clearTimeout(prevTimer);
-    const timer = window.setTimeout(() => {
+    if (prevTimer) clearTimeout(prevTimer.timer);
+    const timer = setTimeout(() => {
       noteTimers.delete(timerKey);
-      const cur = (get().byDoc[key] ?? []).find((x) => x.id === id);
-      if (!cur || !cur.synced) {
-        pendingNoteEdits.delete(timerKey);
-        return;
-      }
-      const sentNote = cur.note;
-      void api
-        .updateSourceAnnotation(sourceId, id, { note: sentNote })
-        .then(() => {
-          const latest = (get().byDoc[key] ?? []).find((x) => x.id === id);
-          if (!latest || latest.note === sentNote) {
-            pendingNoteEdits.delete(timerKey);
-          }
-          desktopBridge.window.emitStateSync("notes", sourceId);
-        })
-        .catch(() => {
-          // Keep dirty protection until a subsequent edit or reload reconciles.
-        });
+      void flushNoteEdit(sourceId, versionId, id, false);
     }, 450);
-    noteTimers.set(timerKey, timer);
+    noteTimers.set(timerKey, { timer, sourceId, versionId, id });
   },
 
   updateColor: (sourceId, versionId, id, color) => {
@@ -408,16 +485,25 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
       return { byDoc: next };
     });
     if (cur?.synced) {
-      void api
-        .updateSourceAnnotation(sourceId, id, { color })
-        .then(() => {
-          const latest = (get().byDoc[key] ?? []).find((x) => x.id === id);
-          if (!latest || latest.color === color) {
-            pendingColorEdits.delete(timerKey);
-          }
-          desktopBridge.window.emitStateSync("notes", sourceId);
-        })
-        .catch(() => {});
+      const syncColor = (): Promise<void> =>
+        api
+          .updateSourceAnnotation(sourceId, id, { color })
+          .then(() => {
+            const latest = (get().byDoc[key] ?? []).find((x) => x.id === id);
+            if (!latest || latest.color === color) {
+              pendingColorEdits.delete(timerKey);
+            }
+            desktopBridge.window.emitStateSync("notes", sourceId);
+          })
+          .catch((err) => {
+            reportWriteFailure({
+              scope: `annotation:color:${sourceId}`,
+              title: "保存标注颜色失败",
+              error: err,
+              onRetry: () => syncColor(),
+            });
+          });
+      void syncColor();
     }
   },
 
@@ -429,7 +515,13 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
       try {
         await api.deleteSourceAnnotation(sourceId, id);
         desktopBridge.window.emitStateSync("notes", sourceId);
-      } catch {
+      } catch (err) {
+        reportWriteFailure({
+          scope: `annotation:remove:${sourceId}`,
+          title: "删除文档标注失败",
+          error: err,
+          onRetry: () => void get().removeAnnotation(sourceId, versionId, id),
+        });
         return false;
       }
     }
@@ -441,7 +533,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
     pendingColorEdits.delete(timerKey);
     const prevTimer = noteTimers.get(timerKey);
     if (prevTimer) {
-      window.clearTimeout(prevTimer);
+      clearTimeout(prevTimer.timer);
       noteTimers.delete(timerKey);
     }
     set((state) => {
@@ -454,7 +546,22 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => ({
     });
     return true;
   },
-}));
+
+  flushPendingSync: async () => {
+    const entries = Array.from(noteTimers.values());
+    if (entries.length === 0) return;
+    const results = await Promise.allSettled(
+      entries.map((entry) => flushNoteEdit(entry.sourceId, entry.versionId, entry.id, true)),
+    );
+    const rejected = results.find((r) => r.status === "rejected");
+    if (rejected && rejected.status === "rejected") {
+      throw rejected.reason;
+    }
+  },
+};
+});
+
+registerPendingFlush("annotations", () => useAnnotationStore.getState().flushPendingSync());
 
 export function getAnnotationsForDoc(
   byDoc: Record<string, DocumentAnnotation[]>,

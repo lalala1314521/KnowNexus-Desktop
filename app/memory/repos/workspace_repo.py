@@ -8,7 +8,11 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from app.memory.database import get_connection
+from app.memory.database import (
+    delete_workspace_fts,
+    get_connection,
+    upsert_workspace_fts,
+)
 
 _VALID_NOTE_COLORS = frozenset({"amber", "emerald", "sky", "rose"})
 _VALID_HIGHLIGHT_STYLES = frozenset({
@@ -192,6 +196,7 @@ def create_space(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (sid, clean_name, icon or "folder", color or "amber", description or "", int(sort_order), now, now),
         )
+        upsert_workspace_fts(conn, "space", sid, clean_name, "")
         conn.commit()
         row = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
@@ -233,6 +238,7 @@ def update_space(
                WHERE id = ? AND deleted_at IS NULL""",
             (next_name, next_icon, next_color, next_desc, next_order, now, space_id),
         )
+        upsert_workspace_fts(conn, "space", space_id, next_name, "")
         conn.commit()
         updated = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
@@ -289,6 +295,8 @@ def delete_space(space_id: str) -> bool:
             "UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
             (_now(), _now(), space_id),
         )
+        if cursor.rowcount > 0:
+            delete_workspace_fts(conn, "space", space_id)
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -320,6 +328,8 @@ def restore_space(space_id: str) -> bool:
             "UPDATE spaces SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL",
             (_now(), space_id),
         )
+        if cursor.rowcount > 0:
+            upsert_workspace_fts(conn, "space", space_id, target["name"], "")
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -370,6 +380,8 @@ def purge_space(space_id: str) -> bool:
         cursor = conn.execute(
             "DELETE FROM spaces WHERE id = ? AND deleted_at IS NOT NULL", (space_id,)
         )
+        if cursor.rowcount > 0:
+            delete_workspace_fts(conn, "space", space_id)
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -379,6 +391,12 @@ def purge_space(space_id: str) -> bool:
 def purge_expired_spaces(cutoff_iso: str) -> int:
     conn = get_connection()
     try:
+        rows = conn.execute(
+            "SELECT id FROM spaces WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+            (cutoff_iso,),
+        ).fetchall()
+        for row in rows:
+            delete_workspace_fts(conn, "space", str(row["id"]))
         cursor = conn.execute(
             "DELETE FROM spaces WHERE deleted_at IS NOT NULL AND deleted_at < ?",
             (cutoff_iso,),
@@ -516,6 +534,7 @@ def create_standalone_note(
                    VALUES (?, 'note', ?, ?)""",
                 (clean_space, nid, now),
             )
+        upsert_workspace_fts(conn, "note", nid, clean_title, clean_content)
         conn.commit()
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
@@ -572,6 +591,7 @@ def update_standalone_note(
                WHERE id = ? AND deleted_at IS NULL""",
             (next_title, next_content, next_color, next_tags_json, next_pinned, now, note_id),
         )
+        upsert_workspace_fts(conn, "note", note_id, next_title, next_content)
         conn.commit()
         updated = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
@@ -592,6 +612,8 @@ def delete_standalone_note(note_id: str) -> bool:
                WHERE id = ? AND deleted_at IS NULL""",
             (_now(), _now(), note_id),
         )
+        if cursor.rowcount > 0:
+            delete_workspace_fts(conn, "note", note_id)
         # Links and space membership are kept so a restore brings the note back
         # with its context; active readers filter links whose endpoint is deleted.
         conn.commit()
@@ -609,6 +631,13 @@ def restore_standalone_note(note_id: str) -> bool:
                WHERE id = ? AND deleted_at IS NOT NULL""",
             (_now(), note_id),
         )
+        if cursor.rowcount > 0:
+            restored = conn.execute(
+                "SELECT title, content FROM standalone_notes WHERE id = ? AND deleted_at IS NULL",
+                (note_id,),
+            ).fetchone()
+            if restored is not None:
+                upsert_workspace_fts(conn, "note", note_id, restored["title"], restored["content"])
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -648,6 +677,7 @@ def purge_standalone_note(note_id: str) -> bool:
                 "DELETE FROM space_items WHERE item_type = 'note' AND item_id = ?",
                 (note_id,),
             )
+            delete_workspace_fts(conn, "note", note_id)
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -672,6 +702,7 @@ def purge_expired_standalone_notes(cutoff_iso: str) -> int:
                 "DELETE FROM space_items WHERE item_type = 'note' AND item_id = ?",
                 (row["id"],),
             )
+            delete_workspace_fts(conn, "note", str(row["id"]))
         cursor = conn.execute(
             "DELETE FROM standalone_notes WHERE deleted_at IS NOT NULL AND deleted_at < ?",
             (cutoff_iso,),
@@ -1228,6 +1259,7 @@ def migrate_local_payload(payload: dict[str, Any]) -> dict[str, Any]:
             )
             if cursor.rowcount > 0:
                 stats["spaces_imported"] += 1
+                upsert_workspace_fts(conn, "space", sid, name, "")
             for raw_item in raw_space.get("items") or []:
                 if not isinstance(raw_item, dict):
                     continue
@@ -1277,6 +1309,7 @@ def migrate_local_payload(payload: dict[str, Any]) -> dict[str, Any]:
             )
             if cursor.rowcount > 0:
                 stats["notes_imported"] += 1
+                upsert_workspace_fts(conn, "note", nid, title, content)
 
         # 3. Annotation Extensions (skip orphans cleanly to preserve FK integrity)
         raw_exts = payload.get("annotation_extensions") or {}

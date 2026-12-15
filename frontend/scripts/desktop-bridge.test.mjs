@@ -588,3 +588,149 @@ test("Audit #6, #10, #18 & #19: recursive tag filter, stable job key, WCAG AA mu
   assert.match(galaxySrc, /\}, \[data\]\);/);
   assert.match(galaxySrc, /\(attrs\.fullLabel \|\| attrs\.label\)\.toLowerCase\(\)\.includes\(needle\)/);
 });
+
+test("Slice B: flushRegistry runs handlers concurrently, isolates errors, and honors timeout ceiling", async () => {
+  const mod = await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+  const { registerPendingFlush, flushAllPendingWrites, getRegisteredFlushIds } = mod;
+
+  let syncRan = false;
+  let asyncRan = false;
+  const unregA = registerPendingFlush("test-sync", () => {
+    syncRan = true;
+  });
+  const unregB = registerPendingFlush("test-async", async () => {
+    await new Promise((r) => setTimeout(r, 15));
+    asyncRan = true;
+  });
+
+  assert.deepEqual(getRegisteredFlushIds().sort(), ["test-async", "test-sync"]);
+  const okRes = await flushAllPendingWrites(500);
+  assert.equal(okRes.ok, true);
+  assert.deepEqual(okRes.failed, []);
+  assert.equal(syncRan, true);
+  assert.equal(asyncRan, true);
+
+  // Error isolation + timeout ceiling
+  const unregErr = registerPendingFlush("test-fail", async () => {
+    throw new Error("disk full");
+  });
+  const unregHang = registerPendingFlush("test-hang", () => new Promise(() => {}));
+
+  const started = Date.now();
+  const failRes = await flushAllPendingWrites(60);
+  const elapsed = Date.now() - started;
+
+  assert.equal(failRes.ok, false);
+  assert.ok(failRes.failed.includes("test-fail"), "rejected handler must be recorded in failed");
+  assert.ok(failRes.failed.includes("test-hang"), "stalled handler must time out and be recorded");
+  assert.ok(elapsed < 400, `flushAllPendingWrites must not hang past timeout (elapsed=${elapsed}ms)`);
+
+  unregA();
+  unregB();
+  unregErr();
+  unregHang();
+  assert.deepEqual(getRegisteredFlushIds(), []);
+});
+
+test("Slice B: zero silent write swallows, debounced error toast with retry, and ErrorBoundary/Flush-on-Exit wiring", async () => {
+  const checkedFiles = [
+    "frontend/src/v2/stores/annotationStore.ts",
+    "frontend/src/v2/stores/askSessionStore.ts",
+    "frontend/src/v2/stores/boardStore.ts",
+    "frontend/src/v2/stores/islandStore.ts",
+    "frontend/src/v2/stores/notesExtensionStore.ts",
+    "frontend/src/v2/stores/uiStore.ts",
+    "frontend/src/v2/lib/desktopBridge.ts",
+  ];
+  for (const rel of checkedFiles) {
+    const src = read(rel);
+    assert.doesNotMatch(
+      src,
+      /\.catch\(\s*\(\s*\)\s*=>\s*(\{\s*\}|undefined)\s*\)/,
+      `${rel} must not contain silent .catch(() => {}) write swallows`,
+    );
+  }
+
+  for (const rel of [
+    "frontend/src/v2/stores/boardStore.ts",
+    "frontend/src/v2/stores/askSessionStore.ts",
+    "frontend/src/v2/stores/uiStore.ts",
+    "frontend/src/v2/stores/islandStore.ts",
+  ]) {
+    const src = read(rel);
+    assert.match(src, /flushPendingSync\s*:/, `${rel} must expose flushPendingSync()`);
+    assert.match(src, /registerPendingFlush\(/, `${rel} must register with flushRegistry`);
+  }
+
+  const bridgeSrc = read("frontend/src/v2/lib/desktopBridge.ts");
+  assert.match(bridgeSrc, /onPrepareClose\(/);
+  assert.match(bridgeSrc, /confirmCloseReady\(/);
+  assert.match(bridgeSrc, /knownexus:\/\/prepare-close/);
+  assert.match(bridgeSrc, /confirm_close_ready/);
+
+  const shellSrc = read("frontend/src/v2/app/AppShell.tsx");
+  assert.match(shellSrc, /onPrepareClose/);
+  assert.match(shellSrc, /flushAllPendingWrites\(1800\)/);
+  assert.match(shellSrc, /confirmCloseReady/);
+  assert.match(shellSrc, /pagehide/);
+
+  const ebSrc = read("frontend/src/v2/components/desktop/ErrorBoundary.tsx");
+  assert.match(ebSrc, /本区域渲染异常/);
+  assert.match(ebSrc, /重试加载/);
+  assert.match(ebSrc, /onReset\?:/);
+
+  const v2AppSrc = read("frontend/src/v2/app/V2App.tsx");
+  assert.match(v2AppSrc, /<ErrorBoundary variant="panel" resetKey=\{location\.pathname\}>/);
+
+  // Verify live write-failure toast surfacing & deduplication on debounced store flush
+  await withMockBrowserGlobals(async () => {
+    let calls = 0;
+    globalThis.__testFlushFail = () => {
+      calls += 1;
+      return Promise.reject(new Error("sidecar offline"));
+    };
+    const islandMod = await loadTsModule("frontend/src/v2/stores/islandStore.ts", {
+      "../../api":
+        "export const api = { workspaceUpsertWindowLayout: (...args) => globalThis.__testFlushFail(...args) };",
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync: () => {} } };",
+    });
+
+    islandMod.useIslandStore.getState().openIsland("ask");
+    await assert.rejects(() => islandMod.useIslandStore.getState().flushPendingSync());
+    assert.equal(calls, 1);
+
+    // Calling flush again quickly must still attempt write but cooldown-dedupe duplicate toast spam
+    await assert.rejects(() => islandMod.useIslandStore.getState().flushPendingSync());
+    assert.equal(calls, 2);
+    delete globalThis.__testFlushFail;
+
+    // Verify uiStore.reportWriteFailure surfaces retryable error toast and dedupes rapid bursts
+    const uiMod = await loadTsModule("frontend/src/v2/stores/uiStore.ts", {
+      "../../api": "export const api = { workspaceUpsertWindowLayout: () => Promise.resolve({}) };",
+      "../lib/desktopBridge":
+        "export const desktopBridge = { window: { emitStateSync: () => {} }, app: { setCloseAction: async () => true } };",
+    });
+    let retried = false;
+    uiMod.reportWriteFailure({
+      scope: "test:burst",
+      title: "保存失败",
+      error: new Error("timeout"),
+      onRetry: () => {
+        retried = true;
+      },
+      cooldownMs: 5000,
+    });
+    uiMod.reportWriteFailure({
+      scope: "test:burst",
+      title: "保存失败",
+      error: new Error("timeout again"),
+      cooldownMs: 5000,
+    });
+    const toasts = uiMod.useUiStore.getState().toasts;
+    assert.equal(toasts.length, 1, "rapid failures in same scope must be debounced/deduped");
+    assert.equal(toasts[0].kind, "error");
+    assert.equal(toasts[0].action?.label, "重试");
+    await toasts[0].action?.onClick();
+    assert.equal(retried, true);
+  });
+});

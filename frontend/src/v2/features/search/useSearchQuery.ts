@@ -12,6 +12,7 @@ export {
   SEARCH_TYPE_LABELS,
   SEARCH_TYPE_ORDER,
   flattenSearchGroups,
+  highlightCleanSnippet,
   isSearchType,
   normalizeSearchTypes,
   parseSearchSpaceParam,
