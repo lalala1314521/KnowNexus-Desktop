@@ -3,6 +3,7 @@ import { useReactFlow, useViewport } from "@xyflow/react";
 import {
   buildArrowHeadPath,
   buildSmoothSvgPath,
+  gaussianSmoothStrokePoints,
   isPointNearStroke,
   rdpSimplifyPoints,
   type BoardStroke,
@@ -28,11 +29,13 @@ export type BoardDrawingLayerProps = {
   onEraseStroke: (strokeId: string) => void;
 };
 
-function renderStrokeElement(stroke: BoardStroke, isDark: boolean) {
+function renderStrokeElement(stroke: BoardStroke, isDark: boolean, zoom: number) {
   const pathD = buildSmoothSvgPath(stroke.points);
   if (!pathD) return null;
   const isHighlighter = stroke.kind === "highlighter";
   const opacity = stroke.opacity ?? (isHighlighter ? 0.34 : 0.94);
+  const minScreenWidth = isHighlighter ? 10 : 2.2;
+  const effectiveWidth = Math.max(stroke.width, minScreenWidth / Math.max(0.25, zoom));
 
   return (
     <g
@@ -45,17 +48,17 @@ function renderStrokeElement(stroke: BoardStroke, isDark: boolean) {
         d={pathD}
         fill="none"
         stroke={stroke.color}
-        strokeWidth={stroke.width}
+        strokeWidth={effectiveWidth}
         strokeLinecap="round"
         strokeLinejoin="round"
         strokeOpacity={opacity}
       />
       {stroke.kind === "arrow" ? (
         <path
-          d={buildArrowHeadPath(stroke.points, stroke.width)}
+          d={buildArrowHeadPath(stroke.points, effectiveWidth)}
           fill="none"
           stroke={stroke.color}
-          strokeWidth={stroke.width}
+          strokeWidth={effectiveWidth}
           strokeLinecap="round"
           strokeLinejoin="round"
           strokeOpacity={opacity}
@@ -144,8 +147,8 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
 
       const coalesced = e.nativeEvent.getCoalescedEvents?.();
       const samples = coalesced && coalesced.length > 0 ? coalesced : [e.nativeEvent];
-      const alpha = tool === "highlighter" ? 0.42 : 0.5;
-      const minStep = Math.max(1.2, 2.0 / Math.max(0.45, zoom));
+      const alpha = tool === "highlighter" ? 0.24 : 0.30;
+      const minStep = Math.max(3.0, 5.5 / Math.max(0.28, zoom));
       const minStepSq = minStep * minStep;
 
       let next: Array<[number, number]> | null = null;
@@ -206,17 +209,24 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
       const endFlow = screenToFlowPosition({ x: e.clientX, y: e.clientY });
       const tail = raw[raw.length - 1];
       if (tail) {
-        const dx = endFlow.x - tail[0];
-        const dy = endFlow.y - tail[1];
-        if (dx * dx + dy * dy >= 1.5) {
-          raw = [...raw, [endFlow.x, endFlow.y]];
+        const blendedEnd: [number, number] = [
+          tail[0] + (endFlow.x - tail[0]) * 0.45,
+          tail[1] + (endFlow.y - tail[1]) * 0.45,
+        ];
+        const dx = blendedEnd[0] - tail[0];
+        const dy = blendedEnd[1] - tail[1];
+        if (dx * dx + dy * dy >= 4.0) {
+          raw = [...raw, blendedEnd];
         }
       }
 
       draftPointsRef.current = [];
       setDraftPoints([]);
       if (raw.length < 2 || tool === "eraser") return;
-      const simplified = rdpSimplifyPoints(raw, tool === "highlighter" ? 3.2 : 2.0);
+      const safeZoom = Math.max(0.3, zoom);
+      const rdpTolerance = Math.min(14, Math.max(3.2, (tool === "highlighter" ? 5.2 : 3.8) / safeZoom));
+      const denoised = raw.length >= 4 ? gaussianSmoothStrokePoints(raw, 2) : raw;
+      const simplified = rdpSimplifyPoints(denoised, rdpTolerance);
       if (simplified.length < 2) return;
       const effectiveWidth = tool === "highlighter" ? Math.max(14, strokeWidth * 3.2) : strokeWidth;
       onCommitStroke({
@@ -227,7 +237,7 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
         opacity: tool === "highlighter" ? 0.34 : 0.94,
       });
     },
-    [tool, strokeWidth, color, onCommitStroke, screenToFlowPosition],
+    [tool, strokeWidth, color, zoom, onCommitStroke, screenToFlowPosition],
   );
 
   const activeDraftStroke: BoardStroke | null =
@@ -251,8 +261,8 @@ export const BoardDrawingLayer = memo(function BoardDrawingLayer({
         style={{ zIndex: 4 }}
       >
         <g transform={`translate(${vx} ${vy}) scale(${zoom})`}>
-          {strokes.map((stroke) => renderStrokeElement(stroke, isDark))}
-          {activeDraftStroke ? renderStrokeElement(activeDraftStroke, isDark) : null}
+          {strokes.map((stroke) => renderStrokeElement(stroke, isDark, zoom))}
+          {activeDraftStroke ? renderStrokeElement(activeDraftStroke, isDark, zoom) : null}
         </g>
       </svg>
 

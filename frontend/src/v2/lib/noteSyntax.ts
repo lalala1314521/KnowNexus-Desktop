@@ -22,12 +22,98 @@ export type NoteSyntaxToken =
   | { type: "embed"; embed: NoteObjectEmbed }
   | { type: "tag"; tag: string; raw: string };
 
-const TOKEN_RE = /\[\[(source|concept|note):([^|\]]+)\|([^\]]+)\]\]|#([^\s#][^#\n]{0,36}?)#/g;
+const TOKEN_RE = /\[\[(source|concept|note):([^|\\\]\n]+?)\\?\|([^\]]+)\]\]|#([^\s#][^#\n]{0,36}?)#/g;
 
 export function formatObjectEmbed(kind: NoteEmbedKind, id: string, label: string): string {
-  const safeId = id.replace(/[|\]]/g, "").trim();
-  const safeLabel = label.replace(/[\]]/g, "").replace(/\s+/g, " ").trim() || safeId;
+  const safeId = id.replace(/[|\\\]\r\n]/g, "").trim();
+  const safeLabel = label.replace(/[\]\r\n]/g, "").replace(/\s+/g, " ").trim() || safeId;
   return `[[${kind}:${safeId}|${safeLabel}]]`;
+}
+
+/**
+ * Format an object embed safely for use inside a GFM Markdown table cell by
+ * escaping the inner pipe (`\|`) so remark-gfm never splits the embed across columns.
+ */
+export function formatTableObjectEmbed(kind: NoteEmbedKind, id: string, label: string): string {
+  const safeId = id.replace(/[|\\\]\r\n]/g, "").trim();
+  const safeLabel =
+    label
+      .replace(/[\]\r\n]/g, "")
+      .replace(/\|/g, "／")
+      .replace(/\s+/g, " ")
+      .trim() || safeId;
+  return `[[${kind}:${safeId}\\|${safeLabel}]]`;
+}
+
+const COMPARE_IMG_RE = /!\[[^\]]*\]\((?:[^()\s]+|\([^)]*\))*\)/g;
+const COMPARE_ANCHOR_LINK_RE = /\[(?:[#¶§🔗\s]*)\]\((?:[^()\s]+|\([^)]*\))*\)/g;
+const COMPARE_TRUNCATED_ANCHOR_RE = /\[(?:[#¶§🔗\s]*)\]\([^\s)]*$/g;
+const COMPARE_MD_LINK_RE = /\[([^\]]+)\]\((?:[^()\s]+|\([^)]*\))*\)/g;
+const COMPARE_HTML_TAG_RE = /<[^>]+>/g;
+
+/**
+ * Clean raw document/web Markdown prose into readable plain excerpt text for
+ * dual-document comparison cards and comparison notes (stripping scraped anchor
+ * links like `[#](https://...)` / `[](https://...)`, images, and duplicate headings).
+ */
+export function cleanCompareExcerpt(
+  raw: string,
+  sectionTitle?: string,
+  maxLen = 360,
+): string {
+  if (!raw) return "";
+  let text = raw
+    .replace(/\r\n/g, "\n")
+    .replace(COMPARE_IMG_RE, " ")
+    .replace(COMPARE_ANCHOR_LINK_RE, " ")
+    .replace(COMPARE_TRUNCATED_ANCHOR_RE, " ")
+    .replace(COMPARE_MD_LINK_RE, "$1")
+    .replace(COMPARE_HTML_TAG_RE, " ")
+    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, "$1")
+    .replace(/[*_~`>]+/g, "")
+    .replace(/\s*\|+\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const cleanTitle = (sectionTitle ?? "")
+    .replace(COMPARE_ANCHOR_LINK_RE, " ")
+    .replace(COMPARE_MD_LINK_RE, "$1")
+    .replace(/[#*_~`>]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (cleanTitle) {
+    const normTitle = cleanTitle.replace(/[？?：:\s]+$/u, "").toLowerCase();
+    if (normTitle && text.toLowerCase().startsWith(normTitle)) {
+      text = text
+        .slice(normTitle.length)
+        .replace(/^[？?：:\s·\-—]+/u, "")
+        .trim();
+    }
+    text = text ? `【${cleanTitle}】${text}` : `【${cleanTitle}】`;
+  }
+
+  if (maxLen > 0 && text.length > maxLen) {
+    return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  }
+  return text;
+}
+
+/**
+ * Format cleaned excerpt text safely for a GFM Markdown table cell so pipes,
+ * newlines, or stray link brackets can never corrupt table columns or links.
+ */
+export function formatCompareTableCell(raw: string, maxLen = 140): string {
+  const cleaned = cleanCompareExcerpt(raw, undefined, 0)
+    .replace(/\|/g, "\\|")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "（未采集）";
+  if (maxLen > 0 && cleaned.length > maxLen) {
+    return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  }
+  return cleaned;
 }
 
 export function parseNoteTokens(text: string): NoteSyntaxToken[] {

@@ -358,13 +358,28 @@ export default function NotesStudioPage() {
   const openContextMenu = useContextMenuStore((s) => s.openMenu);
   const pushToast = useUiStore((s) => s.pushToast);
 
-  // URL search params are the single source of truth for tag, view, note id, and ?new=1
+  const [paperPrefs, setPaperPrefs] = useState<NotePaperPrefs>(() => readNotePaperPrefs());
+
+  const updatePaperPrefs = useCallback((patch: Partial<NotePaperPrefs>) => {
+    setPaperPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      writeNotePaperPrefs(next);
+      return next;
+    });
+  }, []);
+
+  // URL search params override saved view preference when explicitly provided (e.g. deep links).
   const urlNew = params.get("new");
   const urlId = params.get("id");
   const urlTag = params.get("tag");
   const urlView = params.get("view");
 
-  const viewMode: StudioViewMode = urlView === "wall" ? "wall" : "studio";
+  const viewMode: StudioViewMode =
+    urlView === "wall"
+      ? "wall"
+      : urlView === "studio" || Boolean(urlId) || urlNew === "1"
+        ? "studio"
+        : paperPrefs.studioView;
   const activeTagFilter = useMemo(() => {
     const clean = urlTag ? normalizeTagPath(urlTag) : "";
     return clean || null;
@@ -388,6 +403,7 @@ export default function NotesStudioPage() {
 
   const setViewMode = useCallback(
     (nextView: StudioViewMode) => {
+      updatePaperPrefs({ studioView: nextView });
       setParams(
         (prev) => {
           const next = new URLSearchParams(prev);
@@ -398,14 +414,30 @@ export default function NotesStudioPage() {
         { replace: true },
       );
     },
-    [setParams],
+    [setParams, updatePaperPrefs],
+  );
+
+  const editorMode: EditorViewMode = paperPrefs.editorMode;
+  const setEditorMode = useCallback(
+    (next: EditorViewMode | ((prev: EditorViewMode) => EditorViewMode)) => {
+      setPaperPrefs((prev) => {
+        const resolved = typeof next === "function" ? next(prev.editorMode) : next;
+        if (resolved === prev.editorMode) return prev;
+        const updated = { ...prev, editorMode: resolved };
+        writeNotePaperPrefs(updated);
+        return updated;
+      });
+    },
+    [],
   );
 
   const [smartFilter, setSmartFilter] = useState<SmartFilter>("all");
   const [colorFilter, setColorFilter] = useState<HighlightColor | "all">("all");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(() => params.get("id"));
+  const [selectedId, setSelectedId] = useState<string | null>(
+    () => params.get("id") || paperPrefs.lastSelectedId,
+  );
   const [mobilePane, setMobilePane] = useState<"list" | "editor">(() =>
     params.get("id") ? "editor" : "list",
   );
@@ -413,17 +445,7 @@ export default function NotesStudioPage() {
   const [presetsOpen, setPresetsOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoTab, setInfoTab] = useState<InfoPopoverTab>("overview");
-  const [editorMode, setEditorMode] = useState<EditorViewMode>("edit");
   const [expandedTags, setExpandedTags] = useState<Record<string, boolean>>({});
-  const [paperPrefs, setPaperPrefs] = useState<NotePaperPrefs>(() => readNotePaperPrefs());
-
-  const updatePaperPrefs = useCallback((patch: Partial<NotePaperPrefs>) => {
-    setPaperPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      writeNotePaperPrefs(next);
-      return next;
-    });
-  }, []);
 
   // Buffered local draft state for standalone notes
   const [draftNoteId, setDraftNoteId] = useState<string | null>(null);
@@ -820,6 +842,12 @@ export default function NotesStudioPage() {
     }
     return filteredItems[0] ?? allItems[0] ?? null;
   }, [selectedId, itemById, filteredItems, allItems]);
+
+  useEffect(() => {
+    const nextId = activeItem?.id ?? null;
+    if (!nextId || nextId === paperPrefs.lastSelectedId) return;
+    updatePaperPrefs({ lastSelectedId: nextId });
+  }, [activeItem?.id, paperPrefs.lastSelectedId, updatePaperPrefs]);
 
   useEffect(() => {
     if (!activeItem) {

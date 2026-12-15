@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.1)"
+        description: "Release tag (e.g. v0.4.2)"
         required: false
-        default: "v0.4.1"
+        default: "v0.4.2"
 
 permissions:
   contents: write
@@ -93,23 +93,19 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **修复笔记库全量计数与列表一致性**：新增全量批注同步接口 `GET /api/v1/annotations` 与前端一次全量水合，修复资料超过 24 篇后侧栏笔记数与笔记库列表条数不一致的问题。
-          - **空间白板手绘曲线自然平滑与完整导出**：升级手绘采集与渲染管线（`getCoalescedEvents` 高频采样 + 实时 EMA + RDP 抽稀 + Chaikin 细分 + Catmull-Rom 三次贝塞尔曲线 + `geometricPrecision` 抗锯齿与柔和弧线箭头），彻底消除折线锯齿；2× 高清 PNG 水彩海报同步渲染手绘涂鸦与图片卡。
-          - **白板结构化笔记导出、抽屉拖拽与批量改色**：白板左侧坞新增「导出为结构化 Markdown 笔记」（按章节分隔线 → 分组框 → 卡片栈 / 便利贴 / 概念卡顺序汇总）；右侧概念抽屉支持直接拖拽到画布任意坐标及分组框内；多选卡片底部工具条新增 6 色一键批量换色。
-          - **阅读器 ScrollSpy 与双文档对比卡片**：阅读长文滚动正文时章节目录自动跟随高亮并滚动可见；双文档对照模式新增底部「对比采集」条，支持采集左右栏划词观点并一键合成对比卡发至白板或生成对比笔记。
-          - **AI 伴读深度研读闭环**：新增「聚焦当前章节 / 当前划词」范围开关，收窄长文提问上下文；每条 AI 回答支持一键「拆成白板卡片组」（自动提炼中心主题卡 + 3～6 张带连线的彩色要点便利贴）；历史会话全面支持重命名、置顶与标题/正文关键词搜索。
-          - **首页续读卡、笔记反链/同步滚动/图片调宽与全局检索过滤**：探索首页顶部新增「上次阅读进度 + 未完伴读」双列一键续读卡；笔记右侧信息栏补齐三来源「反向链接（Backlinks）」，分屏模式支持编辑/预览双向比例同步滚动及图片快捷/拖拽自由调宽（持久化 `![alt|width](url)`）；全局检索新增「专题空间 / 时间范围 / 仅搜标题」多维过滤与 URL 参数同步。
+          - **空间白板手绘曲线彻底消除锯齿与过冲**：将手绘引擎升级为「视口缩放自适应流线采样 + 缩放自适应 RDP 抽稀 + 2 轮端点保真高斯去噪 + 2 轮 Chaikin 细分 + 凸包保形二次 B 样条升阶三次贝塞尔曲线」，并增加缩小视图下的最小屏幕线宽保底（`>= 2.2px`），60% 缩放与鼠标抖动轨迹下也能画出丝滑圆润曲线（同时兼容已保存历史笔迹与海报导出）。
+          - **笔记工作坊视图模式与选中状态持久化**：持久化保存笔记页的编辑模式（纯编辑 / 分栏 / 预览）、页面视图（精编 / 卡片墙）与上次打开的笔记；切换到其他页面后再返回 `笔记库` 将准确还原离开前的视图，不再重置回初始界面（深链参数 `?id=` / `?new=1` / `?view=` 仍保持最高优先级）。
+          - **修复双文档对比笔记「来源文档」错列问题**：新增表格安全对象双链格式 `[[source:id\|标题]]` 与解析兼容，并在渲染前置规范化器中自动转义表格行内历史未转义双链，修复 `[[source:id|标题]]` 的竖线被 Markdown 表格拆列导致右栏来源丢失的问题（所有文档格式及已生成的旧对比笔记均恢复正常）。
+          - **修复双文档对比笔记「摘录要点」网页锚点乱码**：新增 `cleanCompareExcerpt` 与 `formatCompareTableCell`，先剔除抓取网页正文中的 `[#](url)` / `[](url)` 锚点、图片标记与重复章节标题，再安全转义并截断，杜绝 URL 截断残片破坏表格渲染。
 
           ---
 
           ### English Highlights
 
-          - **Full Annotation Hydration & Notes Count Consistency Fix**: Added `GET /api/v1/annotations` and single-pass full hydration so sidebar counts and the Notes Studio list always match even with 24+ sources.
-          - **Silky-Smooth Freehand Curves & Complete Poster Export**: Upgraded freehand drawing with `getCoalescedEvents()` high-frequency sampling, live EMA smoothing, RDP simplification, Chaikin subdivision, Catmull-Rom cubic Bezier paths (`geometricPrecision`), and curved tangent arrowheads; 2× HiDPI PNG watercolor poster exports now include freehand strokes and image cards.
-          - **Whiteboard Structured Note Export, Drag-to-Place Drawer & Batch Recolor**: Added one-click export from Spatial Whiteboard to structured Markdown notes (ordered by Section Dividers → Groups → Card Stacks / Stickies / Concepts), direct drag-and-drop placement from the Concept Drawer onto exact coordinates or inside Groups, and 6-color batch recoloring for multi-selected cards.
-          - **Reader ScrollSpy & Dual-Document Comparison Cards**: Document TOC now automatically tracks and highlights the active section while scrolling long texts; Dual-Document Compare mode adds a comparison capture bar to synthesize left/right excerpts into a whiteboard comparison card or structured comparison note.
-          - **AI Companion Focus Scope, Split-to-Board & Session Management**: Added a lightweight "Focus Current Section / Selection" toggle, one-click "Split into Whiteboard Cards" on every AI reply (creating a hub card plus 3–6 connected color-coded key-point stickies), and full session history management (inline rename, pin to top, and title/content keyword search).
-          - **Home Resume Card, Note Backlinks / Sync Scroll / Image Resize & Multi-Filter Global Search**: Added a top dual-column "Continue Studying" card (reading progress % + latest AI Companion thread) on Home; added 3-source Backlinks in the Notes inspector, bidirectional proportional split-view scroll sync, and drag/preset image width resizing (`![alt|width](url)`); added Space, Time Range (`7d` / `30d` / `90d`), and Title-Only filters with URL sync to Global Search.
+          - **Eliminated Freehand Stroke Jaggedness & Overshoot**: Upgraded the spatial whiteboard freehand engine to zoom-adaptive streamline sampling, zoom-scaled RDP simplification, 2-pass endpoint-preserving Gaussian denoising, 2-pass Chaikin subdivision, and convex-hull quadratic B-spline cubic Bezier elevation with a minimum screen-pixel stroke floor (`>= 2.2px`), producing silky-smooth curves even with shaky mouse input at 60% zoom (including existing saved strokes and poster exports).
+          - **Persistent Notes Studio View Modes**: Persisted editor layout (`edit` / `split` / `preview`), view tab (`studio` / `wall`), and last active note selection across route transitions so navigating away and returning to Notes restores your exact workspace state while honoring explicit deep-link query params.
+          - **Fixed Comparison Note Source Column Splitting**: Added table-safe object embed formatting (`[[source:id\|Title]]`), updated `parseNoteTokens` / `extractObjectEmbeds` to parse escaped pipes cleanly, and added automatic table-row embed pipe escaping in `normalizeDisplayMarkdown` so both newly created and existing comparison notes render clickable source pills in both columns.
+          - **Cleaned Scraped Web Anchor Artifacts in Comparison Excerpts**: Added `cleanCompareExcerpt` and `formatCompareTableCell` to strip scraped `[#](url)` / `[](url)` anchor links, inline images, and duplicate section headings before safe truncation, eliminating mid-URL truncation breakage in comparison tables.
           '@
           $notes = $notes.Replace("__TAG__", $tag)
           $notes | Set-Content -Path release_notes.md -Encoding utf8

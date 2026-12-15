@@ -949,7 +949,7 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
 
     addStroke: (graphId, { points, color, width, kind, opacity }) => {
       if (!graphId || points.length < 2) return null;
-      const simplified = simplifyStrokePoints(points, kind === "highlighter" ? 4 : 2.2);
+      const simplified = simplifyStrokePoints(points, kind === "highlighter" ? 2.5 : 1.5);
       if (simplified.length < 2) return null;
       const stroke: BoardStroke = {
         id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,

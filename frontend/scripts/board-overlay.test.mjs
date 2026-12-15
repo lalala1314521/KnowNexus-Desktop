@@ -16,6 +16,7 @@ import {
   extractImageFromHtml,
   extractStandaloneUrl,
   findContainingGroup,
+  gaussianSmoothStrokePoints,
   isPointNearStroke,
   normalizeBoardOverlay,
   pushBoardHistory,
@@ -587,4 +588,33 @@ test("exportBoardToStructuredMarkdown organizes dividers, groups, stacks, excerp
   assert.ok(idxCh2 < idxConcept2);
   assert.ok(idxEdges > idxCh2);
   assert.ok(md.includes("- **自注意力** → [推导] **长程依赖**"));
+});
+
+test("gaussianSmoothStrokePoints and convex-hull B-spline buildSmoothCubicSegments suppress mouse jitter with zero overshoot", () => {
+  // Simulate a shaky horizontal mouse line oscillating +/- 6px in Y
+  const shaky = [
+    [0, 50],
+    [12, 56],
+    [24, 44],
+    [36, 56],
+    [48, 44],
+    [60, 56],
+    [72, 44],
+    [84, 50],
+  ];
+  const denoised = gaussianSmoothStrokePoints(shaky, 2);
+  assert.deepEqual(denoised[0], [0, 50]);
+  assert.deepEqual(denoised[denoised.length - 1], [84, 50]);
+  // Peak Y amplitude should drop significantly from +/- 6px
+  const maxDeviation = Math.max(...denoised.map(([, y]) => Math.abs(y - 50)));
+  assert.ok(maxDeviation < 3.5, `Expected denoised deviation < 3.5, got ${maxDeviation}`);
+
+  // Variation-diminishing B-spline must never overshoot the input bounding box [44, 56]
+  const cubic = buildSmoothCubicSegments(shaky);
+  assert.ok(cubic);
+  for (const [, cy1, , cy2, , y] of cubic.segments) {
+    assert.ok(cy1 >= 44 && cy1 <= 56, `Control point cy1=${cy1} overshot convex hull`);
+    assert.ok(cy2 >= 44 && cy2 <= 56, `Control point cy2=${cy2} overshot convex hull`);
+    assert.ok(y >= 44 && y <= 56, `Endpoint y=${y} overshot convex hull`);
+  }
 });

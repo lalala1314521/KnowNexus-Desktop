@@ -8,13 +8,17 @@ import {
   toLocalDateKey,
 } from "../src/v2/lib/studioLogic.ts";
 import {
+  cleanCompareExcerpt,
   extractNoteTags,
   extractObjectEmbeds,
+  formatCompareTableCell,
   formatObjectEmbed,
+  formatTableObjectEmbed,
   hasMathSyntax,
   parseNoteTokens,
   remapAnnotationReferences,
 } from "../src/v2/lib/noteSyntax.ts";
+import { normalizeDisplayMarkdown } from "../src/v2/lib/markdownNormalize.ts";
 import { sanitizeDetachedRoute } from "../src/v2/lib/desktopBridge.ts";
 import {
   buildNestedTagTree,
@@ -116,6 +120,44 @@ test("parseNoteTokens extracts Capacities object embeds and Bear inline tags acc
       { kind: "concept", id: "c-9", label: "自注意力机制" },
     ],
   );
+
+  // GFM table-escaped object embeds parse cleanly without leaking a trailing backslash into id
+  const tableEmbed = formatTableObjectEmbed("source", "673ead937182436a", "Spring面试题");
+  assert.equal(tableEmbed, "[[source:673ead937182436a\\|Spring面试题]]");
+  const tableRow = `| 来源文档 | ${tableEmbed} | [[source:c94b3aea096446e7\\|Java集合面试题]] |`;
+  assert.deepEqual(
+    extractObjectEmbeds(tableRow).map((e) => ({ kind: e.kind, id: e.id, label: e.label })),
+    [
+      { kind: "source", id: "673ead937182436a", label: "Spring面试题" },
+      { kind: "source", id: "c94b3aea096446e7", label: "Java集合面试题" },
+    ],
+  );
+
+  // Legacy unescaped embeds inside GFM table rows are auto-escaped before remark-gfm rendering
+  const legacyTable = [
+    "| 来源文档 | [[source:s1|Spring面试题]] | [[source:s2|Java集合面试题]] |",
+    "```md",
+    "| raw | [[source:s3|CodeFence]] |",
+    "```",
+  ].join("\n");
+  const normalizedTable = normalizeDisplayMarkdown(legacyTable);
+  assert.ok(normalizedTable.includes("| 来源文档 | [[source:s1\\|Spring面试题]] | [[source:s2\\|Java集合面试题]] |"));
+  assert.ok(normalizedTable.includes("| raw | [[source:s3|CodeFence]] |"));
+});
+
+test("cleanCompareExcerpt and formatCompareTableCell strip scraped anchor links and duplicate headings cleanly", () => {
+  const scraped =
+    "### 依赖注入了解吗？怎么实现依赖注入的？ [#](https://xiaolincoding.com/%E4%BE%9D%E8%B5%96%E6%B3%A8%E5%85%A5)\n\n" +
+    "在传统编程中，当一个类需要使用另一个类的对象时，通常会在该类内部通过 `new` 关键字来创建依赖对象 | 耦合度高。";
+  const cleaned = cleanCompareExcerpt(scraped, "依赖注入了解吗？怎么实现依赖注入的？", 200);
+  assert.ok(cleaned.startsWith("【依赖注入了解吗？怎么实现依赖注入的？】在传统编程中"));
+  assert.equal(cleaned.includes("xiaolincoding.com"), false);
+  assert.equal(cleaned.includes("[]("), false);
+  assert.equal(cleaned.includes("%E4%BE%9D"), false);
+
+  const cell = formatCompareTableCell("概念 A | 概念 B\n[](https://example.com/%E6%B5%8B%E8%AF%95)", 80);
+  assert.equal(cell.includes("https://"), false);
+  assert.equal(cell.includes("\n"), false);
 });
 
 test("hasMathSyntax detects LaTeX expressions while ignoring code blocks and lone currency", () => {

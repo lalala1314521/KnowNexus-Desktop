@@ -1,5 +1,7 @@
 export type NotePaperFont = "sans" | "serif";
 export type NotePaperTint = "default" | "sepia" | "bamboo";
+export type NoteEditorModePref = "edit" | "split" | "preview";
+export type NoteStudioViewPref = "studio" | "wall";
 
 export type NotePaperPrefs = {
   font: NotePaperFont;
@@ -7,6 +9,9 @@ export type NotePaperPrefs = {
   lineHeight: 1.65 | 1.85 | 2.05;
   paper: NotePaperTint;
   showFormatBar: boolean;
+  editorMode: NoteEditorModePref;
+  studioView: NoteStudioViewPref;
+  lastSelectedId: string | null;
 };
 
 export const DEFAULT_NOTE_PAPER_PREFS: NotePaperPrefs = {
@@ -15,6 +20,9 @@ export const DEFAULT_NOTE_PAPER_PREFS: NotePaperPrefs = {
   lineHeight: 1.85,
   paper: "default",
   showFormatBar: false,
+  editorMode: "edit",
+  studioView: "studio",
+  lastSelectedId: null,
 };
 
 const NOTE_PAPER_PREFS_KEY = "nexus-v2-note-paper-prefs";
@@ -30,6 +38,15 @@ export function readNotePaperPrefs(): NotePaperPrefs {
       lineHeight: parsed.lineHeight === 1.65 || parsed.lineHeight === 2.05 ? parsed.lineHeight : 1.85,
       paper: parsed.paper === "sepia" || parsed.paper === "bamboo" ? parsed.paper : "default",
       showFormatBar: Boolean(parsed.showFormatBar),
+      editorMode:
+        parsed.editorMode === "split" || parsed.editorMode === "preview"
+          ? parsed.editorMode
+          : "edit",
+      studioView: parsed.studioView === "wall" ? "wall" : "studio",
+      lastSelectedId:
+        typeof parsed.lastSelectedId === "string" && parsed.lastSelectedId.trim()
+          ? parsed.lastSelectedId.trim()
+          : null,
     };
   } catch {
     return DEFAULT_NOTE_PAPER_PREFS;

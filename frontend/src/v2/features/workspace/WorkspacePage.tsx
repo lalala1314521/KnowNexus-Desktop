@@ -57,6 +57,11 @@ import {
   matchesFuzzySourceQuery,
 } from "../../lib/format";
 import { buildKnowledgeHref } from "../../lib/navigation";
+import {
+  cleanCompareExcerpt,
+  formatCompareTableCell,
+  formatTableObjectEmbed,
+} from "../../lib/noteSyntax";
 import { deleteAnnotationWithUndo } from "../../lib/trashActions";
 import { sourceLocatorHref } from "../search/searchUtils";
 import {
@@ -953,22 +958,14 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       if (sel && !sel.isCollapsed && sel.rangeCount > 0 && paneEl) {
         const range = sel.getRangeAt(0);
         if (paneEl.contains(range.commonAncestorContainer)) {
-          const liveSelected = sel.toString().replace(/\s+/g, " ").trim();
-          if (liveSelected.length >= 3) return liveSelected.slice(0, 500);
+          const liveSelected = cleanCompareExcerpt(sel.toString(), undefined, 500);
+          if (liveSelected.length >= 3) return liveSelected;
         }
       }
-      const savedSel = (meta?.activeSelectionText ?? "").replace(/\s+/g, " ").trim();
-      if (savedSel.length >= 3) return savedSel.slice(0, 500);
+      const savedSel = cleanCompareExcerpt(meta?.activeSelectionText ?? "", undefined, 500);
+      if (savedSel.length >= 3) return savedSel;
 
-      const secContent = (meta?.activeSectionContent ?? "")
-        .replace(/[#*`>]+/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (secContent) {
-        const prefix = meta?.activeSectionTitle ? `【${meta.activeSectionTitle}】` : "";
-        return `${prefix}${secContent}`.slice(0, 360);
-      }
-      return "";
+      return cleanCompareExcerpt(meta?.activeSectionContent ?? "", meta?.activeSectionTitle, 360);
     },
     [],
   );
@@ -1084,16 +1081,18 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       });
       return;
     }
-    const escapeCell = (s: string) =>
-      (s || "（未采集）").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
-    const leftRef = docTarget?.sourceId ? `[[source:${docTarget.sourceId}|${leftTitle}]]` : leftTitle;
-    const rightRef = compareSourceId ? `[[source:${compareSourceId}|${rightTitle}]]` : rightTitle;
+    const leftRef = docTarget?.sourceId
+      ? formatTableObjectEmbed("source", docTarget.sourceId, leftTitle)
+      : formatCompareTableCell(leftTitle, 80);
+    const rightRef = compareSourceId
+      ? formatTableObjectEmbed("source", compareSourceId, rightTitle)
+      : formatCompareTableCell(rightTitle, 80);
 
     const body = [
-      `| 对比维度 | 左栏 · ${escapeCell(leftTitle)} | 右栏 · ${escapeCell(rightTitle)} |`,
+      `| 对比维度 | 左栏 · ${formatCompareTableCell(leftTitle, 60)} | 右栏 · ${formatCompareTableCell(rightTitle, 60)} |`,
       "| --- | --- | --- |",
       `| 来源文档 | ${leftRef} | ${rightRef} |`,
-      `| 摘录要点 | ${escapeCell(leftText)} | ${escapeCell(rightText)} |`,
+      `| 摘录要点 | ${formatCompareTableCell(leftText, 140)} | ${formatCompareTableCell(rightText, 140)} |`,
       "",
       `### 左栏观点 · ${leftTitle}`,
       `> ${(leftText || "（未采集）").replace(/\r?\n/g, "\n> ")}`,

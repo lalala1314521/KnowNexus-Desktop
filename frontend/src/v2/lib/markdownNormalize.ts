@@ -556,8 +556,30 @@ function convertHtmlImageTags(lines: string[]): string[] {
   return out;
 }
 
+const TABLE_OBJECT_EMBED_RE = /\[\[(source|concept|note):([^|\\\]\n]+)\|([^\]]+)\]\]/g;
+
+function escapeTableEmbedPipes(lines: string[]): string[] {
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (!inFence && trimmed.startsWith("|") && line.includes("[[")) {
+      out.push(line.replace(TABLE_OBJECT_EMBED_RE, "[[$1:$2\\|$3]]"));
+    } else {
+      out.push(line);
+    }
+  }
+  return out;
+}
+
 export function normalizeDisplayMarkdown(content: string): string {
   if (!content) return content;
+  const hasTableEmbed = /^[ \t]*\|.*\[\[(?:source|concept|note):[^|\\\]\n]+\|/m.test(content);
   const hasHtmlImg = /<img\b[^>]*\bsrc\s*=/i.test(content);
   const hasGrid = content.includes("+--") || content.includes("|==");
   const hasSimple = /={2,}[ \t]+={2,}/.test(content);
@@ -571,6 +593,7 @@ export function normalizeDisplayMarkdown(content: string): string {
       content,
     );
   if (
+    !hasTableEmbed &&
     !hasHtmlImg &&
     !hasGrid &&
     !hasSimple &&
@@ -585,6 +608,7 @@ export function normalizeDisplayMarkdown(content: string): string {
   }
 
   let lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  if (hasTableEmbed) lines = escapeTableEmbedPipes(lines);
   if (hasHtmlImg) lines = convertHtmlImageTags(lines);
   if (hasGrid) lines = convertRstGridTables(lines);
   if (hasSimple) lines = convertRstSimpleTables(lines);

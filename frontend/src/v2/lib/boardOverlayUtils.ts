@@ -722,6 +722,37 @@ export function rdpSimplifyPoints(
 }
 
 /**
+ * Endpoint-preserving Gaussian [0.25, 0.5, 0.25] smoothing to eliminate
+ * high-frequency mouse tremor and pixel staircase jitter before curve fitting.
+ */
+export function gaussianSmoothStrokePoints(
+  points: ReadonlyArray<[number, number]>,
+  passes = 2,
+): Array<[number, number]> {
+  if (points.length <= 2 || passes <= 0) {
+    return points.map(([x, y]) => [round2(x), round2(y)]);
+  }
+  const iterations = Math.min(6, Math.max(0, Math.floor(passes)));
+  let current: Array<[number, number]> = points.map(([x, y]) => [x, y]);
+  for (let iter = 0; iter < iterations; iter += 1) {
+    const next: Array<[number, number]> = [[current[0][0], current[0][1]]];
+    for (let i = 1; i < current.length - 1; i += 1) {
+      const prev = current[i - 1];
+      const cur = current[i];
+      const nxt = current[i + 1];
+      next.push([
+        0.25 * prev[0] + 0.5 * cur[0] + 0.25 * nxt[0],
+        0.25 * prev[1] + 0.5 * cur[1] + 0.25 * nxt[1],
+      ]);
+    }
+    const last = current[current.length - 1];
+    next.push([last[0], last[1]]);
+    current = next;
+  }
+  return current.map(([x, y]) => [round2(x), round2(y)]);
+}
+
+/**
  * Chaikin corner-cutting subdivision (preserving first & last endpoints)
  * to turn angular polylines into organic, silky curves.
  */
@@ -753,9 +784,23 @@ export function smoothStrokePoints(
 
 export type CubicBezierSegment = [number, number, number, number, number, number];
 
+function elevateQuadraticToCubic(
+  a: readonly [number, number],
+  ctrl: readonly [number, number],
+  b: readonly [number, number],
+): CubicBezierSegment {
+  const cp1x = a[0] + ((ctrl[0] - a[0]) * 2) / 3;
+  const cp1y = a[1] + ((ctrl[1] - a[1]) * 2) / 3;
+  const cp2x = b[0] + ((ctrl[0] - b[0]) * 2) / 3;
+  const cp2y = b[1] + ((ctrl[1] - b[1]) * 2) / 3;
+  return [round1(cp1x), round1(cp1y), round1(cp2x), round1(cp2y), round1(b[0]), round1(b[1])];
+}
+
 /**
- * Convert raw stroke points into smooth Catmull-Rom cubic Bezier segments
- * after a light Chaikin pass. Shared by SVG live rendering and Canvas 2D poster export.
+ * Convert stroke points into variation-diminishing C1-smooth cubic Bezier segments
+ * via Gaussian denoising + Chaikin subdivision + midpoint quadratic B-spline elevation.
+ * Unlike interpolating Catmull-Rom, this strictly stays inside the convex hull (zero overshoot/kinks).
+ * Shared by live SVG rendering, saved SVG rendering, and Canvas 2D poster export.
  */
 export function buildSmoothCubicSegments(
   points: ReadonlyArray<[number, number]>,
@@ -773,30 +818,33 @@ export function buildSmoothCubicSegments(
     };
   }
 
-  const smoothed = smoothStrokePoints(points, 1);
+  const denoised = points.length >= 5 ? gaussianSmoothStrokePoints(points, 2) : points;
+  const smoothed = smoothStrokePoints(denoised, 2);
   const n = smoothed.length;
   const segments: CubicBezierSegment[] = [];
 
-  for (let i = 0; i < n - 1; i += 1) {
-    const p0 = smoothed[Math.max(0, i - 1)];
-    const p1 = smoothed[i];
-    const p2 = smoothed[i + 1];
-    const p3 = smoothed[Math.min(n - 1, i + 2)];
+  const firstMid: [number, number] = [
+    (smoothed[0][0] + smoothed[1][0]) / 2,
+    (smoothed[0][1] + smoothed[1][1]) / 2,
+  ];
+  const firstCtrl: [number, number] = [
+    (smoothed[0][0] + firstMid[0]) / 2,
+    (smoothed[0][1] + firstMid[1]) / 2,
+  ];
+  segments.push(elevateQuadraticToCubic(smoothed[0], firstCtrl, firstMid));
 
-    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
-    const cp1y = p1[1] + (p2[1] - p0[1]) / 6;
-    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
-    const cp2y = p2[1] - (p3[1] - p1[1]) / 6;
-
-    segments.push([
-      round1(cp1x),
-      round1(cp1y),
-      round1(cp2x),
-      round1(cp2y),
-      round1(p2[0]),
-      round1(p2[1]),
-    ]);
+  let prevMid = firstMid;
+  for (let i = 1; i < n - 1; i += 1) {
+    const cur = smoothed[i];
+    const nxt = smoothed[i + 1];
+    const nextMid: [number, number] = [(cur[0] + nxt[0]) / 2, (cur[1] + nxt[1]) / 2];
+    segments.push(elevateQuadraticToCubic(prevMid, cur, nextMid));
+    prevMid = nextMid;
   }
+
+  const endPt = smoothed[n - 1];
+  const endCtrl: [number, number] = [(prevMid[0] + endPt[0]) / 2, (prevMid[1] + endPt[1]) / 2];
+  segments.push(elevateQuadraticToCubic(prevMid, endCtrl, endPt));
 
   return {
     start: [round1(smoothed[0][0]), round1(smoothed[0][1])],
