@@ -288,18 +288,19 @@
     0 1px 3px rgba(15, 23, 42, 0.03),
     var(--glass-highlight);
   transition:
-    box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 220ms ease,
-    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow 480ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 360ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 480ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 360ms ease;
 }
 
 .v2-cosmos-pill:focus-within {
   border-color: var(--accent);
-  transform: translateY(-1px);
+  transform: translate3d(0, -1.5px, 0) scale(1.006);
   box-shadow:
     0 0 0 4px var(--accent-soft),
-    0 14px 36px rgba(37, 99, 235, 0.11),
-    0 2px 6px rgba(15, 23, 42, 0.04);
+    0 16px 38px rgba(37, 99, 235, 0.12),
+    0 3px 8px rgba(15, 23, 42, 0.045);
 }
 
 [data-theme="dark"] .v2-cosmos-pill {
@@ -309,7 +310,35 @@
 [data-theme="dark"] .v2-cosmos-pill:focus-within {
   box-shadow:
     0 0 0 4px var(--accent-soft),
-    0 16px 38px rgba(0, 0, 0, 0.58);
+    0 18px 42px rgba(0, 0, 0, 0.6);
+}
+
+/* Smooth GPU-friendly Grid Accordion for Scope Pills & Recent Searches (no layout snap) */
+.v2-search-expand {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translate3d(0, calc(-6px * var(--m-on, 1)), 0);
+  pointer-events: none;
+  margin-top: 0;
+  transition:
+    grid-template-rows 520ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 420ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 520ms cubic-bezier(0.16, 1, 0.3, 1),
+    margin-top 520ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.v2-search-expand[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  pointer-events: auto;
+  margin-top: 10px;
+}
+
+.v2-search-expand-inner {
+  overflow: hidden;
+  min-height: 0;
 }
 
 .v2-search-scope-row {
@@ -330,10 +359,10 @@
   background-color: var(--glass-bg);
   border: 1px solid var(--border-default);
   transition:
-    background-color 180ms ease,
-    color 180ms ease,
-    border-color 180ms ease,
-    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 280ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 260ms ease,
+    border-color 260ms ease,
+    transform 300ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .v2-search-scope-pill:hover {
@@ -353,7 +382,7 @@
 @keyframes v2-search-stage-glide {
   from {
     opacity: 0;
-    transform: translate3d(0, calc(12px * var(--m-on, 1)), 0) scale(0.985);
+    transform: translate3d(0, calc(10px * var(--m-on, 1)), 0) scale(0.988);
   }
   to {
     opacity: 1;
@@ -362,14 +391,14 @@
 }
 
 .v2-search-stage-enter {
-  --rm-a: 100ms;
-  animation: v2-search-stage-glide 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  --rm-a: 120ms;
+  animation: v2-search-stage-glide 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @keyframes v2-home-reveal {
   from {
     opacity: 0;
-    transform: translate3d(0, calc(14px * var(--m-on, 1)), 0) scale(0.975);
+    transform: translate3d(0, calc(12px * var(--m-on, 1)), 0) scale(0.982);
   }
   to {
     opacity: 1;
@@ -378,8 +407,8 @@
 }
 
 .v2-reveal-card {
-  --rm-a: 100ms;
-  animation: v2-home-reveal 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  --rm-a: 120ms;
+  animation: v2-home-reveal 500ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .v2-soft-card {

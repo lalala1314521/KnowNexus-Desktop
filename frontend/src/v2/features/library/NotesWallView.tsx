@@ -1,8 +1,10 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowUpRight,
+  FolderTree,
   Link2,
+  PenLine,
   Plus,
   Sparkles,
   StickyNote,
@@ -11,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import type { SourceSummary } from "../../../types";
+import { MarkdownView } from "../../components/markdown/MarkdownView";
 import { Button } from "../../components/ui/Button";
 import { CompactSelect, type SelectOption } from "../../components/ui/Select";
 import { cn } from "../../lib/cn";
@@ -22,7 +25,7 @@ import {
   parseNoteTokens,
   type NoteObjectEmbed,
 } from "../../lib/noteSyntax";
-import { matchesTagPrefix } from "../../lib/tagTree";
+import { matchesTagPrefix, normalizeTagPath, stripInlineTag } from "../../lib/tagTree";
 import { deleteAnnotationWithUndo, deleteNoteWithUndo } from "../../lib/trashActions";
 import {
   getAllAnnotations,
@@ -31,12 +34,14 @@ import {
   type DocumentAnnotation,
   type HighlightColor,
 } from "../../stores/annotationStore";
+import { useContextMenuStore } from "../../stores/contextMenuStore";
 import {
   getAnnotationStyle,
   useNotesExtensionStore,
   type StandaloneNote,
 } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
+import { NoteTagOrganizerDialog } from "../notes/NoteTagOrganizerDialog";
 import "../../styles/library.css";
 
 type UnifiedNoteCard =
@@ -88,6 +93,22 @@ const SORT_OPTIONS: ReadonlyArray<SelectOption<NoteSortMode>> = [
   { value: "updated", label: "最近更新" },
   { value: "pinned", label: "置顶优先" },
 ];
+
+function cleanCardMarkdownPreview(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, "$1")
+    .replace(/(^|\n)\s*[-*+]\s+/g, "$1· ")
+    .replace(/(^|\n)\s*>\s*/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 function renderInlineRichText(
   text: string,
@@ -145,14 +166,19 @@ export function NotesWallView({
 }) {
   const navigate = useNavigate();
   const pushToast = useUiStore((s) => s.pushToast);
+  const openContextMenu = useContextMenuStore((s) => s.openMenu);
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
+  const updateAnnotationNote = useAnnotationStore((s) => s.updateNote);
   const extensionsById = useNotesExtensionStore((s) => s.extensionsById);
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const links = useNotesExtensionStore((s) => s.links);
   const addStandaloneNote = useNotesExtensionStore((s) => s.addStandaloneNote);
   const updateStandaloneNote = useNotesExtensionStore((s) => s.updateStandaloneNote);
   const setAnnotationPinned = useNotesExtensionStore((s) => s.setAnnotationPinned);
+  const setAnnotationTags = useNotesExtensionStore((s) => s.setAnnotationTags);
+
+  const [tagOrganizerCardId, setTagOrganizerCardId] = useState<string | null>(null);
 
   const [colorFilter, setColorFilter] = useState<NoteColorFilter>("all");
   const [sortMode, setSortMode] = useState<NoteSortMode>("updated");
@@ -323,6 +349,131 @@ export function NotesWallView({
     setComposerExpanded(true);
   };
 
+  const allTagLists = useMemo(() => allCards.map((c) => c.tags), [allCards]);
+
+  const cardById = useMemo(() => new Map(allCards.map((c) => [c.id, c])), [allCards]);
+
+  const addTagToCard = useCallback(
+    (card: UnifiedNoteCard, rawPath: string) => {
+      const clean = normalizeTagPath(rawPath);
+      if (!clean) return;
+      if (card.kind === "standalone") {
+        const nextTags = Array.from(new Set([...card.raw.tags, clean]));
+        updateStandaloneNote(card.id, { tags: nextTags });
+      } else {
+        const nextTags = Array.from(new Set([...card.tags, clean]));
+        setAnnotationTags(card.id, nextTags);
+      }
+      pushToast({ kind: "success", title: `已归类到 #${clean}` });
+    },
+    [updateStandaloneNote, setAnnotationTags, pushToast],
+  );
+
+  const removeTagFromCard = useCallback(
+    (card: UnifiedNoteCard, rawPath: string) => {
+      const clean = normalizeTagPath(rawPath);
+      if (!clean) return;
+      if (card.kind === "standalone") {
+        const nextTags = card.raw.tags.filter((t) => normalizeTagPath(t) !== clean);
+        const nextBody = stripInlineTag(card.raw.body, clean);
+        updateStandaloneNote(card.id, {
+          tags: nextTags,
+          ...(nextBody !== card.raw.body ? { body: nextBody } : {}),
+        });
+      } else {
+        const nextTags = card.tags.filter((t) => normalizeTagPath(t) !== clean);
+        setAnnotationTags(card.id, nextTags);
+        const nextNote = stripInlineTag(card.raw.note, clean);
+        if (nextNote !== card.raw.note) {
+          updateAnnotationNote(card.raw.sourceId, card.raw.versionId, card.id, nextNote);
+        }
+      }
+    },
+    [updateStandaloneNote, setAnnotationTags, updateAnnotationNote],
+  );
+
+  const tagOrganizerCard = tagOrganizerCardId ? cardById.get(tagOrganizerCardId) ?? null : null;
+  const tagOrganizerTarget = tagOrganizerCard
+    ? {
+        id: tagOrganizerCard.id,
+        title: cleanCardMarkdownPreview(tagOrganizerCard.primaryText).slice(0, 48) || "未命名笔记",
+        tags: tagOrganizerCard.tags,
+      }
+    : null;
+
+  const openCardContextMenu = (e: React.MouseEvent, card: UnifiedNoteCard) => {
+    e.preventDefault();
+    const quickTags = allTags.slice(0, 4).map(([tag]) => tag);
+    const cardTagSet = new Set(card.tags.map((t) => normalizeTagPath(t)));
+    openContextMenu(
+      e.clientX,
+      e.clientY,
+      [
+        {
+          id: "organize-tags",
+          label: "归类到多级标签…",
+          onSelect: () => setTagOrganizerCardId(card.id),
+        },
+        ...quickTags.map((tag) => {
+          const norm = normalizeTagPath(tag);
+          const has = cardTagSet.has(norm);
+          return {
+            id: `quick-tag-${norm}`,
+            label: `${has ? "✓ " : "+ "}#${norm}`,
+            onSelect: () => {
+              if (has) removeTagFromCard(card, norm);
+              else addTagToCard(card, norm);
+            },
+          };
+        }),
+        { id: "sep-tag", separator: true },
+        {
+          id: "pin-card",
+          label: card.pinned ? "取消置顶" : "置顶收藏",
+          onSelect: () => {
+            if (card.kind === "annotation") {
+              setAnnotationPinned(card.id, !card.pinned);
+            } else {
+              updateStandaloneNote(card.id, { pinned: !card.pinned });
+            }
+          },
+        },
+        card.kind === "standalone"
+          ? {
+              id: "open-studio",
+              label: "在笔记工作坊中编辑",
+              onSelect: () => navigate(`/notes?id=${encodeURIComponent(card.id)}`),
+            }
+          : {
+              id: "open-source",
+              label: "跳回原文定位",
+              onSelect: () => openAnnotationInDoc(card.raw),
+            },
+        { id: "sep-del", separator: true },
+        {
+          id: "delete-card",
+          label: card.kind === "standalone" ? "删除此随记" : "删除此划线",
+          danger: true,
+          onSelect: () => {
+            if (card.kind === "annotation") {
+              void deleteAnnotationWithUndo({
+                id: card.id,
+                sourceId: card.raw.sourceId,
+                versionId: card.raw.versionId,
+              });
+            } else {
+              void deleteNoteWithUndo({
+                id: card.id,
+                title: cleanCardMarkdownPreview(card.primaryText).slice(0, 40),
+              });
+            }
+          },
+        },
+      ],
+      cleanCardMarkdownPreview(card.primaryText).slice(0, 32) || "笔记操作",
+    );
+  };
+
   // Serendipity Focus Mode
   if (mode === "serendipity") {
     if (allCards.length === 0) {
@@ -347,6 +498,14 @@ export function NotesWallView({
     const current = allCards[serendipityIdx % allCards.length];
     const colorInfo =
       HIGHLIGHT_COLORS.find((c) => c.id === current.color) ?? HIGHLIGHT_COLORS[0];
+    const standaloneTitle =
+      current.kind === "standalone"
+        ? current.raw.title.trim() ||
+          cleanCardMarkdownPreview(current.raw.body.split(/\r?\n/)[0] || "").slice(0, 48) ||
+          "随手记录"
+        : "";
+    const markdownBody =
+      current.kind === "standalone" ? current.raw.body.trim() : current.secondaryText.trim();
 
     return (
       <div className="v2-serendipity-stage">
@@ -371,7 +530,7 @@ export function NotesWallView({
         </div>
 
         {/* Clean Center Memory Card */}
-        <div className="v2-serendipity-card space-y-5">
+        <div className="v2-serendipity-card space-y-4">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
             <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)] min-w-0">
               <span
@@ -392,29 +551,37 @@ export function NotesWallView({
             </span>
           </div>
 
-          <div className="reader-serif text-3xl leading-none text-[var(--border-strong)] select-none">
-            “
-          </div>
+          {current.kind === "annotation" ? (
+            <>
+              <div className="reader-serif text-3xl leading-none text-[var(--border-strong)] select-none">
+                “
+              </div>
+              <blockquote className="reader-serif text-lg sm:text-xl leading-9 text-[var(--ink-primary)]">
+                {renderInlineRichText(current.primaryText, handleEmbedClick, (tag) => {
+                  navigate(`/notes?tag=${encodeURIComponent(tag)}`);
+                })}
+              </blockquote>
+              <div className="reader-serif text-3xl leading-none text-[var(--border-strong)] select-none">
+                ”
+              </div>
+            </>
+          ) : (
+            <h2 className="reader-serif text-lg sm:text-xl font-semibold text-[var(--ink-primary)] leading-snug pt-1">
+              {standaloneTitle}
+            </h2>
+          )}
 
-          <blockquote className="reader-serif text-lg sm:text-xl leading-9 text-[var(--ink-primary)]">
-            {renderInlineRichText(current.primaryText, handleEmbedClick, (tag) => {
-              navigate(`/notes?tag=${encodeURIComponent(tag)}`);
-            })}
-          </blockquote>
-
-          <div className="reader-serif text-3xl leading-none text-[var(--border-strong)] select-none">
-            ”
-          </div>
-
-          {current.secondaryText ? (
-            <p className="rounded-xl bg-[var(--bg-subtle)] px-4 py-3 text-sm text-[var(--ink-secondary)] leading-relaxed text-left">
-              {renderInlineRichText(current.secondaryText, handleEmbedClick, (tag) => {
-                navigate(`/notes?tag=${encodeURIComponent(tag)}`);
-              })}
-            </p>
+          {markdownBody ? (
+            <div className="v2-serendipity-md">
+              <MarkdownView
+                content={markdownBody}
+                onObjectClick={handleEmbedClick}
+                onTagClick={(tag) => navigate(`/notes?tag=${encodeURIComponent(tag)}`)}
+              />
+            </div>
           ) : null}
 
-          <div className="pt-2 flex items-center justify-center gap-4 text-xs text-[var(--ink-muted)]">
+          <div className="pt-1 flex flex-wrap items-center justify-center gap-4 text-xs text-[var(--ink-muted)]">
             {current.kind === "annotation" ? (
               <button
                 type="button"
@@ -424,12 +591,29 @@ export function NotesWallView({
                 <ArrowUpRight className="h-3.5 w-3.5" />
                 回到原文定位
               </button>
-            ) : null}
+            ) : (
+              <button
+                type="button"
+                onClick={() => navigate(`/notes?id=${encodeURIComponent(current.id)}`)}
+                className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline font-medium"
+              >
+                <PenLine className="h-3.5 w-3.5" />
+                打开笔记精编
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setTagOrganizerCardId(current.id)}
+              className="inline-flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
+            >
+              <FolderTree className="h-3.5 w-3.5" />
+              多级标签分类
+            </button>
             <button
               type="button"
               onClick={() =>
                 navigate(
-                  `/ask?question=${encodeURIComponent(`请结合我的资料库延伸解读这段笔记：\n\n> ${current.primaryText.slice(0, 260)}`)}`,
+                  `/ask?question=${encodeURIComponent(`请结合我的资料库延伸解读这段笔记：\n\n> ${cleanCardMarkdownPreview(current.primaryText).slice(0, 260)}`)}`,
                 )
               }
               className="inline-flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
@@ -470,6 +654,21 @@ export function NotesWallView({
             {current.pinned ? "已留存" : "留存"}
           </button>
         </div>
+
+        <NoteTagOrganizerDialog
+          open={Boolean(tagOrganizerCard)}
+          onOpenChange={(open) => {
+            if (!open) setTagOrganizerCardId(null);
+          }}
+          target={tagOrganizerTarget}
+          allTagLists={allTagLists}
+          onAddTag={(path) => {
+            if (tagOrganizerCard) addTagToCard(tagOrganizerCard, path);
+          }}
+          onRemoveTag={(path) => {
+            if (tagOrganizerCard) removeTagFromCard(tagOrganizerCard, path);
+          }}
+        />
       </div>
     );
   }
@@ -645,6 +844,7 @@ export function NotesWallView({
               <article
                 key={card.id}
                 ref={getCardFlipRef(card.id)}
+                onContextMenu={(e) => openCardContextMenu(e, card)}
                 className="v2-content-card group p-4 flex flex-col justify-between gap-3"
               >
                 <div className="space-y-2.5">
@@ -693,12 +893,20 @@ export function NotesWallView({
                   </div>
 
                   <p className="pl-3 border-l-2 border-[var(--border-strong)] text-sm leading-relaxed text-[var(--ink-primary)] line-clamp-5">
-                    {renderInlineRichText(card.primaryText, handleEmbedClick, applyTagFilter)}
+                    {renderInlineRichText(
+                      cleanCardMarkdownPreview(card.primaryText),
+                      handleEmbedClick,
+                      applyTagFilter,
+                    )}
                   </p>
 
                   {card.secondaryText ? (
                     <p className="text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-4">
-                      {renderInlineRichText(card.secondaryText, handleEmbedClick, applyTagFilter)}
+                      {renderInlineRichText(
+                        cleanCardMarkdownPreview(card.secondaryText),
+                        handleEmbedClick,
+                        applyTagFilter,
+                      )}
                     </p>
                   ) : null}
                 </div>
@@ -768,6 +976,21 @@ export function NotesWallView({
           })}
         </div>
       )}
+
+      <NoteTagOrganizerDialog
+        open={Boolean(tagOrganizerCard)}
+        onOpenChange={(open) => {
+          if (!open) setTagOrganizerCardId(null);
+        }}
+        target={tagOrganizerTarget}
+        allTagLists={allTagLists}
+        onAddTag={(path) => {
+          if (tagOrganizerCard) addTagToCard(tagOrganizerCard, path);
+        }}
+        onRemoveTag={(path) => {
+          if (tagOrganizerCard) removeTagFromCard(tagOrganizerCard, path);
+        }}
+      />
     </div>
   );
 }

@@ -156,8 +156,9 @@ export default function LibraryPage() {
     navigate(qs ? `/notes?${qs}` : "/notes?view=wall", { replace: true });
   }, [isLegacyNotesTab, navigate, params]);
 
-  // URL is the single source of truth for tab, space, type, q, tag, include_archived, highlight
-  const includeArchived = params.get("include_archived") === "true";
+  // URL is the single source of truth for tab, space, type, q, tag, archived, highlight
+  const archivedOnly =
+    params.get("archived") === "only" || params.get("include_archived") === "true";
   const activeSpace: LibrarySpaceTab =
     rawTabParam === "collections" || rawTabParam === "serendipity" ? rawTabParam : "all";
   const spaceParam = params.get("space")?.trim() || "";
@@ -258,10 +259,13 @@ export default function LibraryPage() {
     });
   }, [updateParams]);
 
-  const toggleIncludeArchived = useCallback(() => {
+  const toggleArchivedOnly = useCallback(() => {
     updateParams((next) => {
-      if (next.get("include_archived") === "true") next.delete("include_archived");
-      else next.set("include_archived", "true");
+      const currentlyArchived =
+        next.get("archived") === "only" || next.get("include_archived") === "true";
+      next.delete("include_archived");
+      if (currentlyArchived) next.delete("archived");
+      else next.set("archived", "only");
     });
   }, [updateParams]);
 
@@ -270,7 +274,7 @@ export default function LibraryPage() {
     type: activeSpace === "all" && activeType !== "全部" ? activeType : undefined,
     spaceId: activeSpace === "all" ? spaceParam || undefined : undefined,
     tag: activeSpace === "all" ? tagParam || undefined : undefined,
-    includeArchived,
+    archivedOnly,
   });
   const { data: overview } = useLibraryOverviewQuery();
   const sources = useMemo(() => {
@@ -328,7 +332,7 @@ export default function LibraryPage() {
         pushToast({
           kind: "success",
           title: `已批量归档 ${archivedCount} 份资料`,
-          description: "可在「含归档」或回收站中随时恢复。",
+          description: "可在「已归档」或回收站中随时恢复。",
         });
       } else {
         pushToast({ kind: "error", title: "批量归档失败，请重试" });
@@ -363,12 +367,17 @@ export default function LibraryPage() {
   const hydratedKeysRef = useRef<Set<string>>(new Set());
 
   // Hydrate server annotations cleanly with bounded concurrency
+  const hydrateAllFromServer = useAnnotationStore((s) => s.hydrateAllFromServer);
+
   useEffect(() => {
     if (sources.length === 0) return;
+    if (activeSpace === "serendipity") {
+      void hydrateAllFromServer();
+      return;
+    }
     const existing = useAnnotationStore.getState().byDoc;
-    const limit = activeSpace === "serendipity" ? 24 : 12;
     const pending: Array<{ sourceId: string; versionId: string }> = [];
-    for (const s of sources.slice(0, limit)) {
+    for (const s of sources.slice(0, 12)) {
       if (!s.latest_version_id) continue;
       const key = `${s.id}:${s.latest_version_id}`;
       if (existing[key] || hydratedKeysRef.current.has(key)) continue;
@@ -378,7 +387,7 @@ export default function LibraryPage() {
     if (pending.length > 0) {
       void hydrateMultipleFromServer(pending, 4);
     }
-  }, [sources, activeSpace, hydrateMultipleFromServer]);
+  }, [sources, activeSpace, hydrateAllFromServer, hydrateMultipleFromServer]);
 
   const activeTaskBySource = useMemo(() => {
     const map = new Map<string, (typeof tasks)[number]>();
@@ -1277,17 +1286,21 @@ export default function LibraryPage() {
 
                 <button
                   type="button"
-                  aria-pressed={includeArchived}
-                  onClick={toggleIncludeArchived}
+                  aria-pressed={archivedOnly}
+                  title={archivedOnly ? "当前仅显示已归档资料，点击返回全部资料" : "只显示已归档资料"}
+                  onClick={toggleArchivedOnly}
                   className={cn(
                     "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border text-xs transition-colors whitespace-nowrap",
-                    includeArchived
+                    archivedOnly
                       ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
                       : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]",
                   )}
                 >
                   <Archive className="h-3.5 w-3.5" />
-                  含归档
+                  已归档
+                  {(overview?.archived_sources ?? 0) > 0 ? (
+                    <span className="tabular-nums opacity-80">{overview?.archived_sources}</span>
+                  ) : null}
                 </button>
 
                 <button
@@ -1571,17 +1584,30 @@ export default function LibraryPage() {
                   }
                 />
               ) : sources.length === 0 && !debouncedQuery && activeType === "全部" && !spaceParam && !tagParam ? (
-                <EmptyState
-                  illustration={<LibraryEmptyArt />}
-                  title="资料库还是空的"
-                  description="把 PDF、DOCX、Markdown、网页或 Obsidian 文件夹放入此处，随时检索、阅读与标注。"
-                  action={
-                    <Button variant="primary" onClick={() => setImportOpen(true)}>
-                      <Plus className="h-4 w-4" />
-                      放入第一份资料
-                    </Button>
-                  }
-                />
+                archivedOnly ? (
+                  <EmptyState
+                    icon={<Archive className="h-5 w-5" />}
+                    title="暂无已归档资料"
+                    description="把暂时不常读的资料归档后，会集中收纳在这里，随时可一键恢复。"
+                    action={
+                      <Button size="sm" variant="secondary" onClick={toggleArchivedOnly}>
+                        返回全部资料
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <EmptyState
+                    illustration={<LibraryEmptyArt />}
+                    title="资料库还是空的"
+                    description="把 PDF、DOCX、Markdown、网页或本地文件夹放入此处，随时检索、阅读与标注。"
+                    action={
+                      <Button variant="primary" onClick={() => setImportOpen(true)}>
+                        <Plus className="h-4 w-4" />
+                        放入第一份资料
+                      </Button>
+                    }
+                  />
+                )
               ) : filtered.length === 0 ? (
                 <EmptyState
                   icon={<Search className="h-5 w-5" />}

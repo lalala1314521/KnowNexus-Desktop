@@ -25,6 +25,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  FolderTree,
   Hash,
   Highlighter,
   Info,
@@ -126,6 +127,7 @@ import {
   type SlashCommandEntry,
   type SlashCommandTrigger,
 } from "./noteEditorPresets";
+import { NoteTagOrganizerDialog } from "./NoteTagOrganizerDialog";
 
 const LazyNotesWallView = lazy(() =>
   import("../library/NotesWallView").then((m) => ({ default: m.NotesWallView })),
@@ -467,6 +469,7 @@ export default function NotesStudioPage() {
   const lastUrlIdRef = useRef<string | null>(params.get("id"));
 
   const [tagInput, setTagInput] = useState("");
+  const [tagOrganizerItemId, setTagOrganizerItemId] = useState<string | null>(null);
   const [relTargetId, setRelTargetId] = useState("");
   const [relKind, setRelKind] = useState<NoteRelationKind>("supports");
   const [relLabel, setRelLabel] = useState("");
@@ -633,7 +636,21 @@ export default function NotesStudioPage() {
   }, [standaloneNotes, allAnnotations, extensionsById, sourceById]);
 
   const itemById = useMemo(() => new Map(allItems.map((it) => [it.id, it])), [allItems]);
-  const tagTree = useMemo(() => buildNestedTagTree(allItems.map((it) => it.tags)), [allItems]);
+  const allTagLists = useMemo(() => allItems.map((it) => it.tags), [allItems]);
+  const tagTree = useMemo(() => buildNestedTagTree(allTagLists), [allTagLists]);
+  const quickTagPaths = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of allItems) {
+      for (const raw of item.tags) {
+        const clean = normalizeTagPath(raw);
+        if (clean) counts.set(clean, (counts.get(clean) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
+      .slice(0, 4)
+      .map(([path]) => path);
+  }, [allItems]);
 
   const smartCounts = useMemo(
     () => ({
@@ -1494,53 +1511,85 @@ export default function NotesStudioPage() {
     }
   };
 
+  const addTagToItem = useCallback(
+    (item: StudioNoteItem, rawPath: string) => {
+      const clean = normalizeTagPath(rawPath);
+      if (!clean) return;
+      if (item.kind === "standalone") {
+        const nextTags = Array.from(new Set([...item.raw.tags, clean]));
+        updateStandaloneNote(item.id, { tags: nextTags });
+      } else {
+        const prevTags = extensionsById[item.id]?.tags ?? [];
+        setAnnotationTags(item.id, Array.from(new Set([...prevTags, clean])));
+      }
+      pushToast({ kind: "success", title: `已归类到 #${clean}` });
+    },
+    [extensionsById, updateStandaloneNote, setAnnotationTags, pushToast],
+  );
+
+  const removeTagFromItem = useCallback(
+    (item: StudioNoteItem, rawPath: string) => {
+      const clean = normalizeTagPath(rawPath);
+      if (!clean) return;
+      if (item.kind === "standalone") {
+        const nextTags = item.raw.tags.filter((t) => normalizeTagPath(t) !== clean);
+        const currentBody = activeItem?.id === item.id ? draftBody : item.raw.body;
+        const strippedBody = stripInlineTag(currentBody, clean);
+        const bodyChanged = strippedBody !== currentBody;
+        if (activeItem?.id === item.id && bodyChanged) {
+          setDraftBody(strippedBody);
+          dirtyRef.current = false;
+        }
+        updateStandaloneNote(item.id, {
+          tags: nextTags,
+          ...(strippedBody !== item.raw.body ? { body: strippedBody } : {}),
+        });
+      } else {
+        const prevTags = extensionsById[item.id]?.tags ?? [];
+        setAnnotationTags(
+          item.id,
+          prevTags.filter((t) => normalizeTagPath(t) !== clean),
+        );
+        const currentNote = activeItem?.id === item.id ? annDraftNote : item.raw.note;
+        const strippedNote = stripInlineTag(currentNote, clean);
+        if (strippedNote !== item.raw.note) {
+          if (activeItem?.id === item.id) setAnnDraftNote(strippedNote);
+          updateAnnotationNote(
+            item.raw.sourceId,
+            item.raw.versionId,
+            item.id,
+            strippedNote,
+          );
+        }
+      }
+      pushToast({ kind: "info", title: `已移除标签 #${clean}` });
+    },
+    [
+      activeItem?.id,
+      draftBody,
+      annDraftNote,
+      extensionsById,
+      updateStandaloneNote,
+      setAnnotationTags,
+      updateAnnotationNote,
+      pushToast,
+    ],
+  );
+
+  const tagOrganizerItem = tagOrganizerItemId ? itemById.get(tagOrganizerItemId) ?? null : null;
+
   const handleAddTag = (e: FormEvent) => {
     e.preventDefault();
     if (!activeItem) return;
     const clean = normalizeTagPath(tagInput);
     if (!clean) return;
     setTagInput("");
-    if (activeItem.kind === "standalone") {
-      const nextTags = Array.from(new Set([...activeItem.raw.tags, clean]));
-      updateStandaloneNote(activeItem.id, { tags: nextTags });
-    } else {
-      const prevTags = extensionsById[activeItem.id]?.tags ?? [];
-      setAnnotationTags(activeItem.id, Array.from(new Set([...prevTags, clean])));
-    }
+    addTagToItem(activeItem, clean);
   };
 
   const handleRemoveTag = (tagToRemove: string) => {
     if (!activeItem) return;
-    if (activeItem.kind === "standalone") {
-      const nextTags = activeItem.raw.tags.filter((t) => normalizeTagPath(t) !== tagToRemove);
-      const strippedBody = stripInlineTag(draftBody, tagToRemove);
-      const bodyChanged = strippedBody !== draftBody;
-      if (bodyChanged) {
-        setDraftBody(strippedBody);
-        dirtyRef.current = false;
-      }
-      updateStandaloneNote(activeItem.id, {
-        tags: nextTags,
-        ...(bodyChanged ? { body: strippedBody } : {}),
-      });
-    } else {
-      const prevTags = extensionsById[activeItem.id]?.tags ?? [];
-      setAnnotationTags(
-        activeItem.id,
-        prevTags.filter((t) => normalizeTagPath(t) !== tagToRemove),
-      );
-      const strippedNote = stripInlineTag(annDraftNote, tagToRemove);
-      if (strippedNote !== annDraftNote) {
-        setAnnDraftNote(strippedNote);
-        updateAnnotationNote(
-          activeItem.raw.sourceId,
-          activeItem.raw.versionId,
-          activeItem.id,
-          strippedNote,
-        );
-      }
-    }
-    pushToast({ kind: "info", title: `已移除标签 #${tagToRemove}` });
+    removeTagFromItem(activeItem, tagToRemove);
   };
 
   const handleObjectEmbedClick = (embed: NoteObjectEmbed) => {
@@ -1790,10 +1839,28 @@ export default function NotesStudioPage() {
   const openNoteMoreMenu = (e: ReactMouseEvent, item: StudioNoteItem) => {
     e.preventDefault();
     const rect = e.currentTarget.getBoundingClientRect();
+    const itemTagSet = new Set(item.tags.map((t) => normalizeTagPath(t)));
     openContextMenu(
       rect.right - 210,
       rect.bottom + 6,
       [
+        {
+          id: "organize-tags",
+          label: "归类到多级标签…",
+          onSelect: () => setTagOrganizerItemId(item.id),
+        },
+        ...quickTagPaths.map((tagPath) => {
+          const has = itemTagSet.has(tagPath);
+          return {
+            id: `quick-tag-${tagPath}`,
+            label: `${has ? "✓ " : "+ "}#${tagPath}`,
+            onSelect: () => {
+              if (has) removeTagFromItem(item, tagPath);
+              else addTagToItem(item, tagPath);
+            },
+          };
+        }),
+        { id: "sep-tag", separator: true },
         {
           id: "toggle-pin",
           label: item.pinned ? "取消置顶" : "置顶收藏",
@@ -2205,10 +2272,28 @@ export default function NotesStudioPage() {
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
+                          const itemTagSet = new Set(item.tags.map((t) => normalizeTagPath(t)));
                           openContextMenu(
                             e.clientX,
                             e.clientY,
                             [
+                              {
+                                id: "organize-tags",
+                                label: "归类到多级标签…",
+                                onSelect: () => setTagOrganizerItemId(item.id),
+                              },
+                              ...quickTagPaths.map((tagPath) => {
+                                const has = itemTagSet.has(tagPath);
+                                return {
+                                  id: `quick-tag-${tagPath}`,
+                                  label: `${has ? "✓ " : "+ "}#${tagPath}`,
+                                  onSelect: () => {
+                                    if (has) removeTagFromItem(item, tagPath);
+                                    else addTagToItem(item, tagPath);
+                                  },
+                                };
+                              }),
+                              { id: "sep-tag", separator: true },
                               {
                                 id: "pin",
                                 label: item.pinned ? "取消置顶" : "置顶收藏",
@@ -3204,12 +3289,21 @@ export default function NotesStudioPage() {
                           <input
                             value={tagInput}
                             onChange={(e) => setTagInput(e.target.value)}
-                            placeholder="+ 添加标签…"
+                            placeholder="+ 添加标签（支持 父/子）…"
                             aria-label="添加嵌套标签"
                             className="h-6 px-2 rounded-full bg-transparent hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-                            style={{ width: 112 }}
+                            style={{ width: 158 }}
                           />
                         </form>
+                        <button
+                          type="button"
+                          onClick={() => setTagOrganizerItemId(activeItem.id)}
+                          title="可视化管理多级标签分类"
+                          className="inline-flex items-center gap-1 h-6 px-2 rounded-full text-[11px] text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--accent)] transition-colors"
+                        >
+                          <FolderTree className="h-3 w-3" />
+                          <span>多级分类</span>
+                        </button>
                       </div>
 
                       {paperPrefs.showFormatBar ? (
@@ -3484,6 +3578,28 @@ export default function NotesStudioPage() {
           </div>
         )}
       </div>
+      <NoteTagOrganizerDialog
+        open={Boolean(tagOrganizerItem)}
+        onOpenChange={(open) => {
+          if (!open) setTagOrganizerItemId(null);
+        }}
+        target={
+          tagOrganizerItem
+            ? {
+                id: tagOrganizerItem.id,
+                title: tagOrganizerItem.title,
+                tags: tagOrganizerItem.tags,
+              }
+            : null
+        }
+        allTagLists={allTagLists}
+        onAddTag={(path) => {
+          if (tagOrganizerItem) addTagToItem(tagOrganizerItem, path);
+        }}
+        onRemoveTag={(path) => {
+          if (tagOrganizerItem) removeTagFromItem(tagOrganizerItem, path);
+        }}
+      />
     </TooltipProvider>
   );
 }

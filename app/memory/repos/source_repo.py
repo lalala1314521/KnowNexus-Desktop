@@ -273,6 +273,7 @@ def list_sources(
     limit: int = 100,
     include_archived: bool = False,
     *,
+    archived_only: bool = False,
     offset: int = 0,
     source_type: str = "",
     space_id: str = "",
@@ -282,7 +283,9 @@ def list_sources(
     try:
         clauses = []
         params: list = []
-        if not include_archived:
+        if archived_only:
+            clauses.append("d.archived_at IS NOT NULL")
+        elif not include_archived:
             clauses.append("d.archived_at IS NULL")
         clean_type = (source_type or "").strip().upper()
         if clean_type and clean_type not in {"ALL", "全部"}:

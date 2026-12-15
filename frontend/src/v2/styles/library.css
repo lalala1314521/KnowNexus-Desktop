@@ -160,13 +160,48 @@
   position: relative;
   z-index: 10;
   width: 100%;
-  max-width: 520px;
+  max-width: 640px;
   border-radius: 20px;
-  padding: 36px 32px;
+  padding: 28px 30px;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-default);
   box-shadow: var(--glass-island-shadow);
   text-align: center;
+}
+
+.v2-serendipity-md {
+  max-height: 46vh;
+  overflow-y: auto;
+  border-radius: 14px;
+  background-color: var(--bg-subtle);
+  padding: 14px 18px;
+  text-align: left;
+  scrollbar-width: thin;
+}
+
+.v2-serendipity-md .prose-doc {
+  font-size: 13.5px;
+  line-height: 1.72;
+}
+
+.v2-serendipity-md .prose-doc h1 {
+  font-size: 1.15em;
+  margin-top: 0.2em;
+  margin-bottom: 0.55em;
+}
+
+.v2-serendipity-md .prose-doc h2,
+.v2-serendipity-md .prose-doc h3 {
+  font-size: 1.04em;
+  margin-top: 0.8em;
+  margin-bottom: 0.35em;
+}
+
+.v2-serendipity-md .prose-doc p,
+.v2-serendipity-md .prose-doc ul,
+.v2-serendipity-md .prose-doc ol {
+  margin-top: 0.35em;
+  margin-bottom: 0.45em;
 }
 
 .v2-serendipity-orb {

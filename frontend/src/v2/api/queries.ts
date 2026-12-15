@@ -10,6 +10,7 @@ export type LibraryFilterParams = {
   spaceId?: string;
   tag?: string;
   includeArchived?: boolean;
+  archivedOnly?: boolean;
 };
 
 export const queryKeys = {
@@ -54,6 +55,7 @@ export function useLibraryPageQuery(filters: LibraryFilterParams) {
           spaceId: filters.spaceId,
           tag: filters.tag,
           includeArchived: filters.includeArchived,
+          archivedOnly: filters.archivedOnly,
           limit: LIBRARY_PAGE_SIZE,
           offset: pageParam,
         },

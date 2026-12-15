@@ -442,6 +442,7 @@ export const api = {
       spaceId?: string;
       tag?: string;
       includeArchived?: boolean;
+      archivedOnly?: boolean;
     } = {},
     signal?: AbortSignal,
   ) => {
@@ -452,7 +453,8 @@ export const api = {
     if (options.type && options.type !== "全部") params.set("type", options.type);
     if (options.spaceId && options.spaceId !== "all") params.set("space_id", options.spaceId);
     if (options.tag?.trim()) params.set("tag", options.tag.trim());
-    if (options.includeArchived) params.set("include_archived", "true");
+    if (options.archivedOnly) params.set("archived_only", "true");
+    else if (options.includeArchived) params.set("include_archived", "true");
     return request<SourceSummary[]>(`/sources?${params.toString()}`, { signal });
   },
   libraryOverview: (signal?: AbortSignal) => request<LibraryOverview>("/library/overview", { signal }),

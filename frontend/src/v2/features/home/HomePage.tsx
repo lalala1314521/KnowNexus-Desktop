@@ -445,7 +445,7 @@ export default function HomePage() {
               </h2>
 
               {/* Expressive Omni Search Dock */}
-              <form onSubmit={handleSearchSubmit} className="w-full max-w-xl space-y-2.5">
+              <form onSubmit={handleSearchSubmit} className="w-full max-w-xl">
                 <div className="v2-cosmos-pill px-4 rounded-full flex items-center gap-2.5">
                   {searchFetching && searchQuery.trim() ? (
                     <Loader2 className="h-4 w-4 text-[var(--accent)] animate-spin shrink-0" />
@@ -495,53 +495,61 @@ export default function HomePage() {
                   </SimpleTooltip>
                 </div>
 
-                {/* Scope Filter Pills & Quick Recent Searches */}
-                {searchQuery.trim() || searchFocused ? (
-                  <div className="v2-search-stage-enter space-y-2">
-                    <div className="v2-search-scope-row" role="group" aria-label="检索范围筛选">
-                      {(
-                        [
-                          { id: "all", label: "全部" },
-                          { id: "source", label: "资料" },
-                          { id: "note", label: "随记" },
-                          { id: "annotation", label: "划线" },
-                          { id: "graph", label: "白板" },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => setSearchScope(opt.id)}
-                          data-active={searchScope === opt.id ? "true" : "false"}
-                          className="v2-search-scope-pill"
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {!searchQuery.trim() && recentSearches.length > 0 ? (
-                      <div className="flex flex-wrap items-center justify-center gap-1.5">
-                        <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
-                          <Clock className="h-3 w-3" />
-                          最近：
-                        </span>
-                        {recentSearches.slice(0, 4).map((term) => (
+                {/* Scope Filter Pills & Quick Recent Searches (Smooth Grid Accordion) */}
+                <div
+                  className="v2-search-expand"
+                  data-open={searchQuery.trim() || searchFocused ? "true" : "false"}
+                  aria-hidden={!(searchQuery.trim() || searchFocused)}
+                >
+                  <div className="v2-search-expand-inner">
+                    <div className="space-y-2 pb-0.5">
+                      <div className="v2-search-scope-row" role="group" aria-label="检索范围筛选">
+                        {(
+                          [
+                            { id: "all", label: "全部" },
+                            { id: "source", label: "资料" },
+                            { id: "note", label: "随记" },
+                            { id: "annotation", label: "划线" },
+                            { id: "graph", label: "白板" },
+                          ] as const
+                        ).map((opt) => (
                           <button
-                            key={term}
+                            key={opt.id}
                             type="button"
+                            tabIndex={searchQuery.trim() || searchFocused ? 0 : -1}
                             onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => setSearchQuery(term)}
-                            className="px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+                            onClick={() => setSearchScope(opt.id)}
+                            data-active={searchScope === opt.id ? "true" : "false"}
+                            className="v2-search-scope-pill"
                           >
-                            {term}
+                            {opt.label}
                           </button>
                         ))}
                       </div>
-                    ) : null}
+
+                      {!searchQuery.trim() && recentSearches.length > 0 ? (
+                        <div className="flex flex-wrap items-center justify-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+                            <Clock className="h-3 w-3" />
+                            最近：
+                          </span>
+                          {recentSearches.slice(0, 4).map((term) => (
+                            <button
+                              key={term}
+                              type="button"
+                              tabIndex={searchQuery.trim() || searchFocused ? 0 : -1}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => setSearchQuery(term)}
+                              className="px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+                            >
+                              {term}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
-                ) : null}
+                </div>
               </form>
 
               {/* Silky Staggered Live Search Results */}
@@ -553,7 +561,7 @@ export default function HomePage() {
                         <button
                           key={`${entry.type}:${entry.item.id}`}
                           type="button"
-                          style={{ animationDelay: `${Math.min(idx, 5) * 38}ms` }}
+                          style={{ animationDelay: `${Math.min(idx, 5) * 55}ms` }}
                           onClick={() => openSearchEntry(entry)}
                           className="v2-reveal-card v2-soft-card p-3.5 text-left flex flex-col justify-between gap-1.5"
                         >

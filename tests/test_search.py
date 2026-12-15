@@ -897,6 +897,32 @@ class SearchApiTestCase(unittest.TestCase):
             {ann_1["id"], ann_2["id"]},
         )
 
+    def test_list_sources_archived_only_excludes_active_sources(self):
+        from app.web.routers.sources import router as sources_router
+
+        active_src = self._persist_source("活跃资料", "活跃正文")
+        archived_src = self._persist_source("已归档资料", "归档正文")
+        self.assertTrue(repository.archive_source(archived_src["source"]["id"]))
+
+        only_archived = repository.list_sources(archived_only=True)
+        self.assertEqual([item["id"] for item in only_archived], [archived_src["source"]["id"]])
+
+        app = FastAPI()
+        app.include_router(sources_router, prefix="/api/v1")
+        client = TestClient(app)
+        resp = client.get("/api/v1/sources?archived_only=true")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual([item["id"] for item in body["data"]], [archived_src["source"]["id"]])
+
+        active_resp = client.get("/api/v1/sources")
+        self.assertEqual(active_resp.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in active_resp.json()["data"]],
+            [active_src["source"]["id"]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

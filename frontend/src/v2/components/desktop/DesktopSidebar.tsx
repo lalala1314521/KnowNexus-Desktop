@@ -320,6 +320,7 @@ export function DesktopSidebar() {
       if (location.pathname.startsWith("/sources/")) return true;
       return (
         location.pathname === "/sources" &&
+        !location.search.includes("archived=only") &&
         !location.search.includes("include_archived=true")
       );
     }
@@ -1106,12 +1107,14 @@ export function DesktopSidebar() {
         >
           <div className={cn("flex items-center gap-0.5", collapsed && "flex-col")}>
             <NavLink
-              to="/sources?include_archived=true"
-              title={`归档资料${archivedSourcesCount > 0 ? ` (${archivedSourcesCount})` : ""}`}
-              aria-label="归档资料"
+              to="/sources?archived=only"
+              title={`已归档资料${archivedSourcesCount > 0 ? ` (${archivedSourcesCount})` : ""}`}
+              aria-label="已归档资料"
               className={cn(
                 "h-7 w-7 inline-flex items-center justify-center rounded-lg transition-colors",
-                location.pathname === "/sources" && location.search.includes("include_archived=true")
+                location.pathname === "/sources" &&
+                  (location.search.includes("archived=only") ||
+                    location.search.includes("include_archived=true"))
                   ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
                   : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
               )}

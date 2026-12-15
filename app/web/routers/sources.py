@@ -73,6 +73,7 @@ def list_source_documents(
     space_id: str = "",
     tag: str = "",
     include_archived: bool = False,
+    archived_only: bool = False,
 ):
     init_db()
     return ok(
@@ -82,6 +83,7 @@ def list_source_documents(
                 q.strip(),
                 limit=min(limit, 1000),
                 include_archived=include_archived,
+                archived_only=archived_only,
                 offset=offset,
                 source_type=type.strip(),
                 space_id=space_id.strip(),
