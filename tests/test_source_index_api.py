@@ -144,7 +144,8 @@ class SourceIndexApiTests(unittest.TestCase):
 
         model_contexts = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             model_contexts.append(context)
             return "Synthetic model response; no provider call was made."
 

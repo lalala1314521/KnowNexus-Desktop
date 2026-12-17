@@ -80,7 +80,9 @@ def _next_chunk_start(content: str, start: int, end: int) -> int:
     overlap_start = max(start + 1, end - CHUNK_OVERLAP)
     boundaries = [
         match.end()
-        for match in _PARAGRAPH_BREAK.finditer(content, start + 1, overlap_start + 1)
+        for match in _PARAGRAPH_BREAK.finditer(
+            content, max(start + 1, end - 2 * CHUNK_OVERLAP), overlap_start + 1,
+        )
         if match.end() <= overlap_start
     ]
     next_start = boundaries[-1] if boundaries else overlap_start
@@ -169,6 +171,8 @@ def sample_overview_chunks(
                     b_end = min(total, max(b_start + 1, int((slot + 1) * bucket_size)))
                     if slot == 0:
                         pick = 0
+                    elif slot == per_version - 1:
+                        pick = total - 1
                     else:
                         pick = b_start
                         for idx in range(b_start, b_end):

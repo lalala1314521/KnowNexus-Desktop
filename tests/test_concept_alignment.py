@@ -312,6 +312,38 @@ class ConceptAlignmentTestCase(ConceptDbTestCase):
         restored = client.get("/api/v1/concepts").json()["data"]
         self.assertEqual({item["id"] for item in restored}, {winner_id, loser_id})
 
+    def test_rejected_link_stays_out_of_both_details_and_empty_path(self):
+        a = repository.create_concept("起点")
+        b = repository.create_concept("终点")
+        link_id = repository.create_concept_link(a, b, "related", 0.95, "待审核", source="rule", status="rejected")
+        repository.create_concept_link(a, b, "supports", 0.1, "低分候选", status="pending")
+        client = TestClient(app)
+        for concept in (a, b):
+            details = client.get(f"/api/v1/concepts/{concept}").json()["data"]
+            self.assertNotIn(link_id, [link["id"] for link in details["links"]])
+            self.assertEqual(details["links"], [])
+        path = client.get(f"/api/v1/concepts/{a}/path/{b}").json()["data"]
+        self.assertEqual(path["path"], [])
+        self.assertEqual(path["relations"], [])
+
+    def test_parallel_relations_keep_ids_status_and_no_fabricated_confidence(self):
+        source, _, graph = self._create_source_graph("关系样本", "甲支持乙，甲扩展乙")
+        a, b = repository.create_concept("甲"), repository.create_concept("乙")
+        left, right = repository.add_node(graph, "甲"), repository.add_node(graph, "乙")
+        repository.update_node(left, concept_id=a)
+        repository.update_node(right, concept_id=b)
+        for kind, status in (("supports", "pending"), ("extends", "confirmed")):
+            repository.add_graph_relation(graph, left, right, kind, True, review_status=status)
+        client = TestClient(app)
+        for url in ("/api/v1/galaxy", f"/api/v1/concepts/{a}"):
+            links = client.get(url).json()["data"]["links"]
+            self.assertEqual({(l["relation_type"], l["status"]) for l in links},
+                             {("supports", "pending"), ("extends", "confirmed")})
+            self.assertEqual(len({l["id"] for l in links}), 2)
+            self.assertTrue(all(l.get("confidence") is None for l in links))
+        repository.archive_source(source["id"])
+        self.assertEqual(client.get("/api/v1/galaxy").json()["data"]["links"], [])
+
     def test_galaxy_and_knowledge_path(self):
         graph_a = repository.create_graph(title="笔记A", graph_type="markdown")
         repository.add_node(graph_a, "梯度下降", note="沿负梯度方向更新参数")
@@ -321,8 +353,16 @@ class ConceptAlignmentTestCase(ConceptDbTestCase):
         repository.add_node(graph_b, "交叉熵损失", note="分类任务常用的损失")
         align_graph_nodes(graph_a)
         align_graph_nodes(graph_b)
+        # Offline shared-label suggestions score 0.55, below the default 0.6.
+        # Supply a visible pending edge explicitly to exercise candidate paths.
+        labels = {item["canonical_label"]: item["id"] for item in repository.list_concepts()}
+        repository.create_concept_link(
+            labels["损失函数"], labels["交叉熵损失"], "prerequisite", 0.82, "测试候选", status="pending",
+        )
 
         client = TestClient(app)
+        # Domain computation is an explicit action and not a side effect of GET.
+        self.assertEqual(client.post("/api/v1/domains/refresh").status_code, 200)
         galaxy = client.get("/api/v1/galaxy").json()["data"]
         self.assertGreaterEqual(len(galaxy["concepts"]), 3)
         self.assertGreater(len(galaxy["links"]), 0)

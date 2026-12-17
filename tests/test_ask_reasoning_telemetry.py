@@ -154,6 +154,29 @@ class AskTelemetryIntegrationTest(unittest.TestCase):
         self.patch_db.stop()
         self.directory.cleanup()
 
+    def test_length_stop_is_visible_and_not_remembered_in_both_call_modes(self):
+        class LimitedModel:
+            def stream(self, _messages):
+                yield AIMessageChunk(content="期限为")
+                yield AIMessageChunk(content="", response_metadata={"finish_reason": "length"})
+                yield AIMessageChunk(content="")
+
+        response = AIMessage(content="期限为", response_metadata={"finish_reason": "length"})
+        for streaming in (False, True):
+            with patch("app.services.model_profiles.model_available", return_value=True), \
+                 patch("app.services.knowledge.get_llm", return_value=LimitedModel()), \
+                 patch("app.services.knowledge.invoke_safe", return_value=response), \
+                 patch("app.services.knowledge._remember_ask_turn") as remember:
+                result = answer_question(
+                    "问期限", use_database=False, web_fallback=False,
+                    on_token=(lambda _: None) if streaming else None,
+                )
+            self.assertTrue(result["answer"].startswith("期限为"))
+            self.assertIn("输出上限", result["answer"])
+            self.assertEqual(result["finish_reason"], "length")
+            self.assertTrue(result["partial"])
+            remember.assert_not_called()
+
     def test_answer_question_streams_reasoning_tool_trace_and_context_usage(self):
         events: list[dict] = []
         reason_chunks: list[str] = []

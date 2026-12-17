@@ -239,7 +239,7 @@ interface EdgeAttrs {
   edgeKind: "directed" | "undirected";
   relationType: string;
   label: string;
-  linkId: string;
+  linkIds: string[];
 }
 
 export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanvasProps>(
@@ -347,23 +347,30 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         });
       });
 
-      // Add deduplicated edges
-      const edgePairs = new Set<string>();
-      for (const l of links) {
-        if (!g.hasNode(l.from_concept) || !g.hasNode(l.to_concept)) continue;
-        if (l.from_concept === l.to_concept) continue;
-        const pairKey = `${l.from_concept}__${l.to_concept}`;
-        if (edgePairs.has(pairKey)) continue;
-        edgePairs.add(pairKey);
-        const directed = isDirectedRelation(
-          l.relation_type,
-          l.directed == null ? undefined : Boolean(l.directed),
-        );
-        g.addEdgeWithKey(l.id, l.from_concept, l.to_concept, {
+      // Preserve every source relation while drawing one line per ordered pair.
+      const groups = new Map<string, GalaxyData["links"]>();
+      for (const link of links) {
+        if (!g.hasNode(link.from_concept) || !g.hasNode(link.to_concept)) continue;
+        if (link.from_concept === link.to_concept) continue;
+        const key = JSON.stringify([link.from_concept, link.to_concept]);
+        const group = groups.get(key);
+        if (group) group.push(link);
+        else groups.set(key, [link]);
+      }
+      for (const group of groups.values()) {
+        const first = group[0];
+        const directed = group.some((l) => isDirectedRelation(
+          l.relation_type, l.directed == null ? undefined : Boolean(l.directed),
+        ));
+        const labels = new Set(group.map((link) => {
+          const label = relationTypeLabel(link.relation_type || "related");
+          return link.status === "confirmed" ? label : label + "（待确认）";
+        }));
+        g.addEdgeWithKey(first.id, first.from_concept, first.to_concept, {
           edgeKind: directed ? "directed" : "undirected",
-          relationType: l.relation_type || "related",
-          label: relationTypeLabel(l.relation_type || "related"),
-          linkId: l.id,
+          relationType: first.relation_type || "related",
+          label: [...labels].join(" / "),
+          linkIds: group.map((link) => link.id),
         });
       }
 
@@ -887,8 +894,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         });
         graph.forEachEdge((edge, attrs, source, target) => {
           const inPath =
-            pathEdgeSet.has(attrs.linkId) ||
-            (pathNodeSet.has(source) && pathNodeSet.has(target));
+            attrs.linkIds.some((id) => pathEdgeSet.has(id)) ||
+            (pathEdgeSet.size === 0 && pathNodeSet.has(source) && pathNodeSet.has(target));
           renderer.setEdgeState(edge, { status: inPath ? "path" : "normal" });
         });
       } else if (focusId && graph.hasNode(focusId)) {

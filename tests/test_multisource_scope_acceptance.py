@@ -245,7 +245,8 @@ class MultisourceScopeAcceptanceTests(unittest.TestCase):
 
         model_calls: list[dict[str, str]] = []
 
-        def capture_model(question, context, conversation_context="", check_active=None):
+        def capture_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             model_calls.append({"question": question, "context": context})
             return "Synthetic answer; the real model boundary is disabled."
 
@@ -342,7 +343,8 @@ class MultisourceScopeAcceptanceTests(unittest.TestCase):
 
         captured: dict[str, str] = {}
 
-        def capture_model(question, context, conversation_context="", check_active=None):
+        def capture_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             captured["question"] = question
             captured["context"] = context
             return "Synthetic comparison; only supplied context can support it."

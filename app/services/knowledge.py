@@ -52,6 +52,7 @@ _ASK_SYSTEM = (
 # 覆盖率低于该字符数时触发联网兜底
 _KB_COVERAGE_THRESHOLD = 300
 _ASK_CONTEXT_CHARS = 8000
+_ASK_SOURCE_CANDIDATES = 24
 _ASK_SUBQUERY_RESERVE_CHARS = 720
 _ASK_ANSWER_CONTEXT_CHARS = 14000
 _ASK_THREAD_LIMIT = 64
@@ -296,6 +297,38 @@ def _resolve_ask_scope(
     return source_version_ids, source_scope_id, resolved_fingerprint
 
 
+def _evidence_start(body: str, budget: int, query: str) -> int:
+    """Keep a matching phrase and surrounding conditions when a window must shrink."""
+    if len(body) <= budget or budget <= 0:
+        return 0
+    # Regex offsets refer to the original Unicode text, even when case folding
+    # would change its length. A semantic-only hit keeps its original start.
+    terms = sorted(_query_signals(query), key=lambda term: (-len(term), term))
+    for term in terms[:32]:
+        if len(term) > budget:
+            continue
+        match = re.search(re.escape(term), body, re.IGNORECASE)
+        if match:
+            padding = min(budget // 3, budget - len(term))
+            return max(0, min(len(body) - budget, match.start() - padding))
+    return 0
+
+
+def _uncovered_spans(start: int, end: int, covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Subtract only ranges actually delivered for this exact source version."""
+    uncovered = []
+    cursor = start
+    for left, right in sorted(covered):
+        if left >= end:
+            break
+        if cursor < left:
+            uncovered.append((cursor, left))
+        cursor = max(cursor, right)
+    if cursor < end:
+        uncovered.append((cursor, end))
+    return uncovered
+
+
 def build_knowledge_context_detailed(
     query: str,
     source_version_ids: list[str] | None = None,
@@ -348,6 +381,7 @@ def build_knowledge_context_detailed(
     parts: list[str] = []
     context_chars = 0
     seen_contexts: dict[tuple[object, ...], int] = {}
+    delivered_ranges: dict[str, list[tuple[int, int]]] = {}
 
     def source_precision(source: dict) -> int:
         locator = source.get("locator") or {}
@@ -435,25 +469,49 @@ def build_knowledge_context_detailed(
             available = min(available, max(0, per_source_budget))
         if available <= 0:
             return
-        excerpt = text[:available]
-        header, header_separator, _body_text = text.partition("\n")
+        header, header_separator, body_text = text.partition("\n")
         body_start = len(header) + len(header_separator)
-        delivered_body = excerpt[body_start:] if header_separator else excerpt
-        if not delivered_body.strip():
-            return
-        parts.append(excerpt)
         source = dict(source)
         locator = dict(source.get("locator") or {})
-        if (
-            locator.get("kind") == "source_version_chunk"
-            and locator.get("char_start") is not None
-            and locator.get("char_end") is not None
-        ):
-            locator["char_end"] = min(
-                int(locator["char_end"]),
-                int(locator["char_start"]) + len(delivered_body),
-            )
+        exact = (
+            source_version_id and locator.get("kind") == "source_version_chunk"
+            and locator.get("locator_status") == "exact"
+            and locator.get("char_start") is not None and locator.get("char_end") is not None
+            and header_separator and source.get("type") in {"source_index_chunk", "chunk"}
+        )
+        if exact:
+            start, end = int(locator["char_start"]), int(locator["char_end"])
+            budget = available - body_start
+            if budget <= 0 or end - start != len(body_text):
+                return
+            covered = delivered_ranges.setdefault(source_version_id, [])
+            gaps = _uncovered_spans(start, end, covered)
+            if not gaps:
+                return
+            # Multiple gaps can occur when a wide legacy block contains smaller
+            # indexed hits. Each citation must still cover one contiguous slice.
+            left, right = max(gaps, key=lambda span: (
+                _query_signal_coverage(query, body_text[span[0] - start:span[1] - start]),
+                span[1] - span[0],
+            ))
+            segment = body_text[left - start:right - start]
+            offset = _evidence_start(segment, budget, query)
+            delivered_body = segment[offset:offset + budget]
+            if not delivered_body.strip():
+                return
+            locator["char_start"] = left + offset
+            locator["char_end"] = left + offset + len(delivered_body)
+            covered.append((locator["char_start"], locator["char_end"]))
             source["locator"] = locator
+            if "text" in source:
+                source["text"] = delivered_body[:200]
+            excerpt = header + header_separator + delivered_body
+        else:
+            excerpt = text[:available]
+            delivered_body = excerpt[body_start:] if header_separator else excerpt
+            if not delivered_body.strip():
+                return
+        parts.append(excerpt)
         # Keep the citation payload tied to the exact text delivered to the
         # model. A longer pre-truncation snippet can otherwise point at text
         # that was never part of the answer context.
@@ -468,7 +526,7 @@ def build_knowledge_context_detailed(
         if detailed_search is None:
             source_index_hits = (
                 [] if source_scope_id is not None else source_index.search_source_index_chunks(
-                    query, limit=10, source_version_ids=source_version_ids
+                    query, limit=_ASK_SOURCE_CANDIDATES, source_version_ids=source_version_ids
                 )
             )
             source_index_diagnostics = {}
@@ -476,7 +534,7 @@ def build_knowledge_context_detailed(
         else:
             source_result = detailed_search(
                 query,
-                limit=10,
+                limit=_ASK_SOURCE_CANDIDATES,
                 source_version_ids=source_version_ids,
                 source_scope_id=source_scope_id,
             )
@@ -1487,12 +1545,17 @@ def answer_question(
             "tokens": 0,
         })
         turn_count = history_turns
+    elif llm_meta.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"}:
+        answer += "\n\n> 已达到模型输出上限，回答可能不完整。请缩小问题范围后重试。"
+        turn_count = history_turns
     else:
         turn_count = _remember_ask_turn(history_key, question, answer)
     sources = _prioritize_cited_sources(answer, sources)
     return {
         "question": question,
         "answer": answer,
+        "finish_reason": llm_meta.get("finish_reason"),
+        "partial": llm_meta.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"},
         "reasoning": reasoning_text,
         "reasoning_effort": effective_effort or "medium",
         "context_usage": context_usage,
@@ -1727,6 +1790,12 @@ def ask_llm(
     user = f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}"
     messages = [SystemMessage(content=_ASK_SYSTEM), HumanMessage(content=user)]
 
+    def record_stop(message) -> None:
+        metadata = getattr(message, "response_metadata", None) or {}
+        reason = metadata.get("finish_reason") or metadata.get("stop_reason")
+        if meta_out is not None and reason:
+            meta_out["finish_reason"] = str(reason).lower()
+
     def _run_with_llm(llm) -> tuple[str, str, dict[str, int] | None]:
         answer_parts: list[str] = []
         reason_parts: list[str] = []
@@ -1739,6 +1808,7 @@ def ask_llm(
                     for chunk in llm.stream(messages):
                         if check_active is not None:
                             check_active()
+                        record_stop(chunk)
                         native_reason = _chunk_reasoning(chunk)
                         if native_reason:
                             reason_parts.append(native_reason)
@@ -1788,6 +1858,7 @@ def ask_llm(
                 context="ask",
             )
         )
+        record_stop(response)
         raw_content = _chunk_text(response) if hasattr(response, "content") else str(response)
         native_reason = _chunk_reasoning(response)
         clean_answer, tag_reason = split_think_blocks(raw_content)

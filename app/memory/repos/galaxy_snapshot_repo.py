@@ -679,17 +679,24 @@ def fetch_legacy_links(
     *,
     limit: int,
     min_confidence: float,
+    concept_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return legacy link DTOs, excluding rejected rows, in their old order."""
+    endpoint_filter = ""
+    params: list[Any] = [min_confidence]
+    if concept_id is not None:
+        endpoint_filter = "AND (l.from_concept = ? OR l.to_concept = ?)"
+        params.extend((concept_id, concept_id))
     rows = conn.execute(
-        """SELECT l.*, a.canonical_label AS from_label, b.canonical_label AS to_label
+        f"""SELECT l.*, a.canonical_label AS from_label, b.canonical_label AS to_label
              FROM concept_links l
              JOIN concepts a ON a.id = l.from_concept
              JOIN concepts b ON b.id = l.to_concept
             WHERE l.confidence >= ? AND l.status IS NOT 'rejected'
+              {endpoint_filter}
             ORDER BY l.confidence DESC, l.created_at DESC, l.id ASC
             LIMIT ?""",
-        (min_confidence, limit),
+        (*params, limit),
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -697,8 +704,8 @@ def fetch_legacy_links(
 def fetch_derived_graph_relation_links(
     conn: sqlite3.Connection,
     *,
-    existing_pairs: set[tuple[str, str]],
     limit: int,
+    concept_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Project non-rejected intra-graph semantic relations into concept-level edges.
 
@@ -707,8 +714,13 @@ def fetch_derived_graph_relation_links(
     """
     if limit <= 0:
         return []
+    endpoint_filter = ""
+    params: list[Any] = []
+    if concept_id is not None:
+        endpoint_filter = "AND (na.concept_id = ? OR nb.concept_id = ?)"
+        params.extend((concept_id, concept_id))
     rows = conn.execute(
-        """SELECT r.id, r.graph_id, r.relation_type, r.directed,
+        f"""SELECT r.id, r.graph_id, r.relation_type, r.directed,
                   r.review_status, r.evidence, r.created_at,
                   na.concept_id AS from_concept, nb.concept_id AS to_concept,
                   ca.canonical_label AS from_label, cb.canonical_label AS to_label,
@@ -719,7 +731,9 @@ def fetch_derived_graph_relation_links(
              JOIN graph_nodes nb ON nb.id = r.to_node_id AND nb.graph_id = r.graph_id
              JOIN concepts ca ON ca.id = na.concept_id
              JOIN concepts cb ON cb.id = nb.concept_id
-            WHERE g.archived_at IS NULL
+             LEFT JOIN source_documents d ON d.id = g.source_id
+            WHERE g.archived_at IS NULL AND d.archived_at IS NULL AND d.deleted_at IS NULL
+              {endpoint_filter}
               AND (r.review_status IS NULL OR r.review_status != 'rejected')
               AND na.concept_id IS NOT NULL
               AND nb.concept_id IS NOT NULL
@@ -727,21 +741,14 @@ def fetch_derived_graph_relation_links(
             ORDER BY CASE WHEN r.review_status = 'confirmed' THEN 0 ELSE 1 END,
                      r.created_at DESC, r.id ASC
             LIMIT ?""",
-        (limit * 2,),
+        (*params, limit),
     ).fetchall()
     derived: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set(existing_pairs)
     for row in rows:
         item = dict(row)
         from_c = str(item["from_concept"])
         to_c = str(item["to_concept"])
         rel_type = str(item.get("relation_type") or "related")
-        is_symmetric = rel_type.lower() in SYMMETRIC_RELATION_TYPES or not bool(item.get("directed", 1))
-        key = (from_c, to_c)
-        reverse_key = (to_c, from_c)
-        if key in seen or (is_symmetric and reverse_key in seen):
-            continue
-        seen.add(key)
         status = str(item.get("review_status") or "pending")
         derived.append({
             "id": f"gr:{item['id']}",
@@ -751,7 +758,6 @@ def fetch_derived_graph_relation_links(
             "to_label": item["to_label"],
             "relation_type": rel_type,
             "directed": bool(item.get("directed", 1)),
-            "confidence": 0.92 if status == "confirmed" else 0.78,
             "evidence": str(item.get("evidence") or f"来自脉络《{item.get('graph_title') or ''}》"),
             "source": "graph_relation",
             "status": status,

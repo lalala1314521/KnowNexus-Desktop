@@ -1492,7 +1492,10 @@ export default function GalaxyPage() {
                                 <span className="truncate font-medium text-[var(--ink-primary)]">
                                   {other.canonical_label}
                                 </span>
-                                <Badge variant="brand">{relationTypeLabel(l.relation_type)}</Badge>
+                                <Badge variant="brand">
+                                  {relationTypeLabel(l.relation_type)}
+                                  {l.status === "confirmed" ? " · 已确认" : " · 待确认"}
+                                </Badge>
                               </button>
                             );
                           })}

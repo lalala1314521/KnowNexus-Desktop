@@ -281,6 +281,8 @@ def ask_knowledge(payload: AskRequest):
     return ok({
         "question": payload.question,
         "answer": result["answer"],
+        "finish_reason": result.get("finish_reason"),
+        "partial": result.get("partial", False),
         "reasoning": result.get("reasoning") or "",
         "reasoning_effort": result.get("reasoning_effort"),
         "context_usage": result.get("context_usage"),

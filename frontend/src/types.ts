@@ -254,6 +254,7 @@ export type ConceptDetail = {
   concept: Concept;
   mentions: ConceptMention[];
   links: ConceptLink[];
+  links_truncated?: boolean;
 };
 
 export type ConceptAlignmentReviewState = "pending" | "needs_refresh" | "confirmed" | "rejected" | "superseded";
@@ -349,7 +350,7 @@ export type ConceptLink = {
   to_concept: string;
   relation_type?: string;
   directed?: boolean | 0 | 1;
-  confidence?: number;
+  confidence?: number | null;
   status?: string;
   evidence?: string;
   source?: string;
@@ -408,6 +409,7 @@ export type ConceptPath = {
   path: Array<{ id: string; canonical_label: string; description?: string }>;
   relations: ConceptLink[];
   explanation: string;
+  truncated?: boolean;
 };
 
 export type Domain = { id: string; name: string; color?: string; concept_count?: number };
@@ -808,6 +810,8 @@ export type AskRetrievalDiagnostics = {
 };
 
 export type AskResult = {
+  finish_reason?: string | null;
+  partial?: boolean;
   question: string;
   answer: string;
   reasoning?: string;

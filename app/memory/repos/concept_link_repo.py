@@ -192,7 +192,8 @@ def list_concept_links_for_concept(concept_id: str) -> list[dict]:
                FROM concept_links cl
                JOIN concepts c1 ON c1.id = cl.from_concept
                JOIN concepts c2 ON c2.id = cl.to_concept
-               WHERE cl.from_concept = ? OR cl.to_concept = ?
+               WHERE (cl.from_concept = ? OR cl.to_concept = ?)
+                 AND cl.status IS NOT 'rejected'
                ORDER BY cl.confidence DESC""",
             (concept_id, concept_id),
         ).fetchall()

@@ -160,6 +160,30 @@ def open_overview(
         }
 
 
+def _exploration_links(
+    conn: sqlite3.Connection, *, concept_id: str | None = None,
+) -> tuple[list[dict[str, Any]], bool, int]:
+    """Keep source relation identities. Only the renderer groups parallel lines."""
+    limit = LEGACY_GALAXY_LINK_LIMIT
+    stored = repo.fetch_legacy_links(
+        conn, limit=limit + 1, min_confidence=_validate_confidence(None), concept_id=concept_id,
+    )
+    if len(stored) > limit:
+        return stored[:limit], True, 0
+    remaining = limit - len(stored)
+    derived = repo.fetch_derived_graph_relation_links(
+        conn, limit=remaining + 1, concept_id=concept_id,
+    )
+    return stored + derived[:remaining], len(derived) > remaining, len(derived)
+
+
+def exploration_links(concept_id: str | None = None) -> tuple[list[dict[str, Any]], bool]:
+    """Apply the same review and confidence policy as the legacy canvas."""
+    with _read_transaction() as conn:
+        links, truncated, _ = _exploration_links(conn, concept_id=concept_id)
+    return links, truncated
+
+
 def legacy_galaxy(
     database_path: str | None = None,
     *,
@@ -198,28 +222,11 @@ def legacy_galaxy(
                 if pair:
                     item["source_graph_id"] = pair[0]
                     item["source_graph_title"] = pair[1]
-        links_page = repo.fetch_legacy_links(
-            conn, limit=LEGACY_GALAXY_LINK_LIMIT + 1,
-            min_confidence=min_confidence,
-        )
-        links_truncated = len(links_page) > LEGACY_GALAXY_LINK_LIMIT
-        links = links_page[:LEGACY_GALAXY_LINK_LIMIT]
-        derived_links: list[dict[str, Any]] = []
-        if not links_truncated:
-            existing_pairs = {
-                (str(item["from_concept"]), str(item["to_concept"]))
-                for item in links
-            }
-            remaining = LEGACY_GALAXY_LINK_LIMIT - len(links)
-            if remaining > 0:
-                derived_links = repo.fetch_derived_graph_relation_links(
-                    conn, existing_pairs=existing_pairs, limit=remaining,
-                )
-                links = [*links, *derived_links]
+        links, links_truncated, derived_count = _exploration_links(conn)
         domains = repo.fetch_legacy_domains(conn)
         mastery = {str(item["id"]): item["mastery"] for item in concepts}
         concept_total = int(totals["stored_concepts"])
-        link_total = int(totals["explorable_links"]) + len(derived_links)
+        link_total = int(totals["explorable_links"]) + derived_count
         domain_total = int(totals["stored_domains"])
         truncated = concepts_truncated or links_truncated
         truncation = {

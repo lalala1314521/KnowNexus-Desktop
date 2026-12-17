@@ -154,7 +154,8 @@ class HybridKnowledgeTests(unittest.TestCase):
 
         delivered = {}
 
-        def mock_model(question, context, conversation_context="", check_active=None):
+        def mock_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             delivered["question"] = question
             delivered["context"] = context
             return "synthetic answer"
@@ -315,7 +316,8 @@ class HybridKnowledgeTests(unittest.TestCase):
         def synthetic_context(*_args, **_kwargs):
             return "", [next(calls)], diagnostics
 
-        def synthetic_model(_question, context, conversation_context="", check_active=None):
+        def synthetic_model(_question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             delivered["context"] = context
             return "synthetic answer"
 
@@ -368,7 +370,8 @@ class HybridKnowledgeTests(unittest.TestCase):
 
         observed_history = []
 
-        def synthetic_answer(question, context, conversation_context="", check_active=None):
+        def synthetic_answer(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             observed_history.append(conversation_context)
             return f"answer-{question}"
 
