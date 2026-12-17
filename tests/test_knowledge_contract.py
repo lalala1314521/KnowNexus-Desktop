@@ -60,12 +60,13 @@ class KnowledgeContractValidationTest(unittest.TestCase):
     def test_default_deepseek_model_and_generation_timeout_are_configurable(self):
         with patch.object(config, "DEEPSEEK_CHAT_MODEL", "deepseek-flash"), \
              patch.object(config, "LLM_REQUEST_TIMEOUT", 120), \
-             patch("app.services.model_profiles.active_model_credentials", return_value=("deepseek", "deepseek-flash", config.DEEPSEEK_API_KEY)), \
+             patch("app.services.model_profiles.active_model_configuration",
+                   return_value=("deepseek", "deepseek-flash", "test-only", None)), \
              patch("langchain_deepseek.ChatDeepSeek") as factory:
             get_llm()
         factory.assert_called_once_with(
             model="deepseek-flash",
-            api_key=config.DEEPSEEK_API_KEY,
+            api_key="test-only",
             base_url=config.DEEPSEEK_BASE_URL,
             temperature=0.2,
             max_retries=1,

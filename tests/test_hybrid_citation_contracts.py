@@ -84,7 +84,7 @@ def _unavailable_detail(texts, *, semantic_only=False, batch_size=128):
 
 
 def _capture_model(captured: dict):
-    def ask(question, context, conversation_context="", check_active=None):
+    def ask(question, context, conversation_context="", check_active=None, *, reasoning_effort=None, meta_out=None):
         captured["question"] = question
         captured["context"] = context
         return "fixture answer"
