@@ -102,7 +102,14 @@ class WeatherCurrentRequest(BaseModel):
     timezone: str = Field("auto", min_length=1, max_length=80)
 
 
+class AskFocus(BaseModel):
+    source_version_id: str = Field(..., min_length=1, max_length=64)
+    char_start: int | None = Field(None, ge=0)
+    quote: str = Field(..., min_length=1, max_length=2_000_000)
+
+
 class AskRequest(BaseModel):
+    focus: AskFocus | None = None
     question: str = Field(..., min_length=1, max_length=2000)
     use_database: bool = True
     web_search_enabled: bool = False

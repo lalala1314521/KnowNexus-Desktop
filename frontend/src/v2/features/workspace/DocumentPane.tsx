@@ -202,6 +202,7 @@ export type ReaderMetaSnapshot = {
   annotations: DocumentAnnotation[];
   activeSectionTitle?: string;
   activeSectionContent?: string;
+  activeSectionStart?: number;
   activeSelectionText?: string;
 };
 
@@ -1220,7 +1221,7 @@ export function DocumentPane({
   onToggleZen?: () => void;
   onVersionChange?: (versionId: string) => void;
   onClearLocator?: () => void;
-  onAskSelection?: (selectedText: string) => void;
+  onAskSelection?: (selectedText: string, versionId?: string) => void;
   onSendExcerptToBoard?: (anchor: {
     sourceId: string;
     versionId?: string;
@@ -1590,7 +1591,7 @@ export function DocumentPane({
 
   const activeSectionSlice = useMemo(() => {
     if (!text || sections.length === 0) {
-      return { title: "", content: "" };
+      return { title: "", content: "", start: 0 };
     }
     let idx = sections.findIndex((sec) => sec.offset === activeOffset);
     if (idx < 0) {
@@ -1608,7 +1609,8 @@ export function DocumentPane({
     const end = next ? Math.max(start, Math.min(text.length, next.offset)) : text.length;
     return {
       title: cur.label,
-      content: text.slice(start, end).trim().slice(0, 3500),
+      content: text.slice(start, end),
+      start: start - (text.slice(0, start).match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length ?? 0),
     };
   }, [text, sections, activeOffset]);
 
@@ -1623,6 +1625,7 @@ export function DocumentPane({
       annotations,
       activeSectionTitle: activeSectionSlice.title || undefined,
       activeSectionContent: activeSectionSlice.content || undefined,
+      activeSectionStart: activeSectionSlice.start,
       activeSelectionText: activeSelectionText || undefined,
     });
   }, [
@@ -1634,6 +1637,7 @@ export function DocumentPane({
     annotations,
     activeSectionSlice.title,
     activeSectionSlice.content,
+    activeSectionSlice.start,
     activeSelectionText,
     onReaderMetaChange,
   ]);
@@ -2270,7 +2274,7 @@ export function DocumentPane({
       preferredPlacement: "above",
     });
 
-    setActiveSelectionText(selectedText.slice(0, 1200));
+    setActiveSelectionText(selectedText);
     setSelectionPopup({
       text: selectedText.slice(0, 600),
       anchor,
@@ -2448,7 +2452,9 @@ export function DocumentPane({
 
   const computeOffsets = (quoteText: string): { charStart: number | null; charEnd: number | null } => {
     const matchIdx = text ? text.indexOf(quoteText) : -1;
-    if (matchIdx < 0) return { charStart: null, charEnd: null };
+    if (matchIdx < 0 || text.indexOf(quoteText, matchIdx + 1) !== -1) {
+      return { charStart: null, charEnd: null };
+    }
     const charStart = Array.from(text.slice(0, matchIdx)).length;
     return { charStart, charEnd: charStart + Array.from(quoteText).length };
   };
@@ -3570,11 +3576,11 @@ export function DocumentPane({
                 <button
                   type="button"
                   onClick={() => {
-                    const q = selectionPopup.text;
+                    const q = activeSelectionText || selectionPopup.text;
                     window.getSelection()?.removeAllRanges();
                     setSelectionPopup(null);
                     setActiveSelectionText("");
-                    onAskSelection(q);
+                    onAskSelection(q, activeVersionId);
                   }}
                   className="inline-flex items-center gap-1 px-2.5 h-6 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium whitespace-nowrap"
                 >

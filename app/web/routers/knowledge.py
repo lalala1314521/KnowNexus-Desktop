@@ -67,6 +67,7 @@ def _raw_ask_request_fingerprint(payload: AskRequest) -> str:
         "thread_id": payload.thread_id,
         "source_version_ids": payload.source_version_ids,
         "source_scope_id": payload.source_scope_id,
+        "focus": payload.focus.model_dump() if payload.focus else None,
     }
     encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -273,6 +274,7 @@ def ask_knowledge(payload: AskRequest):
             source_scope_id=source_scope_id,
             scope_fingerprint=_scope_fingerprint,
             reasoning_effort=payload.reasoning_effort,
+            **({"focus": payload.focus.model_dump()} if payload.focus else {}),
         )
     except ScopeError as e:
         raise ApiError(str(e), status=e.status) from e
@@ -399,6 +401,7 @@ def ask_knowledge_async(payload: AskRequest):
             reasoning_effort=payload.reasoning_effort,
             on_reasoning=on_reasoning,
             on_context=on_context,
+            **({"focus": payload.focus.model_dump()} if payload.focus else {}),
         )
         check_active()
         result["question"] = payload.question

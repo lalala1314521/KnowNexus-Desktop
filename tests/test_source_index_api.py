@@ -58,6 +58,48 @@ class SourceIndexApiTests(unittest.TestCase):
         source_index.ensure_source_index(stored["version"]["id"])
         return stored
 
+    def test_focused_ask_uses_the_complete_verified_range_in_both_entry_points(self):
+        prefix = "🌱 Other chapter: not permitted.\n"
+        section = "# Chapter\n" + "原文。" * 1400 + "Only if approved."
+        version = self._persist("chapter", prefix + section + "\nNext chapter: excluded.")["version"]["id"]
+        request = {
+            "question": "What is the requirement?",
+            "source_version_ids": [version],
+            "focus": {"source_version_id": version, "char_start": len(prefix), "quote": section},
+        }
+        with patch("app.services.knowledge.ask_llm", return_value="test") as ask, \
+             patch("app.services.knowledge._web_retrieval") as web, \
+             patch("app.web.routers.knowledge.start_job", return_value="focused-job") as start:
+            response = self.client.post("/api/v1/ask", json=request)
+            self.assertEqual(response.status_code, 200, response.text[:200])
+            data = response.json()["data"]
+            self.assertEqual(self.client.post("/api/v1/ask/async", json=request).status_code, 200)
+            async_data = start.call_args.args[0]()
+            self.assertEqual(ask.call_count, 2)
+            for call in ask.call_args_list:
+                self.assertEqual(call.args[0], request["question"])
+                self.assertIn(section, call.args[1])
+                self.assertNotIn("not permitted", call.args[1])
+                self.assertNotIn("excluded", call.args[1])
+            web.assert_not_called()
+            for result in (data, async_data):
+                loc = result["sources"][0]["locator"]
+                self.assertEqual((loc["char_start"], loc["char_end"]), (len(prefix), len(prefix + section)))
+
+    def test_focus_fails_closed_on_mismatch_ambiguity_and_wrong_version(self):
+        version = self._persist("ambiguous", "duplicate 🌱 duplicate")["version"]["id"]
+        for focus in (
+            {"source_version_id": version, "quote": "duplicate"},
+            {"source_version_id": version, "quote": "different", "char_start": 0},
+            {"source_version_id": "other", "quote": "duplicate", "char_start": 0},
+        ):
+            with patch("app.services.knowledge.ask_llm", return_value="test") as ask:
+                response = self.client.post("/api/v1/ask", json={
+                    "question": "which", "source_version_ids": [version], "focus": focus,
+                })
+                self.assertEqual(response.status_code, 409)
+                ask.assert_not_called()
+
     def test_index_status_and_force_rebuild_routes_validate_source_version_pair(self):
         stored = self._persist("route-source", "route-sapphire-194 原文证据。")
         source_id = stored["source"]["id"]

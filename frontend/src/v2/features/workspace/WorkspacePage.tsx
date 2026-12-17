@@ -33,7 +33,7 @@ import {
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../../api";
-import type { GraphNode } from "../../../types";
+import type { AskFocus, GraphNode } from "../../../types";
 import {
   useGraphDetailQuery,
   useGraphsQuery,
@@ -177,7 +177,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const [showDocPane, setShowDocPane] = useState(mode === "source");
   const [mobileTab, setMobileTab] = useState<"doc" | "ask">(mode === "source" ? "doc" : "ask");
-  const [selectionAsk, setSelectionAsk] = useState<{ id: number; prompt: string } | null>(null);
+  const [selectionAsk, setSelectionAsk] = useState<{ id: number; prompt: string; focus?: AskFocus } | null>(null);
   const [draggingSplit, setDraggingSplit] = useState(false);
 
   // Reader island bridge state
@@ -896,18 +896,22 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   };
 
   const handleAskSelection = useCallback(
-    (quoted: string) => {
+    (quoted: string, versionId?: string) => {
       if (zenMode) setZenMode(false);
-      const snippet = quoted.replace(/\s+/g, " ").trim();
-      const prompt = `请解释原文中这段内容的核心含义，并说明它在本资料里的作用：\n\n> ${snippet}`;
-      setSelectionAsk({ id: Date.now(), prompt });
+      const version = versionId || readerMeta?.versionId;
+      if (!version || !quoted.trim()) return;
+      setSelectionAsk({
+        id: Date.now(),
+        prompt: "请解释所选原文的核心含义及适用条件。",
+        focus: { source_version_id: version, quote: quoted.trim() },
+      });
       if (mode === "source") {
         openIsland("ask");
       } else {
         setMobileTab("ask");
       }
     },
-    [mode, zenMode, setZenMode, openIsland],
+    [readerMeta?.versionId, mode, zenMode, setZenMode, openIsland],
   );
 
   const handleDropSelectionToNotes = useCallback(
@@ -945,10 +949,10 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const askSectionContext = useMemo(() => {
     const title = readerMeta?.activeSectionTitle?.trim() ?? "";
-    const content = readerMeta?.activeSectionContent?.trim() ?? "";
-    if (!title || !content) return null;
-    return { title, content };
-  }, [readerMeta?.activeSectionTitle, readerMeta?.activeSectionContent]);
+    const content = readerMeta?.activeSectionContent ?? "";
+    if (!title || !content.trim() || !readerMeta?.versionId) return null;
+    return { title, content, start: readerMeta.activeSectionStart, versionId: readerMeta.versionId };
+  }, [readerMeta?.activeSectionTitle, readerMeta?.activeSectionContent, readerMeta?.activeSectionStart, readerMeta?.versionId]);
 
   const askSelectionText = readerMeta?.activeSelectionText?.trim() || null;
 

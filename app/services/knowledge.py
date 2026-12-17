@@ -1050,6 +1050,49 @@ def _active_model_descriptor() -> tuple[str, str]:
         return "local", "offline-fallback"
 
 
+def _focused_evidence(passage: dict, question: str, budget: int) -> tuple[str, list[dict]]:
+    """Rank bounded slices within a verified reader range, never the whole document."""
+    from app.services.chunking import chunk_content
+
+    text = passage["text"]
+    header = "[聚焦原文]\n"
+    if len(text) + len(header) <= budget:
+        windows = [{"char_start": 0, "text": text}]
+    else:
+        windows = chunk_content(text, max_chars=1200, overlap_ratio=0)
+        if _is_overview_question(question):
+            windows = [windows[0], windows[-1], *windows[1:-1]]
+        else:
+            windows.sort(key=lambda w: _query_signal_coverage(question, w["text"]), reverse=True)
+
+    used = 0
+    sources = []
+    for window in windows:
+        body = window["text"]
+        remaining = budget - used - len(header) - (2 if sources else 0)
+        if remaining <= 0:
+            break
+        offset = _evidence_start(body, remaining, question)
+        excerpt = body[offset:offset + remaining]
+        if not excerpt.strip():
+            continue
+        start = passage["char_start"] + window["char_start"] + offset
+        end = start + len(excerpt)
+        sources.append({
+            "type": "chunk",
+            "id": f"focus-{passage['source_version_id']}-{start}-{end}",
+            "source_id": passage["source_id"], "source_version_id": passage["source_version_id"],
+            "version_number": passage["version_number"], "title": passage["title"],
+            "locator": {
+                "kind": "source_version_chunk", "locator_status": "exact",
+                "char_start": start, "char_end": end,
+            },
+            "context_excerpt": header + excerpt, "snippet": excerpt[:240],
+        })
+        used += len(header) + len(excerpt) + (2 if len(sources) > 1 else 0)
+    return "\n\n".join(item["context_excerpt"] for item in sources), sources
+
+
 def answer_question(
     question: str,
     use_database: bool = True,
@@ -1066,6 +1109,7 @@ def answer_question(
     on_reasoning: Callable[[str], None] | None = None,
     on_context: Callable[[dict], None] | None = None,
     force_web_search: bool = False,
+    focus: dict | None = None,
 ) -> dict:
     """混合 RAG 问答：知识库检索 → 覆盖率不足时联网兜底 → LLM 综合回答。
 
@@ -1100,12 +1144,22 @@ def answer_question(
         source_scope_id=source_scope_id,
         scope_fingerprint_hint=scope_fingerprint,
     )
+    passage = None
+    if focus is not None:
+        if not use_database:
+            raise ScopeError("聚焦原文需要启用资料检索。", status=400)
+        from app.memory.repos.source_repo import read_focused_passage
+
+        passage = read_focused_passage(focus, source_version_ids, source_scope_id)
     thread_key = _normalize_thread_id(thread_id)
     history_key = (
         bind_ask_thread_scope(thread_key, resolved_scope_fingerprint)
         if thread_key is not None
         else None
     )
+    # Prior turns can contain claims from outside the requested passage.
+    if passage is not None:
+        history_key = None
     conversation, history_turns = _conversation_context_with_count(history_key)
     sources: list[dict] = []
     parts: list[str] = []
@@ -1131,7 +1185,9 @@ def answer_question(
                             "indexed_versions": 0, "semantic_versions": 0},
         "legacy_candidate_counts": {},
     }
-    planned_queries = retrieval_queries(question)[:max_subqueries] if use_database else [question]
+    planned_queries = (
+        retrieval_queries(question)[:max_subqueries] if use_database and passage is None else [question]
+    )
     plan_parts = [f"思考强度：{effort_label}"]
     if use_database:
         plan_parts.append(f"拆解 {len(planned_queries)} 个检索子句")
@@ -1154,7 +1210,18 @@ def answer_question(
     })
 
     kb_started = time.perf_counter()
-    if use_database:
+    if passage is not None:
+        kb_context, sources = _focused_evidence(passage, question, context_budget_limit)
+        retrieval_diagnostics.update({
+            "lexical_backend": "focused_passage", "scope_versions": 1,
+            "candidate_counts": {"delivered": len(sources)},
+        })
+        sampled = sum(len(s["context_excerpt"].partition("\n")[2]) for s in sources) < len(passage["text"])
+        if sampled:
+            retrieval_diagnostics["degraded_reasons"].append("focus_sampled")
+        scope_label = "聚焦范围内的部分原文" if sampled else "聚焦原文"
+        parts.append(f"## {scope_label}\n{kb_context}")
+    elif use_database:
         context_blocks: list[str] = []
         seen_evidence: set[tuple] = set()
         context_chars = 0
@@ -1293,6 +1360,8 @@ def answer_question(
     ann_sources = [s for s in sources if s.get("type") == "source_annotation"]
     graph_sources = [s for s in sources if s.get("type") in ("graph", "node", "memory")]
     mode_label = "向量+词法混合" if retrieval_diagnostics.get("semantic_available") else "FTS5 词法索引"
+    if passage is not None:
+        mode_label = "聚焦原文抽样" if sampled else "聚焦原文"
 
     if use_database:
         chunk_items = _dedupe_labels([_format_source_trace_label(s) for s in chunk_sources], limit=6)

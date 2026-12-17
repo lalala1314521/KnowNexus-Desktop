@@ -199,6 +199,41 @@ def get_version(version_id: str) -> dict | None:
         conn.close()
 
 
+def read_focused_passage(
+    focus: dict, source_version_ids: list[str] | None, source_scope_id: str | None,
+) -> dict:
+    """Validate a reader selection against the original text inside its pinned scope."""
+    from app.memory.repos.source_scope_repo import ScopeError, scope_sql
+
+    conn = get_connection()
+    try:
+        predicate, args = scope_sql(
+            conn, source_version_ids=source_version_ids, source_scope_id=source_scope_id,
+        )
+        row = conn.execute(
+            f"""SELECT v.id AS source_version_id, v.source_id, v.version_number, v.parsed_content, d.title
+                FROM source_versions v JOIN source_documents d ON d.id = v.source_id
+                WHERE v.id = ? AND v.parse_status = 'ready' AND d.deleted_at IS NULL AND ({predicate})""",
+            (focus["source_version_id"], *args),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise ScopeError("当前阅读版本不在问答范围内，请重新选择资料。")
+    result = dict(row)
+    text = result.pop("parsed_content") or ""
+    quote = focus["quote"]
+    start = focus.get("char_start")
+    if start is None:
+        start = text.find(quote)
+        if start >= 0 and text.find(quote, start + 1) >= 0:
+            raise ScopeError("划词片段在原文中多次出现，请扩大选区后重试。")
+    end = start + len(quote)
+    if not quote.strip() or start < 0 or text[start:end] != quote:
+        raise ScopeError("聚焦内容与当前版本原文不一致，请刷新或重新选取。")
+    return {**result, "text": text[start:end], "char_start": start, "char_end": end}
+
+
 def list_source_object_references() -> list[dict]:
     """Return managed object identities without loading parsed source content."""
     conn = get_connection()

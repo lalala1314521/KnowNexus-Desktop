@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api, createAskRequestId } from "../../api";
 import type {
   AskContextUsage,
+  AskFocus,
   AskReasoningEffort,
   AskResult,
   AskTraceStep,
@@ -85,7 +86,7 @@ export type V2AskRuntime = {
   liveContextUsage: AskContextUsage | null;
   error: string;
   lastQuestion: string;
-  lastPromptOverride?: string;
+  lastFocus?: AskFocus;
   lastFocusLabel?: string;
   startedAt: number | null;
 };
@@ -488,7 +489,7 @@ type AskStoreState = {
     options?: {
       isRetry?: boolean;
       replaceFromIndex?: number;
-      promptOverride?: string;
+      focus?: AskFocus;
       focusLabel?: string;
     },
   ) => Promise<void>;
@@ -731,7 +732,6 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
 
       const isRetry = options?.isRetry === true;
       const replaceFromIndex = options?.replaceFromIndex;
-      const promptToSend = options?.promptOverride?.trim() || question;
       const focusLabel = options?.focusLabel?.trim() || undefined;
 
       setThreadRuntime(threadId, () => ({
@@ -743,7 +743,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         liveContextUsage: null,
         error: "",
         lastQuestion: question,
-        lastPromptOverride: promptToSend !== question ? promptToSend : undefined,
+        lastFocus: options?.focus,
         lastFocusLabel: focusLabel,
         startedAt: Date.now(),
       }));
@@ -797,7 +797,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         }));
 
         const started = await api.askAsync(
-          promptToSend,
+          question,
           true,
           controller.signal,
           threadId,
@@ -806,6 +806,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
           requestId,
           sourceScopeId,
           reasoningEffort,
+          options?.focus,
         );
 
         let finalResult: AskResult | null = null;
@@ -842,7 +843,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
               ...IDLE_ASK_RUNTIME,
               status: "cancelled",
               lastQuestion: cur.lastQuestion,
-              lastPromptOverride: cur.lastPromptOverride,
+              lastFocus: cur.lastFocus,
               lastFocusLabel: cur.lastFocusLabel,
             }));
             return;
@@ -889,7 +890,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
               ...IDLE_ASK_RUNTIME,
               status: "cancelled",
               lastQuestion: cur.lastQuestion,
-              lastPromptOverride: cur.lastPromptOverride,
+              lastFocus: cur.lastFocus,
               lastFocusLabel: cur.lastFocusLabel,
             }));
           } else {
@@ -898,7 +899,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
               status: "error",
               error: "请求超时或已中止，请重试。",
               lastQuestion: cur.lastQuestion,
-              lastPromptOverride: cur.lastPromptOverride,
+              lastFocus: cur.lastFocus,
               lastFocusLabel: cur.lastFocusLabel,
             }));
           }
@@ -908,7 +909,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
             status: "error",
             error: errorMessage(err, "问答请求失败，请检查模型配置或后端连接"),
             lastQuestion: cur.lastQuestion,
-            lastPromptOverride: cur.lastPromptOverride,
+            lastFocus: cur.lastFocus,
             lastFocusLabel: cur.lastFocusLabel,
           }));
         }

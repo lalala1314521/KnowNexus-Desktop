@@ -809,6 +809,12 @@ export type AskRetrievalDiagnostics = {
   legacy_candidate_counts?: Record<string, number>;
 };
 
+export type AskFocus = {
+  source_version_id: string;
+  char_start?: number;
+  quote: string;
+};
+
 export type AskResult = {
   finish_reason?: string | null;
   partial?: boolean;

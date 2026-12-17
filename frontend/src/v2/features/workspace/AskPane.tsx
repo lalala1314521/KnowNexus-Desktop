@@ -33,7 +33,7 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
-import type { AskReasoningEffort, SourceSummary } from "../../../types";
+import type { AskFocus, AskReasoningEffort, SourceSummary } from "../../../types";
 import { useGraphDetailQuery, useGraphsQuery, useModelsQuery } from "../../api/queries";
 import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
@@ -533,13 +533,13 @@ export function AskPane({
   onSelectSession: (threadId: string) => void;
   onNewSession: (scope: V2AskScope) => void;
   onOpenCitation: (citation: V2Citation) => void;
-  incomingPrompt?: { id: number; prompt: string } | null;
+  incomingPrompt?: { id: number; prompt: string; focus?: AskFocus } | null;
   onConsumeIncomingPrompt?: () => void;
   showSourceToggle?: boolean;
   sourcePaneOpen?: boolean;
   onToggleSourcePane?: () => void;
   activeDoc?: { sourceId: string; versionId?: string } | null;
-  activeSectionContext?: { title: string; content: string } | null;
+  activeSectionContext?: { title: string; content: string; start?: number; versionId: string } | null;
   activeSelectionText?: string | null;
   onBoardCardsCreated?: (boardId: string) => void;
 }) {
@@ -727,31 +727,34 @@ export function AskPane({
 
   const focusTarget = useMemo(() => {
     const selection = (activeSelectionText ?? "").trim();
-    if (selection.length >= 3) {
+    const version = activeSectionContext?.versionId ?? activeDoc?.versionId;
+    if (selection.length >= 3 && version) {
       return {
         kind: "selection" as const,
         pillLabel: "聚焦划词",
         badgeLabel: "当前划词",
         tooltip: `仅聚焦当前划词片段提问（${selection.length} 字），减少全篇检索噪音`,
-        buildPrompt: (q: string) =>
-          `【当前聚焦划词片段】\n${selection.slice(0, 1500)}\n\n用户问题：${q}`,
+        focus: { source_version_id: version, quote: selection } satisfies AskFocus,
       };
     }
     const secTitle = (activeSectionContext?.title ?? "").trim();
-    const secContent = (activeSectionContext?.content ?? "").trim();
-    if (secTitle && secContent) {
+    const secContent = activeSectionContext?.content ?? "";
+    if (secTitle && secContent && activeSectionContext) {
       const shortTitle = secTitle.length > 10 ? `${secTitle.slice(0, 10)}…` : secTitle;
       return {
         kind: "section" as const,
         pillLabel: `聚焦当前章节（${shortTitle}）`,
         badgeLabel: `章节：${secTitle}`,
         tooltip: `仅聚焦当前章节《${secTitle}》（${secContent.length} 字）提问，减少全篇检索噪音`,
-        buildPrompt: (q: string) =>
-          `【当前聚焦章节：《${secTitle}》】\n${secContent.slice(0, 3500)}\n\n用户问题：${q}`,
+        focus: {
+          source_version_id: activeSectionContext.versionId,
+          char_start: activeSectionContext.start,
+          quote: secContent,
+        } satisfies AskFocus,
       };
     }
     return null;
-  }, [activeSelectionText, activeSectionContext]);
+  }, [activeSelectionText, activeSectionContext, activeDoc?.versionId]);
 
   const filteredScopeSources = useMemo(() => {
     const q = scopeSearch.trim().toLowerCase();
@@ -812,8 +815,16 @@ export function AskPane({
     consumedPromptIdRef.current = incomingPrompt.id;
     onConsumeIncomingPrompt?.();
     if (runStatus === "running" || runStatus === "cancelling") {
+      if (incomingPrompt.focus) {
+        pushToast({ kind: "info", title: "请在当前回答结束后重新选择原文提问。" });
+        return;
+      }
       handleDraftChange(incomingPrompt.prompt);
       textareaRef.current?.focus();
+    } else if (incomingPrompt.focus) {
+      void storeSubmitQuestion(session.threadId, incomingPrompt.prompt, {
+        focus: incomingPrompt.focus, focusLabel: "当前划词",
+      });
     } else {
       void submitQuestion(incomingPrompt.prompt);
     }
@@ -884,11 +895,9 @@ export function AskPane({
       setEditingTurnId(null);
       setEditingTurnDraft("");
 
-      const promptOverride = isRetry
-        ? runtime.lastPromptOverride
-        : focusContextEnabled && focusTarget
-          ? focusTarget.buildPrompt(question)
-          : undefined;
+      const focus = isRetry
+        ? runtime.lastFocus
+        : focusContextEnabled ? focusTarget?.focus : undefined;
       const focusLabel = isRetry
         ? runtime.lastFocusLabel
         : focusContextEnabled && focusTarget
@@ -898,7 +907,7 @@ export function AskPane({
       await storeSubmitQuestion(session.threadId, question, {
         isRetry,
         replaceFromIndex,
-        promptOverride,
+        focus,
         focusLabel,
       });
     },
@@ -908,7 +917,7 @@ export function AskPane({
       storeSubmitQuestion,
       focusContextEnabled,
       focusTarget,
-      runtime.lastPromptOverride,
+      runtime.lastFocus,
       runtime.lastFocusLabel,
     ],
   );
