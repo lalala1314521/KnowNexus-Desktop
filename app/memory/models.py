@@ -341,6 +341,7 @@ DDL_STATEMENTS = [
         source_name    TEXT,
         tags           TEXT,
         archived_at    TIMESTAMP,
+        deleted_at     TIMESTAMP,
         created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )

@@ -33,16 +33,22 @@ def get_or_create_source(
     database_path = persisted_job.get("_database_path") if persisted_job else None
     conn = get_connection(database_path)
     try:
+        # Serialize identity lookup with archive/reimport and preserve the archived
+        # document's ID, versions and references when its name is reused.
+        conn.execute("BEGIN IMMEDIATE")
         if persisted_job:
-            conn.execute("BEGIN IMMEDIATE")
             from app.memory.repos.generation_write_guard import assert_generation_core_write
 
             assert_generation_core_write(conn, job=persisted_job)
         row = conn.execute("SELECT * FROM source_documents WHERE canonical_key = ?", (canonical_key,)).fetchone()
         if row:
-            if persisted_job:
+            if row["archived_at"] is None and row["deleted_at"] is None:
                 conn.commit()
-            return _source(dict(row))
+                return _source(dict(row))
+            conn.execute(
+                "UPDATE source_documents SET canonical_key = ? WHERE id = ?",
+                (f"retired:{uuid.uuid4().hex}", row["id"]),
+            )
         source_id = uuid.uuid4().hex[:16]
         now = datetime.now().isoformat()
         conn.execute(
@@ -283,6 +289,7 @@ def list_sources(
     try:
         clauses = []
         params: list = []
+        clauses.append("d.deleted_at IS NULL")
         if archived_only:
             clauses.append("d.archived_at IS NOT NULL")
         elif not include_archived:
@@ -426,10 +433,10 @@ def get_library_overview() -> dict:
     conn = get_connection()
     try:
         sources = int(
-            conn.execute("SELECT COUNT(*) FROM source_documents WHERE archived_at IS NULL").fetchone()[0]
+            conn.execute("SELECT COUNT(*) FROM source_documents WHERE archived_at IS NULL AND deleted_at IS NULL").fetchone()[0]
         )
         archived_sources = int(
-            conn.execute("SELECT COUNT(*) FROM source_documents WHERE archived_at IS NOT NULL").fetchone()[0]
+            conn.execute("SELECT COUNT(*) FROM source_documents WHERE archived_at IS NOT NULL AND deleted_at IS NULL").fetchone()[0]
         )
         notes = int(
             conn.execute("SELECT COUNT(*) FROM standalone_notes WHERE deleted_at IS NULL").fetchone()[0]
@@ -472,7 +479,7 @@ def restore_source(source_id: str) -> bool:
     conn = get_connection()
     try:
         cursor = conn.execute(
-            "UPDATE source_documents SET archived_at = NULL, updated_at = updated_at WHERE id = ?",
+            "UPDATE source_documents SET archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL",
             (source_id,),
         )
         conn.commit()
@@ -482,13 +489,22 @@ def restore_source(source_id: str) -> bool:
 
 
 def list_archived_sources(*, limit: int = 200) -> list[dict]:
+    return _list_inactive_sources(deleted=False, limit=limit)
+
+
+def list_deleted_sources(*, limit: int = 200) -> list[dict]:
+    return _list_inactive_sources(deleted=True, limit=limit)
+
+
+def _list_inactive_sources(*, deleted: bool, limit: int) -> list[dict]:
+    condition = "deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL"
     conn = get_connection()
     try:
         rows = conn.execute(
-            """SELECT id, title, source_type, source_name, archived_at, updated_at
+            f"""SELECT id, title, source_type, source_name, archived_at, deleted_at, updated_at
                FROM source_documents
-               WHERE archived_at IS NOT NULL
-               ORDER BY archived_at DESC, id DESC
+               WHERE archived_at IS NOT NULL AND {condition}
+               ORDER BY COALESCE(deleted_at, archived_at) DESC, id DESC
                LIMIT ?""",
             (int(limit),),
         ).fetchall()
@@ -502,7 +518,7 @@ def restore_archived_source(source_id: str) -> bool:
     conn = get_connection()
     try:
         cursor = conn.execute(
-            "UPDATE source_documents SET archived_at = NULL WHERE id = ? AND archived_at IS NOT NULL",
+            "UPDATE source_documents SET archived_at = NULL, deleted_at = NULL WHERE id = ? AND archived_at IS NOT NULL",
             (source_id,),
         )
         conn.commit()
@@ -601,13 +617,13 @@ def delete_source_version(version_id: str) -> bool:
 
 
 def purge_archived_source(source_id: str) -> bool:
-    """Permanently delete an archived source, its FTS5 index rows, and unreferenced originals."""
+    """Permanently delete an explicitly deleted source, its FTS5 index rows, and unreferenced originals."""
     orphan_keys: set[str] = set()
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT id FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
+            "SELECT id FROM source_documents WHERE id = ? AND archived_at IS NOT NULL AND deleted_at IS NOT NULL",
             (source_id,),
         ).fetchone()
         if not row:
@@ -633,7 +649,7 @@ def purge_archived_source(source_id: str) -> bool:
         )
         source_index_repo.delete_fts_for_versions(conn, version_ids)
         cursor = conn.execute(
-            "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
+            "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL AND deleted_at IS NOT NULL",
             (source_id,),
         )
         if cursor.rowcount > 0 and candidate_keys:
@@ -659,8 +675,8 @@ def purge_expired_archived_sources(cutoff_iso: str) -> int:
         conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
             """SELECT id FROM source_documents
-               WHERE archived_at IS NOT NULL
-                 AND REPLACE(SUBSTR(archived_at, 1, 19), 'T', ' ') < ?""",
+               WHERE archived_at IS NOT NULL AND deleted_at IS NOT NULL
+                 AND datetime(deleted_at) < datetime(?)""",
             (cutoff_iso,),
         ).fetchall()
         ids = [str(row["id"]) for row in rows]
@@ -689,7 +705,7 @@ def purge_expired_archived_sources(cutoff_iso: str) -> int:
                 (sid, sid),
             )
             conn.execute(
-                "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL",
+                "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL AND deleted_at IS NOT NULL",
                 (sid,),
             )
         if candidate_keys:

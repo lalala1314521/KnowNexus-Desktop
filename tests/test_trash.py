@@ -166,7 +166,7 @@ class TrashTestCase(unittest.TestCase):
         response = self.client.delete("/api/v1/trash/unknown/xyz")
         self.assertEqual(response.status_code, 400)
 
-    def test_archived_source_and_graph_appear_in_trash_and_restore(self) -> None:
+    def test_archived_source_stays_out_of_trash_and_legacy_restore_still_works(self) -> None:
         graph_id = repository.create_graph(
             title="待归档线索白板",
             description="用于回收站验证",
@@ -178,7 +178,8 @@ class TrashTestCase(unittest.TestCase):
 
         items = self._trash_items()
         types_by_id = {item["id"]: item["type"] for item in items}
-        self.assertEqual(types_by_id.get(self.source_id), "source")
+        self.assertNotIn(self.source_id, types_by_id)
+        self.assertEqual(self.client.delete(f"/api/v1/trash/source/{self.source_id}").status_code, 404)
         self.assertEqual(types_by_id.get(graph_id), "graph")
 
         self.assertEqual(
@@ -196,6 +197,40 @@ class TrashTestCase(unittest.TestCase):
         self.assertTrue(repository.archive_graph(graph_id))
         self.assertEqual(self.client.delete(f"/api/v1/trash/graph/{graph_id}").status_code, 200)
         self.assertIsNone(repository.get_graph(graph_id))
+
+    def test_archived_source_survives_expiry_empty_trash_and_same_name_import(self) -> None:
+        from app.services.source_storage import object_path, persist_source
+        from app.web.routers.trash import run_startup_trash_purge
+
+        def upload(body):
+            return persist_source(
+                source_type="TXT", title="sample", source_name="sample.txt",
+                content=body, raw=body.encode(), original_filename="sample.txt",
+            )
+
+        original = upload("original")
+        self.source_id = original["source"]["id"]
+        self.version_id = original["version"]["id"]
+        annotation_id = self._create_annotation()
+        self.assertTrue(repository.archive_source(self.source_id))
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE source_documents SET archived_at='2000-01-01' WHERE id=?", (self.source_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        latest = upload("new edition")
+        self.assertNotEqual(latest["source"]["id"], self.source_id)
+        self.assertEqual(upload("new edition")["version"]["id"], latest["version"]["id"])
+        self.assertEqual(run_startup_trash_purge(), 0)
+        self.assertEqual(self.client.post("/api/v1/trash/purge-expired?days=30").json()["data"]["purged"], 0)
+        self.assertEqual(self.client.delete("/api/v1/trash?confirm=true").json()["data"]["purged"], 0)
+        self.assertEqual(self.client.post(f"/api/v1/sources/{self.source_id}/restore").status_code, 200)
+        for record in (original, latest):
+            version = record["version"]
+            self.assertEqual(object_path(version["object_key"]).read_bytes(), version["parsed_content"].encode())
+        items = self.client.get(f"/api/v1/sources/{self.source_id}/annotations").json()["data"]
+        self.assertIn(annotation_id, [item["id"] for item in items])
 
     def test_space_restore_returns_409_on_active_name_conflict(self) -> None:
         first = self.client.post(

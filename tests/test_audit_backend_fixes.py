@@ -625,23 +625,30 @@ class Audit20PurgeCleansFtsAndOrphansTests(_IsolatedBackendMixin, unittest.TestC
         self.assertGreater(self._fts_count_for_version(s_b["version"]["id"]), 0)
         self.assertGreater(self._fts_count_for_version(s_c["version"]["id"]), 0)
 
+        def mark_deleted(source_id):
+            self.assertTrue(source_repo.archive_source(source_id))
+            self.assertFalse(source_repo.purge_archived_source(source_id))
+            with closing(get_connection()) as conn:
+                conn.execute("UPDATE source_documents SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?", (source_id,))
+                conn.commit()
+
         # Purge A: FTS5 cleaned AND unique disk object removed
-        self.assertTrue(source_repo.archive_source(s_a["source"]["id"]))
+        mark_deleted(s_a["source"]["id"])
         self.assertTrue(source_repo.purge_archived_source(s_a["source"]["id"]))
         self.assertEqual(self._fts_count_for_version(s_a["version"]["id"]), 0)
         self.assertFalse(obj_a.exists())
 
         # Purge B: FTS5 cleaned for B, but shared object MUST stay for C
-        self.assertTrue(source_repo.archive_source(s_b["source"]["id"]))
+        mark_deleted(s_b["source"]["id"])
         self.assertTrue(source_repo.purge_archived_source(s_b["source"]["id"]))
         self.assertEqual(self._fts_count_for_version(s_b["version"]["id"]), 0)
         self.assertTrue(obj_shared.exists())
 
         # Purge expired C: FTS5 cleaned AND shared object now removed (refcount == 0)
-        self.assertTrue(source_repo.archive_source(s_c["source"]["id"]))
+        mark_deleted(s_c["source"]["id"])
         with closing(get_connection()) as conn:
             conn.execute(
-                "UPDATE source_documents SET archived_at = ? WHERE id = ?",
+                "UPDATE source_documents SET deleted_at = ? WHERE id = ?",
                 ("2020-01-01 00:00:00", s_c["source"]["id"]),
             )
             conn.commit()
