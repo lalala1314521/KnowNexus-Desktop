@@ -16,7 +16,7 @@
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square" />
 </p>
 
-**KnowNexus Desktop** is built for students, researchers, and knowledge workers. It brings scattered PDFs, DOCX files, Markdown documents, web articles, video subtitles, and fleeting notes into a single local SQLite database with content-addressed file storage, forming a complete learning loop: **Explore Home → Deep Reader & AI Companion → Notes Studio → Spatial Clue Board → Concept Galaxy**.
+**KnowNexus Desktop** is built for deep readers, technical learners, researchers, and long-term personal knowledge maintainers. It brings scattered PDFs, DOCX files, Markdown documents, web articles, video subtitles, and notes into a single local SQLite database (with unified full-object FTS5 indexing) and content-addressed file store, forming a calm, reliable desktop loop: **Explore Home → Deep Reader & AI Companion → Notes Studio → Spatial Clue Board → Concept Galaxy**.
 
 > 📖 For a full visual walkthrough, see **[Visual Feature Showcase (docs/FEATURE_SHOWCASE.en.md)](docs/FEATURE_SHOWCASE.en.md)**.
 
@@ -24,7 +24,7 @@
 
 ## Screenshots
 
-![Explore Home (Day/Night Watercolor Hero & Orbital Cards)](docs/images/home-explore.png)
+![Explore Home (Day/Night Watercolor Hero & Floating Ring Cards)](docs/images/home-explore.png)
 
 | Library Bookshelf & Ex-Libris Stamps | Deep Reader & Docked AI Companion |
 | :---: | :---: |
@@ -46,30 +46,32 @@
 
 ## Key Features
 
-### 1. Native Desktop Shell, Watercolor Explore Home & Local Data Ownership
+### 1. Native Desktop Shell, Watercolor Explore Home & Zero-Data-Loss Reliability
 - **Frameless Tauri v2 Desktop Experience**: Custom window controls, system tray mode (`Quit` or `Stay in Tray`), global Quick Inspiration Capsule (`Alt+Space` / `Ctrl+Shift+N` over any window), detached multi-window reading, OS file associations, and drag-and-drop import.
-- **Day/Night Watercolor Home & Full-Field Search**: Dynamic dawn/afternoon/dusk/night watercolor atmosphere paired with 3D tactile orbital cards; unified exact + fuzzy search across filenames, paths, content chunks, notes, highlights, and whiteboards.
-- **Customizable Storage Locations & Verified Backups**: Customize your **Data Directory**, **Log Directory**, and **Backup Directory** directly in *Settings → Data & Backups* (with native folder picker, non-destructive data migration when moving the data directory, and one-click reset to defaults). Built-in SHA-256 joint backups support integrity verification and safe offline restoration.
-- **Zero External CDNs**: Everything runs locally with SQLite persistence, content-addressed original objects, bundled KaTeX fonts, and Fernet-encrypted API keys stored solely on your machine.
+- **Day/Night Watercolor Home & Instant Resume**: Dynamic dawn/afternoon/dusk/night watercolor atmosphere paired with 3D tactile floating ring cards guarded by a dynamic central safe zone (zero overlap against the hero or resume card), a one-click **Continue Reading + Recent AI Companion** resume card, smooth search dock reveal, and unified plain-text summary cleaning across every secondary surface.
+- **Unified Full-Object SQLite FTS5 Search**: Indexes document bodies, standalone notes, highlights, spatial whiteboards, and spaces in `workspace_search_fts` with CJK bigram tokenization, BM25 title boosting, space/time-range/title-only filters, and clean Markdown-free highlighted snippets.
+- **Flush-on-Exit Handshake & Module-Level Error Isolation**: Eliminated silent write failures with retryable error notices; Tauri Rust `CloseCoordinator` + frontend `flushRegistry` flush pending notes, whiteboard overlays, and reading progress into SQLite before exit (keeping tray hide instant); independent panel `ErrorBoundary` wrappers isolate document, PDF, AI companion, whiteboard, and notes rendering failures with one-click local recovery.
+- **Customizable Storage Locations & Verified Backups**: Customize your **Data Directory**, **Log Directory**, and **Backup Directory** in *Settings → Data & Backups* (with native folder picker, non-destructive migration, and reset to defaults), plus SHA-256 joint backups, zero external CDNs, and Fernet-encrypted local API keys.
 
-### 2. High-Fidelity DOCX / PDF Parsing, Side-by-Side Compare & Deep Reading
-- **Enhanced DOCX & PDF Adaptation**: DOCX deduplicates merged cells and expands long multi-paragraph layout/form tables cleanly; PDF reconstructs visual reading order via coordinate matrices, opens in crisp **PDF.js Original Viewer** by default, and supports one-click **Reparse**.
-- **Dual-Document Compare & In-Library Association Radar**: Open any two documents side-by-side from a full folder-grouped, fuzzy-searchable picker; local FTS5 **Association Radar** surfaces cross-document overlap automatically so you can compare in split view or pull excerpts straight into the Spatial Whiteboard with animated Bézier gravitational tethers (and right-edge drag auto-wake).
-- **Ex-Libris Auto-Stamping & Zen Focus Mode**: Finishing a document triggers a watercolor ink-bloom Ex-Libris stamp with an optional 1-line reflection, persisted into the Library **Stamped** filter and **Ex-Libris Album**; includes one-click Zen Focus mode (`Esc`), edge-drag column width adjustment, and `Ctrl+F` floating find.
+### 2. 60fps Long-Document Reader, Side-by-Side Compare & PDF Original Polish
+- **Enhanced DOCX & PDF Original Experience**: DOCX deduplicates merged cells and expands long multi-paragraph tables cleanly; PDF reconstructs visual reading order via coordinate matrices, opens in crisp **PDF.js Original Viewer** with damped discrete zoom (`50%–250%`), accurate text selection, exact per-source page persistence, and one-click **Reparse**.
+- **60fps Long-Text Fluency, ScrollSpy TOC & Viewport-Clamped Popovers**: Isolated `MemoizedDocumentBody` prevents selection, highlight, or popover interactions from re-rendering tens of thousands of characters; automatic ScrollSpy TOC tracking, viewport-clamped selection toolbars, archived-only Library filtering, Ex-Libris auto-stamping, Zen Focus (`Esc`), and `Ctrl+F` floating find.
+- **Dual-Document Compare Cards & In-Library Association Radar**: Open any two documents side-by-side and synthesize selected left/right excerpts into a one-click **Comparison Card** (sent to Whiteboard or Notes); local FTS5 **Association Radar** surfaces cross-document overlap with direct split compare, drag-to-board excerpts/images, and animated Bézier tethers.
 
-### 3. Three-Pane Notes Studio & Bi-Directional Linking
-- **Structured Authoring**: Supports `/` slash command palette, 14 formatting actions, 4 structured templates, paper presets, `[[source/concept/note]]` live wiki-links, nested `#parent/child#` tags, and side-by-side KaTeX preview.
-- **Local Clipboard Image Paste**: Paste screenshots (`Ctrl+V`) directly into notes; images are content-hashed, saved locally, and rendered securely in both Web and authenticated Tauri Sidecar modes.
+### 3. Three-Pane Notes Studio, Zero-Misfire CJK IME & Nested Tag Network
+- **Refined Writing Experience & Native Undo Stack**: Tracks IME composition state so `/`, `[[`, `#`, and shortcuts never misfire while typing CJK; preserves native `Ctrl+Z` undo across slash commands, wiki-links, and image resizing; displays a quiet **Saving / Saved / Retry** status pill.
+- **Smart Rich Paste, Synced Split Scroll & Local Images**: Automatically converts pasted rich HTML/code blocks into clean Markdown; pastes clipboard screenshots (`Ctrl+V`) into content-hashed local attachments with free drag-to-resize width; syncs edit/preview scrolling and persists active note & view modes across navigation.
+- **Bi-Directional Links, Backlinks & Right-Click Nested Tags**: Live `[[source/concept/note]]` embeds (with table-safe pipe escaping), automatic **Backlinks** panel in the info drawer, and nested `#parent/child` tag management via both note right-click menu and header controls.
 
 ### 4. Streaming AI Companion Workbench & Universal Multi-Protocol Model Hub
-- **Reasoning Effort, Tool-Call Trace, Reasoning Chain & Context Gauge**: Choose from four reasoning effort tiers (**Off / Low / Medium / High**) to scale retrieval budget and reasoning depth; inspect real-time structured **tool-call steps** (planning, FTS5 chunks, annotations, graph, web search), collapsible **model reasoning chains**, and a live **context window ring gauge** with token breakdown.
-- **Seamless Float ↔ Dock-Right Persistence**: Docking or undocking the reader AI island preserves in-flight streaming responses, reasoning traces, and citations without interruption; supports citation jump-to-source, inline edit-and-resend, and one-click saving of an entire thread as a structured note.
+- **Reasoning Effort, Tool Trace, Focus Scope & Context Gauge**: Four reasoning effort tiers (**Off / Low / Medium / High**), a lightweight **Focus Current Section / Selection** toggle to sharpen long-document answers and lower token usage, real-time structured **tool-call traces**, collapsible **reasoning chains**, and a live **context window ring gauge**.
+- **In-Place Citation Context, Float ↔ Dock Persistence & Card-Group Export**: Hovering citation chips opens an in-place surrounding-context micro-preview with one-click jump-to-source; docking/undocking preserves streaming responses intact; includes session rename/pin/search, one-click thread-to-note archiving, and one-click **Split Answer into Whiteboard Card Group**.
 - **Universal Compatibility & 15 Built-In Presets**: Supports **OpenAI-compatible (`/chat/completions`)**, **Anthropic-compatible (`/messages`)**, DeepSeek native, and Moonshot native protocols across 15 presets (**OpenCode Go / Zen**, DeepSeek, OpenAI, Anthropic Claude, Google Gemini, OpenRouter, SiliconFlow, DashScope, Zhipu GLM, Volcano Ark, local **Ollama / LM Studio**) with one-click **Fetch Models** and **Connection Testing**.
 
-### 5. Spatial Clue Board, Concept Galaxy Timelapse & Watercolor Poster Export
-- **Spatial Clue Board**: Infinite 2D canvas with double-click card creation, grouping frames, semantic relation edges, and a slide-out source reader drawer for side-by-side evidence verification.
-- **Concept Galaxy & Timelapse**: Sigma WebGL graph visualizing cross-document concept clusters, zoom-adaptive labels, shortest-path discovery, and chronological **Growth Timelapse** playback.
-- **HD PNG Poster & Ex-Libris Export**: Render Spatial Boards, Weekly Reports, or individual Ex-Libris cards as print-ready watercolor PNGs with a built-in preview dialog, clipboard image copy, native OS **Save As** path picker, exact saved-path confirmation, and one-click **Open Folder**.
+### 5. Spatial Clue Board, Concept Galaxy & Dual Export
+- **Visual Subtraction & Precision Controls**: Decluttered 6-tool primary dock + **More Tools** popover, compact color dot popover, and progressive disclosure of drawing/selection bars leaving 85%+ open canvas; unified atomic `Ctrl+Z / Ctrl+Y` (respecting focused inputs), hold-`Space` hand panning, exact `1px` / `Shift+10px` arrow nudging, live `6px` smart alignment snap guides, grouping frames, card stacks, section dividers, image cards, and multi-select batch recoloring.
+- **Smooth Freehand Curves & Board-to-Markdown Synthesis**: Zoom-adaptive streamline sampling + Gaussian denoising + Chaikin subdivision + convex-hull B-spline Bézier curves render silky-smooth ink even at 60% zoom; one-click **Export Board to Structured Markdown Note** aggregates dividers, groups, stacks, and cards into a clean draft.
+- **Deep-Reader Concept Galaxy & HD Watercolor Posters**: Sigma WebGL graph visualizing cross-document concept clusters, zoom-adaptive labels, shortest paths, and **Growth Timelapse**, highlighting **cross-source hub frequency, settled/collected status, and graph degree**; exports full whiteboards (including freehand strokes & image cards), Weekly Reports, and Ex-Libris stamps to HD PNG with clipboard copy, native **Save As**, and **Open Folder**.
 
 ---
 
@@ -201,8 +203,9 @@ cargo check --all-targets
 cargo test --lib
 cd ..
 
-# Python backend unit tests
-uv run python -m unittest tests.test_ask_reasoning_telemetry tests.test_search tests.test_model_profiles tests.test_doc_parser_and_models tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
+# Python backend unit tests (full 12-module CI suite)
+uv run python -m unittest tests.test_generation_postprocess -v
+uv run python -m unittest tests.test_long_doc_rag_and_galaxy tests.test_generation_frozen_and_web_search tests.test_audit_backend_fixes tests.test_web_fetcher_and_images tests.test_ask_reasoning_telemetry tests.test_search tests.test_doc_parser_and_models tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 ```
 
 ---
