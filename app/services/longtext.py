@@ -46,7 +46,6 @@ _REDUCE_PROMPT = """你是脉络图整合器。根据归并后的概念清单和
 _RELATION_ALIASES = {
     "depends": "depends_on",
     "dependency": "depends_on",
-    "extends": "supports",
     "cause": "causes",
     "contrast": "contrasts",
 }
@@ -98,19 +97,20 @@ def _extract_chunk(content: str, llm=None) -> tuple[list[dict], list[dict]]:
 
 def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dict], str, list[dict]]:
     ensure_job_active()
+    if len(content) > config.SINGLE_LLM_CHUNK_LIMIT:
+        raise ValueError("提取片段超过模型输入上限，请重新分块")
     if llm is None:
         concepts, relations = _fallback_extract(content)
         ensure_job_active()
         return concepts, relations, "", []
     data = invoke_structured(
-        _MAP_PROMPT.format(content=content[:config.SINGLE_LLM_CHUNK_LIMIT]),
+        _MAP_PROMPT.format(content=content),
         llm=llm,
         retries=1,
     )
     ensure_job_active()
-    if not data:
-        concepts, relations = _fallback_extract(content)
-        return concepts, relations, "", []
+    if not isinstance(data, dict) or not data:
+        return [], [], "", []
     concepts = []
     seen = set()
     for item in data.get("concepts", []) if isinstance(data, dict) else []:
@@ -156,7 +156,7 @@ def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dic
                 "evidence": item.get("evidence") or [],
             })
     question = str(data.get("main_question") or "").strip() if isinstance(data, dict) else ""
-    return concepts or _fallback_extract(content)[0], relations, question, key_points
+    return concepts, relations, question, key_points
 
 
 def _parallel_extract(texts: list[str], llm=None) -> list[tuple[list[dict], list[dict]]]:
@@ -222,7 +222,7 @@ def _merge_extractions(results: list[tuple[list[dict], list[dict]]]) -> tuple[li
             label = (concept.get("label") or "").strip()
             if not label:
                 continue
-            normalized = re.sub(r"\s+", "", label.lower())
+            normalized = label
             if normalized in concepts:
                 note = concept.get("note") or ""
                 if note and note not in concepts[normalized].get("note", ""):
@@ -284,13 +284,13 @@ def _merge_key_points(chunks: list[list[dict]]) -> list[dict]:
             text = str(point.get("text") or "").strip()
             if not text:
                 continue
-            key = re.sub(r"\s+", "", text.lower())
+            key = text
             evidence = _evidence_values(point.get("evidence"))
             existing = merged.get(key)
             if existing is None:
                 merged[key] = {
                     **point,
-                    "id": str(point.get("id") or f"kp-{len(merged) + 1}"),
+                    "id": f"kp-{len(merged) + 1}",
                     "evidence": list(dict.fromkeys(evidence)),
                 }
                 continue
@@ -327,6 +327,10 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     extracted = _parallel_extract_payloads([c["text"] for c in chunks], llm=llm)
     ensure_job_active()
     concepts, relations = _merge_extractions([(item[0], item[1]) for item in extracted])
+    # Rule-only results are useful for a local preview, never a model success.
+    incomplete_chunks = [
+        index for index, item in enumerate(extracted) if llm is None or not item[0]
+    ]
     ensure_job_active()
     key_points = _merge_key_points([item[3] for item in extracted])
     ensure_job_active()
@@ -343,7 +347,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     mermaid = ""
     markdown = ""
     title = ""
-    if llm is not None:
+    if llm is not None and concepts:
         concept_text = "\n".join(
             f"- {c['label']}: {c.get('note', '')[:120]}"
             for c in concepts[:80]
@@ -380,17 +384,17 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         mermaid, markdown = _fallback_mermaid(concepts, relations)
     node_payloads = []
     node_ids = {
-        re.sub(r"\s+", "", concept["label"].lower()): f"N{index}"
-        for index, concept in enumerate(concepts[:120])
+        concept["label"].strip(): f"N{index}"
+        for index, concept in enumerate(concepts)
     }
     relation_by_source: dict[str, list[dict]] = {}
     for relation in relations:
-        source_id = node_ids.get(re.sub(r"\s+", "", relation.get("from", "").lower()))
-        target_id = node_ids.get(re.sub(r"\s+", "", relation.get("to", "").lower()))
+        source_id = node_ids.get(relation.get("from", "").strip())
+        target_id = node_ids.get(relation.get("to", "").strip())
         if not source_id or not target_id or source_id == target_id:
             continue
         relation_by_source.setdefault(source_id, []).append({"id": target_id, **relation})
-    for index, concept in enumerate(concepts[:120]):
+    for index, concept in enumerate(concepts):
         node_id = f"N{index}"
         outgoing = relation_by_source.get(node_id, [])
         node_payloads.append({
@@ -411,8 +415,8 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         })
     contract_relations = []
     for index, relation in enumerate(relations):
-        source_id = node_ids.get(re.sub(r"\s+", "", relation.get("from", "").lower()))
-        target_id = node_ids.get(re.sub(r"\s+", "", relation.get("to", "").lower()))
+        source_id = node_ids.get(relation.get("from", "").strip())
+        target_id = node_ids.get(relation.get("to", "").strip())
         if not source_id or not target_id or source_id == target_id:
             continue
         relation_type = relation.get("relation_type", "related")
@@ -426,7 +430,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             "evidence": [{"quote": quote} for quote in _evidence_values(relation.get("evidence"))],
         })
     contract_nodes = []
-    for index, concept in enumerate(concepts[:120]):
+    for index, concept in enumerate(concepts):
         contract_nodes.append({
             "id": f"N{index}",
             "label": concept["label"],
@@ -469,8 +473,11 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         "report": {
             "tier": "M",
             "chunks": len(chunks),
-            "concepts": len(concepts),
-            "relations": len(relations),
+            "concepts": len(contract_nodes),
+            "relations": len(contract_relations),
+            "unresolved_relations": len(relations) - len(contract_relations),
+            "incomplete_chunks": incomplete_chunks,
+            "display_limited": len(concepts) > 80 or len(relations) > 80 or len(key_points) > 80,
             "quality_issues": len(knowledge_contract["quality_issues"]),
         },
     }
@@ -485,11 +492,9 @@ def prepare_book_payload(
     ensure_job_active()
     chapters = detect_chapters(content)
     ensure_job_active()
-    selected = (
-        [chapters[i] for i in selected_indices if 0 <= i < len(chapters)]
-        if selected_indices
-        else chapters
-    )
+    if selected_indices and any(i < 0 or i >= len(chapters) for i in selected_indices):
+        raise ValueError("选定章节已不在当前资料的章节范围内")
+    selected = [chapters[i] for i in selected_indices] if selected_indices else chapters
     chapter_payloads = []
     for chapter in selected:
         ensure_job_active()
@@ -551,6 +556,9 @@ def prepare_book_payload(
             "tier": "L",
             "chapters": len(chapter_payloads),
             "total_chapters": len(chapters),
+            "incomplete_chapters": [
+                c["title"] for c in chapter_payloads if c["report"].get("incomplete_chunks")
+            ],
             "chunks": sum(len(c["chunks"]) for c in chapter_payloads),
         },
     }
@@ -627,7 +635,7 @@ def create_book_subgraphs(mother_graph_id: str, chapter_payloads: list[dict]) ->
                 "order_index": int(node.get("order_index", index)),
                 "created_by": "agent",
                 "relation_type": node.get("relation_type", "related"),
-                "relation_status": node.get("relation_status", "pending"),
+                "relation_status": "pending",
                 "evidence": node.get("evidence", ""),
             })
         invalid_relation_indices = relation_indices_with_blocking_issues(issues)
@@ -650,7 +658,7 @@ def create_book_subgraphs(mother_graph_id: str, chapter_payloads: list[dict]) ->
                 "relation_type": relation.get("relation_type", "related"),
                 "directed": bool(relation.get("directed", True)),
                 "evidence": evidence,
-                "review_status": relation.get("review_status", "pending"),
+                "review_status": "pending",
             })
         # related_nodes is a legacy neighbor index, not an independent source
         # of graph facts. Keep it aligned with only the typed edges that passed

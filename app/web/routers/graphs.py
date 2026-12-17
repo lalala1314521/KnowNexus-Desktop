@@ -319,14 +319,29 @@ def health():
     return ok({"status": "healthy"})
 
 
+def _validate_chapter_scope(payload: GenerateRequest) -> None:
+    if payload.selected_chapters:
+        from app.services.chunking import detect_chapters
+
+        count = len(detect_chapters(payload.content))
+        if any(index >= count for index in payload.selected_chapters):
+            raise ValueError(f"selected_chapters索引超出资料章节范围（共 {count} 章）")
+
+
 @router.post("/graphs/generate")
 def generate_graph(payload: GenerateRequest):
     source_id, source_version_id = _validate_source_reference(payload.source_id, payload.source_version_id, payload.content)
+    try:
+        _validate_chapter_scope(payload)
+    except ValueError as exc:
+        raise ApiError(str(exc), status=422) from exc
     thread_id = payload.thread_id or f"web-{uuid.uuid4().hex}"
     try:
         result = get_graph_runner().invoke(
             build_initial_state(
                 payload.content,
+                action="generate_graph",
+                selected_chapters=payload.selected_chapters,
                 output_format=payload.output_format,
                 web_search_enabled=payload.web_search_enabled,
                 learning_goal=payload.learning_goal,
@@ -357,6 +372,8 @@ def generate_graph(payload: GenerateRequest):
             })
         raise ApiError(result["error"], status=502)
     graph_id = result.get("current_graph_id", "")
+    if not graph_id:
+        raise ApiError("脉络生成未完成，未取得已保存的脉络 ID", status=502)
     warnings: list[str] = []
 
     def read_after_save(label: str, callback, fallback):
@@ -413,15 +430,7 @@ def _graph_generation_runner_factory(payload_data: dict):
     """Rebuild an in-process runner from the validated persisted request only."""
 
     payload = GenerateRequest.model_validate(payload_data)
-    if payload.selected_chapters:
-        from app.services.chunking import detect_chapters
-
-        chapter_count = len(detect_chapters(payload.content))
-        invalid_indices = [index for index in payload.selected_chapters if index >= chapter_count]
-        if invalid_indices:
-            raise ValueError(
-                f"selected_chapters索引超出资料章节范围（有效索引为0至{chapter_count - 1}）"
-            )
+    _validate_chapter_scope(payload)
     source_id, source_version_id = _validate_source_reference(
         payload.source_id, payload.source_version_id, payload.content
     )
@@ -440,6 +449,7 @@ def _graph_generation_runner_factory(payload_data: dict):
                 resolved_source_name = str(src_row.get("title") or src_row.get("source_name") or "").strip()
         initial = build_initial_state(
             payload.content,
+            action="generate_graph",
             output_format=payload.output_format,
             web_search_enabled=payload.web_search_enabled,
             selected_chapters=payload.selected_chapters,

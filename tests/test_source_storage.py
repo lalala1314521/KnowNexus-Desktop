@@ -1080,8 +1080,10 @@ print(json.dumps(legacy_migration.migrate_legacy_graphs(dry_run=False), ensure_a
                 start_job.assert_not_called()
         self.assertEqual(repository.list_graphs(), [])
         fake = Mock()
-        fake.invoke.return_value = {"error": "", "current_graph_id": "", "graph_markdown": "# 预检"}
-        with patch("app.web.routers.graphs.get_graph_runner", return_value=fake):
+        saved_id = repository.create_graph(title="预检", source_id=source_id, source_version_id=version_id)
+        fake.invoke.return_value = {"error": "", "current_graph_id": saved_id, "graph_markdown": "# 预检"}
+        with patch("app.web.routers.graphs.get_graph_runner", return_value=fake), \
+             patch("app.web.routers.graphs.generate_quiz"), patch("app.web.routers.graphs.auto_link"):
             accepted = self.client.post("/api/v1/graphs/generate", json={
                 "content": " 正文\r\n", "source_version_id": version_id,
             })

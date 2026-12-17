@@ -92,6 +92,9 @@ def _llm_intent(user_input: str) -> str:
 
 def router_node(state: AgentState) -> dict:
     """入口路由节点：规则快速路径优先，其次轻量 LLM 意图分类，默认走 ReAct。"""
+    # An explicit generation request carries material, even when it looks like a command.
+    if state.get("action") == "generate_graph":
+        return {"action": "generate_graph", "input_type": "text"}
     user_input = state.get("user_input", "").strip()
     if not user_input:
         return {"action": "chat", "input_type": "text"}

@@ -277,7 +277,9 @@ def _invoke_text(llm, prompt: str) -> str:
 
 def _generate_single_shot(content: str, output_format: str, llm, directives: str = "") -> dict:
     """S 级内容：单次 LLM 调用生成，带 Mermaid 校验 + 1 次重试 + 节点详情兜底。"""
-    prompt = GRAPH_GEN_PROMPT.replace("{content}", content[: config.MAX_CONTENT_LENGTH])
+    if len(content) > config.MAX_CONTENT_LENGTH:
+        return {"error": "正文超过单次提取上限，请分段生成"}
+    prompt = GRAPH_GEN_PROMPT.replace("{content}", content)
     if directives:
         prompt += f"\n\n## 生成约束\n{directives}"
     last_reason = ""
@@ -528,6 +530,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             longtext_service.map_reduce,
             longtext_service.prepare_book_payload,
             chunking_service.chunk_content,
+            chunking_service._window_end,
             chunking_service.detect_chapters,
             chunking_service.classify_content,
             relation_service._source_windows,
@@ -619,6 +622,7 @@ def _chunk_spans_match(chunks: object, source_text: str) -> bool:
             or start != expected.get("char_start")
             or end != expected.get("char_end")
             or not 0 <= start <= end <= len(source_text)
+            or source_text[start:end] != text
         ):
             return False
     return True
@@ -856,7 +860,8 @@ def _generate_graph_fields_impl(
         except Exception:
             fast_current = current
     fmt = "both" if output_format in ("auto", "both") else output_format
-    tier = classify_content(content)
+    # Explicit selections always use chapter processing, even for short documents.
+    tier = "L" if selected_chapters else classify_content(content)
     from app.services.jobs import report_job_progress
 
     extra_body = getattr(current, "extra_body", None) if current is not None else None
@@ -922,17 +927,34 @@ def _generate_graph_fields_impl(
             "long_text_chunks": [],
             "chapter_payloads": [],
         })
-    if depth_norm != "overview":
+    if result.get("error"):
+        return result
+    report = result["long_text_report"]
+    if report.get("incomplete_chunks") or report.get("incomplete_chapters"):
+        return {"error": "部分正文未能提取有效概念，未保存脉络，请重试。", "long_text_report": report}
+    contract = result.get("knowledge_contract") or {}
+    if not contract.get("nodes") and not result.get("node_payloads") and not parse_graph_structure(
+        result.get("graph_mermaid", ""), result.get("graph_markdown", ""),
+    ):
+        return {"error": "模型未返回有效节点，未保存脉络。"}
+    if depth_norm != "overview" and not selected_chapters:
         report_job_progress("正在抽取并核验原文关系证据…", progress=76)
         _generate_source_bound_relation_candidates(result, content, fast_current)
     else:
-        report_job_progress("精简模式已完成核心提取，准备保存…", progress=84)
+        # The book outline has no semantic nodes. Never send unselected text
+        # to a second pass. Review decisions belong to the user in every mode.
+        contract["relations"] = [
+            {**relation, "review_status": "pending"}
+            for relation in contract.get("relations", []) if isinstance(relation, dict)
+        ]
+        result["knowledge_contract"] = contract
+        report_job_progress("已完成所选内容的核心提取，准备保存…", progress=84)
     # 统一 Mermaid 校验（S 级已带重试；此处为 M/L 级与降级路径补记日志）
     mermaid = result.get("graph_mermaid") or ""
     if mermaid:
         valid, reason = validate_mermaid(mermaid)
         if not valid:
-            logger.warning("Mermaid 校验未通过（保留原样入库）: %s", reason)
+            return {"error": f"脉络图结构无效，未保存：{reason}"}
     if not result.get("graph_mermaid") and not result.get("graph_markdown"):
         detail = get_last_llm_error()
         if detail:
@@ -1170,7 +1192,7 @@ def save_generated_graph(
         if node_payloads:
             parsed_payloads = json.loads(node_payloads)
             if isinstance(parsed_payloads, list):
-                raw_payloads = parsed_payloads
+                raw_payloads = [node for node in parsed_payloads if isinstance(node, dict)]
     except (json.JSONDecodeError, TypeError) as exc:
         logger.warning("解析节点候选失败，保留合同质量问题: %s", exc)
     candidate_contract = dict(knowledge_contract or {})
@@ -1219,6 +1241,8 @@ def save_generated_graph(
         if str(node.get("id") or node.get("mentionId") or "").strip() not in duplicate_node_ids
     ]
     raw_payloads = break_hierarchy_cycles(raw_payloads)
+    if not any(str(node.get("label") or "").strip() for node in raw_payloads):
+        return {"current_graph_id": "", "long_text_chapter_graph_ids": [], "error": "没有可保存的有效节点"}
     graph_id = repo_create_graph(
         title=title,
         description=f"由 Agent 自动生成的脉络图 - {input_type}",
@@ -1292,7 +1316,7 @@ def save_generated_graph(
                 "order_index": int(node.get("order_index") or index),
                 "created_by": "agent",
                 "relation_type": str(node.get("relation_type") or "related"),
-                "relation_status": str(node.get("relation_status") or "pending"),
+                "relation_status": "pending",
                 "evidence": str(node.get("evidence") or ""),
             })
         invalid_relation_indices = relation_indices_with_blocking_issues(contract_issues)
@@ -1317,7 +1341,7 @@ def save_generated_graph(
                 "relation_type": str(relation.get("relation_type") or "related"),
                 "directed": bool(relation.get("directed", True)),
                 "evidence": evidence,
-                "review_status": str(relation.get("review_status") or "pending"),
+                "review_status": "pending",
             })
         # Keep the legacy adjacency field aligned with relations that survived
         # endpoint, direction, question-anchor, and source-evidence validation.

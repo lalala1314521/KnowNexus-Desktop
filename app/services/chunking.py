@@ -1,16 +1,17 @@
 """Structure-aware chunking and long-text tier estimation."""
 
-import math
 import re
 
 from app.config import config
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _CHAPTER_RE = re.compile(
-    r"^(第[0-9一二三四五六七八九十百千零〇]+[章节篇部分]"
-    r"|Chapter\s+\d+|[A-Za-z0-9]+(?:\.[0-9]+){0,3}\s+\S+)",
+    r"^(?:第\s*[0-9一二三四五六七八九十百千零〇]+\s*(?:章节|章|节|篇|部分)"
+    r"|Chapter\s+\d+\b|\d+(?:\.\d+){0,3}[、.]?\s+\S+|[一二三四五六七八九十]+、)",
     re.IGNORECASE,
 )
+_FENCE_RE = re.compile(r"^[ \t]{0,3}(\x60{3,}|~{3,})")
+_PAGE_RE = re.compile(r"^第\s*\d+\s*页$")
 
 
 def classify_content(content: str) -> str:
@@ -22,47 +23,17 @@ def classify_content(content: str) -> str:
     return "L"
 
 
-def _split_blocks(content: str) -> list[str]:
-    """Split into heading-aware blocks with paragraph boundaries preserved."""
-    lines = (content or "").splitlines()
-    blocks: list[str] = []
-    current: list[str] = []
-    for raw in lines:
-        line = raw.rstrip()
-        stripped = line.strip()
-        is_heading = bool(_HEADING_RE.match(line) or _CHAPTER_RE.match(stripped))
-        is_blank = not stripped
-        if is_heading and current:
-            blocks.append("\n".join(current))
-            current = [line]
-            continue
-        if is_blank and current:
-            blocks.append("\n".join(current))
-            current = []
-            continue
-        current.append(line)
-    if current:
-        blocks.append("\n".join(current))
-    return [b.strip("\n") for b in blocks if b.strip()]
-
-
-def _split_long_block(block: str, max_chars: int) -> list[str]:
-    if len(block) <= max_chars:
-        return [block]
-    pieces: list[str] = []
-    remaining = block
-    while remaining:
-        cut = min(len(remaining), max_chars)
-        break_at = max(
-            remaining.rfind("\n", 0, cut),
-            remaining.rfind("。", 0, cut),
-            remaining.rfind(".", 0, cut),
-        )
-        if break_at > int(max_chars * 0.5):
-            cut = break_at + 1
-        pieces.append(remaining[:cut].strip("\n"))
-        remaining = remaining[cut:]
-    return [piece for piece in pieces if piece]
+def _window_end(content: str, start: int, size: int, overlap: int) -> int:
+    """Prefer complete paragraphs and sentences, without exceeding the input budget."""
+    end = min(len(content), start + size)
+    if end == len(content):
+        return end
+    floor = start + max(size // 2, overlap)
+    for separator in ("\n\n", "\n", "。", "！", "？", ". ", "! ", "? "):
+        boundary = content.rfind(separator, floor, end)
+        if boundary >= 0:
+            return boundary + len(separator)
+    return end
 
 
 def chunk_content(
@@ -70,74 +41,57 @@ def chunk_content(
     max_chars: int | None = None,
     overlap_ratio: float | None = None,
 ) -> list[dict]:
-    max_chars = max_chars or config.SINGLE_LLM_CHUNK_LIMIT
-    overlap_ratio = overlap_ratio or config.CHUNK_OVERLAP_RATIO
-    overlap = min(max_chars - 1, int(max_chars * overlap_ratio))
-    blocks = _split_blocks(content)
+    """Slice the original text directly. Overlap consumes part of each window."""
+    size = config.SINGLE_LLM_CHUNK_LIMIT if max_chars is None else max_chars
+    ratio = config.CHUNK_OVERLAP_RATIO if overlap_ratio is None else overlap_ratio
+    if size <= 0 or not 0 <= ratio < 1:
+        raise ValueError("分块长度必须为正数，重叠比例须在 0 到 1 之间且小于 1")
+    overlap = int(size * ratio)
     chunks: list[dict] = []
-    current: list[str] = []
-    current_len = 0
-    pending_tail = ""
-    current_start = None
-    cursor = 0
-
-    def flush():
-        nonlocal current, current_len, pending_tail, current_start
-        if not current:
-            return
-        text = "\n\n".join(current)
-        if pending_tail:
-            text = f"{pending_tail}\n\n{text}"
-            pending_tail = ""
+    start = 0
+    while start < len(content):
+        end = _window_end(content, start, size, overlap)
         chunks.append({
             "chunk_index": len(chunks),
-            "text": text,
-            "char_start": current_start or 0,
-            "char_end": (current_start or 0) + len(text),
+            "text": content[start:end],
+            "char_start": start,
+            "char_end": end,
         })
-        pending_tail = text[-overlap:] if overlap and len(text) > overlap else ""
-        current = []
-        current_len = 0
-        current_start = None
-
-    for block in blocks:
-        for piece in _split_long_block(block, max_chars):
-            addition = len(piece) + 2 if current else len(piece)
-            if current and current_len + addition > max_chars:
-                flush()
-            if pending_tail and not current:
-                current = [pending_tail]
-                current_len = len(pending_tail)
-                pending_tail = ""
-            if current:
-                current.append(piece)
-            else:
-                current.append(piece)
-            current_len = sum(len(item) for item in current)
-            if len(current) == 1 and current_start is None:
-                current_start = cursor
-            cursor += len(piece)
-    flush()
+        if end == len(content):
+            break
+        start = end - overlap
     return chunks
 
 
 def detect_chapters(content: str, llm=None) -> list[dict]:
-    """按原文行边界切片，保留换行、空白和重复章节的真实位置。"""
+    """Use original codepoint offsets, ignoring code fences and PDF page markers."""
     chapters: list[dict] = []
     current_title = "前言"
-    start = 0
-    cursor = 0
+    start = cursor = 0
+    fence = ""
+    found_heading = False
     for line in content.splitlines(keepends=True):
         first = line.strip()
-        if _HEADING_RE.match(first) or _CHAPTER_RE.match(first):
-            if content[start:cursor].strip():
-                chapters.append(_chapter(current_title, start, cursor, content))
-                start = cursor
-            current_title = re.sub(r"^#{1,6}\s+", "", first).strip()
+        marker = _FENCE_RE.match(line)
+        if marker:
+            token = marker.group(1)
+            if not fence:
+                fence = token
+            elif token.startswith(fence) and not line[marker.end():].strip():
+                fence = ""
+        elif not fence:
+            heading = _HEADING_RE.match(first)
+            title = heading.group(2).strip() if heading else first
+            if (heading or _CHAPTER_RE.match(first)) and not _PAGE_RE.fullmatch(title):
+                if content[start:cursor].strip():
+                    chapters.append(_chapter(current_title, start, cursor, content))
+                    start = cursor
+                current_title = title
+                found_heading = True
         cursor += len(line)
     if content[start:].strip():
         chapters.append(_chapter(current_title, start, len(content), content))
-    if len(chapters) <= 1:
+    if not found_heading:
         size = max(20000, len(content) // 8)
         chapters = []
         offset = 0
@@ -165,11 +119,13 @@ def _chapter(title: str, start: int, end: int, content: str) -> dict:
 
 def estimate_long_text(content: str) -> dict:
     char_count = len(content or "")
-    if char_count <= config.LONG_TEXT_THRESHOLD:
-        blocks = 1
+    tier = classify_content(content)
+    if tier == "L":
+        blocks = sum(len(chunk_content(ch["text"])) for ch in detect_chapters(content))
+    elif tier == "M":
+        blocks = len(chunk_content(content))
     else:
-        effective = config.SINGLE_LLM_CHUNK_LIMIT * (1 - config.CHUNK_OVERLAP_RATIO)
-        blocks = max(1, math.ceil(char_count / effective))
+        blocks = 1
     estimated_tokens = max(1, round(char_count / 1.5))
     estimated_minutes = round(blocks * 0.27, 1)
     return {

@@ -90,6 +90,11 @@ def agent_node(state: AgentState) -> dict:
     if (state.get("web_search_enabled")
             and not state.get("intermediate_steps")
             and state.get("action") in ("generate_graph", "chat")):
+        if state.get("selected_chapters"):
+            from app.services.chunking import detect_chapters
+
+            chapters = detect_chapters(user_input)
+            user_input = chapters[state["selected_chapters"][0]]["text"]
         logger.info("web search forced by toggle")
         return {
             "messages": [AIMessage(content="", tool_calls=[{
@@ -224,6 +229,7 @@ def tools_node(state: AgentState) -> dict:
             if name == "tool_generate_graph":
                 args.setdefault("learning_goal", state.get("learning_goal") or "理解主线")
                 args.setdefault("generation_depth", state.get("generation_depth") or "standard")
+                args["selected_chapters"] = state.get("selected_chapters") or None
                 # 严格透传受信任的来源绑定字段，避免重新生成一份重复的 EXTRACTED_TEXT 资料
                 if state.get("source_id"):
                     args["source_id"] = str(state["source_id"])
