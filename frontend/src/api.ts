@@ -521,7 +521,7 @@ export const api = {
   updateSourceVersionContent: (sourceId: string, versionId: string, parsedContent: string) =>
     request<{ version: SourceDetail["versions"][number]; index_status: SourceIndexStatus; content_length: number }>(
       `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/content`,
-      { method: "PATCH", body: JSON.stringify({ parsed_content: parsedContent }) },
+      { method: "PATCH", timeoutMs: API_TIMEOUT_LONG_MS, body: JSON.stringify({ parsed_content: parsedContent }) },
     ),
   sourceChunk: (sourceId: string, versionId: string, chunkId: string) => request<SourceVersionChunk>(`/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/chunks/${encodeURIComponent(chunkId)}`),
   sourceVersionChunks: (sourceId: string, versionId: string, limit = 500, afterId = "", signal?: AbortSignal) => request<SourceVersionChunkPage>(

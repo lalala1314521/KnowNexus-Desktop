@@ -99,19 +99,20 @@ def _ensure_object(raw: bytes, content_hash: str, filename: str, object_key: str
             staged.unlink(missing_ok=True)
 
 
-def _index_ready_source_version(version: dict) -> None:
+def _index_ready_source_version(version: dict) -> dict | None:
     """Build the independent lexical index without changing source-save success."""
-    if not version or version.get("parse_status") != "ready":
-        return
     try:
-        from app.services.source_index import ensure_source_index
+        from app.services.source_index import get_source_index_status, index_saved_version
 
-        status = ensure_source_index(version["id"])
+        if version.get("parse_status") != "ready":
+            return get_source_index_status(version["id"])
+        status = index_saved_version(version)
         if status.get("status") != "ready":
             logger.warning(
                 "Source version persisted but its lexical index is %s: %s",
                 status.get("status"), status.get("error") or "no additional error",
             )
+        return status
     except Exception:
         logger.exception(
             "Source version %s persisted but lexical indexing could not be started",
@@ -153,8 +154,8 @@ def persist_source(
                     "生成来源已存在但需要修改版本状态；拒绝在未加写入栅栏的路径上更新"
                 )
             existing = repository.update_version(existing["id"], **updates) or existing
-        _index_ready_source_version(existing)
-        return {"source": source, "version": existing, "deduplicated": True}
+        return {"source": source, "version": existing, "deduplicated": True,
+                "index_state": _index_ready_source_version(existing)}
 
     object_key = ""
     staged_object: Path | None = None
@@ -191,8 +192,8 @@ def persist_source(
                 logger.exception("原件版本已登记但对象索引更新失败，保留暂存文件供启动恢复")
                 raise
         object_key = _promote_staged_object(staged_object, version_object_key, content_hash)
-    _index_ready_source_version(version)
-    return {"source": source, "version": version, "deduplicated": False}
+    return {"source": source, "version": version, "deduplicated": False,
+            "index_state": _index_ready_source_version(version)}
 
 
 def ensure_generation_source(*, content: str, title: str, source_name: str,

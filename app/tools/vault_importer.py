@@ -168,15 +168,6 @@ def import_vault(
                     if stored.get("deduplicated"):
                         duplicate_skipped += 1
                         continue
-                    from app.services.source_index import ensure_source_index, get_source_index_status
-
-                    idx_status = get_source_index_status(run_version_id)
-                    if not (
-                        idx_status.get("parse_status") == "ready"
-                        and idx_status.get("status") == "ready"
-                        and idx_status.get("active_matches_current")
-                    ):
-                        ensure_source_index(run_version_id)
                     imported += 1
                     continue
 

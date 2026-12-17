@@ -675,12 +675,24 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     }
   }, [location.state, createSession, navigate]);
 
+  const readerVersionId = docTarget?.versionId
+    || (readerMeta?.sourceId === routeSourceId ? readerMeta?.versionId : undefined)
+    || sources.find((source) => source.id === routeSourceId)?.latest_version_id
+    || versionParam;
+
   const activeSession = useMemo(() => {
-    if (threadParam && sessions[threadParam]) return sessions[threadParam];
-    if (activeThreadId && sessions[activeThreadId]) return sessions[activeThreadId];
+    const compatible = (id: string | null) => {
+      const session = id ? sessions[id] : undefined;
+      if (session && mode === "source" && session.scope.kind === "source" &&
+          (session.scope.sourceIds[0] !== routeSourceId ||
+           (readerVersionId && session.scope.sourceVersionIds[0] !== readerVersionId))) return undefined;
+      return session;
+    };
+    const preferredSession = compatible(threadParam) || compatible(activeThreadId);
+    if (preferredSession) return preferredSession;
     if (mode === "source" && routeSourceId) {
       const matched = Object.values(sessions)
-        .filter((s) => s.scope.kind === "source" && s.scope.sourceIds[0] === routeSourceId)
+        .filter((s) => s.scope.kind === "source" && compatible(s.threadId))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
       if (matched) return matched;
     } else {
@@ -688,7 +700,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       if (preferred) return preferred;
     }
     return null;
-  }, [threadParam, activeThreadId, lastActiveThreadId, sessions, mode, routeSourceId]);
+  }, [threadParam, activeThreadId, lastActiveThreadId, sessions, mode, routeSourceId, readerVersionId]);
 
   const askIslandOpen = islands.ask.mode !== "closed";
 
@@ -704,15 +716,15 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     if (mode === "source" && routeSourceId) {
       // Do not eagerly spawn empty "xxx · 新会话" drafts while merely browsing documents;
       // only create a source-scoped session lazily when the user opens AI companion or asks AI.
-      if (!askIslandOpen && !selectionAsk) return;
+      if ((!askIslandOpen && !selectionAsk) || !readerVersionId) return;
       const src = sources.find((s) => s.id === routeSourceId);
       const scope: V2AskScope = src
-        ? buildSourceScope(src, versionParam)
+        ? buildSourceScope(src, readerVersionId)
         : {
             kind: "source",
             label: "当前资料",
             sourceIds: [routeSourceId],
-            sourceVersionIds: versionParam ? [versionParam] : [],
+            sourceVersionIds: [readerVersionId],
             sourceScopeId: null,
           };
       const created = ensureSourceSession(scope);
@@ -730,7 +742,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     mode,
     questionParam,
     routeSourceId,
-    versionParam,
+    readerVersionId,
     sources,
     ensureSourceSession,
     createSession,

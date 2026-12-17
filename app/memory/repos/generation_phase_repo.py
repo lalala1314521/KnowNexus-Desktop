@@ -536,8 +536,10 @@ def _build_core_manifest(
     source_id = str(root["source_id"] or "")
     version_id = str(root["source_version_id"] or "")
     version = conn.execute(
-        """SELECT source_id, content_hash, parsed_content, parse_status
-           FROM source_versions WHERE id = ?""",
+        """SELECT v.source_id, original.content_hash, v.parsed_content, v.parse_status
+           FROM source_versions v JOIN source_versions original
+             ON original.id = COALESCE(v.original_version_id, v.id) AND original.source_id = v.source_id
+           WHERE v.id = ?""",
         (version_id,),
     ).fetchone()
     if (

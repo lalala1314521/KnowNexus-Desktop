@@ -22,7 +22,87 @@ def _source(data: dict) -> dict:
 
 
 def _version(data: dict) -> dict:
-    return data
+    # content_hash identifies the import or derivation manifest, never assume it hashes the file.
+    if data.get("original_version_id"):
+        data["object_key"] = data.pop("origin_key", None) or ""
+        data["original_content_hash"] = data.pop("origin_hash", None)
+        for attr in ("original_size", "original_filename", "mime_type"):
+            data[attr] = data.pop("origin_" + attr, None)
+    else:
+        data["original_content_hash"] = data["content_hash"]
+    return {key: val for key, val in data.items() if not key.startswith("origin_")}
+
+
+_ORIGINAL_COLUMNS = """
+    o.object_key AS origin_key, o.content_hash AS origin_hash, o.original_size AS origin_original_size,
+    o.original_filename AS origin_original_filename, o.mime_type AS origin_mime_type"""
+_ORIGINAL_JOIN = """
+    LEFT JOIN source_versions o ON o.id = v.original_version_id AND o.source_id = v.source_id
+    AND o.version_kind = 'original'"""
+
+
+def _read_version(conn, version_id: str) -> dict | None:
+    row = conn.execute(
+        f"SELECT v.*, {_ORIGINAL_COLUMNS} FROM source_versions v {_ORIGINAL_JOIN} WHERE v.id = ?",
+        (version_id,),
+    ).fetchone()
+    return _version(dict(row)) if row else None
+
+
+class VersionConflict(ValueError):
+    """The requested base is no longer the current version."""
+
+
+def append_revision(source_id: str, base_id: str, content: str, *, kind: str) -> dict:
+    """Compare and publish one immutable revision with its pending index in the same transaction."""
+    if kind not in {"edit", "reparse"} or not content.strip():
+        raise ValueError("无效的资料版本")
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = conn.execute(
+            """SELECT current_version_id FROM source_documents
+               WHERE id = ? AND archived_at IS NULL AND deleted_at IS NULL""", (source_id,),
+        ).fetchone()
+        current = _read_version(conn, doc["current_version_id"]) if doc else None
+        if not current or current["source_id"] != source_id:
+            raise VersionConflict("资料已归档、删除或缺少当前版本，请刷新资料库。")
+        # A retry can only acknowledge its own direct successor, never a later unrelated edit.
+        retry = current["parent_version_id"] == base_id and current["version_kind"] == kind
+        same = current["parse_status"] == "ready" and current["parsed_content"] == content
+        if current["id"] != base_id and not (retry and same):
+            raise VersionConflict("资料已有更新，请保留草稿并核对最新版本后再保存。")
+        if same:
+            conn.commit()
+            return current
+        original_id = current["original_version_id"] or base_id
+        manifest = ["source-revision/v1", kind, base_id, original_id, digest, "text/v1"]
+        identity = hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
+        version_id = uuid.uuid4().hex[:16]
+        conn.execute(
+            """INSERT INTO source_versions
+               (id, source_id, version_number, content_hash, parsed_content, parse_status,
+                parent_version_id, original_version_id, version_kind, body_sha256)
+               VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?)""",
+            (version_id, source_id, current["version_number"] + 1, identity, content,
+             base_id, original_id, kind, digest),
+        )
+        published = conn.execute(
+            """UPDATE source_documents SET updated_at = ?
+               WHERE id = ? AND current_version_id = ?""",
+            (datetime.now().isoformat(), source_id, version_id),
+        )
+        saved = _read_version(conn, version_id)
+        if not published.rowcount or not saved:
+            raise VersionConflict("未能切换到新版本，请刷新后重试。")
+        conn.commit()
+        return saved
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_or_create_source(
@@ -70,7 +150,7 @@ def find_version_by_hash(source_id: str, content_hash: str) -> dict | None:
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT * FROM source_versions WHERE source_id = ? AND content_hash = ?",
+            "SELECT * FROM source_versions WHERE source_id = ? AND content_hash = ? AND version_kind = 'original'",
             (source_id, content_hash),
         ).fetchone()
         return _version(dict(row)) if row else None
@@ -87,18 +167,17 @@ def create_version(
     database_path = persisted_job.get("_database_path") if persisted_job else None
     conn = get_connection(database_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         if persisted_job:
-            conn.execute("BEGIN IMMEDIATE")
             from app.memory.repos.generation_write_guard import assert_generation_core_write
 
             assert_generation_core_write(conn, job=persisted_job)
         existing = conn.execute(
-            "SELECT * FROM source_versions WHERE source_id = ? AND content_hash = ?",
+            "SELECT * FROM source_versions WHERE source_id = ? AND content_hash = ? AND version_kind = 'original'",
             (source_id, content_hash),
         ).fetchone()
         if existing:
-            if persisted_job:
-                conn.commit()
+            conn.commit()
             return _version(dict(existing))
         row = conn.execute(
             "SELECT COALESCE(MAX(version_number), 0) AS latest FROM source_versions WHERE source_id = ?",
@@ -109,10 +188,11 @@ def create_version(
         conn.execute(
             """INSERT INTO source_versions
                (id, source_id, version_number, content_hash, original_filename, mime_type,
-                original_size, object_key, parsed_content, parse_status, parse_error)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                original_size, object_key, parsed_content, parse_status, parse_error, body_sha256)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (version_id, source_id, version_number, content_hash, original_filename, mime_type,
-             original_size, object_key, parsed_content, parse_status, parse_error),
+             original_size, object_key, parsed_content, parse_status, parse_error,
+             hashlib.sha256((parsed_content or "").encode("utf-8")).hexdigest()),
         )
         conn.execute("UPDATE source_documents SET updated_at = ? WHERE id = ?", (datetime.now().isoformat(), source_id))
         conn.commit()
@@ -135,7 +215,7 @@ def update_version(version_id: str, **updates) -> dict | None:
         # body hash and invalidation state are derived from one write snapshot.
         conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
-            "SELECT parsed_content, parse_status FROM source_versions WHERE id = ?",
+            "SELECT parsed_content, parse_status, version_kind FROM source_versions WHERE id = ?",
             (version_id,),
         ).fetchone()
         if not existing:
@@ -144,6 +224,10 @@ def update_version(version_id: str, **updates) -> dict | None:
             ("parsed_content" in values and values["parsed_content"] != existing["parsed_content"])
             or ("parse_status" in values and values["parse_status"] != existing["parse_status"])
         )
+        if existing["version_kind"] != "original" or (
+            index_input_changed and (existing["parse_status"] == "ready" or existing["parsed_content"])
+        ):
+            raise ValueError("已保存的正文不可覆盖，请追加资料版本。")
         conn.execute(
             f"UPDATE source_versions SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
             (*values.values(), version_id),
@@ -152,37 +236,13 @@ def update_version(version_id: str, **updates) -> dict | None:
             parsed_content = values.get("parsed_content", existing["parsed_content"]) or ""
             parse_status = values.get("parse_status", existing["parse_status"])
             content_sha256 = hashlib.sha256(parsed_content.encode("utf-8")).hexdigest()
-            state = conn.execute(
-                "SELECT building_generation_id FROM source_index_states WHERE source_version_id = ?",
-                (version_id,),
-            ).fetchone()
-            if state:
-                now = datetime.now().isoformat()
-                building_generation_id = state["building_generation_id"]
-                if building_generation_id:
-                    conn.execute(
-                        """UPDATE source_index_generations
-                           SET status = 'failed', error = ?, completed_at = ?
-                           WHERE id = ? AND source_version_id = ? AND status = 'building'""",
-                        (
-                            "source version content or parse status changed before index generation completed",
-                            now,
-                            building_generation_id,
-                            version_id,
-                        ),
-                    )
-                conn.execute(
-                    """UPDATE source_index_states
-                       SET current_content_sha256 = ?, status = ?,
-                           building_generation_id = NULL, error = NULL, updated_at = ?
-                       WHERE source_version_id = ?""",
-                    (
-                        content_sha256,
-                        "needs_rebuild" if parse_status == "ready" else "pending",
-                        now,
-                        version_id,
-                    ),
-                )
+            conn.execute("UPDATE source_versions SET body_sha256 = ? WHERE id = ?", (content_sha256, version_id))
+            conn.execute(
+                """UPDATE source_index_states SET current_content_sha256 = ?, status = ?, error = NULL,
+                       updated_at = ? WHERE source_version_id = ?""",
+                (content_sha256, "needs_rebuild" if parse_status == "ready" else "pending",
+                 datetime.now().isoformat(), version_id),
+            )
         conn.commit()
         row = conn.execute("SELECT * FROM source_versions WHERE id = ?", (version_id,)).fetchone()
         return _version(dict(row)) if row else None
@@ -190,11 +250,10 @@ def update_version(version_id: str, **updates) -> dict | None:
         conn.close()
 
 
-def get_version(version_id: str) -> dict | None:
-    conn = get_connection()
+def get_version(version_id: str, *, database_path=None) -> dict | None:
+    conn = get_connection(database_path)
     try:
-        row = conn.execute("SELECT * FROM source_versions WHERE id = ?", (version_id,)).fetchone()
-        return _version(dict(row)) if row else None
+        return _read_version(conn, version_id)
     finally:
         conn.close()
 
@@ -335,7 +394,7 @@ def list_sources(
             ext_clauses = []
             ext_params: list[str] = []
             for ext in exts:
-                ext_clauses.append("LOWER(COALESCE(v.original_filename, '')) LIKE ?")
+                ext_clauses.append("LOWER(COALESCE(o.original_filename, v.original_filename, '')) LIKE ?")
                 ext_params.append(f"%{ext}")
                 ext_clauses.append("LOWER(COALESCE(d.source_name, '')) LIKE ?")
                 ext_params.append(f"%{ext}")
@@ -395,18 +454,21 @@ def list_sources(
         rows = conn.execute(
             f"""SELECT d.*, v.id AS latest_version_id, v.version_number AS latest_version,
                        v.content_hash AS latest_hash, v.parse_status AS latest_parse_status,
-                       v.original_filename AS latest_original_filename,
-                       v.original_size AS latest_size, v.object_key AS latest_object_key,
+                       COALESCE(o.original_filename, v.original_filename) AS latest_original_filename,
+                       COALESCE(o.original_size, v.original_size) AS latest_size,
+                       COALESCE(o.object_key, v.object_key) AS latest_object_key,
                        SUBSTR(v.parsed_content, 1, 240) AS latest_content,
                        ist.status AS __index_status,
                        ist.building_generation_id AS __index_building_generation_id,
                        ist.error AS __index_error,
                        CASE WHEN v.parse_status = 'ready'
                                   AND active_gen.status = 'ready'
+                                  AND active_gen.chunk_spec = '{source_index_repo.CHUNK_SPEC}'
                                   AND active_gen.content_sha256 = ist.current_content_sha256
                             THEN 1 ELSE 0 END AS __index_active,
                        CASE WHEN v.parse_status = 'ready'
                                   AND active_gen.status = 'ready'
+                                  AND active_gen.chunk_spec = '{source_index_repo.CHUNK_SPEC}'
                                   AND active_gen.content_sha256 = ist.current_content_sha256
                             THEN (SELECT COUNT(*) FROM source_index_chunks c
                                   WHERE c.source_version_id = v.id
@@ -415,10 +477,8 @@ def list_sources(
                        (SELECT COUNT(*) FROM source_versions all_v WHERE all_v.source_id = d.id) AS version_count,
                        (SELECT COUNT(*) FROM knowledge_graphs g WHERE g.source_id = d.id) AS graph_count
                 FROM source_documents d
-                LEFT JOIN source_versions v ON v.id = (
-                    SELECT id FROM source_versions latest_v WHERE latest_v.source_id = d.id
-                    ORDER BY version_number DESC LIMIT 1
-                )
+                LEFT JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id
+                {_ORIGINAL_JOIN}
                 LEFT JOIN source_index_states ist ON ist.source_version_id = v.id
                 LEFT JOIN source_index_generations active_gen
                   ON active_gen.id = ist.active_generation_id
@@ -629,6 +689,11 @@ def delete_source_version(version_id: str) -> bool:
         if not row:
             conn.commit()
             return False
+        if conn.execute(
+            "SELECT 1 FROM source_versions WHERE original_version_id = ? OR parent_version_id = ? LIMIT 1",
+            (version_id, version_id),
+        ).fetchone():
+            return False
         candidate_keys = {str(row["object_key"])} if row["object_key"] else set()
         source_index_repo.delete_fts_for_versions(conn, [version_id])
         cursor = conn.execute(
@@ -781,14 +846,20 @@ def update_source_title(source_id: str, title: str) -> dict | None:
 def get_source(source_id: str) -> dict | None:
     conn = get_connection()
     try:
+        conn.execute("BEGIN")
         row = conn.execute("SELECT * FROM source_documents WHERE id = ?", (source_id,)).fetchone()
         if not row:
             return None
         source = _source(dict(row))
         versions = conn.execute(
-            "SELECT id, source_id, version_number, content_hash, original_filename, mime_type, original_size, object_key, parse_status, parse_error, captured_at FROM source_versions WHERE source_id = ? ORDER BY version_number DESC",
+            f"""SELECT v.id, v.source_id, v.version_number, v.content_hash, v.original_filename,
+                       v.mime_type, v.original_size, v.object_key, v.parse_status, v.parse_error, v.captured_at,
+                       v.original_version_id, v.parent_version_id, v.version_kind, v.body_sha256, {_ORIGINAL_COLUMNS}
+                FROM source_versions v {_ORIGINAL_JOIN} WHERE v.source_id = ?
+                ORDER BY v.version_number DESC""",
             (source_id,),
         ).fetchall()
+        source["latest_version_id"] = source["current_version_id"]
         source["versions"] = [_version(dict(version)) for version in versions]
         return source
     finally:

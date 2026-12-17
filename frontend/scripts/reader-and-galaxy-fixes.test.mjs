@@ -1,6 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import Graph from "graphology";
+import { readerIndexState, resolveReaderVersion } from "../src/v2/lib/sourceRevision.ts";
+
+test("explicit references and unsaved drafts stay pinned across version refresh", () => {
+  const source = { current_version_id: "v2", versions: [{ id: "v3" }, { id: "v2" }] };
+  assert.equal(resolveReaderVersion(source), "v2");
+  assert.equal(resolveReaderVersion(source, "v1"), "v1");
+  assert.equal(resolveReaderVersion(source, "v2", "v1"), "v1");
+  assert.equal(resolveReaderVersion(undefined, "missing"), "missing");
+});
+
+test("reader distinguishes persisted text, verified lexical fallback and semantic readiness", () => {
+  const ready = { status: "ready", active_matches_current: true, semantic_available: true };
+  assert.equal(readerIndexState(ready).complete, true);
+  assert.equal(readerIndexState({ ...ready, semantic_available: false }).label, "全文可检索");
+  assert.equal(readerIndexState({ ...ready, status: "failed" }).label, "沿用同版索引");
+  assert.equal(readerIndexState({ ...ready, active_matches_current: false }).label, "索引需重建");
+  assert.equal(readerIndexState({ status: "pending" }).complete, false);
+});
 import {
   cleanCitationPreview,
   selectDefaultAskSession,

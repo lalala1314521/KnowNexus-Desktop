@@ -372,12 +372,7 @@ def _resolve_filtered_source_versions(
         rows = conn.execute(
             f"""SELECT v.id AS source_version_id, d.updated_at, d.created_at
                 FROM source_documents d
-                JOIN source_versions v ON v.id = (
-                    SELECT newest.id FROM source_versions newest
-                    WHERE newest.source_id = d.id
-                    ORDER BY newest.version_number DESC, newest.id DESC
-                    LIMIT 1
-                )
+                JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                 WHERE {' AND '.join(clauses)}""",
             params,
         ).fetchall()
@@ -778,15 +773,11 @@ def _search_source_metadata(
             f"""SELECT d.id AS source_id, d.title, d.source_name,
                        d.created_at AS source_created_at,
                        d.updated_at AS source_updated_at,
-                       v.id AS source_version_id, v.original_filename,
+                       v.id AS source_version_id, COALESCE(v.original_filename,
+                       (SELECT original_filename FROM source_versions o WHERE o.id = v.original_version_id)) AS original_filename,
                        substr(COALESCE(v.parsed_content, ''), 1, 600) AS content_head
                 FROM source_documents d
-                JOIN source_versions v ON v.id = (
-                    SELECT newest.id FROM source_versions newest
-                    WHERE newest.source_id = d.id
-                    ORDER BY newest.version_number DESC, newest.id DESC
-                    LIMIT 1
-                )
+                JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                 WHERE {' AND '.join(clauses)}
                 ORDER BY d.updated_at DESC, d.id ASC""",
             params,
@@ -916,12 +907,7 @@ def _scan_active_chunks(
                   ON d.id = v.source_id AND d.archived_at IS NULL
                 WHERE g.content_sha256 = s.current_content_sha256
                   AND g.chunk_spec = ?
-                  AND v.id = (
-                      SELECT newest.id FROM source_versions newest
-                      WHERE newest.source_id = v.source_id
-                      ORDER BY newest.version_number DESC, newest.id DESC
-                      LIMIT 1
-                  ){version_clause}
+                  AND v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL{version_clause}
                   AND instr(lower(c.text), ?) > 0
                 ORDER BY d.id, c.chunk_index, c.id
                 LIMIT ?""",
@@ -990,12 +976,7 @@ def _load_version_metadata(version_ids: list[str]) -> dict[str, dict]:
                 LEFT JOIN source_index_generations g ON g.id = s.active_generation_id
                 WHERE v.id IN ({placeholders})
                   AND d.archived_at IS NULL
-                  AND v.id = (
-                      SELECT newest.id FROM source_versions newest
-                      WHERE newest.source_id = v.source_id
-                      ORDER BY newest.version_number DESC, newest.id DESC
-                      LIMIT 1
-                  )""",
+                  AND v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL""",
             version_ids,
         ).fetchall()
     finally:
@@ -1871,12 +1852,7 @@ def _count_indexing_sources() -> int:
                           s.current_content_sha256 AS state_sha256,
                           g.chunk_spec AS chunk_spec
                    FROM source_documents d
-                   JOIN source_versions v ON v.id = (
-                       SELECT newest.id FROM source_versions newest
-                       WHERE newest.source_id = d.id
-                       ORDER BY newest.version_number DESC, newest.id DESC
-                       LIMIT 1
-                   )
+                   JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                    LEFT JOIN source_index_states s ON s.source_version_id = v.id
                    LEFT JOIN source_index_generations g ON g.id = s.active_generation_id
                    WHERE d.archived_at IS NULL AND v.parse_status = 'ready'
@@ -1884,7 +1860,7 @@ def _count_indexing_sources() -> int:
                WHERE NOT (
                    active_generation_id IS NOT NULL
                    AND generation_status = 'ready'
-                   AND generation_sha256 = state_sha256
+                   AND state_sha256 IS NOT NULL AND generation_sha256 = state_sha256
                    AND chunk_spec = ?
                )""",
             (source_index.CHUNK_SPEC,),
@@ -1955,12 +1931,7 @@ def find_related_sources(source_id: str, limit: int = 6) -> list[dict]:
             """SELECT d.id, d.title, d.source_name,
                       v.id AS version_id, v.parsed_content
                FROM source_documents d
-               JOIN source_versions v ON v.id = (
-                   SELECT newest.id FROM source_versions newest
-                   WHERE newest.source_id = d.id
-                   ORDER BY newest.version_number DESC, newest.id DESC
-                   LIMIT 1
-               )
+               JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                WHERE d.id = ? AND d.archived_at IS NULL AND v.parse_status = 'ready'""",
             (source_id,),
         ).fetchone()
@@ -1975,15 +1946,11 @@ def find_related_sources(source_id: str, limit: int = 6) -> list[dict]:
 
         others = conn.execute(
             """SELECT d.id AS source_id, d.title, d.source_name, d.updated_at,
-                      v.id AS version_id, v.original_filename,
+                      v.id AS version_id, COALESCE(v.original_filename,
+                      (SELECT original_filename FROM source_versions o WHERE o.id = v.original_version_id)) AS original_filename,
                       substr(COALESCE(v.parsed_content, ''), 1, 3600) AS content_slice
                FROM source_documents d
-               JOIN source_versions v ON v.id = (
-                   SELECT newest.id FROM source_versions newest
-                   WHERE newest.source_id = d.id
-                   ORDER BY newest.version_number DESC, newest.id DESC
-                   LIMIT 1
-               )
+               JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                WHERE d.id != ?
                  AND d.archived_at IS NULL
                  AND v.parse_status = 'ready'

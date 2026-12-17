@@ -285,19 +285,6 @@ def _validate_source_reference(source_id: str | None, source_version_id: str | N
     return resolved_source_id, source_version_id
 
 
-def _ensure_source_index(version_id: str) -> dict:
-    from app.services.source_index import ensure_source_index, get_source_index_status
-
-    status = get_source_index_status(version_id)
-    if (
-        status.get("parse_status") == "ready"
-        and status.get("status") == "ready"
-        and status.get("active_matches_current")
-    ):
-        return status
-    return ensure_source_index(version_id)
-
-
 def _concept_links_for_nodes(nodes: list[dict]) -> list[dict]:
     concept_ids = {
         node.get("concept_id")
@@ -830,7 +817,7 @@ async def parse_source(
         }
         if saved:
             version_id = saved["version"]["id"]
-            index_state = await run_in_threadpool(_ensure_source_index, version_id)
+            index_state = saved.get("index_state")
             response.update({"source_id": saved["source"]["id"], "version_id": version_id, "version": saved["version"]["version_number"], "deduplicated": saved["deduplicated"], "index_state": index_state})
         return ok(response)
     if url:
@@ -863,7 +850,7 @@ async def parse_source(
                 content=parsed["content"],
             )
             version_id = saved["version"]["id"]
-            index_state = await run_in_threadpool(_ensure_source_index, version_id)
+            index_state = saved.get("index_state")
             response.update({"source_id": saved["source"]["id"], "version_id": version_id, "version": saved["version"]["version_number"], "deduplicated": saved["deduplicated"], "index_state": index_state})
         return ok(response)
     if text is not None:
@@ -892,7 +879,7 @@ async def parse_source(
                 content=text,
             )
             version_id = saved["version"]["id"]
-            index_state = await run_in_threadpool(_ensure_source_index, version_id)
+            index_state = saved.get("index_state")
             response.update({"source_id": saved["source"]["id"], "version_id": version_id, "version": saved["version"]["version_number"], "deduplicated": saved["deduplicated"], "index_state": index_state})
         return ok(response)
     raise ApiError("需要提供 file、url 或 text 之一")

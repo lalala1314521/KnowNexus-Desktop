@@ -17,20 +17,17 @@ from app.memory.embeddings import (
     encode_embedding,
 )
 from app.memory.repos import source_index_repo
+from app.memory.source_index_layout import CHUNK_OVERLAP, CHUNK_SIZE, CHUNK_SPEC, chunk_ranges
 from app.services import source_vector_cache
 
 logger = logging.getLogger(__name__)
 
-CHUNK_SIZE = 800
-CHUNK_OVERLAP = 120
-CHUNK_SPEC = source_index_repo.CHUNK_SPEC
 MAX_FTS_QUERY_TOKENS = 64
 MAX_HYBRID_CANDIDATES = 100
 RRF_K = 60
 VECTOR_BATCH_SIZE = 128
 SCAN_BATCH_SIZE = 512
 
-_PARAGRAPH_BREAK = re.compile(r"(?:\r?\n)[ \t]*(?:\r?\n)")
 _LEXICAL_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+|[a-z0-9]+")
 _CJK_RUN = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+$")
 
@@ -63,43 +60,10 @@ def _lexical_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _next_chunk_end(content: str, start: int) -> int:
-    hard_end = min(len(content), start + CHUNK_SIZE)
-    if hard_end == len(content):
-        return hard_end
-    preferred_start = start + CHUNK_SIZE // 2
-    candidates = [
-        match.end()
-        for match in _PARAGRAPH_BREAK.finditer(content, preferred_start, hard_end + 1)
-        if match.end() <= hard_end
-    ]
-    return candidates[-1] if candidates else hard_end
-
-
-def _next_chunk_start(content: str, start: int, end: int) -> int:
-    overlap_start = max(start + 1, end - CHUNK_OVERLAP)
-    boundaries = [
-        match.end()
-        for match in _PARAGRAPH_BREAK.finditer(
-            content, max(start + 1, end - 2 * CHUNK_OVERLAP), overlap_start + 1,
-        )
-        if match.end() <= overlap_start
-    ]
-    next_start = boundaries[-1] if boundaries else overlap_start
-    if next_start <= start or next_start >= end:
-        return overlap_start
-    return next_start
-
-
 def _chunk_content(content: str, generation_id: str) -> list[dict]:
     chunks: list[dict] = []
-    start = 0
-    while start < len(content):
-        end = _next_chunk_end(content, start)
-        if end <= start:
-            end = min(len(content), start + CHUNK_SIZE)
+    for index, (start, end) in enumerate(chunk_ranges(content)):
         text = content[start:end]
-        index = len(chunks)
         chunks.append({
             "id": f"idx_{generation_id}_{index:06d}",
             "chunk_index": index,
@@ -108,9 +72,6 @@ def _chunk_content(content: str, generation_id: str) -> list[dict]:
             "char_start": start,
             "char_end": end,
         })
-        if end >= len(content):
-            break
-        start = _next_chunk_start(content, start, end)
     return chunks
 
 
@@ -215,64 +176,52 @@ def _backend_name() -> str:
         conn.close()
 
 
-def get_source_index_status(version_id: str) -> dict:
-    version = repository.get_version(version_id)
-    if not version:
-        return {
-            "source_version_id": version_id,
-            "parse_status": None,
-            "status": "failed",
-            "active_generation_id": None,
-            "building_generation_id": None,
-            "active_content_sha256": None,
-            "current_content_sha256": None,
-            "active_matches_current": False,
-            "error": "source version not found",
-            "needs_rebuild": False,
-            "lexical_backend": _backend_name(),
-            "semantic_status": "failed",
-            "semantic_available": False,
-            "semantic_error": "source version not found",
-        }
+def index_saved_version(version: dict) -> dict:
+    """The commit is durable even if the index service fails before reserving a generation."""
+    version_id = version["id"]
+    try:
+        return ensure_source_index(version_id)
+    except Exception as exc:
+        logger.exception("Index failed after saving source version %s", version_id)
+        try:
+            source_index_repo.fail_unclaimed_attempt(
+                version_id, _content_sha256(version["parsed_content"]), str(exc),
+            )
+            return get_source_index_status(version_id)
+        except Exception:
+            logger.exception("Could not read index state after saving %s", version_id)
+            return {
+                "source_version_id": version_id, "parse_status": version["parse_status"],
+                "status": "failed", "needs_rebuild": True, "active_matches_current": False,
+                "semantic_available": False, "error": "正文已保存，请重试索引。",
+            }
 
-    state = source_index_repo.get_state(version_id)
-    content = version.get("parsed_content") or ""
-    current_hash = _content_sha256(content)
-    active_id = state.get("active_generation_id") if state else None
-    building_id = state.get("building_generation_id") if state else None
-    active = source_index_repo.get_generation(active_id) if active_id else None
-    active_matches = bool(
-        version.get("parse_status") == "ready"
-        and active
-        and active.get("status") == "ready"
-        and active.get("content_sha256") == current_hash
-        and active.get("chunk_spec") == CHUNK_SPEC
-    )
-    status = state.get("status") if state else "pending"
-    if status == "ready" and not active_matches:
+
+def get_source_index_status(version_id: str) -> dict:
+    snapshot = source_index_repo.get_index_snapshot(version_id)
+    ready = snapshot.get("parse_status") == "ready"
+    active = bool(snapshot.get("lexical_available"))
+    missing = "parse_status" not in snapshot
+    status = "failed" if missing else snapshot.get("lexical_status") or "pending"
+    if status == "ready" and not active:
         status = "needs_rebuild"
-    needs_rebuild = bool(
-        version.get("parse_status") == "ready"
-        and (status == "needs_rebuild" or not active_matches)
-    )
-    semantic = source_index_repo.get_vector_status(version_id)
     return {
         "source_version_id": version_id,
-        "parse_status": version.get("parse_status"),
+        "parse_status": snapshot.get("parse_status"),
         "status": status,
-        "active_generation_id": active_id,
-        "building_generation_id": building_id,
-        "active_content_sha256": active.get("content_sha256") if active else None,
-        "current_content_sha256": current_hash,
-        "active_matches_current": active_matches,
-        "error": state.get("error") if state else None,
-        "needs_rebuild": needs_rebuild,
+        "active_generation_id": snapshot.get("lexical_generation_id"),
+        "building_generation_id": snapshot.get("lexical_building_id"),
+        "active_content_sha256": snapshot.get("lexical_sha256"),
+        "current_content_sha256": snapshot.get("body_sha256"),
+        "active_matches_current": active,
+        "error": "source version not found" if missing else snapshot.get("lexical_error"),
+        "needs_rebuild": ready and not active,
         "lexical_backend": _backend_name(),
-        "semantic_status": semantic.get("semantic_status", "pending"),
-        "semantic_available": bool(semantic.get("semantic_available")),
-        "semantic_error": semantic.get("semantic_error"),
-        "semantic_active_generation_id": semantic.get("active_generation_id"),
-        "semantic_building_generation_id": semantic.get("building_generation_id"),
+        "semantic_status": snapshot.get("semantic_status") or "pending",
+        "semantic_available": bool(snapshot.get("semantic_available")),
+        "semantic_error": snapshot.get("semantic_error"),
+        "semantic_active_generation_id": snapshot.get("active_generation_id"),
+        "semantic_building_generation_id": snapshot.get("building_generation_id"),
     }
 
 
@@ -362,6 +311,7 @@ def ensure_source_vector_index(version_id: str, force: bool = False) -> dict:
     manifest = source_index_repo.get_active_index_manifest(version_id)
     if (not manifest or manifest.get("parse_status") != "ready"
             or manifest.get("lexical_generation_status") != "ready"
+            or manifest.get("chunk_spec") != CHUNK_SPEC
             or not manifest.get("lexical_generation_id")
             or manifest.get("content_sha256") != manifest.get("current_content_sha256")):
         status = get_source_vector_status(version_id)

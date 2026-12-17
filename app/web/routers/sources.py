@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from app.config import config
 from app.memory import repository
 from app.memory.database import init_db
-from app.memory.repos import annotation_repo
+from app.memory.repos import annotation_repo, source_repo
 from app.services.source_storage import (
     object_file_present,
     object_matches_hash,
@@ -49,6 +49,8 @@ def _source_summary(source: dict) -> dict:
         "source_name": source.get("source_name") or "",
         "version": source.get("latest_version") or 0,
         "version_count": source.get("version_count") or 0,
+        "current_version_id": source.get("current_version_id"),
+        "revision": source.get("revision"),
         "retention": "原件缺失" if original_expected and not original_present else "原件+正文" if original_present else "仅正文",
         "original_file_present": original_present,
         "size": source.get("latest_size") or 0,
@@ -167,14 +169,16 @@ def get_source_content(source_id: str, version_id: str):
     version["original_file_present"] = (
         object_file_present(version.get("object_key") or "") if original_expected else None
     )
+    latest = next((v for v in source["versions"] if v["id"] == source["current_version_id"]), {})
     return ok({"source": _source_summary({
         **source,
-        "latest_version": version.get("version_number"),
-        "latest_version_id": version_id,
-        "latest_size": version.get("original_size"),
-        "latest_object_key": version.get("object_key"),
-        "latest_content": version.get("parsed_content"),
-        "latest_parse_status": version.get("parse_status"),
+        "version_count": len(source["versions"]),
+        "latest_version": latest.get("version_number"),
+        "latest_hash": latest.get("content_hash"),
+        "latest_size": latest.get("original_size"),
+        "latest_object_key": latest.get("object_key"),
+        "latest_content": version.get("parsed_content") if latest.get("id") == version_id else "",
+        "latest_parse_status": latest.get("parse_status"),
     }), "version": version})
 
 
@@ -200,6 +204,20 @@ def rebuild_source_version_index(source_id: str, version_id: str):
     return ok(ensure_source_index(version_id, force=True))
 
 
+def _save_revision(source_id: str, base_id: str, content: str, kind: str):
+    from app.services.source_index import index_saved_version
+
+    try:
+        saved = source_repo.append_revision(source_id, base_id, content, kind=kind)
+    except source_repo.VersionConflict as exc:
+        raise ApiError(str(exc), status=409) from exc
+    return ok({
+        "version": saved,
+        "content_length": len(content),
+        "index_status": index_saved_version(saved),
+    })
+
+
 @router.post("/sources/{source_id}/versions/{version_id}/reparse")
 def reparse_source_version(source_id: str, version_id: str):
     """使用最新文档解析器从已保存的原始文件重新解析正文并重建全文索引。"""
@@ -212,7 +230,7 @@ def reparse_source_version(source_id: str, version_id: str):
     path = object_path(obj_key)
     if not path:
         raise ApiError("此版本未保存原始文件，无法重新解析", status=404)
-    if not object_matches_hash(obj_key, version.get("content_hash") or ""):
+    if not object_matches_hash(obj_key, version.get("original_content_hash") or ""):
         raise ApiError("原件文件完整性校验失败，无法重新解析", status=409)
 
     from app.tools.doc_parser import parse_document
@@ -226,27 +244,11 @@ def reparse_source_version(source_id: str, version_id: str):
     parsed = parse_document(str(path), display_name=original_display_name)
     if parsed.get("error"):
         raise ApiError(f"重新解析失败：{parsed['error']}", status=422)
-    new_content = (parsed.get("content") or "").strip()
-    if not new_content:
+    new_content = parsed.get("content") or ""
+    if not new_content.strip():
         raise ApiError("重新解析未提取到有效正文内容", status=422)
 
-    updated = repository.update_version(
-        version_id,
-        parsed_content=new_content,
-        parse_status="ready",
-        parse_error="",
-    )
-    if not updated:
-        raise ApiError("资料版本不存在", status=404)
-
-    from app.services.source_index import ensure_source_index
-
-    index_state = ensure_source_index(version_id, force=True)
-    return ok({
-        "version": updated,
-        "index_status": index_state,
-        "content_length": len(new_content),
-    })
+    return _save_revision(source_id, version_id, new_content, "reparse")
 
 
 class SourceVersionContentUpdate(BaseModel):
@@ -259,35 +261,19 @@ def update_source_version_content(
     version_id: str,
     payload: SourceVersionContentUpdate,
 ):
-    """允许在阅读器中直接编辑并保存该版本的 Markdown 排版正文，并同步更新全文索引。"""
+    """以读取的版本为基准追加正文快照，并单独报告索引状态。"""
     init_db()
     source = repository.get_source(source_id)
     version = repository.get_version(version_id)
     if not source or not version or version.get("source_id") != source_id:
         raise ApiError("资料版本不存在", status=404)
-    new_content = (payload.parsed_content or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not new_content:
+    new_content = payload.parsed_content
+    if not new_content.strip():
         raise ApiError("正文内容不能为空", status=400)
     if len(new_content.encode("utf-8")) > 5 * 1024 * 1024:
         raise ApiError("正文内容过大（上限 5 MB）", status=400)
 
-    updated = repository.update_version(
-        version_id,
-        parsed_content=new_content,
-        parse_status="ready",
-        parse_error="",
-    )
-    if not updated:
-        raise ApiError("资料版本不存在", status=404)
-
-    from app.services.source_index import ensure_source_index
-
-    index_state = ensure_source_index(version_id, force=True)
-    return ok({
-        "version": updated,
-        "index_status": index_state,
-        "content_length": len(new_content),
-    })
+    return _save_revision(source_id, version_id, new_content, "edit")
 
 
 @router.get("/sources/{source_id}/versions/{version_id}/download")
@@ -305,7 +291,7 @@ def download_source_object(source_id: str, version_id: str):
                 status=404,
             )
         raise ApiError("此版本只保存了解析正文，没有保留上传原件", status=404)
-    if not object_matches_hash(version.get("object_key") or "", version.get("content_hash") or ""):
+    if not object_matches_hash(version.get("object_key") or "", version.get("original_content_hash") or ""):
         raise ApiError(
             "原件文件校验失败，内容与该版本的散列不一致。请重新导入完全相同的原始文件修复，或从包含此原件的联合备份恢复。",
             status=409,
@@ -477,17 +463,7 @@ def import_staged_source(payload: ImportStagedRequest):
     )
     persisted_version = saved["version"]
     version_id = persisted_version["id"]
-    index_state = None
-    if persisted_version.get("parse_status") == "ready":
-        from app.services.source_index import ensure_source_index, get_source_index_status
-
-        index_state = get_source_index_status(version_id)
-        if not (
-            index_state.get("parse_status") == "ready"
-            and index_state.get("status") == "ready"
-            and index_state.get("active_matches_current")
-        ):
-            index_state = ensure_source_index(version_id)
+    index_state = saved.get("index_state")
 
     return ok({
         "source_id": saved["source"]["id"],

@@ -54,13 +54,13 @@ def migrate_graph_source(graph_id: str, note: str, expected_hash: str | None = N
                 "INSERT INTO source_documents (id, canonical_key, title, source_type, source_name, tags) VALUES (?, ?, ?, 'LEGACY_EXTRACTED', ?, '[]')",
                 (source_id, key, graph["title"], f"legacy:graph:{graph_id}"),
             )
-        version = conn.execute("SELECT id FROM source_versions WHERE source_id = ? AND content_hash = ?", (source_id, digest)).fetchone()
+        version = conn.execute("SELECT id FROM source_versions WHERE source_id = ? AND content_hash = ? AND version_kind = 'original'", (source_id, digest)).fetchone()
         version_id = version["id"] if version else uuid.uuid4().hex[:16]
         if not version:
             number = conn.execute("SELECT COALESCE(MAX(version_number), 0) + 1 FROM source_versions WHERE source_id = ?", (source_id,)).fetchone()[0]
             conn.execute(
-                "INSERT INTO source_versions (id, source_id, version_number, content_hash, parsed_content, object_key, parse_status, parse_error) VALUES (?, ?, ?, ?, ?, '', 'legacy_extracted_only', ?)",
-                (version_id, source_id, number, digest, content, note),
+                "INSERT INTO source_versions (id, source_id, version_number, content_hash, parsed_content, object_key, parse_status, parse_error, body_sha256) VALUES (?, ?, ?, ?, ?, '', 'legacy_extracted_only', ?, ?)",
+                (version_id, source_id, number, digest, content, note, digest),
             )
         conn.execute("UPDATE knowledge_graphs SET source_id = ?, source_version_id = ? WHERE id = ?", (source_id, version_id, graph_id))
         snapshot_chunks(conn, graph_id, version_id, content)

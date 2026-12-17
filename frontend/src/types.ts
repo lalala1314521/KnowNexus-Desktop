@@ -181,9 +181,17 @@ export type SourceIndexStatus = {
   error?: string | null;
   needs_rebuild: boolean;
   lexical_backend?: string;
+  semantic_status?: string | null;
+  semantic_available?: boolean;
+  semantic_error?: string | null;
 };
 
 export type SourceVersion = {
+  parent_version_id?: string | null;
+  original_version_id?: string | null;
+  original_content_hash?: string | null;
+  body_sha256?: string | null;
+  version_kind?: "original" | "edit" | "reparse";
   id: string;
   source_id: string;
   version_number: number;
@@ -216,6 +224,8 @@ export type SourceVersionChunkPage = {
 };
 
 export type SourceDetail = {
+  current_version_id?: string | null;
+  revision?: number;
   id: string;
   title: string;
   canonical_key?: string;

@@ -19,6 +19,7 @@ from app.memory import repository
 from app.memory.database import init_db
 from app.memory.repos import annotation_repo, source_index_repo, workspace_repo
 from app.services.source_storage import persist_source
+from tests.source_legacy_writer import overwrite_legacy_version
 from app.web.routers.common import ApiError
 from app.web.routers.search import router as search_router
 
@@ -413,7 +414,7 @@ class SearchApiTestCase(unittest.TestCase):
 
     def test_stale_index_content_is_not_returned(self):
         stored = self._persist_source("过期索引资料", "当前索引正文包含过期核对词。")
-        repository.update_version(
+        overwrite_legacy_version(
             stored["version"]["id"],
             parsed_content="正文已更新但尚未重建索引，仍包含过期核对词。",
         )

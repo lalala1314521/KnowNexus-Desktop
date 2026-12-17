@@ -10,9 +10,9 @@ from datetime import datetime
 from typing import Iterator
 
 from app.memory.database import get_connection
+from app.memory.source_index_layout import CHUNK_SPEC, verify_chunks
 
 _CURSOR_PREFIX = "sidx1."
-CHUNK_SPEC = "source-index-chars-v1-800-120"
 
 
 def _dict(row: sqlite3.Row | None) -> dict | None:
@@ -99,7 +99,9 @@ def set_pending(source_version_id: str, current_content_sha256: str | None = Non
                        ELSE 'pending'
                    END,
                    current_content_sha256 = excluded.current_content_sha256,
-                   updated_at = excluded.updated_at""",
+                   updated_at = excluded.updated_at
+               WHERE EXISTS (SELECT 1 FROM source_versions v
+                             WHERE v.id = excluded.source_version_id AND v.parse_status != 'ready')""",
             (source_version_id, current_content_sha256, datetime.now().isoformat()),
         )
         conn.commit()
@@ -124,9 +126,22 @@ def begin_generation(
             (source_version_id,),
         ).fetchone()
 
+        version = conn.execute(
+            "SELECT parsed_content, parse_status FROM source_versions WHERE id = ?", (source_version_id,),
+        ).fetchone()
+        if (not version or version["parse_status"] != "ready" or chunk_spec != CHUNK_SPEC
+                or hashlib.sha256((version["parsed_content"] or "").encode("utf-8")).hexdigest() != content_sha256):
+            conn.rollback()
+            return {"started": False, "status": "stale"}
+
+        conn.execute(
+            "UPDATE source_versions SET body_sha256 = ? WHERE id = ? AND body_sha256 IS NULL",
+            (content_sha256, source_version_id),
+        )
         if state and state["status"] == "building" and state["building_generation_id"] and not force:
             current = conn.execute(
-                "SELECT status FROM source_index_generations WHERE id = ?",
+                """SELECT status FROM source_index_generations
+                   WHERE id = ? AND datetime(created_at) > datetime('now', '-15 minutes')""",
                 (state["building_generation_id"],),
             ).fetchone()
             if current and current["status"] == "building":
@@ -140,9 +155,12 @@ def begin_generation(
 
         if state and state["status"] == "ready" and state["active_generation_id"] and not force:
             active = conn.execute(
-                """SELECT id FROM source_index_generations
+                """SELECT id FROM source_index_generations g
                    WHERE id = ? AND source_version_id = ? AND content_sha256 = ?
-                     AND chunk_spec = ? AND status = 'ready'""",
+                     AND chunk_spec = ? AND status = 'ready'
+                     AND (chunk_count IS NULL OR chunk_count =
+                          (SELECT COUNT(*) FROM source_index_chunks c WHERE c.generation_id = g.id
+                           AND c.source_version_id = g.source_version_id))""",
                 (state["active_generation_id"], source_version_id, content_sha256, chunk_spec),
             ).fetchone()
             if active and state["current_content_sha256"] == content_sha256:
@@ -214,7 +232,7 @@ def complete_generation(
             (source_version_id,),
         ).fetchone()
         generation = conn.execute(
-            """SELECT status, content_sha256 FROM source_index_generations
+            """SELECT status, content_sha256, chunk_spec FROM source_index_generations
                WHERE id = ? AND source_version_id = ?""",
             (generation_id, source_version_id),
         ).fetchone()
@@ -228,6 +246,7 @@ def complete_generation(
         )
         if (not state or state["building_generation_id"] != generation_id
                 or not generation or generation["status"] != "building"
+                or generation["chunk_spec"] != CHUNK_SPEC
                 or generation["content_sha256"] != content_sha256
                 or not version or version["parse_status"] != "ready"
                 or current_hash != content_sha256
@@ -235,6 +254,7 @@ def complete_generation(
             conn.rollback()
             return False
 
+        verify_chunks(version["parsed_content"] or "", chunks)
         conn.executemany(
             """INSERT INTO source_index_chunks
                    (id, source_version_id, generation_id, chunk_index, text,
@@ -257,9 +277,9 @@ def complete_generation(
         now = datetime.now().isoformat()
         conn.execute(
             """UPDATE source_index_generations
-               SET status = 'ready', error = NULL, completed_at = ?
+               SET status = 'ready', error = NULL, completed_at = ?, chunk_count = ?
                WHERE id = ? AND source_version_id = ?""",
-            (now, generation_id, source_version_id),
+            (now, len(chunks), generation_id, source_version_id),
         )
         conn.execute(
             """UPDATE source_index_states
@@ -268,6 +288,20 @@ def complete_generation(
                    error = NULL, updated_at = ?
                WHERE source_version_id = ? AND building_generation_id = ?""",
             (content_sha256, generation_id, now, source_version_id, generation_id),
+        )
+        # A vector builder for the previous chunk IDs cannot publish against this generation.
+        conn.execute(
+            """UPDATE source_index_vector_generations
+               SET state = 'failed', error = 'lexical generation replaced', updated_at = ?
+               WHERE source_version_id = ? AND state = 'building' AND lexical_generation_id != ?""",
+            (now, source_version_id, generation_id),
+        )
+        conn.execute(
+            """UPDATE source_index_vector_states
+               SET active_generation_id = NULL, building_generation_id = NULL,
+                   semantic_status = 'pending', semantic_error = NULL, updated_at = ?
+               WHERE source_version_id = ?""",
+            (now, source_version_id),
         )
         conn.commit()
         return True
@@ -288,12 +322,15 @@ def fail_generation(
     try:
         conn.execute("BEGIN IMMEDIATE")
         now = datetime.now().isoformat()
-        conn.execute(
+        failed = conn.execute(
             """UPDATE source_index_generations
                SET status = 'failed', error = ?, completed_at = ?
-               WHERE id = ? AND source_version_id = ?""",
+               WHERE id = ? AND source_version_id = ? AND status = 'building'""",
             (error[:2000], now, generation_id, source_version_id),
         )
+        if not failed.rowcount:
+            conn.rollback()
+            return
         if fts5_available(conn):
             conn.execute("DELETE FROM source_index_fts WHERE generation_id = ?", (generation_id,))
         conn.execute("DELETE FROM source_index_chunks WHERE generation_id = ?", (generation_id,))
@@ -321,7 +358,10 @@ def fail_unclaimed_attempt(source_version_id: str, content_sha256: str, error: s
                VALUES (?, 'failed', ?, ?, ?)
                ON CONFLICT(source_version_id) DO UPDATE SET
                    status = 'failed', current_content_sha256 = excluded.current_content_sha256,
-                   error = excluded.error, updated_at = excluded.updated_at""",
+                   error = excluded.error, updated_at = excluded.updated_at
+               WHERE source_index_states.building_generation_id IS NULL
+                 AND source_index_states.active_generation_id IS NULL
+                 AND source_index_states.current_content_sha256 IS excluded.current_content_sha256""",
             (source_version_id, content_sha256, error[:2000], datetime.now().isoformat()),
         )
         conn.commit()
@@ -488,7 +528,7 @@ def list_version_chunks(source_version_id: str, limit: int = 100, after_id: str 
                  AND g.content_sha256 = s.current_content_sha256
                 JOIN source_versions v ON v.id = c.source_version_id
                 JOIN source_documents d ON d.id = v.source_id
-                WHERE c.source_version_id = ? AND v.parse_status = 'ready'
+                WHERE c.source_version_id = ? AND v.parse_status = 'ready' AND g.chunk_spec = ?
             ), ordered AS (
                 SELECT *,
                        CASE WHEN char_start IS NULL OR sort_locator_status != 'exact'
@@ -498,7 +538,7 @@ def list_version_chunks(source_version_id: str, limit: int = 100, after_id: str 
                 FROM combined
             )
         """
-        params: list = [source_version_id, source_version_id]
+        params: list = [source_version_id, source_version_id, CHUNK_SPEC]
         where = ""
         if cursor:
             where = """WHERE sort_group > ? OR
@@ -1155,12 +1195,19 @@ def count_generation_chunks(source_version_id: str, lexical_generation_id: str) 
         conn.close()
 
 
-def get_vector_status(source_version_id: str) -> dict:
+def get_index_snapshot(source_version_id: str) -> dict:
+    """Read parse, lexical and semantic generations from a single SQLite snapshot."""
     conn = get_connection()
     try:
+        conn.execute("BEGIN")
         row = conn.execute(
-            """SELECT v.parse_status, s.status AS lexical_status,
+            """SELECT v.parse_status, v.body_sha256,
+                      CASE WHEN v.body_sha256 IS NULL THEN v.parsed_content END AS unhashed_text,
+                      s.status AS lexical_status, s.error AS lexical_error,
+                      s.building_generation_id AS lexical_building_id,
+                      g.content_sha256 AS lexical_sha256,
                       s.current_content_sha256, s.active_generation_id AS lexical_generation_id,
+                      g.chunk_spec AS lexical_spec, g.status AS generation_status,
                       vs.active_generation_id, vs.building_generation_id,
                       vs.last_lexical_generation_id, vs.semantic_status, vs.semantic_error,
                       vg.state AS active_state, vg.lexical_generation_id AS active_lexical_generation_id,
@@ -1169,9 +1216,11 @@ def get_vector_status(source_version_id: str) -> dict:
                       vg.expected_chunk_count, vg.indexed_chunk_count
                FROM source_versions v
                LEFT JOIN source_index_states s ON s.source_version_id = v.id
+               LEFT JOIN source_index_generations g ON g.id = s.active_generation_id
+                 AND g.source_version_id = v.id
                LEFT JOIN source_index_vector_states vs ON vs.source_version_id = v.id
                LEFT JOIN source_index_vector_generations vg
-                 ON vg.id = vs.active_generation_id
+                 ON vg.id = vs.active_generation_id AND vg.source_version_id = v.id
                WHERE v.id = ?""",
             (source_version_id,),
         ).fetchone()
@@ -1183,8 +1232,18 @@ def get_vector_status(source_version_id: str) -> dict:
                 "semantic_available": False,
             }
         item = dict(row)
+        unhashed_text = item.pop("unhashed_text")
+        if item["body_sha256"] is None:
+            item["body_sha256"] = hashlib.sha256((unhashed_text or "").encode("utf-8")).hexdigest()
+        item["lexical_available"] = bool(
+            item["parse_status"] == "ready"
+            and item["generation_status"] == "ready"
+            and item["lexical_spec"] == CHUNK_SPEC
+            and item["lexical_sha256"] == item["body_sha256"] == item["current_content_sha256"]
+        )
         matches = bool(
-            item.get("parse_status") == "ready"
+            item["lexical_available"]
+            and item.get("expected_chunk_count") == item.get("indexed_chunk_count")
             and item.get("active_state") == "ready"
             and item.get("active_generation_id")
             and item.get("active_lexical_generation_id") == item.get("lexical_generation_id")
@@ -1207,6 +1266,10 @@ def get_vector_status(source_version_id: str) -> dict:
         conn.close()
 
 
+def get_vector_status(source_version_id: str) -> dict:
+    return get_index_snapshot(source_version_id)
+
+
 def record_vector_unavailable(
     source_version_id: str, lexical_generation_id: str, error: str
 ) -> None:
@@ -1218,7 +1281,11 @@ def record_vector_unavailable(
             "SELECT building_generation_id FROM source_index_vector_states WHERE source_version_id = ?",
             (source_version_id,),
         ).fetchone()
-        if current and current["building_generation_id"]:
+        owner = conn.execute(
+            "SELECT 1 FROM source_index_states WHERE source_version_id = ? AND active_generation_id = ?",
+            (source_version_id, lexical_generation_id),
+        ).fetchone()
+        if not owner or (current and current["building_generation_id"]):
             conn.commit()
             return
         conn.execute(
@@ -1255,7 +1322,7 @@ def begin_vector_generation(
         manifest = conn.execute(
             """SELECT v.parsed_content, v.parse_status, s.status AS lexical_status,
                       s.current_content_sha256, s.active_generation_id,
-                      g.status AS generation_status, g.content_sha256
+                      g.status AS generation_status, g.content_sha256, g.chunk_spec
                FROM source_versions v
                JOIN source_index_states s ON s.source_version_id = v.id
                JOIN source_index_generations g
@@ -1270,6 +1337,7 @@ def begin_vector_generation(
         if (not manifest or manifest["parse_status"] != "ready"
                 or manifest["active_generation_id"] != lexical_generation_id
                 or manifest["generation_status"] != "ready"
+                or manifest["chunk_spec"] != CHUNK_SPEC
                 or manifest["current_content_sha256"] != content_sha256
                 or manifest["content_sha256"] != content_sha256
                 or actual_hash != content_sha256):
@@ -1282,8 +1350,11 @@ def begin_vector_generation(
         ).fetchone()
         if vector_state and vector_state["building_generation_id"] and not force:
             building = conn.execute(
-                "SELECT state FROM source_index_vector_generations WHERE id = ?",
-                (vector_state["building_generation_id"],),
+                """SELECT state FROM source_index_vector_generations
+                   WHERE id = ? AND lexical_generation_id = ?
+                     AND (CASE WHEN instr(updated_at, 'T') THEN datetime(updated_at, 'utc')
+                               ELSE datetime(updated_at) END) > datetime('now', '-15 minutes')""",
+                (vector_state["building_generation_id"], lexical_generation_id),
             ).fetchone()
             if building and building["state"] == "building":
                 conn.commit()
@@ -1427,7 +1498,7 @@ def finish_vector_generation(
         manifest = conn.execute(
             """SELECT v.parsed_content, v.parse_status, s.status AS lexical_status,
                       s.current_content_sha256, s.active_generation_id,
-                      g.status AS generation_status, g.content_sha256
+                      g.status AS generation_status, g.content_sha256, g.chunk_spec
                FROM source_versions v
                JOIN source_index_states s ON s.source_version_id = v.id
                JOIN source_index_generations g ON g.id = s.active_generation_id
@@ -1453,6 +1524,7 @@ def finish_vector_generation(
             and manifest["parse_status"] == "ready"
             and manifest["active_generation_id"] == lexical_generation_id
             and manifest["generation_status"] == "ready"
+            and manifest["chunk_spec"] == CHUNK_SPEC
             and manifest["current_content_sha256"] == content_sha256
             and manifest["content_sha256"] == content_sha256
             and actual_hash == content_sha256

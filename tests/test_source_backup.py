@@ -85,6 +85,27 @@ class SourceBackupTestCase(unittest.TestCase):
         with self.assertRaisesRegex(BackupError, "已存在"):
             restore_backup(backup, restored_dir)
 
+    def test_joint_backup_restores_revision_lineage_with_one_original(self):
+        from app.memory.repos.source_repo import append_revision
+        from app.services.source_index import ensure_source_index, search_source_index_chunks
+
+        original, stored, graph, *_ = self._create_source_graph()
+        source, base = stored["source"]["id"], stored["version"]["id"]
+        edit = append_revision(source, base, "freshberyl", kind="edit")
+        ensure_source_index(edit["id"])
+        backup = self.root / "revision-backup"
+        self.assertEqual(create_backup(backup, database_path=config.DATABASE_PATH)["object_count"], 1)
+        restored = restore_backup(backup, self.root / "restored-revision")
+        config.DATABASE_PATH = restored["database_path"]
+        init_db()
+        latest = repository.get_source(source)["current_version_id"]
+        self.assertEqual(latest, edit["id"])
+        self.assertEqual(repository.get_graph(graph)["source_version_id"], base)
+        self.assertEqual(repository.get_version(base)["parsed_content"], "原始正文片段")
+        self.assertEqual(repository.get_version(latest)["original_version_id"], base)
+        self.assertEqual(object_path(repository.get_version(latest)["object_key"]).read_bytes(), original)
+        self.assertEqual(search_source_index_chunks("freshberyl")[0]["source_version_id"], latest)
+
     def test_restore_rejects_tampered_object_and_leaves_destination_absent(self):
         self._create_source_graph()
         backup = self.root / "backup"
