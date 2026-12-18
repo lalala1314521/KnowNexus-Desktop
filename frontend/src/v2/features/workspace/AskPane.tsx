@@ -67,6 +67,7 @@ import {
 } from "../../lib/contentWidthUtils";
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanDisplayTitle, sourceTypeTint } from "../../lib/format";
+import { formatThreadCitationMarkdown } from "../../lib/studioLogic";
 import { scrollIntoViewSafe } from "../../lib/motion";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
@@ -1161,7 +1162,7 @@ export function AskPane({
     if (session.turns.length === 0) return;
     const noteTitle = `伴读整理：${sessionDisplayTitle(session)}`;
     const lines: string[] = [
-      `> 问答范围：${cleanScopeLabel} · 共 ${session.turns.length} 条记录`,
+      `> AI 伴读整理 · 问答范围：${cleanScopeLabel} · 共 ${session.turns.length} 条记录（回答为模型综合生成，以下「参考出处」可点击直达对应原文）`,
       "",
     ];
     let qIndex = 0;
@@ -1175,7 +1176,11 @@ export function AskPane({
           lines.push("**参考出处**");
           turn.citations.forEach((cite, idx) => {
             lines.push(
-              `- [${idx + 1}] ${cleanDisplayTitle(cite.title, cite.title)}${cite.locator ? `（${cite.locator}）` : ""}`,
+              formatThreadCitationMarkdown(
+                cite,
+                idx,
+                cleanDisplayTitle(cite.title, cite.title),
+              ),
             );
           });
           lines.push("");

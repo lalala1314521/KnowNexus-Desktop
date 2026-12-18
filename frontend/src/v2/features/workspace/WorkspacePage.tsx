@@ -62,6 +62,10 @@ import {
   formatCompareTableCell,
   formatTableObjectEmbed,
 } from "../../lib/noteSyntax";
+import {
+  resolveCompareCaptureForSource,
+  type CompareCaptureRecord,
+} from "../../lib/studioLogic";
 import { deleteAnnotationWithUndo } from "../../lib/trashActions";
 import { sourceLocatorHref } from "../search/searchUtils";
 import {
@@ -183,8 +187,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   // Reader island bridge state
   const [readerMeta, setReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
   const [compareReaderMeta, setCompareReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
-  const [compareLeftExcerpt, setCompareLeftExcerpt] = useState("");
-  const [compareRightExcerpt, setCompareRightExcerpt] = useState("");
+  const [compareCapturesBySource, setCompareCapturesBySource] = useState<
+    Record<string, CompareCaptureRecord>
+  >({});
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [jumpHlSignal, setJumpHlSignal] = useState<{ id: string; nonce: number } | null>(null);
   const [jumpSecSignal, setJumpSecSignal] = useState<{ section: DocumentSection; nonce: number } | null>(null);
@@ -222,9 +227,16 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   useEffect(() => {
     setCompareReaderMeta(null);
-    setCompareLeftExcerpt("");
-    setCompareRightExcerpt("");
-  }, [docTarget?.sourceId, compareSourceId]);
+  }, [compareSourceId]);
+
+  const leftCompareCapture = useMemo(
+    () => resolveCompareCaptureForSource(compareCapturesBySource, docTarget?.sourceId),
+    [compareCapturesBySource, docTarget?.sourceId],
+  );
+  const rightCompareCapture = useMemo(
+    () => resolveCompareCaptureForSource(compareCapturesBySource, compareSourceId),
+    [compareCapturesBySource, compareSourceId],
+  );
 
   const openCompareSource = useCallback(
     (otherId: string) => {
@@ -988,6 +1000,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const handleCaptureCompareSide = useCallback(
     (side: "left" | "right") => {
+      const targetSourceId = side === "left" ? docTarget?.sourceId : compareSourceId;
+      if (!targetSourceId) return;
       const captured =
         side === "left"
           ? extractCompareSideText(readerMeta, leftDocPaneRef.current)
@@ -1000,30 +1014,71 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         });
         return;
       }
-      if (side === "left") setCompareLeftExcerpt(captured);
-      else setCompareRightExcerpt(captured);
+      const targetTitle =
+        side === "left"
+          ? cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧资料")
+          : cleanDisplayTitle(
+              compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name,
+              "右侧资料",
+            );
+      const targetVersionId =
+        side === "left"
+          ? readerMeta?.versionId || docTarget?.versionId
+          : compareReaderMeta?.versionId;
+      setCompareCapturesBySource((prev) => ({
+        ...prev,
+        [targetSourceId]: {
+          sourceId: targetSourceId,
+          versionId: targetVersionId,
+          title: targetTitle,
+          text: captured,
+        },
+      }));
       pushToast({
         kind: "success",
-        title: side === "left" ? `已采集左栏观点（${captured.length} 字）` : `已采集右栏观点（${captured.length} 字）`,
+        title: `已采集「${targetTitle}」（${captured.length} 字）`,
       });
     },
-    [readerMeta, compareReaderMeta, extractCompareSideText, pushToast],
+    [
+      docTarget?.sourceId,
+      docTarget?.versionId,
+      compareSourceId,
+      readerMeta,
+      compareReaderMeta,
+      currentSourceTitle,
+      compareSourceObj,
+      extractCompareSideText,
+      pushToast,
+    ],
   );
+
+  const clearCompareCapture = useCallback((targetSourceId?: string | null) => {
+    if (!targetSourceId) return;
+    setCompareCapturesBySource((prev) => {
+      if (!(targetSourceId in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetSourceId];
+      return next;
+    });
+  }, []);
 
   const resolveComparePair = useCallback(() => {
     const leftText =
-      compareLeftExcerpt.trim() || extractCompareSideText(readerMeta, leftDocPaneRef.current);
+      leftCompareCapture?.text.trim() || extractCompareSideText(readerMeta, leftDocPaneRef.current);
     const rightText =
-      compareRightExcerpt.trim() || extractCompareSideText(compareReaderMeta, rightComparePaneRef.current);
-    const leftTitle = cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧资料");
+      rightCompareCapture?.text.trim() || extractCompareSideText(compareReaderMeta, rightComparePaneRef.current);
+    const leftTitle = cleanDisplayTitle(
+      leftCompareCapture?.title || readerMeta?.title || currentSourceTitle,
+      "左侧资料",
+    );
     const rightTitle = cleanDisplayTitle(
-      compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name,
+      rightCompareCapture?.title || compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name,
       "右侧资料",
     );
     return { leftText, rightText, leftTitle, rightTitle };
   }, [
-    compareLeftExcerpt,
-    compareRightExcerpt,
+    leftCompareCapture,
+    rightCompareCapture,
     readerMeta,
     compareReaderMeta,
     currentSourceTitle,
@@ -1445,6 +1500,28 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 dockedPluginId || parallelBoardOpen || compareSourceId ? "v2-split-left md:shrink-0 w-full" : "w-full",
               )}
             >
+              {compareSourceId && !parallelBoardOpen ? (
+                <div className="hidden md:flex h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="inline-flex h-5 px-1.5 items-center rounded bg-[var(--bg-surface)] border border-[var(--border-default)] text-[10px] font-medium text-[var(--ink-secondary)] shrink-0">
+                      左栏
+                    </span>
+                    <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
+                      {cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧资料")}
+                    </span>
+                  </div>
+                  <span
+                    className={cn(
+                      "inline-flex items-center h-5 px-2 rounded-full text-[11px] font-medium shrink-0 tabular-nums",
+                      leftCompareCapture
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "bg-[var(--bg-surface)] text-[var(--ink-muted)]",
+                    )}
+                  >
+                    {leftCompareCapture ? `已采 · ${leftCompareCapture.text.length}字` : "未采"}
+                  </span>
+                </div>
+              ) : null}
               <ErrorBoundary
                 variant="panel"
                 title="资料阅读面板渲染异常"
@@ -1456,10 +1533,12 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   locator={docTarget.locator}
                   zenMode={zenActive}
                   showPageHeader
+                  tocOpen={islands.toc.mode !== "closed"}
                   jumpToHighlightSignal={jumpHlSignal}
                   jumpToSectionSignal={jumpSecSignal}
                   squeezeTriggerNonce={squeezeNonce}
                   onToggleZen={toggleZenMode}
+                  onOpenTocIsland={() => openIsland("toc")}
                   onReaderMetaChange={setReaderMeta}
                   onVersionChange={(nextVer) => {
                     setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur));
@@ -1511,8 +1590,21 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <Columns2 className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  <span className="inline-flex h-5 px-1.5 items-center rounded bg-[var(--bg-surface)] border border-[var(--border-default)] text-[10px] font-medium text-[var(--accent)] shrink-0">
+                    右栏
+                  </span>
                   <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
-                    对照研读 · {cleanDisplayTitle(compareSourceObj?.title || compareSourceObj?.source_name, "对照资料")}
+                    {cleanDisplayTitle(compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name, "对照资料")}
+                  </span>
+                  <span
+                    className={cn(
+                      "inline-flex items-center h-5 px-2 rounded-full text-[11px] font-medium shrink-0 tabular-nums",
+                      rightCompareCapture
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "bg-[var(--bg-surface)] text-[var(--ink-muted)]",
+                    )}
+                  >
+                    {rightCompareCapture ? `已采 · ${rightCompareCapture.text.length}字` : "未采"}
                   </span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -1555,68 +1647,80 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     对比采集
                   </span>
 
-                  <div className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                    <SimpleTooltip label="采集左栏当前划词（未划词则采集左栏当前章节摘要）">
+                  <div className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] overflow-hidden max-w-[200px]">
+                    <SimpleTooltip
+                      label={`采集左栏「${cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧资料")}」当前划词（未划词则采集当前章节摘要）`}
+                    >
                       <button
                         type="button"
                         onClick={() => handleCaptureCompareSide("left")}
                         className={cn(
-                          "h-6 px-2 text-[11px] font-medium transition-colors inline-flex items-center gap-1",
-                          compareLeftExcerpt
+                          "h-6 px-2 text-[11px] font-medium transition-colors inline-flex items-center gap-1 min-w-0",
+                          leftCompareCapture
                             ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                             : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                         )}
                       >
-                        <span>{compareLeftExcerpt ? `左栏 ${compareLeftExcerpt.length}字` : "采左栏观点"}</span>
+                        <span className="truncate">
+                          {leftCompareCapture
+                            ? `已采 ${leftCompareCapture.title.slice(0, 8)} · ${leftCompareCapture.text.length}字`
+                            : "采左栏观点"}
+                        </span>
                       </button>
                     </SimpleTooltip>
-                    {compareLeftExcerpt ? (
+                    {leftCompareCapture ? (
                       <button
                         type="button"
                         aria-label="清空左栏采集"
-                        onClick={() => setCompareLeftExcerpt("")}
-                        className="h-6 px-1.5 bg-[var(--accent-soft)] text-[var(--accent)] hover:text-[var(--danger)] transition-colors"
+                        onClick={() => clearCompareCapture(docTarget?.sourceId)}
+                        className="h-6 px-1.5 bg-[var(--accent-soft)] text-[var(--accent)] hover:text-[var(--danger)] transition-colors shrink-0"
                       >
                         <X className="h-2.5 w-2.5" />
                       </button>
                     ) : null}
                   </div>
 
-                  <div className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                    <SimpleTooltip label="采集右栏当前划词（未划词则采集右栏当前章节摘要）">
+                  <div className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] overflow-hidden max-w-[200px]">
+                    <SimpleTooltip
+                      label={`采集右栏「${cleanDisplayTitle(compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name, "右侧资料")}」当前划词（未划词则采集当前章节摘要）`}
+                    >
                       <button
                         type="button"
                         onClick={() => handleCaptureCompareSide("right")}
                         className={cn(
-                          "h-6 px-2 text-[11px] font-medium transition-colors inline-flex items-center gap-1",
-                          compareRightExcerpt
+                          "h-6 px-2 text-[11px] font-medium transition-colors inline-flex items-center gap-1 min-w-0",
+                          rightCompareCapture
                             ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                             : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                         )}
                       >
-                        <span>{compareRightExcerpt ? `右栏 ${compareRightExcerpt.length}字` : "采右栏观点"}</span>
+                        <span className="truncate">
+                          {rightCompareCapture
+                            ? `已采 ${rightCompareCapture.title.slice(0, 8)} · ${rightCompareCapture.text.length}字`
+                            : "采右栏观点"}
+                        </span>
                       </button>
                     </SimpleTooltip>
-                    {compareRightExcerpt ? (
+                    {rightCompareCapture ? (
                       <button
                         type="button"
                         aria-label="清空右栏采集"
-                        onClick={() => setCompareRightExcerpt("")}
-                        className="h-6 px-1.5 bg-[var(--accent-soft)] text-[var(--accent)] hover:text-[var(--danger)] transition-colors"
+                        onClick={() => clearCompareCapture(compareSourceId)}
+                        className="h-6 px-1.5 bg-[var(--accent-soft)] text-[var(--accent)] hover:text-[var(--danger)] transition-colors shrink-0"
                       >
                         <X className="h-2.5 w-2.5" />
                       </button>
                     ) : null}
                   </div>
 
-                  {compareLeftExcerpt || compareRightExcerpt ? (
+                  {leftCompareCapture || rightCompareCapture ? (
                     <button
                       type="button"
                       title="清空双栏采集内容"
                       aria-label="清空双栏采集内容"
                       onClick={() => {
-                        setCompareLeftExcerpt("");
-                        setCompareRightExcerpt("");
+                        clearCompareCapture(docTarget?.sourceId);
+                        clearCompareCapture(compareSourceId);
                       }}
                       className="h-6 px-1.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-0.5 transition-colors"
                     >

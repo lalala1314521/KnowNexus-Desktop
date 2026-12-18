@@ -20,6 +20,7 @@ import {
   FileCode2,
   FileText,
   GripVertical,
+  List,
   Maximize2,
   Minimize2,
   Pencil,
@@ -34,7 +35,7 @@ import {
 } from "lucide-react";
 import { api, ApiHttpError } from "../../../api";
 import type { SourceIndexStatus, SourceVersion } from "../../../types";
-import { readerIndexState, resolveReaderVersion } from "../../lib/sourceRevision";
+import { inspectReaderVersionState, readerIndexState } from "../../lib/sourceRevision";
 import {
   useInvalidateWorkspace,
   useSourceContentQuery,
@@ -1199,6 +1200,7 @@ export function DocumentPane({
   locator,
   zenMode = false,
   showPageHeader = false,
+  tocOpen = false,
   jumpToHighlightSignal,
   jumpToSectionSignal,
   squeezeTriggerNonce,
@@ -1209,6 +1211,7 @@ export function DocumentPane({
   onSendExcerptToBoard,
   onSendImageToBoard,
   onOpenNotesIsland,
+  onOpenTocIsland,
   onReaderMetaChange,
   onClose,
 }: {
@@ -1217,6 +1220,7 @@ export function DocumentPane({
   locator?: DocumentLocator | null;
   zenMode?: boolean;
   showPageHeader?: boolean;
+  tocOpen?: boolean;
   jumpToHighlightSignal?: { id: string; nonce: number } | null;
   jumpToSectionSignal?: { section: DocumentSection; nonce: number } | null;
   squeezeTriggerNonce?: number;
@@ -1242,6 +1246,7 @@ export function DocumentPane({
     sourceTitle: string;
   }) => void;
   onOpenNotesIsland?: (createdId?: string) => void;
+  onOpenTocIsland?: () => void;
   onReaderMetaChange?: (meta: ReaderMetaSnapshot) => void;
   onClose?: () => void;
 }) {
@@ -1284,11 +1289,18 @@ export function DocumentPane({
 
   const [editBase, setEditBase] = useState<{ sourceId: string; versionId: string } | null>(null);
   const editingContent = editBase?.sourceId === sourceId;
-  const activeVersionId = resolveReaderVersion(
-    detail, requestedVersionId, editingContent ? editBase.versionId : undefined,
+  const versionState = useMemo(
+    () =>
+      inspectReaderVersionState(
+        detail,
+        requestedVersionId,
+        editingContent ? editBase.versionId : undefined,
+      ),
+    [detail, requestedVersionId, editingContent, editBase],
   );
-  const selectedVersion = detail?.versions.find((item) => item.id === activeVersionId);
-  const historical = Boolean(detail?.current_version_id && detail.current_version_id !== activeVersionId);
+  const activeVersionId = versionState.effectiveVersionId;
+  const selectedVersion = versionState.activeVersion;
+  const historical = versionState.isHistorical;
   const viewing = useRef("");
   useLayoutEffect(() => {
     viewing.current = sourceId + ":" + activeVersionId;
@@ -1596,7 +1608,7 @@ export function DocumentPane({
 
   const activeSectionSlice = useMemo(() => {
     if (!text || sections.length === 0) {
-      return { title: "", content: "", start: 0 };
+      return { title: "", content: "", start: 0, index: -1 };
     }
     let idx = sections.findIndex((sec) => sec.offset === activeOffset);
     if (idx < 0) {
@@ -1617,6 +1629,7 @@ export function DocumentPane({
       content: text.slice(start, end),
       chapterIndex: cur.chapterIndex,
       start: cur.charStart ?? start - (text.slice(0, start).match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length ?? 0),
+      index: idx,
     };
   }, [text, sections, activeOffset]);
 
@@ -3100,6 +3113,53 @@ export function DocumentPane({
         />
       </div>
 
+      {/* Explicit Historical / Missing Citation Version Banner */}
+      {versionState.requestedMissing ? (
+        <div
+          role="status"
+          aria-label="版本回退提示"
+          className="mx-4 sm:mx-6 mt-1.5 px-3.5 py-1.5 rounded-xl bg-[var(--warn-soft)] border border-[var(--warn)]/20 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-primary)] shrink-0"
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            <AlertCircle className="h-3.5 w-3.5 text-[var(--warn)] shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              原引用版本不可用，正在查看可用版本（第 {selectedVersion?.version_number ?? 1} 版
+              {selectedVersion?.captured_at ? ` · ${formatDate(selectedVersion.captured_at)}` : ""}）· 定位仅供参考
+            </span>
+          </span>
+          {versionState.latestVersionId && onVersionChange ? (
+            <button
+              type="button"
+              onClick={() => onVersionChange(versionState.latestVersionId)}
+              className="text-[var(--accent)] font-medium hover:underline shrink-0"
+            >
+              确认查看当前版本
+            </button>
+          ) : null}
+        </div>
+      ) : versionState.isHistorical && selectedVersion ? (
+        <div
+          role="status"
+          aria-label="历史版本阅读提示"
+          className="mx-4 sm:mx-6 mt-1.5 px-3.5 py-1.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-default)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-secondary)] shrink-0"
+        >
+          <span className="truncate tabular-nums">
+            当前阅读：旧版 · 第 {selectedVersion.version_number} 版
+            {selectedVersion.captured_at ? ` · ${formatDate(selectedVersion.captured_at)}` : ""}（只读）
+          </span>
+          {versionState.latestVersionId && onVersionChange ? (
+            <button
+              type="button"
+              onClick={() => onVersionChange(versionState.latestVersionId)}
+              className="text-[var(--accent)] font-medium hover:underline shrink-0"
+            >
+              切回最新版
+              {versionState.latestVersion ? `（第 ${versionState.latestVersion.version_number} 版）` : ""}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* Citation Locator Strip */}
       {hasLocator && !pdfMode ? (
         <div
@@ -3109,11 +3169,15 @@ export function DocumentPane({
           <span className="truncate">
             {locatorLoading
               ? "正在定位原文引用…"
-              : renderMode === "markdown" && citeMatchState === "markdown"
-                ? "已定位原文对应段落"
-                : renderMode === "raw" && activeRange
-                  ? "已定位至精确字符偏移视图"
-                  : "已打开对应资料"}
+              : versionState.requestedMissing
+                ? renderMode === "markdown" && citeMatchState === "markdown"
+                  ? "原引用版本不可用，已在可用版本中匹配相近段落（仅供参考）"
+                  : "原引用版本不可用，已打开可用版本（仅供参考）"
+                : renderMode === "markdown" && citeMatchState === "markdown"
+                  ? "已定位原文对应段落"
+                  : renderMode === "raw" && activeRange
+                    ? "已定位至精确字符偏移视图"
+                    : "已打开对应资料"}
           </span>
           <div className="flex items-center gap-2.5 shrink-0">
             {renderMode === "raw" ? (
@@ -3140,6 +3204,49 @@ export function DocumentPane({
                 className="underline underline-offset-2"
               >
                 清除
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Single-Line Current Section Strip when TOC is collapsed (never obscures highlights; omitted on PDF/headingless docs) */}
+      {!tocOpen && !pdfMode && !editingContent && !squeezeMode && sections.length > 0 && activeSectionSlice.title ? (
+        <div
+          aria-label="当前所在章节"
+          className="h-8 px-4 sm:px-6 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-3 shrink-0"
+        >
+          {onOpenTocIsland ? (
+            <button
+              type="button"
+              onClick={onOpenTocIsland}
+              title={`当前章节：${activeSectionSlice.title}（点击展开目录）`}
+              className="group flex items-center gap-1.5 min-w-0 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+            >
+              <List className="h-3.5 w-3.5 text-[var(--ink-muted)] group-hover:text-[var(--accent)] shrink-0 transition-colors" aria-hidden="true" />
+              <span className="text-[11px] text-[var(--ink-muted)] shrink-0">当前章节</span>
+              <span className="font-medium truncate">{activeSectionSlice.title}</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-1.5 min-w-0 text-xs text-[var(--ink-secondary)]">
+              <List className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
+              <span className="text-[11px] text-[var(--ink-muted)] shrink-0">当前章节</span>
+              <span className="font-medium truncate">{activeSectionSlice.title}</span>
+            </div>
+          )}
+          <div className="flex items-center gap-2 shrink-0 text-[11px] text-[var(--ink-muted)] tabular-nums">
+            {sections.length > 1 && activeSectionSlice.index >= 0 ? (
+              <span>
+                {activeSectionSlice.index + 1} / {sections.length}
+              </span>
+            ) : null}
+            {onOpenTocIsland ? (
+              <button
+                type="button"
+                onClick={onOpenTocIsland}
+                className="text-[var(--accent)] hover:underline font-medium"
+              >
+                展开目录
               </button>
             ) : null}
           </div>

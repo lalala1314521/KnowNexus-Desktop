@@ -927,12 +927,15 @@ export type SearchGroup = {
   items: SearchItem[];
 };
 
+export type SearchScanMode = "fts" | "short_query" | "fallback";
+
 export type SearchResponse = {
   query: string;
   took_ms: number;
   total: number;
   counts: Record<string, number>;
   degraded: boolean;
+  scan_mode?: SearchScanMode;
   indexing_count: number;
   groups: SearchGroup[];
 };

@@ -365,6 +365,7 @@ class SearchApiTestCase(unittest.TestCase):
         with mock.patch.object(source_index_repo, "fts5_available", return_value=False):
             data = self._search(q="离线倒排降级检索", types="source")
         self.assertTrue(data["degraded"])
+        self.assertEqual(data["scan_mode"], "fallback")
         self.assertIsInstance(data["took_ms"], int)
         items = self._items(data, "source")
         self.assertEqual(len(items), 1)
@@ -375,14 +376,16 @@ class SearchApiTestCase(unittest.TestCase):
             [snippet["text"][start:end] for start, end in snippet["ranges"]],
         )
 
-        # CJK 单字与拉丁 1–2 字符查询同样走有界降级路径。
+        # CJK 单字与拉丁 1–2 字符查询走正常短词精确扫描，不误报索引故障。
         single = self._search(q="离", types="source")
-        self.assertTrue(single["degraded"])
+        self.assertFalse(single["degraded"])
+        self.assertEqual(single["scan_mode"], "short_query")
         self.assertEqual(len(self._items(single, "source")), 1)
 
         self._persist_source("短词资料", "Ab testing uses AB variants.")
         short_latin = self._search(q="AB", types="source")
-        self.assertTrue(short_latin["degraded"])
+        self.assertFalse(short_latin["degraded"])
+        self.assertEqual(short_latin["scan_mode"], "short_query")
         latin_items = self._items(short_latin, "source")
         self.assertEqual(len(latin_items), 1)
         self.assertIn(
@@ -471,8 +474,9 @@ class SearchApiTestCase(unittest.TestCase):
         data = self._search(q="形状校验词", types="note")
         self.assertEqual(set(data), {
             "query", "took_ms", "total", "counts", "degraded",
-            "indexing_count", "groups",
+            "scan_mode", "indexing_count", "groups",
         })
+        self.assertEqual(data["scan_mode"], "fts")
         self.assertEqual(data["query"], "形状校验词")
         self.assertIsInstance(data["took_ms"], int)
         self.assertGreaterEqual(data["took_ms"], 0)
@@ -1304,16 +1308,18 @@ class WorkspaceFtsSearchTestCase(unittest.TestCase):
         graph_id = repository.create_graph(title="星图降级白板 AI")
         space = workspace_repo.create_space("星图降级空间 AI")
 
-        # 1. Short CJK (1 char) & short Latin (2 chars) fall back to LIKE with degraded=True.
+        # 1. Short CJK (1 char) & short Latin (2 chars) use exact short_query scan without false degraded warning.
         single_cjk = search_service.search("星", types=("note", "annotation", "graph", "space"))
-        self.assertTrue(single_cjk["degraded"])
+        self.assertFalse(single_cjk["degraded"])
+        self.assertEqual(single_cjk["scan_mode"], "short_query")
         self.assertEqual(self._group_ids(single_cjk, "note"), [note["id"]])
         self.assertEqual(self._group_ids(single_cjk, "annotation"), [ann["id"]])
         self.assertEqual(self._group_ids(single_cjk, "graph"), [graph_id])
         self.assertEqual(self._group_ids(single_cjk, "space"), [space["id"]])
 
         short_latin = search_service.search("AI", types=("note", "annotation", "graph", "space"))
-        self.assertTrue(short_latin["degraded"])
+        self.assertFalse(short_latin["degraded"])
+        self.assertEqual(short_latin["scan_mode"], "short_query")
         self.assertEqual(self._group_ids(short_latin, "note"), [note["id"]])
         self.assertEqual(self._group_ids(short_latin, "annotation"), [ann["id"]])
         self.assertEqual(self._group_ids(short_latin, "graph"), [graph_id])
@@ -1331,6 +1337,7 @@ class WorkspaceFtsSearchTestCase(unittest.TestCase):
             "星图降级", types=("note", "annotation", "graph", "space")
         )
         self.assertTrue(dropped_res["degraded"])
+        self.assertEqual(dropped_res["scan_mode"], "fallback")
         self.assertEqual(self._group_ids(dropped_res, "note"), [note["id"]])
         self.assertEqual(self._group_ids(dropped_res, "annotation"), [ann["id"]])
         self.assertEqual(self._group_ids(dropped_res, "graph"), [graph_id])

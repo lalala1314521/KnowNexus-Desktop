@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import Graph from "graphology";
-import { readerIndexState, resolveReaderVersion } from "../src/v2/lib/sourceRevision.ts";
+import {
+  inspectReaderVersionState,
+  readerIndexState,
+  resolveReaderVersion,
+} from "../src/v2/lib/sourceRevision.ts";
 
 test("explicit references and unsaved drafts stay pinned across version refresh", () => {
   const source = { current_version_id: "v2", versions: [{ id: "v3" }, { id: "v2" }] };
@@ -9,6 +13,43 @@ test("explicit references and unsaved drafts stay pinned across version refresh"
   assert.equal(resolveReaderVersion(source, "v1"), "v1");
   assert.equal(resolveReaderVersion(source, "v2", "v1"), "v1");
   assert.equal(resolveReaderVersion(undefined, "missing"), "missing");
+});
+
+test("inspectReaderVersionState distinguishes latest, valid historical, and missing citation version fallback", () => {
+  const source = {
+    current_version_id: "v2",
+    versions: [
+      { id: "v2", version_number: 2, captured_at: "2026-12-18T08:00:00Z" },
+      { id: "v1", version_number: 1, captured_at: "2026-12-10T08:00:00Z" },
+    ],
+  };
+
+  // Default latest version
+  const latest = inspectReaderVersionState(source);
+  assert.equal(latest.effectiveVersionId, "v2");
+  assert.equal(latest.isHistorical, false);
+  assert.equal(latest.requestedMissing, false);
+
+  // Explicit valid historical version
+  const old = inspectReaderVersionState(source, "v1");
+  assert.equal(old.effectiveVersionId, "v1");
+  assert.equal(old.isHistorical, true);
+  assert.equal(old.requestedMissing, false);
+  assert.equal(old.activeVersion?.version_number, 1);
+  assert.equal(old.latestVersion?.version_number, 2);
+
+  // Missing citation version falls back explicitly to available version without silent failure
+  const missing = inspectReaderVersionState(source, "deleted-v0");
+  assert.equal(missing.effectiveVersionId, "v2");
+  assert.equal(missing.requestedMissing, true);
+  assert.equal(missing.isHistorical, false);
+  assert.equal(missing.requestedVersionId, "deleted-v0");
+
+  // Unloaded detail stays pinned to requested id without falsely flagging missing
+  const unloaded = inspectReaderVersionState(undefined, "v1");
+  assert.equal(unloaded.effectiveVersionId, "v1");
+  assert.equal(unloaded.requestedMissing, false);
+  assert.equal(unloaded.isHistorical, false);
 });
 
 test("reader distinguishes persisted text, verified lexical fallback and semantic readiness", () => {

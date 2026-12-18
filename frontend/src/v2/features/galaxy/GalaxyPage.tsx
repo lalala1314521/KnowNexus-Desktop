@@ -146,6 +146,7 @@ export default function GalaxyPage() {
   const [timelapseStep, setTimelapseStep] = useState(0);
   const [timelapseSpeed, setTimelapseSpeed] = useState<0.5 | 1 | 2>(1);
   const [timelapseAutoFollow, setTimelapseAutoFollow] = useState(true);
+  const [timelapseScrubbing, setTimelapseScrubbing] = useState(false);
   const [query, setQuery] = useState("");
   const [viewMode, setViewMode] = useState<"canvas" | "list">("canvas");
   const [legendExpanded, setLegendExpanded] = useState(true);
@@ -324,9 +325,9 @@ export default function GalaxyPage() {
   }, [timelapseActive, chronologicalConcepts, safeTimelapseStep]);
 
   useEffect(() => {
-    if (!timelapseActive || !timelapseAutoFollow || !latestLitConcept) return;
+    if (!timelapseActive || !timelapseAutoFollow || timelapseScrubbing || !latestLitConcept) return;
     canvasRef.current?.focus(latestLitConcept.id);
-  }, [timelapseActive, timelapseAutoFollow, latestLitConcept]);
+  }, [timelapseActive, timelapseAutoFollow, timelapseScrubbing, latestLitConcept]);
 
   const latestLitCommunity = useMemo(() => {
     if (!latestLitConcept) return null;
@@ -1131,6 +1132,69 @@ export default function GalaxyPage() {
           </aside>
         ) : null}
 
+        {/* Top-Center Active View Scope Indicator (Full Galaxy / Ego Neighborhood / Path / Timelapse) */}
+        {concepts.length > 0 && viewMode === "canvas" ? (
+          <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-10 hidden sm:flex justify-center px-3">
+            {(() => {
+              const activeDomainObj =
+                domainFilter !== "all" ? communities.find((c) => c.id === domainFilter) : null;
+              const isPathScope = Boolean(pathResult && pathResult.nodeIds.length > 0);
+              const isNeighborhoodScope = Boolean(selectedConcept && !timelapseActive && !isPathScope);
+              const isNarrowed = Boolean(
+                timelapseActive || isPathScope || isNeighborhoodScope || activeDomainObj,
+              );
+              const scopeLabel = timelapseActive
+                ? `生长回放 · ${safeTimelapseStep}/${chronologicalConcepts.length}`
+                : isPathScope && pathResult
+                  ? `路径视图 · ${pathResult.nodeIds.length} 个概念`
+                  : isNeighborhoodScope && selectedConcept
+                    ? `局部邻域 · 「${selectedConcept.canonical_label}」(${egoDepth}跳)`
+                    : activeDomainObj
+                      ? `领域视图 · ${activeDomainObj.label}`
+                      : `全库星图 · ${visibleConceptCount} 概念`;
+              return (
+                <div
+                  aria-label="星图当前视角"
+                  className={cn(
+                    "pointer-events-auto v2-glass-bar inline-flex items-center gap-2 h-8 px-3 rounded-full text-xs shadow-xs",
+                    isNarrowed ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "h-2 w-2 rounded-full shrink-0",
+                      timelapseActive
+                        ? "bg-[var(--warm)]"
+                        : isNarrowed
+                          ? "bg-[var(--accent)]"
+                          : "bg-[var(--ok)]",
+                    )}
+                  />
+                  <span className="max-w-64 truncate font-medium tabular-nums">{scopeLabel}</span>
+                  {isNarrowed ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTimelapseActive(false);
+                        setTimelapsePlaying(false);
+                        setTimelapseScrubbing(false);
+                        setPathResult(null);
+                        selectConcept(null);
+                        setDomainFilter("all");
+                        canvasRef.current?.fit();
+                      }}
+                      className="pl-1.5 border-l border-[var(--border-default)] text-[11px] font-medium text-[var(--accent)] hover:underline shrink-0"
+                    >
+                      返回全库
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })()}
+          </div>
+        ) : null}
+
         {/* Bottom-Center Cinematic Growth Replay Dock */}
         {timelapseActive && viewMode === "canvas" && chronologicalConcepts.length > 0 ? (
           <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-full max-w-md sm:max-w-xl px-3 pointer-events-none">
@@ -1217,6 +1281,10 @@ export default function GalaxyPage() {
                   min={1}
                   max={chronologicalConcepts.length}
                   value={safeTimelapseStep}
+                  onPointerDown={() => setTimelapseScrubbing(true)}
+                  onPointerUp={() => setTimelapseScrubbing(false)}
+                  onPointerCancel={() => setTimelapseScrubbing(false)}
+                  onBlur={() => setTimelapseScrubbing(false)}
                   onChange={(e) => {
                     setTimelapsePlaying(false);
                     setTimelapseStep(Number(e.target.value));

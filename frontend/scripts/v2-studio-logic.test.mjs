@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildCitationDeepLink,
   buildStudyHeatmap,
   classifyReadingFlow,
+  formatThreadCitationMarkdown,
   matchesReadingFlow,
+  parseInternalWorkspaceHref,
+  resolveCompareCaptureForSource,
   splitCitationTokens,
   toLocalDateKey,
 } from "../src/v2/lib/studioLogic.ts";
@@ -349,4 +353,72 @@ test("cleanPlainSummary strips markdown images, truncated CDN URLs, anchor links
   });
   assert.equal(meta.displayTitle, "Java虚拟机面试题");
   assert.equal(meta.excerpt, "内存模型与垃圾回收机制详解");
+});
+
+test("formatThreadCitationMarkdown preserves clickable internal/external links without fabricating ungrounded coords", () => {
+  const internalLink = buildCitationDeepLink({
+    title: "Spring面试题",
+    sourceId: "src_1",
+    versionId: "ver_2",
+    chunkId: "c12",
+    start: 100,
+    end: 180,
+    snippet: "IoC 容器通过依赖注入解耦对象创建",
+  });
+  assert.equal(
+    internalLink,
+    "/sources/src_1?version_id=ver_2&chunk=c12&start=100&end=180&snippet=IoC+%E5%AE%B9%E5%99%A8%E9%80%9A%E8%BF%87%E4%BE%9D%E8%B5%96%E6%B3%A8%E5%85%A5%E8%A7%A3%E8%80%A6%E5%AF%B9%E8%B1%A1%E5%88%9B%E5%BB%BA",
+  );
+  const mdLine = formatThreadCitationMarkdown(
+    {
+      title: "Spring[核心]",
+      locator: "片段 12",
+      sourceId: "src_1",
+      versionId: "ver_2",
+      start: 100,
+      end: 180,
+    },
+    0,
+    "Spring[核心]",
+  );
+  assert.equal(
+    mdLine,
+    "- [1] [Spring\\[核心\\]（片段 12）](/sources/src_1?version_id=ver_2&start=100&end=180)",
+  );
+
+  // External link preserved safely; ungrounded citation remains plain text (no fake coordinates).
+  assert.equal(
+    formatThreadCitationMarkdown(
+      { title: "官方文档", external: true, url: "https://example.com/docs(v1)" },
+      1,
+      "官方文档",
+    ),
+    "- [2] [官方文档](https://example.com/docs%28v1%29)",
+  );
+  assert.equal(
+    formatThreadCitationMarkdown({ title: "未绑定来源", locator: "摘录" }, 2, "未绑定来源"),
+    "- [3] 未绑定来源（摘录）",
+  );
+
+  // parseInternalWorkspaceHref allows canonical internal routes and rejects unsafe protocols.
+  assert.equal(parseInternalWorkspaceHref("/sources/src_1?version_id=v2&start=10"), "/sources/src_1?version_id=v2&start=10");
+  assert.equal(parseInternalWorkspaceHref("#/knowledge?graph=g1&focus=n2"), "/knowledge?graph=g1&focus=n2");
+  assert.equal(parseInternalWorkspaceHref("https://example.com"), null);
+  assert.equal(parseInternalWorkspaceHref("javascript:alert(1)"), null);
+  assert.equal(parseInternalWorkspaceHref("//evil.example/sources/1"), null);
+});
+
+test("resolveCompareCaptureForSource binds excerpts to sourceId across swaps and document switches", () => {
+  const captures = {
+    srcA: { sourceId: "srcA", versionId: "v1", title: "文档 A", text: "A 的核心观点" },
+    srcB: { sourceId: "srcB", versionId: "v2", title: "文档 B", text: "B 的对照观点" },
+  };
+  // Before swap: left=srcA, right=srcB
+  assert.equal(resolveCompareCaptureForSource(captures, "srcA")?.title, "文档 A");
+  assert.equal(resolveCompareCaptureForSource(captures, "srcB")?.title, "文档 B");
+  // After swap: left=srcB, right=srcA -> attribution follows each source cleanly
+  assert.equal(resolveCompareCaptureForSource(captures, "srcB")?.text, "B 的对照观点");
+  assert.equal(resolveCompareCaptureForSource(captures, "srcA")?.text, "A 的核心观点");
+  // Switching right pane to uncaptured srcC yields null instead of leaking srcB's excerpt
+  assert.equal(resolveCompareCaptureForSource(captures, "srcC"), null);
 });

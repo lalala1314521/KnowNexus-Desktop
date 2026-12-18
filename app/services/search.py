@@ -3,9 +3,9 @@
 资料正文复用既有 ``source_index`` 的 CJK 二元组分词与 ``source_index_fts``
 （BM25 排序）；随记、划线、白板与空间复用同一分词器写入统一虚表
 ``workspace_search_fts``（BM25 标题加权，支持 ``title_only`` 列限定）。
-FTS 候选统一经过归一化子串后验，避免 bigram 误召回；FTS 不可用或查询过短
-（如单字 CJK、1–2 字符拉丁词）时自动退回有界扫描 / 参数化 LIKE 扫描，并在
-响应中如实标记 ``degraded=True``，同时始终排除软删除与归档数据。
+FTS 候选统一经过归一化子串后验，避免 bigram 误召回；单字 CJK、1–2 字符拉丁词等短关键词
+走正常的按字精确扫描（``scan_mode="short_query"``、``degraded=False``），仅在 FTS 不可用
+或查询异常回退时才标记 ``degraded=True``（``scan_mode="fallback"``），同时始终排除软删除与归档数据。
 """
 
 from __future__ import annotations
@@ -271,12 +271,15 @@ def search(
         logger.warning(
             "检索耗时 %sms（query=%r, types=%s）", took_ms, clean_query, ",".join(selected)
         )
+    short_query = _is_short_query(clean_query)
+    scan_mode = "fallback" if degraded else ("short_query" if short_query else "fts")
     return {
         "query": clean_query,
         "took_ms": took_ms,
         "total": sum(counts.values()),
         "counts": counts,
         "degraded": bool(degraded),
+        "scan_mode": scan_mode,
         "indexing_count": _count_indexing_sources(),
         "groups": groups,
     }
@@ -428,10 +431,7 @@ def _search_sources(
         if allowed_version_ids is None or len(allowed_version_ids) > 0:
             short_query = _is_short_query(query)
             rows: list[dict] | None = None
-            if short_query:
-                # CJK 单字/拉丁 1–2 字符无法可靠使用二元组 FTS，直接走有界扫描。
-                degraded = True
-            else:
+            if not short_query:
                 try:
                     if _fts_available():
                         rows = source_index_repo.search_fts(
@@ -452,7 +452,8 @@ def _search_sources(
             if rows is None:
                 probe = normalized_query if short_query else _longest_token(tokens)
                 rows = _scan_active_chunks(probe, allowed_version_ids=allowed_version_ids)
-                degraded = True
+                if not short_query:
+                    degraded = True
 
             matched = [
                 row for row in rows
@@ -1094,6 +1095,7 @@ def _search_notes(
 
     tokens = source_index._lexical_tokens(query)
     has_symbol = _has_significant_symbol(query)
+    short_query = _is_short_query(query)
     rows: list[Any] | None = None
     used_fts = False
     degraded = False
@@ -1146,11 +1148,12 @@ def _search_notes(
             degraded = True
         finally:
             conn.close()
-    else:
+    elif not short_query:
         degraded = True
 
     if rows is None:
-        degraded = True
+        if not short_query:
+            degraded = True
         pattern = _like_pattern(query)
         clauses = ["deleted_at IS NULL"]
         params = []
@@ -1254,6 +1257,7 @@ def _search_annotations(
 
     tokens = source_index._lexical_tokens(query)
     has_symbol = _has_significant_symbol(query)
+    short_query = _is_short_query(query)
     rows: list[Any] | None = None
     used_fts = False
     degraded = False
@@ -1309,11 +1313,12 @@ def _search_annotations(
             degraded = True
         finally:
             conn.close()
-    else:
+    elif not short_query:
         degraded = True
 
     if rows is None:
-        degraded = True
+        if not short_query:
+            degraded = True
         pattern = _like_pattern(query)
         clauses = ["a.deleted_at IS NULL"]
         params = []
@@ -1435,6 +1440,7 @@ def _search_graphs(
 
     tokens = source_index._lexical_tokens(query)
     has_symbol = _has_significant_symbol(query)
+    short_query = _is_short_query(query)
     rows: list[Any] | None = None
     used_fts = False
     degraded = False
@@ -1487,11 +1493,12 @@ def _search_graphs(
             degraded = True
         finally:
             conn.close()
-    else:
+    elif not short_query:
         degraded = True
 
     if rows is None:
-        degraded = True
+        if not short_query:
+            degraded = True
         pattern = _like_pattern(query)
         clauses = ["archived_at IS NULL", "title LIKE ? ESCAPE '!'"]
         params = [pattern]
@@ -1568,6 +1575,7 @@ def _search_spaces(
 
     tokens = source_index._lexical_tokens(query)
     has_symbol = _has_significant_symbol(query)
+    short_query = _is_short_query(query)
     rows: list[Any] | None = None
     used_fts = False
     degraded = False
@@ -1612,11 +1620,12 @@ def _search_spaces(
             degraded = True
         finally:
             conn.close()
-    else:
+    elif not short_query:
         degraded = True
 
     if rows is None:
-        degraded = True
+        if not short_query:
+            degraded = True
         pattern = _like_pattern(query)
         clauses = ["deleted_at IS NULL", "name LIKE ? ESCAPE '!'"]
         params = [pattern]
