@@ -32,6 +32,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "copyright": "Copyright © 2026 lalala1314521",
     "resources": [
       "sidecar"
     ],

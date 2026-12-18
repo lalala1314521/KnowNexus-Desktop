@@ -2,6 +2,7 @@
 name = "learning-context-agent"
 version = "0.5.0"
 license = "Apache-2.0"
+authors = [{ name = "lalala1314521" }]
 requires-python = ">=3.13"
 dependencies = [
     "cryptography>=50.0.1",

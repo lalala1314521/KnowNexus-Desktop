@@ -228,4 +228,4 @@ uv run python -m unittest tests.test_long_doc_rag_and_galaxy tests.test_generati
 
 ## 开源协议
 
-本项目基于 [Apache License 2.0](LICENSE) 开源。
+Copyright © 2026 lalala1314521. 本项目基于 [Apache License 2.0](LICENSE) 开源，归属声明见 [NOTICE](NOTICE)。

@@ -220,4 +220,4 @@ uv run python -m unittest tests.test_long_doc_rag_and_galaxy tests.test_generati
 
 ## License
 
-Released under the [Apache License 2.0](LICENSE).
+Copyright © 2026 lalala1314521. Released under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE) for attribution details.
