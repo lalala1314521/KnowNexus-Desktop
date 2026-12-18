@@ -182,6 +182,13 @@ class AskTelemetryIntegrationTest(unittest.TestCase):
         reason_chunks: list[str] = []
         token_chunks: list[str] = []
         context_snapshots: list[dict] = []
+        from app.services.source_storage import persist_source
+        from app.services.source_index import ensure_source_index
+
+        doc = persist_source(source_type="text", title="初始化说明", source_name="模块",
+                             content="模块初始化有两种方式。", parse_status="ready")
+        version = doc["version"]["id"]
+        self.assertEqual(ensure_source_index(version)["status"], "ready")
 
         with (
             patch("app.services.model_profiles.model_available", return_value=True),
@@ -193,6 +200,7 @@ class AskTelemetryIntegrationTest(unittest.TestCase):
         ):
             result = answer_question(
                 "模块初始化有哪些方式？",
+                source_version_ids=[version],
                 use_database=True,
                 web_fallback=False,
                 reasoning_effort="high",
@@ -202,6 +210,7 @@ class AskTelemetryIntegrationTest(unittest.TestCase):
                 on_context=context_snapshots.append,
             )
 
+        self.assertTrue(result["has_sources"])
         self.assertEqual(result["answer"], "这是最终回答。")
         self.assertEqual(result["reasoning"], "逐步核对原文依据。")
         self.assertEqual(result["reasoning_effort"], "high")

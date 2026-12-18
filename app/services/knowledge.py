@@ -23,7 +23,7 @@ from app.memory.repos.source_scope_repo import (
     validate_source_scope,
     validate_source_version_ids,
 )
-from app.services import source_index
+from app.services import question_evidence, source_index
 from app.services.evidence_context import Sentences
 from app.services.token_budget import check_messages, model_budget
 from app.services.llm import (
@@ -1561,6 +1561,8 @@ def answer_question(
             })
 
     context = "\n\n".join(parts)
+    gate = (question_evidence.assess(question, sources)
+            if use_database or web_fallback or force_web_search else question_evidence.EvidenceCheck())
     context_window = budget.window
     system_tokens = estimate_tokens(_ASK_SYSTEM)
     history_tokens = estimate_tokens(conversation) if conversation else 0
@@ -1590,15 +1592,19 @@ def answer_question(
             "context_chars": len(context),
         },
     }
+    if gate.decision:
+        context_usage.update(prompt_tokens=0, completion_tokens=0, total_tokens=0, usage_ratio=0.0,
+                             estimated=False, evidence_gate=gate.decision)
     if on_context is not None:
         on_context(dict(context_usage))
 
     emit({
         "type": "thought",
         "tool_name": "synthesize_answer",
-        "text": f"调用模型综合推理（{active_model} · {effort_label}）…",
-        "detail": f"上下文约 {est_prompt_tokens:,} / {context_window:,} tok · {len(sources)} 份依据",
-        "tokens": est_prompt_tokens,
+        "text": "证据不足，已停止推断" if gate.decision else f"调用模型综合推理（{active_model} · {effort_label}）…",
+        "detail": (f"已核对 {len(sources)} 份本轮依据，未调用模型" if gate.decision else
+                   f"上下文约 {est_prompt_tokens:,} / {context_window:,} tok · {len(sources)} 份依据"),
+        "tokens": context_usage["prompt_tokens"],
     })
 
     checkpoint()
@@ -1610,12 +1616,27 @@ def answer_question(
     }
     if check_active is not None:
         ask_options["check_active"] = check_active
+    # Hold direct factual replies until their literal values are checked.
+    # Other answers retain live token delivery and cancellation.
     if on_token is not None:
-        ask_options["on_token"] = on_token
-    if on_reasoning is not None:
+        ask_options["on_token"] = (lambda _: None) if gate.field else on_token
+    if on_reasoning is not None and not gate.field:
         ask_options["on_reasoning"] = on_reasoning
     llm_started = time.perf_counter()
-    answer = ask_llm(question, context, **ask_options)
+    answer = gate.answer if gate.decision else ask_llm(question, context, **ask_options)
+    decision = gate.decision
+    checkpoint()
+    if gate.field and not decision and not llm_meta.get("llm_error"):
+        replacement = gate.verify(answer)
+        if replacement:
+            decision, answer = "unsupported_value", replacement
+            llm_meta.pop("reasoning", None)
+            emit({"type": "tool", "tool_name": "synthesize_answer",
+                  "text": "回答中的具体数值或联系方式无法从本轮证据核实，已停止推断", "tokens": 0})
+        elif on_reasoning is not None and llm_meta.get("reasoning"):
+            on_reasoning(llm_meta["reasoning"])
+    if on_token is not None and (gate.field or decision):
+        on_token(answer)
     llm_duration_ms = max(1, int((time.perf_counter() - llm_started) * 1000))
     # Do not write cancelled or timed-out turns into conversation memory after
     # an in-flight model request returns.
@@ -1658,6 +1679,11 @@ def answer_question(
             "context_chars": len(context),
         },
     }
+    if decision:
+        context_usage["evidence_gate"] = decision
+        if gate.decision:
+            context_usage.update(prompt_tokens=0, completion_tokens=0, total_tokens=0,
+                                 usage_ratio=0.0, estimated=False)
     if on_context is not None:
         on_context(dict(context_usage))
 

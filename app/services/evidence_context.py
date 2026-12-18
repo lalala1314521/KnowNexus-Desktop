@@ -100,6 +100,37 @@ def _directory(text: str, base: int, nodes: list[dict]) -> dict | None:
     return _extractive(body, text.index(body), base, "原文仅列出目录，保留题名及顺序")
 
 
+def claim_risk(claim: str, evidence: str) -> str:
+    """Flag detectable contradictions, never certify an arbitrary paraphrase."""
+    if not claim or not evidence or claim.strip() == evidence.strip():
+        return ""
+    # Compare occurrences, not sets: swapping two values reverses a comparison
+    # even when both numbers can be found in the citation.
+    number = r"(?<![\d.])[+\-−]?\d+(?:\.\d+)?(?:\s*(?:[%％‰]|万元|亿元|元|公里|米|公斤|千克|毫克|小时|分钟|天|年|人|箱))?"
+    def quantities(value):
+        return [re.sub(r"\s+", "", q).replace("％", "%").replace("−", "-")
+                for q in re.findall(number, value)]
+    stated, cited = quantities(claim), quantities(evidence)
+    if stated:
+        available = iter(cited)
+        if not all(q in available for q in stated):
+            return "quantity_or_unit"
+    negative = r"未能|不(?:能|会|可|予|再|适用|允许|受|得|支持|接受|保证|包括|包含|可用|是)|禁止|没有|并非|无法|严禁|尚未|无需|不得|\b(?:not|never|cannot|without|no)\b"
+    if bool(re.search(negative, claim, re.I)) != bool(re.search(negative, evidence, re.I)):
+        return "polarity"
+    for pattern in (
+        r"下降|减少|低于|缩短|下调|降低|少于|小于|\b(?:decreas\w*|lower|fell)\b",
+        r"上升|增加|高于|延长|上调|提高|超过|大于|\b(?:increas\w*|higher|rose)\b",
+        r"必然|保证|确保|证明|导致|造成|引起|所有|全部|\b(?:guarantee\w*|always|caus\w*|prove\w*)\b",
+    ):
+        if re.search(pattern, claim, re.I) and not re.search(pattern, evidence, re.I):
+            return "direction_or_strength"
+    if re.search(r"才(?:能|可)|仅(?:在|限|允许)|只(?:在|能|允许)|前提|除非|有时|暂时|\b(?:only|unless|may|might)\b", evidence, re.I):
+        if claim.rstrip("。.!?！？") not in evidence:
+            return "scope"
+    return ""
+
+
 def _restore_point(point: dict, sentences: Sentences, base: int) -> dict:
     ordered = sorted(point["spans"], key=lambda s: s["start"])
     text = sentences.text
@@ -155,7 +186,9 @@ def _restore_point(point: dict, sentences: Sentences, base: int) -> dict:
     return {**point, **_extractive(text[left:right], left, base, "保留原句中的前提、限定语和结论")}
 
 
-def restore_points(points: list[dict], nodes: list[dict], text: str, base: int = 0) -> list[dict]:
+def restore_points(
+    points: list[dict], nodes: list[dict], text: str, base: int = 0, *, issues: list | None = None,
+) -> list[dict]:
     """Use only verified local anchors. Never derive a claim from a node's free-form note."""
     directory = _directory(text, base, nodes)
     if directory and not any(p.get("_invalid") for p in points):
@@ -163,10 +196,20 @@ def restore_points(points: list[dict], nodes: list[dict], text: str, base: int =
     sentences = Sentences.split(text)
     restored = []
     covered = set()
-    for point in points:
+    for index, point in enumerate(points):
         spans = point.get("spans") or []
         if spans and not point.get("_invalid"):
             point = _restore_point(point, sentences, base)
+            evidence = "\n".join(dict.fromkeys(
+                s["quote"] for s in sorted(point["spans"], key=lambda s: s["start"])
+            ))
+            reason = claim_risk(str(point["text"]), evidence)
+            if reason:
+                point = {**point, "text": evidence, "kind": "evidence",
+                         "importance_reason": "改写可能改变原意，已保留可回查的原文"}
+                if issues is not None:
+                    issues.append({"code": "claim_" + reason, "path": f"key_points[{index}]",
+                                   "message": "重点与引文语义可能不一致，已改用原文", "severity": "warning"})
         for span in point.get("spans", []):
             covered.add((span["start"], span["end"]))
         restored.append(point)
@@ -200,9 +243,10 @@ def restore_single_contract(contract: dict, text: str) -> dict:
     if (not isinstance(raw, list) or not isinstance(nodes, list)
             or any(not isinstance(p, dict) or not p.get("text") for p in raw)):
         return contract
+    issues = []
     restored = restore_points(
         [with_spans(p) for p in raw],
-        [with_spans(n) for n in nodes if isinstance(n, dict)], text,
+        [with_spans(n) for n in nodes if isinstance(n, dict)], text, issues=issues,
     )
     result = []
     used_ids = {str(p.get("id")) for p in raw}
@@ -222,4 +266,8 @@ def restore_single_contract(contract: dict, text: str) -> dict:
             point["id"] = key
             used_ids.add(key)
         result.append(point)
+    if issues:
+        prior = contract.get("quality_issues")
+        return {**contract, "key_points": result,
+                "quality_issues": [*(prior if isinstance(prior, list) else []), *issues]}
     return {**contract, "key_points": result} if result != raw else contract

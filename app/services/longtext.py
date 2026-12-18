@@ -11,7 +11,8 @@ from app.memory import repository
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.services.chunking import chunk_content, detect_chapters, select_chapters
 from app.services.llm import invoke_structured
-from app.services.evidence_context import restore_points
+from app.services import evidence_selection
+from app.services.evidence_context import claim_risk, restore_points
 from app.services.hierarchical_reduce import candidates, reduce_prompt, render_outline, supplement_outline
 from app.services.token_budget import model_budget
 from app.services.jobs import ensure_job_active
@@ -110,8 +111,19 @@ def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dic
         concepts, relations = _fallback_extract(content)
         ensure_job_active()
         return concepts, relations, "", []
+    sparse = evidence_selection.sparse_rows(content)
+    if sparse:
+        selected = evidence_selection.select(content, llm, invoke_structured, [])
+        if selected:
+            # Carry verified local positions through the usual grounding pass.
+            recovered_nodes, recovered_points = evidence_selection.materialize(selected, 0)
+            if recovered_nodes:
+                for item in (*recovered_nodes, *recovered_points):
+                    item["source_evidence"] = item.pop("spans")
+                recovered_nodes[0]["_selected_count"] = len(recovered_points)
+                return recovered_nodes, [], "", recovered_points
     data = invoke_structured(
-        _MAP_PROMPT.format(content=content),
+        _MAP_PROMPT.format(content=evidence_selection.compact_runs(content)),
         llm=llm,
         retries=1,
     )
@@ -418,21 +430,58 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     extracted = _parallel_extract_payloads([c["text"] for c in chunks], llm=llm)
     ensure_job_active()
     evidence_issues = []
+    semantic_issues = []
+    recovery = {"compacted": [], "selected_first": [], "attempted": [], "recovered": [], "points": 0}
     grounded = []
     for index, ((nodes, edges, question, points), chunk) in enumerate(zip(extracted, chunks, strict=True)):
         ensure_job_active()
         prefix = f"chunks[{index}]"
+        selected_count = nodes[0].get("_selected_count", 0) if nodes else 0
         bound_nodes = _ground_chunk(nodes, chunk, f"{prefix}.nodes", evidence_issues)
+        if selected_count:
+            bound_nodes[0].pop("_selected_count", None)
         bound_points = _verify_quantities(
             _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues),
             chunk, evidence_issues, f"{prefix}.key_points",
         )
-        grounded.append((
-            bound_nodes,
-            _ground_chunk(edges, chunk, f"{prefix}.relations", evidence_issues),
-            question,
-            restore_points(bound_points, bound_nodes, chunk["text"], chunk["char_start"]),
-        ))
+        bound_edges = _ground_chunk(edges, chunk, f"{prefix}.relations", evidence_issues)
+        body = chunk["text"]
+        checks = []
+        bound_points = restore_points(bound_points, bound_nodes, body, chunk["char_start"], issues=checks)
+        for i, node in enumerate(bound_nodes):
+            quote = "\n".join(dict.fromkeys(node["evidence"]))
+            reason = claim_risk(node.get("note", ""), quote)
+            if reason:
+                node["note"] = quote
+                checks.append({"code": "claim_" + reason, "path": f"nodes[{i}].note",
+                               "message": "节点说明与依据可能不一致，已改用原文", "severity": "warning"})
+        semantic_issues.extend({**issue, "path": f"{prefix}.{issue['path']}"} for issue in checks)
+        compacted = evidence_selection.compact_runs(body) != body
+        if compacted:
+            recovery["compacted"].append(index)
+        # A short, ordinary passage should not pay for an extra model call.
+        covered = [span for p in bound_points for span in p.get("spans", [])]
+        if selected_count:
+            recovery["selected_first"].append(index)
+            recovery["points"] += selected_count
+        elif llm is not None and compacted and evidence_selection.sparse_rows(body):
+            # Selection was already attempted before the ordinary map.
+            recovery["attempted"].append(index)
+        elif llm is not None and (compacted or (
+            (len(body) >= 600 or len(chunks) > 1) and (not covered or not bound_nodes)
+        )):
+            recovery["attempted"].append(index)
+            selected = evidence_selection.select(body, llm, invoke_structured, covered if bound_nodes else [])
+            if selected:
+                extra_nodes, extra_points = evidence_selection.materialize(selected, chunk["char_start"])
+                # An ungrounded first pass must not contaminate the recovered graph.
+                if not covered and not any(n["spans"] for n in bound_nodes):
+                    bound_nodes, bound_edges, question = [], [], ""
+                bound_nodes.extend(extra_nodes)
+                bound_points.extend(extra_points)
+                recovery["recovered"].append(index)
+                recovery["points"] += len(extra_points)
+        grounded.append((bound_nodes, bound_edges, question, bound_points))
     extracted = grounded
     concepts, relations = _merge_extractions([(item[0], item[1]) for item in extracted])
     # Rule-only results are useful for a local preview, never a model success.
@@ -451,6 +500,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     quality_issues = [
         {**issue, "code": "chunk_" + issue["code"]} for issue in evidence_issues
     ]
+    quality_issues.extend(semantic_issues)
     if len(merged_points) > len(key_points):
         quality_issues.append({
             "code": "unverified_chunk_point", "path": "key_points",
@@ -595,6 +645,8 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             "tier": "M",
             "token_budget": budget.report(),
             "reduction": reduction,
+            "extraction_recovery": recovery,
+            "semantic_repairs": len(semantic_issues),
             "chunks": len(chunks),
             "source_chars": len(content),
             "overlap_chars": sum(len(chunk["text"]) for chunk in chunks) - len(content),

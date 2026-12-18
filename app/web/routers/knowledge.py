@@ -409,7 +409,7 @@ def ask_knowledge_async(payload: AskRequest):
         ctx = result.get("context_usage")
         result["total_tokens"] = (
             int(ctx["total_tokens"])
-            if isinstance(ctx, dict) and ctx.get("total_tokens")
+            if isinstance(ctx, dict) and ctx.get("total_tokens") is not None
             else sum(int(e.get("tokens") or 0) for e in trace)
         )
         return result

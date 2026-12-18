@@ -122,7 +122,9 @@ class OrdinaryAskTests(unittest.TestCase):
         self.assertEqual(knowledge._conversation_context_with_count("a"), ("", 0))
 
     def test_followup_uses_question_for_scoped_search_but_not_for_web(self):
-        with patch.object(knowledge, "build_knowledge_context_detailed", return_value=("", [], {})), \
+        body = "[资料]\n线路甲办理方式与线路乙不同。"
+        data = (body, [{"type": "node", "id": "a", "context_excerpt": body}], {})
+        with patch.object(knowledge, "build_knowledge_context_detailed", return_value=data), \
              patch.object(knowledge, "_web_retrieval", return_value=([], [])) as web, \
              patch.object(knowledge, "ask_llm", return_value="不要检索这段回答") as model:
             knowledge.answer_question("线路甲与线路乙有何区别？", thread_id="pair", web_fallback=False)

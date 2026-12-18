@@ -430,8 +430,10 @@ def invoke_structured(
     prompt: str,
     llm=None,
     retries: int = 1,
+    *,
+    array_key: str | None = None,
 ) -> dict | None:
-    """Invoke an LLM and coerce the response into a JSON object."""
+    """Parse an object. Only opt-in selectors also accept a complete array."""
     from langchain_core.messages import HumanMessage
     from app.services.jobs import JobCancelled, JobTimeout
 
@@ -442,6 +444,14 @@ def invoke_structured(
         try:
             response = invoke_safe(current, [HumanMessage(content=prompt)], context="structured")
             text = response.content if hasattr(response, "content") else str(response)
+            if array_key and isinstance(text, str):
+                raw = text.strip()
+                if raw.startswith("```") and raw.endswith("```"):
+                    raw = raw[3:-3].strip().removeprefix("json").strip()
+                if raw.startswith("["):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        return {array_key: parsed}
             data = _extract_json_object(text)
             if data is not None:
                 return data

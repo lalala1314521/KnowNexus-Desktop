@@ -490,12 +490,17 @@ class Phase5TestCase(unittest.TestCase):
                 raise
 
         http_client = httpx.AsyncClient(transport=httpx.MockTransport(hold_provider_request))
+        # The streaming probe is synchronous. Keep both transports local,
+        # including the expected fallback to the cancellable async invocation.
+        sync_client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(400)))
+        self.addCleanup(sync_client.close)
         model = ChatDeepSeek(
             model="deepseek-chat",
             api_key="synthetic-test-key",
             base_url="https://api.deepseek.com",
             timeout=30,
             http_async_client=http_client,
+            http_client=sync_client,
         )
 
         previous_api_key = config.DEEPSEEK_API_KEY

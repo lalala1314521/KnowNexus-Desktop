@@ -141,9 +141,14 @@ def run():
     mode.add_argument("--output", type=Path)
     mode.add_argument("--compare", type=Path, nargs=2, metavar=("BEFORE", "AFTER"))
     parser.add_argument("--samples", nargs="+")
+    parser.add_argument("--independent", action="store_true", help="new holdouts plus the original long control")
     args = parser.parse_args()
     dataset = Path(__file__).parent / "fixtures/knowledge_extraction_gold_v3.json"
     samples = [long_fixture(), *json.loads(dataset.read_text(encoding="utf8"))["samples"]]
+    if args.independent:
+        from independent_quality_cases import generation_samples
+
+        samples = [long_fixture(), *generation_samples()]
     if args.compare:
         return compare(args.compare, samples)
     sys.path.insert(0, str(args.app_root.resolve()))

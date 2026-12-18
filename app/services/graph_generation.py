@@ -25,7 +25,7 @@ from app.memory.repository import (
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.memory.repos import generation_cache_repo
 from app.prompts.graph_gen import GRAPH_GEN_PROMPT
-from app.services import evidence_context, generation_cache
+from app.services import evidence_context, evidence_selection, generation_cache
 from app.services.chunking import chunk_content, classify_content
 from app.services.llm import (
     clear_last_llm_error,
@@ -552,9 +552,16 @@ def _generation_pipeline_fingerprint() -> str | None:
             longtext_service._parallel_extract_payloads,
             longtext_service._merge_extractions,
             longtext_service._ground_chunk,
+            evidence_selection.compact_runs,
+            evidence_selection.sparse_rows,
+            invoke_structured,
+            evidence_selection.candidates,
+            evidence_selection.select,
+            evidence_selection.materialize,
             evidence_context.restore_single_contract,
             evidence_context.restore_points,
             evidence_context._restore_point,
+            evidence_context.claim_risk,
             evidence_context.Sentences.split,
             evidence_context.Sentences.containing,
             evidence_context.Sentences.linked,
@@ -603,6 +610,8 @@ def _generation_pipeline_fingerprint() -> str | None:
             "schema_version": "graph-generation-pipeline/v1",
             "source_structure_revision": source_structure.STRUCTURE_REVISION,
             "knowledge_contract_version": KNOWLEDGE_CONTRACT_VERSION,
+            "selection": [evidence_selection._SELECT, evidence_selection._MAX_CHOICES,
+                          evidence_selection._MAX_SELECTED],
             "evidence_context": {
                 "patterns": [(pattern.pattern, pattern.flags) for pattern in (
                     evidence_context._BOUNDARY, evidence_context._CONTINUATION,
