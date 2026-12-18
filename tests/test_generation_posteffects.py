@@ -582,7 +582,7 @@ class GenerationPostEffectsTests(unittest.TestCase):
         self.assertEqual(ledger[0]["new_concept"], 1)
 
     def test_concurrent_new_mentions_share_one_concept_without_lost_counts(self):
-        from app.services.concept_alignment import align_graph_nodes
+        from app.services.concept_alignment import _match_concept, align_graph_nodes
 
         graph_a = self._graph("parallel alignment A")
         graph_b = self._graph("parallel alignment B")
@@ -590,11 +590,24 @@ class GenerationPostEffectsTests(unittest.TestCase):
         node_b = self._node(graph_b, "并发同名概念", "相同的合成说明")
         start = threading.Barrier(2)
 
+        selected = threading.Event()
+
+        def delayed_match(*args, **kwargs):
+            match = _match_concept(*args, **kwargs)
+            # Widen the read/write gap. Without label serialization both
+            # threads can select "new" before the first INSERT commits.
+            if not selected.wait(timeout=0.2):
+                selected.set()
+            return match
+
         def run(graph_id):
             start.wait(timeout=5)
             return align_graph_nodes(graph_id)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with (
+            patch("app.services.concept_alignment._match_concept", side_effect=delayed_match),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
             results = list(pool.map(run, (graph_a, graph_b)))
 
         concepts = self._query(

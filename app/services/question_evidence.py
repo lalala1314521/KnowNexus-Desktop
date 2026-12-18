@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 import re
 
+from app.services import answer_facts
+
 
 @dataclass(frozen=True)
 class EvidenceCheck:
@@ -10,6 +12,9 @@ class EvidenceCheck:
     decision: str = ""
     answer: str = ""
     dated_clauses: str = ""
+
+    def review(self, question: str, answer: str) -> str:
+        return answer_facts.review(question, answer, self.body, _canonical)
 
     def verify(self, answer: str) -> str | None:
         """Check literal identifiers and amounts before exposing a streamed reply."""
@@ -97,18 +102,27 @@ def _missing(field: str) -> str:
 
 
 def assess(question: str, sources: list[dict]) -> EvidenceCheck:
+    passages = []
     excerpts = []
-    for source in sources:
+    for index, source in enumerate(sources, 1):
         raw = str(source.get("context_excerpt") or "").strip()
         # Strip only the rendered source label, preserving same-line text.
         raw = re.sub(r"^\[[^\]\n]+\](?:\([^\n]*?\))?[ \t]*\n?", "", raw)
         if raw.strip():
             excerpts.append(raw.strip())
+            identity = str(source.get("source_version_id") or source.get("source_id")
+                           or source.get("url") or source.get("id") or index)
+            title = str(source.get("title") or source.get("source_name") or "").splitlines()
+            label = title[0][:64] if title and title[0] else f"资料 {index}"
+            passages.append(answer_facts.Passage(identity, label, raw.strip()))
     body = "\n".join(excerpts)
     if not body:
         return EvidenceCheck(decision="empty", answer="本轮未检索到可用于回答的原文依据，暂时无法判断。")
+    conflict = answer_facts.disagreement(question, passages, _canonical) if _QUESTION.search(question) else ""
+    if conflict:
+        return EvidenceCheck(decision="conflict", answer=conflict)
     if not _QUESTION.search(question):
-        return EvidenceCheck()
+        return EvidenceCheck(body=body)
     if (re.search(r"最终|确切|哪(?:条|份|个).{0,6}(?:正确|准确|可信)|到底", question)
             and len(excerpts) == 1 and len(body) <= 500 and _CONFLICT.search(body)):
         quote = body.replace("\n", "\n> ")
@@ -116,7 +130,7 @@ def assess(question: str, sources: list[dict]) -> EvidenceCheck:
     # Multi-part, explanatory and derived questions may have partial support,
     # implicit units or a calculable answer. Leave them to synthesis.
     if re.search(r"为什么|为何|如何|怎么|计算|推算|相差|折扣|合计|分别|比较|区别|是否|[？?].+\S", question):
-        return EvidenceCheck()
+        return EvidenceCheck(body=body)
     fields = [(name, cue) for name, ask, cue in _FIELDS if re.search(ask, question, re.I)]
     roles = _ROLE.findall(question)
     if len(roles) == 1 and re.search(r"谁|哪位|叫什|姓名|名字", question) and not fields:
@@ -135,7 +149,7 @@ def assess(question: str, sources: list[dict]) -> EvidenceCheck:
         unit = count[1]
         fields.append(("所问数量", _AMOUNT + r"\s*" + unit + r"|总数|数量|总计"))
     if len(fields) != 1:
-        return EvidenceCheck()
+        return EvidenceCheck(body=body)
     name, cue = fields[0]
     original = body
     if name == "年份":

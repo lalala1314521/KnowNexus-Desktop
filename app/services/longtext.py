@@ -14,7 +14,7 @@ from app.services.llm import invoke_structured
 from app.services import evidence_selection
 from app.services.evidence_context import claim_risk, restore_points
 from app.services.hierarchical_reduce import candidates, reduce_prompt, render_outline, supplement_outline
-from app.services.token_budget import model_budget
+from app.services.token_budget import OutputTruncated, model_budget
 from app.services.jobs import ensure_job_active
 from app.services.knowledge_contract import (
     _normalize_evidence,
@@ -122,8 +122,22 @@ def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dic
                     item["source_evidence"] = item.pop("spans")
                 recovered_nodes[0]["_selected_count"] = len(recovered_points)
                 return recovered_nodes, [], "", recovered_points
+    body = evidence_selection.compact_runs(content)
+    prompt = _MAP_PROMPT.format(content=body)
+    budget = model_budget(llm)
+    if len(body) >= 1200 and body == content and budget.output <= 4096:
+        # Verbatim evidence, concepts and edges all compete for the same
+        # output budget. Constrain repetition, never truncate input or JSON.
+        count = min(6, max(1, budget.output // 600))
+        limit = (
+            f"\n本段只输出一个完整的 JSON 对象，重点最多 {count} 条、概念最多 {count} 个、关系最多 {count} 条。"
+            "重点分别取自前、中、后不同位置。重点正文和说明简短，概念只摘录定位短语，避免重复长引文。"
+            "优先保留条件、结果、反例和实质性关系，保证 JSON 完整闭合。"
+        )
+        if budget.fits(prompt + limit):
+            prompt += limit
     data = invoke_structured(
-        _MAP_PROMPT.format(content=evidence_selection.compact_runs(content)),
+        prompt,
         llm=llm,
         retries=1,
     )
@@ -224,8 +238,17 @@ def _parallel_extract_with_context(texts: list[str], llm, extractor):
     return results
 
 
-def _parallel_extract_payloads(texts: list[str], llm=None) -> list[tuple[list[dict], list[dict], str, list[dict]]]:
-    return _parallel_extract_with_context(texts, llm, _extract_chunk_payload)
+def _parallel_extract_payloads(texts: list[str], llm=None) -> list[tuple[list[dict], list[dict], str, list[dict]] | None]:
+    def guarded(text, llm):
+        try:
+            return _extract_chunk_payload(text, llm=llm)
+        except OutputTruncated:
+            if len(texts) == 1 and len(text) < 600:
+                raise
+            # Preserve successful siblings and retry this window via IDs only.
+            return None
+
+    return _parallel_extract_with_context(texts, llm, guarded)
 
 
 def _representative[T](items: list[T], limit: int = 80) -> list[T]:
@@ -433,7 +456,12 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     semantic_issues = []
     recovery = {"compacted": [], "selected_first": [], "attempted": [], "recovered": [], "points": 0}
     grounded = []
-    for index, ((nodes, edges, question, points), chunk) in enumerate(zip(extracted, chunks, strict=True)):
+    recovery["truncated"] = []
+    fences = evidence_selection._fenced_ranges(content)
+    for index, (payload, chunk) in enumerate(zip(extracted, chunks, strict=True)):
+        if payload is None:
+            recovery["truncated"].append(index)
+        nodes, edges, question, points = payload or ([], [], "", [])
         ensure_job_active()
         prefix = f"chunks[{index}]"
         selected_count = nodes[0].get("_selected_count", 0) if nodes else 0
@@ -471,7 +499,10 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             (len(body) >= 600 or len(chunks) > 1) and (not covered or not bound_nodes)
         )):
             recovery["attempted"].append(index)
-            selected = evidence_selection.select(body, llm, invoke_structured, covered if bound_nodes else [])
+            selected = evidence_selection.select(
+                body, llm, invoke_structured, covered if bound_nodes else [],
+                fences=evidence_selection.local_fences(fences, chunk["char_start"], chunk["char_end"]),
+            )
             if selected:
                 extra_nodes, extra_points = evidence_selection.materialize(selected, chunk["char_start"])
                 # An ungrounded first pass must not contaminate the recovered graph.
@@ -495,6 +526,18 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     ensure_job_active()
     merged_points = _merge_key_points([item[3] for item in extracted])
     key_points = [point for point in merged_points if point["spans"]]
+    # Coverage is a display and evidence supplement only. It must never
+    # turn failed model extraction into a publishable document.
+    supplements = []
+    if llm is not None and len(incomplete_chunks) < len(chunks):
+        excluded = [{"start": chunks[i]["char_start"], "end": chunks[i]["char_end"]}
+                    for i in incomplete_chunks]
+        supplements = evidence_selection.coverage_points(
+            content, excluded + [s for point in key_points for s in point["spans"]],
+        )
+        if supplements:
+            key_points = _merge_key_points([key_points, supplements])
+    recovery["supplemented"] = len(supplements)
     ensure_job_active()
     questions = list(dict.fromkeys(item[2] for item in extracted if item[2]))
     quality_issues = [
@@ -524,10 +567,16 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         and not (edge["relation_type"] == "causes" and has_qualified_cause(edge["evidence"]))
     ]
     reduction = {}
+    truncated_reductions = 0
     if llm is not None and concepts:
         def invoke(prompt):
+            nonlocal truncated_reductions
             ensure_job_active()
-            return invoke_structured(prompt, llm=llm, retries=1)
+            try:
+                return invoke_structured(prompt, llm=llm, retries=1)
+            except OutputTruncated:
+                truncated_reductions += 1
+                return None
 
         prompt, reduction, allowed = reduce_prompt(
             candidates(concepts, supported, key_points), chunks=len(chunks),
@@ -540,6 +589,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             main_question = str(data.get("main_question") or main_question).strip()
         markdown, chosen = render_outline(data, allowed, key_points)
         reduction["ordered_points"] = chosen
+        reduction["truncated"] = truncated_reductions
         if reduction["fallback_groups"] or reduction["oversize_rows"] or not chosen:
             quality_issues.append({
                 "code": "reduce_display_fallback", "path": "summary",

@@ -8,6 +8,10 @@ class BudgetExceeded(ValueError):
     """The complete request cannot fit without dropping required material."""
 
 
+class OutputTruncated(BudgetExceeded):
+    """The provider stopped mid-response. Never parse or reuse the partial payload."""
+
+
 def _positive(value) -> int:
     return value if type(value) is int and value > 0 else 0
 
@@ -76,4 +80,4 @@ def reject_truncated(response) -> None:
     if isinstance(meta, dict):
         reason = str(meta.get("finish_reason") or meta.get("stop_reason") or "").lower()
         if reason in {"length", "max_tokens", "max_output_tokens", "model_context_window_exceeded"}:
-            raise BudgetExceeded("模型响应因 Token 上限被截断，已拒绝使用不完整的生成结果")
+            raise OutputTruncated("模型响应因 Token 上限被截断，已拒绝使用不完整的生成结果")

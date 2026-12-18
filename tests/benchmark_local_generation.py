@@ -125,8 +125,8 @@ def compare(paths, samples):
             }
         if set(rows) != set(by_id):
             raise ValueError("incomplete run")
-        total = {k: sum(row[k] for row in rows.values()) for k in rows["long"]}
-        gold = {k: total[k] - rows["long"][k] for k in total}
+        total = {k: sum(row[k] for row in rows.values()) for k in next(iter(rows.values()))}
+        gold = {k: total[k] - rows.get("long", {}).get(k, 0) for k in total}
         runs.append({"samples": rows, "gold_samples": gold, "total": total})
     if len(models) != 1:
         raise ValueError("expected one model across both runs")
@@ -141,7 +141,9 @@ def run():
     mode.add_argument("--output", type=Path)
     mode.add_argument("--compare", type=Path, nargs=2, metavar=("BEFORE", "AFTER"))
     parser.add_argument("--samples", nargs="+")
-    parser.add_argument("--independent", action="store_true", help="new holdouts plus the original long control")
+    groups = parser.add_mutually_exclusive_group()
+    groups.add_argument("--natural", type=Path, help="folder containing pg11.txt and pg1661.txt")
+    groups.add_argument("--independent", action="store_true", help="new holdouts plus the original long control")
     args = parser.parse_args()
     dataset = Path(__file__).parent / "fixtures/knowledge_extraction_gold_v3.json"
     samples = [long_fixture(), *json.loads(dataset.read_text(encoding="utf8"))["samples"]]
@@ -149,6 +151,10 @@ def run():
         from independent_quality_cases import generation_samples
 
         samples = [long_fixture(), *generation_samples()]
+    if args.natural:
+        from natural_document_cases import documents
+
+        samples = documents(args.natural)
     if args.compare:
         return compare(args.compare, samples)
     sys.path.insert(0, str(args.app_root.resolve()))

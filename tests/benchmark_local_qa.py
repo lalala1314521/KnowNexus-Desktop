@@ -74,6 +74,7 @@ def run():
     datasets.add_argument("--blind", action="store_true", help="post-freeze QA cases only")
     datasets.add_argument("--holdout", action="store_true", help="second held-out QA pairs only")
     datasets.add_argument("--reserved", action="store_true", help="final reserved QA pairs only")
+    datasets.add_argument("--cross-source", action="store_true", help="cross-source conflicts and scope controls")
     args = parser.parse_args()
     cases, documents = CASES, DOCUMENTS
     if args.independent:
@@ -94,6 +95,10 @@ def run():
         import independent_quality_cases as holdout
 
         documents, cases = holdout.RESERVED_DOCUMENTS, holdout.RESERVED_CASES
+    if args.cross_source:
+        from natural_document_cases import cross_source_cases
+
+        documents, cases = cross_source_cases()
     if args.compare:
         return compare(args.compare, cases, documents)
     url = f"http://127.0.0.1:{args.port}/v1"

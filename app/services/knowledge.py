@@ -1616,26 +1616,29 @@ def answer_question(
     }
     if check_active is not None:
         ask_options["check_active"] = check_active
-    # Hold direct factual replies until their literal values are checked.
-    # Other answers retain live token delivery and cancellation.
+    # Grounded answers must be checked as a whole, including qualifications
+    # after the first sentence. Keep the provider stream cancellable.
+    guarded = bool(gate.body or gate.field)
     if on_token is not None:
-        ask_options["on_token"] = (lambda _: None) if gate.field else on_token
+        ask_options["on_token"] = (lambda _: None) if guarded else on_token
     if on_reasoning is not None and not gate.field:
         ask_options["on_reasoning"] = on_reasoning
     llm_started = time.perf_counter()
     answer = gate.answer if gate.decision else ask_llm(question, context, **ask_options)
     decision = gate.decision
     checkpoint()
-    if gate.field and not decision and not llm_meta.get("llm_error"):
-        replacement = gate.verify(answer)
+    if guarded and not decision and not llm_meta.get("llm_error"):
+        value_error = gate.verify(answer)
+        replacement = value_error or gate.review(question, answer)
         if replacement:
-            decision, answer = "unsupported_value", replacement
+            decision = "unsupported_value" if value_error else "unsupported_claim"
+            answer = replacement
             llm_meta.pop("reasoning", None)
             emit({"type": "tool", "tool_name": "synthesize_answer",
-                  "text": "回答中的具体数值或联系方式无法从本轮证据核实，已停止推断", "tokens": 0})
-        elif on_reasoning is not None and llm_meta.get("reasoning"):
+                  "text": "回答中有未经本轮资料支持的表述，已停止推断", "tokens": 0})
+        elif gate.field and on_reasoning is not None and llm_meta.get("reasoning"):
             on_reasoning(llm_meta["reasoning"])
-    if on_token is not None and (gate.field or decision):
+    if on_token is not None and (guarded or decision):
         on_token(answer)
     llm_duration_ms = max(1, int((time.perf_counter() - llm_started) * 1000))
     # Do not write cancelled or timed-out turns into conversation memory after
