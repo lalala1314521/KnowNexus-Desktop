@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit, urlunsplit
 
 from app.memory.repos import generation_cache_repo
+from app.services.token_budget import model_budget
 
 
 CACHE_FORMAT_VERSION = "graph-generation-artifact/v1"
@@ -277,6 +278,7 @@ def build_cache_key(
         "selected_chapters": list(selected_chapters or []),
         "output_format": output_format,
         "model": model_id,
+        "token_budget": model_budget(model).report(),
         "pipeline_sha256": pipeline_fingerprint,
     }
     return sha256_text(_canonical_json(material)), ""

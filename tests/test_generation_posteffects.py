@@ -675,12 +675,12 @@ class GenerationPostEffectsTests(unittest.TestCase):
 
         source_graph = self._graph("bounded concept-link source")
         source_node = self._node(source_graph, "共同候选源")
-        source_concept = repository.create_concept("共同候选源概念")
+        source_concept = repository.create_concept("共同候选源概念", summary="源概念释义")
         targets: list[tuple[str, str]] = []
         for index in range(5):
             target_graph = self._graph(f"bounded concept-link target {index:02d}")
             target_node = self._node(target_graph, f"目标节点 {index:02d}")
-            target_concept = repository.create_concept(f"目标概念 {index:02d}")
+            target_concept = repository.create_concept(f"目标概念 {index:02d}", summary=f"目标释义 {index:02d}")
             targets.append((target_node, target_concept))
 
         conn = get_connection()
@@ -697,11 +697,16 @@ class GenerationPostEffectsTests(unittest.TestCase):
         finally:
             conn.close()
 
+        def vector(label, summary):
+            return concept_alignment.ConceptVector(
+                [1.0, 0.0], space_id="concept-space/v1/verified/" + "a" * 64,
+                representation_sha256=concept_alignment.concept_representation_sha256(label, summary),
+            )
+
         prior_limit = self.config.MAX_CONCEPT_LINKS_PER_GRAPH
         self.config.MAX_CONCEPT_LINKS_PER_GRAPH = 2
         try:
-            with patch.object(concept_alignment, "_mention_vector", return_value=[1.0, 0.0]), \
-                    patch.object(concept_alignment, "cosine_similarity", return_value=1.0):
+            with patch.object(concept_alignment, "encode_concept_representation", side_effect=vector):
                 aligned = repository.get_nodes(source_graph)
                 prepared = concept_alignment.prepare_concept_link_candidates(source_graph, aligned)
                 self.assertEqual(len(prepared["candidates"]), 2)
@@ -710,6 +715,7 @@ class GenerationPostEffectsTests(unittest.TestCase):
                     concept_alignment.prepare_concept_link_candidates(source_graph, aligned)["input_sha256"],
                 )
                 first = prepared["candidates"][0]
+                self.assertEqual(first["source"], "embedding_similarity")
                 existing = ensure_generated_concept_link(
                     first["from_concept"],
                     first["to_concept"],

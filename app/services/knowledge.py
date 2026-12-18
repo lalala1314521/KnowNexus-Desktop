@@ -24,10 +24,10 @@ from app.memory.repos.source_scope_repo import (
     validate_source_version_ids,
 )
 from app.services import source_index
+from app.services.token_budget import check_messages, model_budget
 from app.services.llm import (
     estimate_tokens,
     get_llm,
-    infer_model_context_window,
     invoke_cancellable,
     invoke_safe,
     llm_concurrency,
@@ -1093,6 +1093,11 @@ def _focused_evidence(passage: dict, question: str, budget: int) -> tuple[str, l
     return "\n\n".join(item["context_excerpt"] for item in sources), sources
 
 
+def _ask_user_message(question: str, context: str, conversation: str) -> str:
+    history = f"## 对话上下文（仅用于承接，不作为证据）\n{conversation}\n\n" if conversation else ""
+    return f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}"
+
+
 def answer_question(
     question: str,
     use_database: bool = True,
@@ -1161,6 +1166,19 @@ def answer_question(
     if passage is not None:
         history_key = None
     conversation, history_turns = _conversation_context_with_count(history_key)
+    active_provider, active_model = _active_model_descriptor()
+    budget = model_budget(provider=active_provider, model=active_model)
+
+    def available_chars(history: str) -> int:
+        fixed = budget.cost(_ASK_SYSTEM, _ask_user_message(question, "", history))
+        # Include section headings and leave room for any Unicode code point.
+        return max(0, (budget.input_limit - fixed) // 4 - 64)
+
+    history_omitted = bool(conversation and available_chars(conversation) < context_budget_limit)
+    if history_omitted:
+        conversation, history_turns = "", 0
+    answer_limit = min(_ASK_ANSWER_CONTEXT_CHARS, available_chars(conversation))
+    context_budget_limit = min(context_budget_limit, answer_limit)
     sources: list[dict] = []
     parts: list[str] = []
     kb_context = ""
@@ -1188,6 +1206,8 @@ def answer_question(
     planned_queries = (
         retrieval_queries(question)[:max_subqueries] if use_database and passage is None else [question]
     )
+    while len(planned_queries) > 1 and context_budget_limit < len(planned_queries) * (_ASK_SUBQUERY_RESERVE_CHARS + 64):
+        planned_queries.pop()
     plan_parts = [f"思考强度：{effort_label}"]
     if use_database:
         plan_parts.append(f"拆解 {len(planned_queries)} 个检索子句")
@@ -1424,34 +1444,24 @@ def answer_question(
         base_context_chars = len("\n\n".join(parts))
         separator_chars = 2 if parts else 0
         remaining_chars = (
-            _ASK_ANSWER_CONTEXT_CHARS
+            answer_limit
             - base_context_chars
             - separator_chars
             - len(web_section)
         )
         if web_parts and web_sources and remaining_chars > 0:
-            delivered_web_context = "\n".join(web_parts)[:remaining_chars]
+            packed_parts: list[str] = []
+            used_chars = 0
+            for part in web_parts:
+                cost = len(part) + int(bool(packed_parts))
+                if used_chars + cost <= remaining_chars:
+                    packed_parts.append(part)
+                    used_chars += cost
+            delivered_web_context = "\n".join(packed_parts)
             delivered_web_sources = [
                 source for source in web_sources
-                if source.get("context_excerpt")
-                and source["context_excerpt"] in delivered_web_context
+                if source.get("context_excerpt") and source["context_excerpt"] in delivered_web_context
             ]
-            # 若首段过长被截断导致零来源匹配，则逐段挑出可完整落入预算的联网片段
-            if not delivered_web_sources and remaining_chars > 80:
-                packed_parts: list[str] = []
-                used_chars = 0
-                for part in web_parts:
-                    sep_len = 1 if packed_parts else 0
-                    if used_chars + sep_len + len(part) <= remaining_chars:
-                        packed_parts.append(part)
-                        used_chars += sep_len + len(part)
-                if packed_parts:
-                    delivered_web_context = "\n".join(packed_parts)
-                    delivered_web_sources = [
-                        source for source in web_sources
-                        if source.get("context_excerpt")
-                        and source["context_excerpt"] in delivered_web_context
-                    ]
             if delivered_web_context.strip() and delivered_web_sources:
                 web_used = True
                 sources.extend(delivered_web_sources)
@@ -1485,8 +1495,7 @@ def answer_question(
             })
 
     context = "\n\n".join(parts)
-    active_provider, active_model = _active_model_descriptor()
-    context_window = infer_model_context_window(active_provider, active_model)
+    context_window = budget.window
     system_tokens = estimate_tokens(_ASK_SYSTEM)
     history_tokens = estimate_tokens(conversation) if conversation else 0
     evidence_tokens = estimate_tokens(context) if context else 0
@@ -1498,6 +1507,7 @@ def answer_question(
         "provider": active_provider,
         "reasoning_effort": effective_effort or "medium",
         "context_window": context_window,
+        "token_budget": {**budget.report(), "history_omitted": history_omitted},
         "prompt_tokens": est_prompt_tokens,
         "completion_tokens": 0,
         "reasoning_tokens": 0,
@@ -1565,6 +1575,7 @@ def answer_question(
         "provider": str(llm_meta.get("provider") or active_provider),
         "reasoning_effort": effective_effort or "medium",
         "context_window": context_window,
+        "token_budget": {**budget.report(), "history_omitted": history_omitted},
         "prompt_tokens": final_prompt_tokens,
         "completion_tokens": final_completion_tokens,
         "reasoning_tokens": final_reasoning_tokens,
@@ -1852,11 +1863,7 @@ def ask_llm(
     from app.services.model_profiles import model_available
     if not model_available():
         return local_answer(question, context)
-    history = (
-        f"## 对话上下文（仅用于承接，不作为证据）\n{conversation_context}\n\n"
-        if conversation_context else ""
-    )
-    user = f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}"
+    user = _ask_user_message(question, context, conversation_context)
     messages = [SystemMessage(content=_ASK_SYSTEM), HumanMessage(content=user)]
 
     def record_stop(message) -> None:
@@ -1866,6 +1873,7 @@ def ask_llm(
             meta_out["finish_reason"] = str(reason).lower()
 
     def _run_with_llm(llm) -> tuple[str, str, dict[str, int] | None]:
+        check_messages(llm, messages)
         answer_parts: list[str] = []
         reason_parts: list[str] = []
         usage_acc: dict[str, int] | None = None

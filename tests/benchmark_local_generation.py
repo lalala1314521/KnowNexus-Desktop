@@ -1,0 +1,176 @@
+"""Offline paired benchmark. Run as a script against a loopback llama-server."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+
+import httpx
+from langchain_core.messages import AIMessage
+
+
+class LocalModel:
+    model_name = "Qwen3-4B-Instruct-2507-Q4_K_M"
+    context_window = 16384
+    max_tokens = 2048
+
+    def __init__(self, port):
+        self.url = f"http://127.0.0.1:{port}"
+        self.calls = []
+        self.lock = threading.Lock()
+
+    def invoke(self, messages):
+        with self.lock:
+            start = time.monotonic()
+            prompt = messages[0].content
+            r = httpx.post(self.url + "/v1/chat/completions", json={
+                "messages": [{"role": "user", "content": prompt}],
+                "seed": 42, "temperature": 0, "max_tokens": self.max_tokens,
+                "cache_prompt": False,
+            }, timeout=240, trust_env=False)
+            r.raise_for_status()
+            data = r.json()
+            choice = data["choices"][0]
+            self.calls.append({
+                "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                "model": data["model"], "usage": data["usage"],
+                "seconds": round(time.monotonic() - start, 2),
+                "finish": choice["finish_reason"],
+            })
+            return AIMessage(content=choice["message"]["content"],
+                             response_metadata={"finish_reason": choice["finish_reason"]})
+
+
+def long_fixture():
+    facts = [
+        "青岚试点仅限三座车站。", "上线前必须通过夜间验收。", "东站日均节电百分之七。",
+        "西站数据缺失，不能推断节电效果。", "雨天必须停用自动调光。", "最终结论是暂缓全线推广。",
+    ]
+    # Six distinct checkpoints spread across 30k+ characters, well inside the
+    # non-overlap core of each window. Padding is mechanical, not gold evidence.
+    filler = "Archive log: unchanged. No additional measurement was reported.\n"
+    text = "".join(f"第{i+1}节 青岚试点记录\n" + filler * (i * 13) + fact + "\n"
+                   + filler * (79 - i * 13) for i, fact in enumerate(facts))
+    return {"id": "long", "source_text": text, "key_points": [
+        {"evidence": [{"quote": s}]} for s in facts
+    ]}
+
+
+def measure(sample, result):
+    source = sample["source_text"]
+    points = result["knowledge_contract"]["key_points"]
+    evidence = []
+    for p in points:
+        spans = p.get("evidence", [])
+        evidence.append([e["quote"] for e in spans if e.get("quote")
+                         and 0 <= e.get("start", -1) < e.get("end", -1) <= len(source)
+                         and source[e["start"]:e["end"]] == e["quote"]])
+    hits = []
+    loose_hits = []
+    for p in sample["key_points"]:
+        expected = [e["quote"] for e in p["evidence"]]
+        hits.append(bool(expected) and any(
+            all(any(q in actual for actual in group) for q in expected) for group in evidence
+        ))
+        loose_hits.append(bool(expected) and any(
+            all(any(q.rstrip("。.!！?？；;") in actual for actual in group) for q in expected)
+            for group in evidence
+        ))
+    return {
+        "loose_hits": loose_hits,
+        "outline_quotes": sum(all(
+            e["quote"].rstrip("。.!！?？；;") in result["markdown"] for e in p["evidence"]
+        ) for p in sample["key_points"]),
+        "gold_hits": hits, "grounded": sum(map(bool, evidence)), "points": len(points),
+        "outline_hits": [p["evidence"][0]["quote"].rstrip("。") in result["markdown"]
+                         for p in sample["key_points"]] if sample["id"] == "long" else [],
+    }
+
+
+def compare(paths, samples):
+    """Re-score both raw runs using the same gold and metric definitions."""
+    by_id = {sample["id"]: sample for sample in samples}
+    runs = []
+    models = set()
+    for path in paths:
+        rows = {}
+        for line in path.read_text(encoding="utf8").splitlines():
+            row = json.loads(line)
+            name = row["id"]
+            sample = by_id[name]
+            digest = hashlib.sha256(sample["source_text"].encode()).hexdigest()
+            if name in rows or row["source_sha256"] != digest:
+                raise ValueError(f"duplicate or mismatched source: {name}")
+            result = {"knowledge_contract": row["contract"], "markdown": row["markdown"]}
+            counts = measure(sample, result)
+            calls = row["calls"]
+            models.update(c["model"] for c in calls)
+            rows[name] = {
+                "strict": sum(counts["gold_hits"]), "relaxed": sum(counts["loose_hits"]),
+                "gold": len(counts["gold_hits"]), "grounded": counts["grounded"],
+                "outline_quotes": counts["outline_quotes"],
+                "points": counts["points"], "outline": sum(counts["outline_hits"]),
+                "calls": len(calls), "length": sum(c["finish"] == "length" for c in calls),
+                "input": sum(c["usage"]["prompt_tokens"] for c in calls),
+                "output": sum(c["usage"]["completion_tokens"] for c in calls),
+                "failed": int(bool(row["report"].get("error") or row["report"].get("incomplete_chunks"))),
+            }
+        if set(rows) != set(by_id):
+            raise ValueError("incomplete run")
+        total = {k: sum(row[k] for row in rows.values()) for k in rows["long"]}
+        runs.append({"samples": rows, "total": total})
+    if len(models) != 1:
+        raise ValueError("expected one model across both runs")
+    print(json.dumps({"model": models.pop(), "before": runs[0], "after": runs[1]}, ensure_ascii=False))
+
+
+def run():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--app-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--port", type=int, default=18943)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--output", type=Path)
+    mode.add_argument("--compare", type=Path, nargs=2, metavar=("BEFORE", "AFTER"))
+    parser.add_argument("--samples", nargs="+")
+    args = parser.parse_args()
+    dataset = Path(__file__).parent / "fixtures/knowledge_extraction_gold_v3.json"
+    samples = [long_fixture(), *json.loads(dataset.read_text(encoding="utf8"))["samples"]]
+    if args.compare:
+        return compare(args.compare, samples)
+    sys.path.insert(0, str(args.app_root.resolve()))
+    with tempfile.TemporaryDirectory(prefix="kn-local-eval-") as tmp:
+        os.environ.update(PYTHON_DOTENV_DISABLED="1", KNOWNEXUS_DATA_DIR=tmp,
+                          DATABASE_PATH=str(Path(tmp) / "test.db"), EMBEDDING_PROVIDER="ngram",
+                          HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", LLM_MAX_CONCURRENCY="1",
+                          SINGLE_LLM_CHUNK_LIMIT="6000", LLM_CONTEXT_WINDOW="16384",
+                          LLM_OUTPUT_TOKENS="2048")
+        from app.services.longtext import map_reduce
+
+        with args.output.open("x", encoding="utf8") as out:
+            for sample in samples:
+                if args.samples and sample["id"] not in args.samples:
+                    continue
+                llm = LocalModel(args.port)
+                source = sample["source_text"]
+                try:
+                    result = map_reduce(source, llm=llm)
+                except ValueError as exc:
+                    if type(exc).__name__ != "BudgetExceeded":
+                        raise
+                    result = {"knowledge_contract": {"key_points": []}, "markdown": "", "mermaid": "",
+                              "report": {"error": str(exc)}}
+                scores = measure(sample, result)
+                row = dict(id=sample["id"], source_sha256=hashlib.sha256(source.encode()).hexdigest(),
+                           chars=len(source), scores=scores, calls=llm.calls,
+                           report=result["report"], contract=result["knowledge_contract"],
+                           markdown=result["markdown"], mermaid=result["mermaid"])
+                print(json.dumps(row, ensure_ascii=False), file=out, flush=True)
+                print(sample["id"], len(llm.calls), scores, flush=True)
+
+
+if __name__ == "__main__":
+    run()

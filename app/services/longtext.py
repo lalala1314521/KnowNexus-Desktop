@@ -1,5 +1,6 @@
 """Map-Reduce long-text pipeline and book chapterization."""
 
+import html
 import re
 import uuid
 from contextvars import copy_context
@@ -10,6 +11,8 @@ from app.memory import repository
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.services.chunking import chunk_content, detect_chapters, select_chapters
 from app.services.llm import invoke_structured
+from app.services.hierarchical_reduce import candidates, reduce_prompt, render_outline, supplement_outline
+from app.services.token_budget import model_budget
 from app.services.jobs import ensure_job_active
 from app.services.knowledge_contract import (
     _normalize_evidence,
@@ -29,12 +32,13 @@ _MAP_PROMPT = """你是知识脉络抽取器。请从下面文本中提取能回
 }}
 要求：key_points 是首要输出，不是节点标题集合；先保留主要对象/系统及其表示、核心结论/机制、决策条件和主要限制；未来建议和次要试验不能挤掉主对象。目录材料的唯一重点必须逐项复述目录主题与顺序，不能只写“这是目录/不可推断”。重点类型只能使用枚举。concepts.node_type 只能是 question|concept|method|case|formula|conclusion|source；其他重点类别不能用作节点类型。关系数量可以为零。分两遍提取关系：先逐句识别明确的谓词/结构，再将命题主语、宾语映射到节点；禁止先列节点再按同文、相邻段落或主题补边。每条 evidence.quote 只取同时含两个端点和关系词的最短完整子句，一个子句最多产生一条边，除非它包含不同的独立谓词；不得复用同一引文连接不同端点对。输出前把边改写为“A与B是X关系”，引用必须能直接推出该句，否则删边。contains 仅用于包括/构成/分为/明确表示组件，不用于目标、用途、试验、指标、限制；depends 用于取决于/依赖/需要，方向是依赖项→条件；prerequisite 用于先做后做的必要操作；cause 仅用于同一子句内明确的导致/使/造成/因为所以/因此，不可从先后顺序推断；contrast 用于明示的不同/不等于/不表示/不可互换；extends 用于基于基础的明确扩展；example 用于明确举例；supports 只用于原文明确指出的证据支持/验证/限制结论；related 只用于原文明说关联。不合任何类型时省略。列表用一个汇总节点，不将每个列项展开成重复边；流程只连明示的相邻操作。矛盾记录须以两个独立 evidence.quote 呈现两边再建 contrast；“后续研究”不自动成为因果。系统节点只连原文明示为其组件、输入、输出或约束的对象。否定、假设、可能性和限制条件必须原样保留，不得升级为确定的因果结论。所有证据须为本片段内可唯一定位的原文逐字连续子串，节点类型与关系类型逐项核对枚举；不得输出 Markdown 或 JSON 以外内容。
 
+每个独立判断须保留其完整条件与结论。重点依据请逐字复制完整原句（含句末标点）；若同时陈述两项相反条件，两项均须引用。忽略页眉页脚与无新增信息的重复内容，不把它们当作新的结论。若某段只有一条有效信息，只需一个重点和对应概念。
 文本：
 {content}"""
 
-_REDUCE_PROMPT = """你是脉络图整合器。根据归并后的概念清单和关系，先还原主问题→结论→条件/方法→证据的阅读路径，再生成一份完整的 Mermaid
-流程/层级图与 Markdown 大纲。不要只按词频排序，也不要丢弃关系证据。只输出 JSON：
-{{"mermaid": "...", "markdown": "...", "title": "...", "main_question": "...", "key_points": [{{"id":"kp-1", "kind":"conclusion|condition|evidence|method|example|counterexample|definition", "text":"...", "importance_reason":"...", "evidence":[{{"quote":"原文逐字连续摘录"}}]}}]}}
+_REDUCE_PROMPT = """你是脉络图整合器。从候选中选择主线阅读顺序。先列核心结论，再列条件、方法、证据、限制与反例。保留不同段落的否定、数字和矛盾；不要把缺测当作验证，不从共现推断因果。
+order 只能包含下方给出的 P 编号，最多 16 项，不能创造编号，没有重点候选时为空数组。title 用原文对象命名，main_question 用疑问句，不引入新事实。只输出以下 JSON，不要重写引文或绘图：
+{{"title": "...", "main_question": "...", "order": ["P0","P2"]}}
 
 概念清单：
 {concepts}
@@ -218,6 +222,44 @@ def _representative[T](items: list[T], limit: int = 80) -> list[T]:
     return [items[i * (len(items) - 1) // (limit - 1)] for i in range(limit)]
 
 
+_QUANTITY = re.compile(r"(?<![\d.])[+\-−]?\d+(?:\.\d+)?(?:[%％‰])?")
+
+
+def _quantities(text: str) -> set[str]:
+    return {v.replace("％", "%").replace("−", "-") for v in _QUANTITY.findall(text)}
+
+
+def _verify_quantities(points: list[dict], chunk: dict, issues: list[dict], path: str) -> list[dict]:
+    """Never attach an unrelated quote to a numerical claim, even if the quote is real."""
+    for i, point in enumerate(points):
+        quantities = _quantities(point["text"])
+        if not quantities or quantities <= _quantities(" ".join(point["evidence"])):
+            continue
+        # Two or more distinct values and shared subject text can identify a
+        # sentence. Preserve it verbatim instead of inferring direction/units.
+        matches = []
+        if len(quantities) >= 2:
+            terms = set(re.findall(r"(?=([\u4e00-\u9fff]{2}|[a-zA-Z]{4,}))", point["text"]))
+            for sentence in re.finditer(r"[^。！？!?\n]+[。！？!?]?", chunk["text"]):
+                quote = sentence.group().strip()
+                if (0 < len(quote) <= 500 and quantities <= _quantities(quote)
+                        and any(term in quote for term in terms)):
+                    matches.append(quote)
+        replacement = matches[0] if len(matches) == 1 else ""
+        if replacement and chunk["text"].count(replacement) == 1:
+            start = chunk["char_start"] + chunk["text"].index(replacement)
+            point.update(text=replacement, evidence=[replacement], kind="evidence",
+                         importance_reason="定量依据取自同一片段内唯一匹配的原句",
+                         spans=[{"quote": replacement, "start": start, "end": start + len(replacement)}])
+            message = "定量重点原引文缺少对应数值，已用同片段唯一匹配的原句替代"
+        else:
+            point.update(evidence=[], spans=[])
+            message = "定量重点的数值无法从引文核实，已忽略"
+        issues.append({"code": "quantity_mismatch", "path": f"{path}[{i}]",
+                       "message": message, "severity": "warning"})
+    return points
+
+
 def _ground_chunk(items: list[dict], chunk: dict, path: str, issues: list[dict]) -> list[dict]:
     """Resolve each quote against exactly the fragment that the model saw."""
     grounded = []
@@ -340,7 +382,8 @@ def _fallback_mermaid(concepts: list[dict], relations: list[dict]) -> tuple[str,
     lines = ["graph TD"]
     by_label = {}
     for index, concept in _representative(list(enumerate(concepts)), 60):
-        lines.append(f'    N{index}["{concept["label"][:30]}"]')
+        label = html.escape(" ".join(concept["label"].split()), quote=True)
+        lines.append(f'    N{index}["{label}"]')
         by_label[concept["label"]] = f"N{index}"
     for relation in _representative(relations):
         source = by_label.get(relation.get("from"))
@@ -348,15 +391,28 @@ def _fallback_mermaid(concepts: list[dict], relations: list[dict]) -> tuple[str,
         if source and target and source != target:
             lines.append(f"    {source} --> {target}")
     markdown = "\n".join(
-        f"- {c['label']}" + (f"：{c['note']}" if c.get("note") else "")
+        f"- {c['label']}" + (f"：{c['spans'][0]['quote']}" if c.get("spans") else "")
         for c in _representative(concepts)
     )
     return "\n".join(lines), f"# 长文本脉络\n{markdown}"
 
 
+def extraction_chunks(content: str, llm=None) -> list[dict]:
+    chunks = chunk_content(content)
+    if llm is None:
+        return chunks
+    budget = model_budget(llm)
+    template = _MAP_PROMPT.format(content="")
+    if all(budget.fits(template + c["text"]) for c in chunks):
+        return chunks
+    size = budget.window_size(template, content, config.SINGLE_LLM_CHUNK_LIMIT)
+    return chunk_content(content, max_chars=size)
+
+
 def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     ensure_job_active()
-    chunks = chunk_content(content)
+    budget = model_budget(llm)
+    chunks = extraction_chunks(content, llm)
     ensure_job_active()
     extracted = _parallel_extract_payloads([c["text"] for c in chunks], llm=llm)
     ensure_job_active()
@@ -369,7 +425,10 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             _ground_chunk(nodes, chunk, f"{prefix}.nodes", evidence_issues),
             _ground_chunk(edges, chunk, f"{prefix}.relations", evidence_issues),
             question,
-            _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues),
+            _verify_quantities(
+                _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues),
+                chunk, evidence_issues, f"{prefix}.key_points",
+            ),
         ))
     extracted = grounded
     concepts, relations = _merge_extractions([(item[0], item[1]) for item in extracted])
@@ -378,12 +437,18 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         index for index, item in enumerate(extracted) if llm is None or not item[0]
     ]
     ensure_job_active()
-    key_points = _merge_key_points([item[3] for item in extracted])
+    merged_points = _merge_key_points([item[3] for item in extracted])
+    key_points = [point for point in merged_points if point["spans"]]
     ensure_job_active()
     questions = list(dict.fromkeys(item[2] for item in extracted if item[2]))
     quality_issues = [
         {**issue, "code": "chunk_" + issue["code"]} for issue in evidence_issues
     ]
+    if len(merged_points) > len(key_points):
+        quality_issues.append({
+            "code": "unverified_chunk_point", "path": "key_points",
+            "message": "未能定位原文的重点未进入大纲和引用", "severity": "warning",
+        })
     if len(questions) > 1:
         quality_issues.append({
             "code": "conflicting_chunk_main_questions",
@@ -392,73 +457,41 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             "severity": "warning",
         })
     main_question = questions[0] if questions else ""
-    mermaid = ""
     markdown = ""
     title = ""
+    # A true quote alone does not justify its association with arbitrary nodes.
+    # Keep weaker mappings in the pending review contract, off the rendered graph.
     supported = [
-        edge for edge in relations if edge["evidence"]
+        edge for edge in relations
+        if any(edge["from"] in q and edge["to"] in q for q in edge["evidence"])
         and not (edge["relation_type"] == "causes" and has_qualified_cause(edge["evidence"]))
     ]
+    reduction = {}
     if llm is not None and concepts:
-        concept_text = "\n".join(
-            f"- {c['label']}: {c.get('note', '')[:120]}"
-            for c in _representative(concepts)
+        def invoke(prompt):
+            ensure_job_active()
+            return invoke_structured(prompt, llm=llm, retries=1)
+
+        prompt, reduction, allowed = reduce_prompt(
+            candidates(concepts, supported, key_points), chunks=len(chunks),
+            template=_REDUCE_PROMPT, directives=directives, budget=budget, invoke=invoke,
         )
-        relation_text = "\n".join(
-            f"- {r['from']} --{r['relation_type']}--> {r['to']}"
-            for r in _representative(supported)
-        )
-        allowed = {}
-        point_lines = []
-        for point in _representative(key_points):
-            quotes = []
-            for span in point["spans"]:
-                quote = span["quote"]
-                if len(" / ".join([*quotes, quote])) <= 240:
-                    quotes.append(quote)
-                    allowed.setdefault(quote, set()).add((span["start"], span["end"]))
-            point_lines.append(
-                f"- {point['text']}（重点类型：{point.get('kind', 'conclusion')}；依据：{' / '.join(quotes)}）"
-            )
-        key_point_text = "\n".join(point_lines)
-        reduce_prompt = _REDUCE_PROMPT.format(
-            concepts=concept_text, relations=relation_text, key_points=key_point_text,
-        )
-        if directives:
-            reduce_prompt += f"\n\n生成约束：{directives}"
-        ensure_job_active()
-        data = invoke_structured(
-            reduce_prompt,
-            llm=llm,
-            retries=1,
-        )
+        data = invoke(prompt)
         ensure_job_active()
         if isinstance(data, dict):
-            mermaid = str(data.get("mermaid") or "").strip()
-            markdown = str(data.get("markdown") or "").strip()
             title = str(data.get("title") or "").strip()
             main_question = str(data.get("main_question") or main_question).strip()
-            # The reducer only sees the selected evidence. Never let it borrow a
-            # matching passage elsewhere in the full document to justify a claim.
-            additions = []
-            for point in data.get("key_points") or []:
-                if not isinstance(point, dict):
-                    continue
-                quotes = _evidence_values(point.get("evidence"))
-                if not quotes or any(len(allowed.get(q, ())) != 1 for q in quotes):
-                    quality_issues.append({
-                        "code": "unverified_reduce_point", "path": "key_points",
-                        "message": "归并重点缺少可追溯的分块引文，已忽略", "severity": "warning",
-                    })
-                    continue
-                additions.append({**point, "spans": [
-                    {"quote": q, "start": start, "end": end}
-                    for q in quotes for start, end in allowed[q]
-                ]})
-            key_points = _merge_key_points([key_points, additions])
-    if not mermaid:
-        mermaid, fallback_markdown = _fallback_mermaid(concepts, supported)
-        markdown = markdown or fallback_markdown
+        markdown, chosen = render_outline(data, allowed, key_points)
+        reduction["ordered_points"] = chosen
+        if reduction["fallback_groups"] or reduction["oversize_rows"] or not chosen:
+            quality_issues.append({
+                "code": "reduce_display_fallback", "path": "summary",
+                "message": "部分候选未能按模型顺序归并，已保留可定位的分段依据", "severity": "warning",
+            })
+    # Keep IDs stable between Mermaid, node_payloads and the validated contract.
+    # The final model response can never inject its own edge or explanatory prose.
+    mermaid, fallback_markdown = _fallback_mermaid(concepts, supported)
+    markdown = markdown or fallback_markdown
     node_payloads = []
     node_ids = {
         concept["label"].strip(): f"N{index}"
@@ -527,6 +560,8 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         "quality_issues": quality_issues,
     }
     knowledge_contract, contract_issues = validate_knowledge_contract(knowledge_contract, content)
+    if llm is not None and key_points:
+        markdown = supplement_outline(markdown, knowledge_contract["nodes"], content)
     for issue in contract_issues:
         if issue not in knowledge_contract["quality_issues"]:
             knowledge_contract["quality_issues"].append(issue)
@@ -551,10 +586,14 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         "relations": relations,
         "report": {
             "tier": "M",
+            "token_budget": budget.report(),
+            "reduction": reduction,
             "chunks": len(chunks),
             "source_chars": len(content),
             "overlap_chars": sum(len(chunk["text"]) for chunk in chunks) - len(content),
             "invalid_chunk_evidence": len(evidence_issues),
+            "unverified_points": len(merged_points) - len(key_points),
+            "withheld_relations": len(relations) - len(supported),
             "key_points": len(key_points),
             "concepts": len(contract_nodes),
             "relations": len(contract_relations),
@@ -644,6 +683,8 @@ def prepare_book_payload(
         "knowledge_contract": knowledge_contract,
         "report": {
             "tier": "L",
+            "token_budget": model_budget(llm).report(),
+            "reduction_groups": sum(c["report"]["reduction"].get("groups", 0) for c in chapter_payloads),
             "chapters": len(chapter_payloads),
             "total_chapters": len(chapters),
             "source_chars": sum(len(chapter["text"]) for chapter in chapter_payloads),

@@ -38,9 +38,11 @@ from app.services.llm import (
 )
 from app.services.longtext import (
     create_book_subgraphs,
+    extraction_chunks,
     map_reduce,
     prepare_book_payload,
 )
+from app.services.token_budget import BudgetExceeded, model_budget
 from app.services.mermaid import repair_instruction, validate_mermaid
 from app.services.knowledge_contract import (
     KNOWLEDGE_CONTRACT_VERSION,
@@ -82,8 +84,11 @@ def _record_graph_generate_stage(function):
     def wrapped(*args, **kwargs):
         from app.services.generation_observability import recording_stage
 
-        with recording_stage("generate"):
-            return function(*args, **kwargs)
+        try:
+            with recording_stage("generate"):
+                return function(*args, **kwargs)
+        except BudgetExceeded as exc:
+            return {"error": str(exc), "generation_cache": {"status": "bypass", "reason": "token_budget"}}
 
     return wrapped
 
@@ -270,18 +275,23 @@ def _invoke_text(llm, prompt: str) -> str:
     try:
         response = invoke_safe(llm, [HumanMessage(content=prompt)], context="graph_gen")
         return response.content if hasattr(response, "content") else str(response)
+    except (BudgetExceeded, JobCancelled, JobTimeout):
+        raise
     except Exception as exc:
         logger.exception("单次生成 LLM 调用失败: %s", exc)
         return ""
+
+
+def _single_prompt(content: str, directives: str) -> str:
+    prompt = GRAPH_GEN_PROMPT.replace("{content}", content)
+    return prompt + (f"\n\n## 生成约束\n{directives}" if directives else "")
 
 
 def _generate_single_shot(content: str, output_format: str, llm, directives: str = "") -> dict:
     """S 级内容：单次 LLM 调用生成，带 Mermaid 校验 + 1 次重试 + 节点详情兜底。"""
     if len(content) > config.MAX_CONTENT_LENGTH:
         return {"error": "正文超过单次提取上限，请分段生成"}
-    prompt = GRAPH_GEN_PROMPT.replace("{content}", content)
-    if directives:
-        prompt += f"\n\n## 生成约束\n{directives}"
+    prompt = _single_prompt(content, directives)
     last_reason = ""
     output: dict = {}
     for _attempt in range(2):
@@ -334,8 +344,11 @@ def _enrich_node_payloads(mermaid: str, content: str, llm) -> str:
         "parent_id(本图内父节点 id 或空串), related_nodes(本图内关联 id 列表)。"
         "只输出 JSON。\n\nMermaid:\n{mermaid}\n\n源内容:\n{content}"
     )
+    prompt = prompt.format(mermaid=mermaid, content=content)
+    if not model_budget(llm).fits(prompt):
+        return ""
     data = invoke_structured(
-        prompt.format(mermaid=mermaid, content=content),
+        prompt,
         llm=llm,
         retries=1,
     )
@@ -507,14 +520,24 @@ def _generation_pipeline_fingerprint() -> str | None:
         from app.graph import mermaid_parser
         from app.prompts import relation_claims
         from app.memory import source_structure
-        from app.services import knowledge_contract
+        from app.services import hierarchical_reduce, knowledge_contract, token_budget
         from app.services import chunking as chunking_service
         from app.services import longtext as longtext_service
         from app.services import relation_claim_pipeline as relation_service
 
         functions = (
             _extract_graph_output,
+            _single_prompt,
             _generate_single_shot,
+            extraction_chunks,
+            hierarchical_reduce.candidates,
+            hierarchical_reduce.Candidate.line,
+            hierarchical_reduce.reduce_prompt,
+            hierarchical_reduce.render_outline,
+            hierarchical_reduce.supplement_outline,
+            token_budget.model_budget,
+            token_budget.TokenBudget.cost,
+            token_budget.TokenBudget.window_size,
             _enrich_node_payloads,
             _generate_source_bound_relation_candidates,
             _merge_pending_relation_candidates,
@@ -526,6 +549,8 @@ def _generation_pipeline_fingerprint() -> str | None:
             longtext_service._parallel_extract_payloads,
             longtext_service._merge_extractions,
             longtext_service._ground_chunk,
+            longtext_service._verify_quantities,
+            longtext_service._quantities,
             longtext_service._merge_spans,
             longtext_service._representative,
             knowledge_contract._normalize_evidence,
@@ -567,7 +592,10 @@ def _generation_pipeline_fingerprint() -> str | None:
             "knowledge_contract_version": KNOWLEDGE_CONTRACT_VERSION,
             "prompts": {
                 "graph": GRAPH_GEN_PROMPT,
+                "select": hierarchical_reduce.SELECT,
+                "max_rows": hierarchical_reduce.MAX_ROWS,
                 "longtext_map": longtext_service._MAP_PROMPT,
+                "quantity_pattern": longtext_service._QUANTITY.pattern,
                 "longtext_reduce": longtext_service._REDUCE_PROMPT,
                 "relation_claim_extraction": relation_claims.RELATION_CLAIM_EXTRACTION_PROMPT,
                 "relation_claim_alignment": relation_claims.RELATION_CLAIM_ALIGNMENT_PROMPT,
@@ -607,11 +635,11 @@ def _embedding_groups(result: dict) -> list[list[dict]]:
     return groups
 
 
-def _chunk_spans_match(chunks: object, source_text: str) -> bool:
+def _chunk_spans_match(chunks: object, source_text: str, llm=None) -> bool:
     """Match canonical chunks; their offsets are metadata, not source-span proof."""
     if not isinstance(chunks, list) or not chunks:
         return False
-    expected_chunks = chunk_content(source_text)
+    expected_chunks = extraction_chunks(source_text, llm)
     if len(chunks) != len(expected_chunks):
         return False
     for index, (chunk, expected) in enumerate(zip(chunks, expected_chunks)):
@@ -662,6 +690,7 @@ def _revalidate_cache_result(
     selected_chapters: list[int] | None,
     *,
     require_embeddings: bool = True,
+    llm=None,
 ) -> tuple[dict | None, str]:
     """Check artifact shape and rebind every evidence span to current input."""
     if not isinstance(result, dict) or result.get("error") or result.get("partial"):
@@ -706,7 +735,7 @@ def _revalidate_cache_result(
             return None, "node_payload_shape_invalid"
         if tier == "M":
             chunks = snapshot.get("long_text_chunks")
-            if not _chunk_spans_match(chunks, content):
+            if not _chunk_spans_match(chunks, content, llm):
                 return None, "long_text_chunk_shape_invalid"
     elif tier == "L":
         from app.services.chunking import detect_chapters, select_chapters
@@ -754,7 +783,7 @@ def _revalidate_cache_result(
             if not chapter_mermaid and not chapter_markdown.strip():
                 return None, f"chapter_{index + 1}_graph_output_empty"
             chapter_chunks = chapter.get("chunks")
-            if not _chunk_spans_match(chapter_chunks, chapter["text"]):
+            if not _chunk_spans_match(chapter_chunks, chapter["text"], llm):
                 return None, "chapter_chunk_shape_invalid"
     else:
         return None, "long_text_tier_invalid"
@@ -867,6 +896,12 @@ def _generate_graph_fields_impl(
     fmt = "both" if output_format in ("auto", "both") else output_format
     # Explicit selections always use chapter processing, even for short documents.
     tier = "L" if selected_chapters else classify_content(content)
+    budget = model_budget(current)
+    if tier == "S" and current is not None and (
+        len(content) > config.MAX_CONTENT_LENGTH
+        or not budget.fits(_single_prompt(content, "；".join(directives)))
+    ):
+        tier = "M"
     from app.services.jobs import report_job_progress
 
     extra_body = getattr(current, "extra_body", None) if current is not None else None
@@ -927,7 +962,7 @@ def _generate_graph_fields_impl(
         output = _generate_single_shot(content, fmt, current, directives="；".join(directives))
         result.update(output)
         result.update({
-            "long_text_report": {"tier": "S"},
+            "long_text_report": {"tier": "S", "token_budget": budget.report()},
             "long_text_tier": "S",
             "long_text_chunks": [],
             "chapter_payloads": [],
@@ -995,7 +1030,7 @@ def _generate_graph_fields_with_cache(
         if entry is not None:
             cached_result = generation_cache.decode_result(entry)
             validated, invalid_reason = _revalidate_cache_result(
-                cached_result, content, selected_chapters, require_embeddings=False,
+                cached_result, content, selected_chapters, require_embeddings=False, llm=llm,
             )
             if validated is not None:
                 try:
@@ -1041,7 +1076,7 @@ def _generate_graph_fields_with_cache(
         return result
 
     reusable, reuse_reason = _revalidate_cache_result(
-        result, content, selected_chapters, require_embeddings=False,
+        result, content, selected_chapters, require_embeddings=False, llm=llm,
     )
     if reusable is None:
         result["generation_cache"] = {"status": "bypass", "reason": reuse_reason}

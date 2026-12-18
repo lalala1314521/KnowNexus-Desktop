@@ -637,64 +637,50 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
             FROM galaxy_current_concepts c LEFT JOIN domains gd ON gd.id = c.domain_id"""
     ).fetchone()
     links = conn.execute(
-        """SELECT (SELECT COUNT(*) FROM concept_links) AS stored_links,
-                   (SELECT COUNT(*) FROM concept_links WHERE status = 'rejected') AS rejected_links,
-                   (SELECT COUNT(*) FROM concept_links WHERE status = 'pending') AS pending_links,
-                   (SELECT COUNT(*) FROM concept_links WHERE status = 'confirmed') AS confirmed_links,
-                   (SELECT COUNT(*) FROM concept_links
-                     WHERE status IS NULL OR status NOT IN ('pending', 'confirmed', 'rejected')) AS unknown_status_links,
-                   (SELECT COUNT(*) FROM galaxy_current_links l
-                     JOIN concepts a ON a.id = l.from_concept
-                     JOIN concepts b ON b.id = l.to_concept
-                    WHERE l.status IS NOT 'rejected' AND l.confidence >= ?) AS visible_links_after_cutoff,
-                   (SELECT COUNT(*) FROM galaxy_current_links l
-                     JOIN concepts a ON a.id = l.from_concept
-                     JOIN concepts b ON b.id = l.to_concept
-                    WHERE l.status IS NOT 'rejected'
-                      AND (l.confidence IS NULL OR l.confidence < ?)) AS below_cutoff_with_valid_endpoints,
-                   (SELECT COUNT(*) FROM concept_links l
-                     LEFT JOIN concepts a ON a.id = l.from_concept
-                     LEFT JOIN concepts b ON b.id = l.to_concept
-                    WHERE a.id IS NULL OR b.id IS NULL) AS missing_endpoint_links""",
-        (min_confidence, min_confidence),
+        """SELECT COUNT(*) AS stored_links,
+                  COUNT(*) FILTER (WHERE l.status = 'rejected') AS rejected_links,
+                  COUNT(*) FILTER (WHERE l.status = 'pending') AS pending_links,
+                  COUNT(*) FILTER (WHERE l.status = 'confirmed') AS confirmed_links,
+                  COUNT(*) FILTER (WHERE l.status IS NULL OR l.status NOT IN
+                      ('pending', 'confirmed', 'rejected')) AS unknown_status_links,
+                  COUNT(*) FILTER (WHERE a.id IS NULL OR b.id IS NULL) AS missing_endpoint_links
+             FROM concept_links l
+             LEFT JOIN concepts a ON a.id = l.from_concept
+             LEFT JOIN concepts b ON b.id = l.to_concept"""
     ).fetchone()
-    stored_status_counts = [
-        {"status": row["status"], "count": int(row["count"])}
-        for row in conn.execute(
-            "SELECT status, COUNT(*) AS count FROM concept_links GROUP BY status ORDER BY status"
-        )
-    ]
-    visible_status_counts = [
-        {"status": row["status"], "count": int(row["count"])}
-        for row in conn.execute(
-            """SELECT l.status, COUNT(*) AS count
-                 FROM galaxy_current_links l
-                 JOIN concepts a ON a.id = l.from_concept
-                 JOIN concepts b ON b.id = l.to_concept
-                WHERE l.status IS NOT 'rejected' AND l.confidence >= ?
-                GROUP BY l.status ORDER BY l.status""",
-            (min_confidence,),
-        )
-    ]
-    stored_type_counts = [
-        {"relation_type": row["relation_type"], "count": int(row["count"])}
-        for row in conn.execute(
-            "SELECT relation_type, COUNT(*) AS count FROM concept_links GROUP BY relation_type ORDER BY relation_type"
-        )
-    ]
-    visible_type_counts = [
-        {"relation_type": row["relation_type"], "count": int(row["count"])}
-        for row in conn.execute(
-            """SELECT l.relation_type, COUNT(*) AS count
-                 FROM galaxy_current_links l
-                 JOIN concepts a ON a.id = l.from_concept
-                 JOIN concepts b ON b.id = l.to_concept
-                WHERE l.status IS NOT 'rejected' AND l.confidence >= ?
-                GROUP BY l.relation_type ORDER BY l.relation_type""",
-            (min_confidence,),
-        )
-    ]
-    visible_links = int(links["visible_links_after_cutoff"] or 0)
+    stored_status_counts = [dict(r) for r in conn.execute(
+        "SELECT status, COUNT(*) AS count FROM concept_links GROUP BY status ORDER BY status"
+    )]
+    stored_type_counts = [dict(r) for r in conn.execute(
+        "SELECT relation_type, COUNT(*) AS count FROM concept_links GROUP BY relation_type ORDER BY relation_type"
+    )]
+    # Resolve graph/version visibility once. Aggregates are local to this read
+    # transaction, so a source revision cannot leak between pages or cutoffs.
+    visible_links = below_cutoff = 0
+    statuses: dict[str | None, int] = {}
+    types: dict[str | None, int] = {}
+    for group in conn.execute(
+        """SELECT status, relation_type, COUNT(*) AS total,
+                  COUNT(*) FILTER (WHERE confidence >= ?) AS visible
+             FROM galaxy_current_links
+            WHERE status IS NOT 'rejected'
+            GROUP BY status, relation_type""",
+        (min_confidence,),
+    ):
+        count = group["visible"]
+        below_cutoff += group["total"] - count
+        if count:
+            visible_links += count
+            status, kind = group["status"], group["relation_type"]
+            statuses[status] = statuses.get(status, 0) + count
+            types[kind] = types.get(kind, 0) + count
+
+    def counts(field, groups):
+        # Preserve SQLite's ascending text order with NULL first.
+        return [{field: k, "count": groups[k]} for k in sorted(groups, key=lambda k: (k is not None, k))]
+
+    visible_status_counts = counts("status", statuses)
+    visible_type_counts = counts("relation_type", types)
     return {
         **{key: int(row[key] or 0) for key in (
             "stored_concepts", "outdated_graph_count", "explorable_concepts", "clustering_eligible_concepts", "unassigned_concepts",
@@ -705,7 +691,7 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
             "confirmed_links", "unknown_status_links",
         )},
         "explorable_links": visible_links,
-        "links_below_min_confidence": int(links["below_cutoff_with_valid_endpoints"] or 0),
+        "links_below_min_confidence": below_cutoff,
         # This nested summary makes the distinction between all stored rows and
         # the thresholded, endpoint-resolved visible set explicit. Rejected
         # rows appear only in the stored side; unknown statuses stay unknown.
@@ -714,7 +700,7 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
             "stored_all": int(links["stored_links"] or 0),
             "visible_after_cutoff": visible_links,
             "rejected_stored": int(links["rejected_links"] or 0),
-            "below_cutoff_with_valid_endpoints": int(links["below_cutoff_with_valid_endpoints"] or 0),
+            "below_cutoff_with_valid_endpoints": below_cutoff,
             "missing_endpoint_stored": int(links["missing_endpoint_links"] or 0),
             "unknown_status_stored": int(links["unknown_status_links"] or 0),
             "stored_status_counts": stored_status_counts,
@@ -857,8 +843,11 @@ def fetch_legacy_domains(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return the legacy domain row shape using the same read transaction."""
     return [dict(row) for row in conn.execute(
         """SELECT d.id, d.name, d.color, d.owner_kind, d.generated_key, d.created_at,
-                  (SELECT COUNT(*) FROM galaxy_current_concepts c WHERE c.domain_id = d.id) AS concept_count
-             FROM domains d
+                  COALESCE(c.total, 0) AS concept_count
+             FROM domains d LEFT JOIN (
+                  SELECT domain_id, COUNT(*) AS total FROM galaxy_current_concepts
+                   WHERE domain_id IS NOT NULL GROUP BY domain_id
+             ) c ON c.domain_id = d.id
             ORDER BY concept_count DESC, d.created_at ASC, d.id ASC"""
     ).fetchall()]
 

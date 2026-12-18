@@ -162,7 +162,8 @@ export function consolidateGalaxyCommunities(
     let louvainMap: Record<string, number> = {};
     if (sub.size > 0) {
       try {
-        louvainMap = louvain(sub, { resolution: 0.9 });
+        // Repeatable community assignments keep unchanged snapshots in place.
+        louvainMap = louvain(sub, { resolution: 0.9, randomWalk: false });
       } catch {
         louvainMap = {};
       }
@@ -297,39 +298,55 @@ function relaxNodeOverlaps(
   radiusById: Map<string, number>,
   iterations = 10,
 ): void {
-  const n = ids.length;
-  if (n < 2) return;
+  if (ids.length < 2) return;
+  // Every pair with intersecting radii lies in the same or an adjacent cell.
+  // Rebuild after each pass because relaxation moves nodes across cell boundaries.
+  const cell = ids.reduce((size, id) => Math.max(size, 2 * (radiusById.get(id) ?? 6)), 1);
   for (let iter = 0; iter < iterations; iter += 1) {
     let moved = false;
-    for (let i = 0; i < n; i += 1) {
-      const idA = ids[i];
+    const bins = new Map<number, Map<number, string[]>>();
+    for (const idA of ids) {
       const a = coords.get(idA)!;
       const rA = radiusById.get(idA) ?? 6;
-      for (let j = i + 1; j < n; j += 1) {
-        const idB = ids[j];
-        const b = coords.get(idB)!;
-        const rB = radiusById.get(idB) ?? 6;
-        const minDist = rA + rB;
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let distSq = dx * dx + dy * dy;
-        if (distSq >= minDist * minDist) continue;
-        moved = true;
-        if (distSq < 1e-6) {
-          const angle = hashSeed(`${idA}:${idB}`) * Math.PI * 2;
-          dx = Math.cos(angle) * 0.1;
-          dy = Math.sin(angle) * 0.1;
-          distSq = dx * dx + dy * dy;
+      const x = Math.floor(a.x / cell);
+      const y = Math.floor(a.y / cell);
+      for (let col = x - 1; col <= x + 1; col += 1) {
+        const column = bins.get(col);
+        if (!column) continue;
+        for (let row = y - 1; row <= y + 1; row += 1) {
+          const neighbors = column.get(row);
+          if (!neighbors) continue;
+          for (const idB of neighbors) {
+            const b = coords.get(idB)!;
+            const rB = radiusById.get(idB) ?? 6;
+            const minDist = rA + rB;
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let distSq = dx * dx + dy * dy;
+            if (distSq >= minDist * minDist) continue;
+            moved = true;
+            if (distSq < 1e-6) {
+              const angle = hashSeed(`${idA}:${idB}`) * Math.PI * 2;
+              dx = Math.cos(angle) * 0.1;
+              dy = Math.sin(angle) * 0.1;
+              distSq = dx * dx + dy * dy;
+            }
+            const dist = Math.sqrt(distSq);
+            const push = (minDist - dist) * 0.48;
+            const ux = dx / dist;
+            const uy = dy / dist;
+            a.x -= ux * push;
+            a.y -= uy * push;
+            b.x += ux * push;
+            b.y += uy * push;
+          }
         }
-        const dist = Math.sqrt(distSq);
-        const push = (minDist - dist) * 0.48;
-        const ux = dx / dist;
-        const uy = dy / dist;
-        a.x -= ux * push;
-        a.y -= uy * push;
-        b.x += ux * push;
-        b.y += uy * push;
       }
+      let column = bins.get(x);
+      if (!column) bins.set(x, column = new Map());
+      const bucket = column.get(y);
+      if (bucket) bucket.push(idA);
+      else column.set(y, [idA]);
     }
     if (!moved) break;
   }
@@ -368,8 +385,8 @@ export function assignComponentAwareGalaxyLayout(
     const comp: string[] = [];
     const queue = [id];
     visited.add(id);
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
+    for (let cursor = 0; cursor < queue.length; cursor += 1) {
+      const cur = queue[cursor];
       comp.push(cur);
       for (const nb of graph.neighbors(cur)) {
         if (!visited.has(nb)) {
@@ -394,6 +411,13 @@ export function assignComponentAwareGalaxyLayout(
 
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
 
+  // Large sets of small components use disjoint annuli. The chord between
+  // consecutive slots is at least the largest diameter in the ring plus padding.
+  let outer = 0;
+  let ringRadius = 0;
+  let slotRadius = 0;
+  let slotCount = 0;
+  let slot = 0;
   for (const comp of connectedComponents) {
     const localCoords = new Map<string, { x: number; y: number }>();
     const radiusById = new Map<string, number>();
@@ -403,7 +427,6 @@ export function assignComponentAwareGalaxyLayout(
       localCoords.set(comp[1], { x: 12, y: 0 });
     } else {
       const sub = new Graph({ type: "undirected", multi: false });
-      const compSet = new Set(comp);
 
       // Seed nodes by community sector + golden spiral so FA2 converges cleanly without tangling.
       const commOrder = new Map<string, number>();
@@ -427,13 +450,13 @@ export function assignComponentAwareGalaxyLayout(
         radiusById.set(id, 6.2 + Math.min(8, Math.sqrt(deg) * 2.1));
       });
 
-      graph.forEachEdge((_edge, _attrs, source, target) => {
-        if (compSet.has(source) && compSet.has(target) && source !== target) {
-          if (!sub.hasEdge(source, target)) sub.addEdge(source, target);
-        }
-      });
+      for (const source of comp) {
+        graph.forEachNeighbor(source, (target) => {
+          if (source < target) sub.addEdge(source, target);
+        });
+      }
 
-      const iterations = comp.length > 120 ? 130 : comp.length > 35 ? 160 : 180;
+      const iterations = comp.length >= 500 ? 72 : comp.length > 120 ? 130 : comp.length > 35 ? 160 : 180;
       forceAtlas2.assign(sub, {
         iterations,
         settings: {
@@ -478,7 +501,17 @@ export function assignComponentAwareGalaxyLayout(
     // Fibonacci spiral guaranteed to find a collision-free 2D slot around the core.
     let cx = 0;
     let cy = 0;
-    if (placedDisks.length > 0) {
+    if (connectedComponents.length >= 64 && placedDisks.length) {
+      if (slot === slotCount || compRadius > slotRadius) {
+        slotRadius = compRadius;
+        ringRadius = outer + slotRadius + 16;
+        slotCount = Math.max(1, Math.floor(Math.PI / Math.asin((slotRadius + 8) / ringRadius)));
+        slot = 0;
+      }
+      const angle = slot++ * 2 * Math.PI / slotCount + goldenAngle;
+      cx = Math.cos(angle) * ringRadius;
+      cy = Math.sin(angle) * ringRadius;
+    } else if (placedDisks.length > 0) {
       const pad = comp.length <= 2 ? 12 : 16;
       const anchorRadius = placedDisks[0].radius;
       const radialStep = Math.max(18, Math.min(34, anchorRadius * 0.14));
@@ -523,6 +556,7 @@ export function assignComponentAwareGalaxyLayout(
       localCoords.set(comp[1], { x: -Math.cos(tangent) * 10, y: -Math.sin(tangent) * 10 });
     }
 
+    outer = Math.max(outer, Math.hypot(cx, cy) + compRadius);
     placedDisks.push({ cx, cy, radius: compRadius });
     for (const [id, p] of localCoords.entries()) {
       finalCoords.set(id, { x: cx + p.x, y: cy + p.y });
@@ -576,40 +610,20 @@ export function assignComponentAwareGalaxyLayout(
       }
     } else {
       // Place grouped isolated nodes in concentric outer arcs around the connected core.
-      const totalIsolated = isolatedIds.length;
-      const innerR = Math.max(coreRadius + 36, 70);
-      const spacing = 16;
-      let startAngle = -Math.PI * 0.75;
-
+      let radius = Math.max(coreRadius + 36, 70);
+      let capacity = Math.floor(Math.PI * 2 * radius / 18);
+      let index = 0;
       for (const [, members] of sortedGroups) {
-        const share = members.length / totalIsolated;
-        const groupGap = sortedGroups.length > 1 ? 0.14 : 0;
-        const arcSpan = Math.max(0.28, share * (Math.PI * 2 - groupGap * sortedGroups.length));
-
-        let remaining = members.length;
-        let idxInGroup = 0;
-        let ring = 0;
-
-        while (remaining > 0) {
-          const r = innerR + ring * spacing;
-          const arcLength = Math.max(spacing, r * arcSpan);
-          const capacity = Math.max(1, Math.floor(arcLength / spacing));
-          const countInRing = Math.min(remaining, capacity);
-
-          for (let k = 0; k < countInRing; k += 1) {
-            const id = members[idxInGroup];
-            const frac = countInRing === 1 ? 0.5 : k / (countInRing - 1);
-            const angle = startAngle + frac * arcSpan;
-            finalCoords.set(id, {
-              x: Math.cos(angle) * r,
-              y: Math.sin(angle) * r,
-            });
-            idxInGroup += 1;
+        for (const id of members) {
+          if (index >= capacity) {
+            radius += 18;
+            capacity = Math.floor(Math.PI * 2 * radius / 18);
+            index = 0;
           }
-          remaining -= countInRing;
-          ring += 1;
+          const angle = -Math.PI * 0.75 + index++ * Math.PI * 2 / capacity;
+          finalCoords.set(id, { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius });
         }
-        startAngle += arcSpan + groupGap;
+        index += 1;
       }
     }
   }
@@ -630,4 +644,53 @@ export function assignComponentAwareGalaxyLayout(
   return Number.isFinite(minX) && Number.isFinite(maxX)
     ? Math.max(24, maxX - minX, maxY - minY)
     : 100;
+}
+
+/** Only topology crosses the worker boundary. Labels and source text stay on the UI thread. */
+export interface LayoutInput {
+  ids: string[];
+  groups: string[];
+  edges: [string, string][];
+}
+
+export interface LayoutResult {
+  positions: Float64Array;
+  span: number;
+}
+
+export function layoutInput(graph: Graph, communities: Record<string, string>): LayoutInput {
+  const ids = graph.nodes();
+  const edges: [string, string][] = [];
+  graph.forEachEdge((_edge, _attrs, from, to) => edges.push([from, to]));
+  return { ids, groups: ids.map((id) => communities[id] ?? ""), edges };
+}
+
+export function computeLayout({ ids, groups, edges }: LayoutInput): LayoutResult {
+  const graph = new Graph({ type: "directed", multi: false });
+  const communities: Record<string, string> = Object.create(null);
+  ids.forEach((id, index) => {
+    graph.addNode(id);
+    communities[id] = groups[index];
+  });
+  for (const [from, to] of edges) graph.addEdge(from, to);
+  const span = assignComponentAwareGalaxyLayout(graph, communities);
+  const positions = new Float64Array(ids.length * 2);
+  ids.forEach((id, index) => {
+    const { x, y } = graph.getNodeAttributes(id);
+    positions[2 * index] = x;
+    positions[2 * index + 1] = y;
+  });
+  return { positions, span };
+}
+
+export function applyLayout(graph: Graph, ids: string[], result: LayoutResult): boolean {
+  if (!result || !Number.isFinite(result.span) || result.span <= 0 ||
+      !(result.positions instanceof Float64Array) || result.positions.length !== ids.length * 2 ||
+      !result.positions.every(Number.isFinite) || ids.length !== graph.order ||
+      !ids.every((id) => graph.hasNode(id))) return false;
+  ids.forEach((id, index) => {
+    graph.setNodeAttribute(id, "x", result.positions[2 * index]);
+    graph.setNodeAttribute(id, "y", result.positions[2 * index + 1]);
+  });
+  return true;
 }

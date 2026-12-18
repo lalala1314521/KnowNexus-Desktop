@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, suppress
 
 from app.config import config
+from app.services.token_budget import BudgetExceeded, check_messages, model_budget, reject_truncated
 from app.logging_config import get_logger
 
 logger = get_logger("services.llm")
@@ -108,6 +109,7 @@ def build_llm(
     timeout: int | None = None,
 ):
     """根据显式协议、模型标识、密钥与服务地址构造统一的 LangChain 兼容模型实例。"""
+    output_limit = model_budget(model=selected_model, provider=provider).output
     effective_timeout = timeout or config.LLM_REQUEST_TIMEOUT
     effort = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
     if effort not in (None, "off", "low", "medium", "high"):
@@ -124,6 +126,7 @@ def build_llm(
                 "api_key": api_key,
                 "base_url": endpoint_url,
                 "max_retries": 1,
+                "max_tokens": output_limit,
                 "timeout": effective_timeout,
             }
             if not _model_disallows_custom_temperature(selected_model):
@@ -131,7 +134,7 @@ def build_llm(
             return ChatOpenAI(**kwargs)
         from app.services.moonshot_responses import MoonshotResponses
 
-        return MoonshotResponses(selected_model, api_key)
+        return MoonshotResponses(selected_model, api_key, max_output_tokens=output_limit)
 
     if provider == "anthropic_compatible":
         if thinking_mode is not None:
@@ -142,6 +145,7 @@ def build_llm(
             model=selected_model,
             api_key=api_key,
             endpoint_url=endpoint_url,
+            max_tokens=config.LLM_OUTPUT_TOKENS or min(4096, output_limit),
             temperature=0.2,
             timeout=effective_timeout,
             reasoning_effort=effort,
@@ -180,6 +184,7 @@ def build_llm(
             model=selected_model,
             api_key=api_key,
             base_url=normalized_url,
+            max_tokens=output_limit,
             max_retries=1,
             timeout=effective_timeout,
             **extra_kwargs,
@@ -208,6 +213,7 @@ def build_llm(
         thinking_options = {}
     return ChatDeepSeek(
         model=effective_model,
+        max_tokens=output_limit,
         api_key=api_key,
         base_url=endpoint_url or config.DEEPSEEK_BASE_URL,
         temperature=0.2,
@@ -312,7 +318,11 @@ def invoke_safe(llm, messages, *, context: str = ""):
         response = None
         error = None
         try:
+            if context in {"structured", "graph_gen", "ask", "relation_claims", "relation_audit"}:
+                check_messages(llm, messages)
             response = llm.invoke(messages)
+            if context in {"structured", "graph_gen", "relation_claims", "relation_audit"}:
+                reject_truncated(response)
             return response
         except BaseException as exc:
             error = exc
@@ -363,6 +373,7 @@ def invoke_cancellable(
     async client here gives the job's cancellation flag a chance to cancel the
     underlying HTTP operation instead of waiting for its full provider timeout.
     """
+    check_messages(llm, messages)
     async_invoke = getattr(llm, "ainvoke", None)
     if not callable(async_invoke):
         raise TypeError("可取消问答要求模型实现 ainvoke")
@@ -436,7 +447,7 @@ def invoke_structured(
                 return data
             if text:
                 record_last_llm_error(f"模型未返回有效 JSON（返回片段：{text[:120]!r}）")
-        except (JobCancelled, JobTimeout):
+        except (JobCancelled, JobTimeout, BudgetExceeded):
             raise
         except Exception as exc:
             record_last_llm_error(f"{type(exc).__name__}: {exc}")

@@ -80,6 +80,9 @@ class Config:
     DEEPSEEK_CHAT_MODEL: str = os.getenv("DEEPSEEK_CHAT_MODEL", "deepseek-flash")
     DEEPSEEK_REASONER_MODEL: str = os.getenv("DEEPSEEK_REASONER_MODEL", "deepseek-flash")
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
+    # 0 uses model defaults. Explicit limits also apply to compatible endpoints.
+    LLM_CONTEXT_WINDOW: int = int(os.getenv("LLM_CONTEXT_WINDOW", "0"))
+    LLM_OUTPUT_TOKENS: int = int(os.getenv("LLM_OUTPUT_TOKENS", "0"))
     LLM_REQUEST_TIMEOUT: int = int(os.getenv("LLM_REQUEST_TIMEOUT", "120"))
 
     DATABASE_PATH: str = str(resolve_database_path())

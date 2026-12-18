@@ -24,7 +24,10 @@ import {
   selectDefaultAskSession,
 } from "../src/v2/lib/citationPreview.ts";
 import {
+  applyLayout,
   assignComponentAwareGalaxyLayout,
+  computeLayout,
+  layoutInput,
   consolidateGalaxyCommunities,
   shouldUseBackendDomains,
 } from "../src/v2/features/galaxy/galaxyLayout.ts";
@@ -236,4 +239,50 @@ test("server ranges drive chapter selection across emoji, CRLF and nested sectio
   assert.equal(sections[1].charStart, 3);
   assert.equal(text.slice(sections[1].offset, sections[1].endOffset), "# A\n## B\n");
   assert.equal(sections[2].chapterIndex, 2);
+});
+
+test("large galaxy worker transfers topology only and rejects partial coordinates", () => {
+  const g = new Graph({ type: "directed" });
+  for (let i = 0; i < 600; i++) {
+    g.addNode(String(i), { label: "Private", x: -1 });
+    if (i % 2) g.addEdge(String(i - 1), String(i));
+  }
+  const input = layoutInput(g, {});
+  assert.equal(JSON.stringify(input).includes("Private"), false);
+  const result = computeLayout(structuredClone(input));
+  assert.equal(applyLayout(g, input.ids, { span: 10, positions: new Float64Array(8) }), false);
+  assert.equal(g.getNodeAttribute("0", "x"), -1);
+  assert.equal(applyLayout(g, input.ids, result), true);
+  const centers = [];
+  for (let i = 0; i < g.order; i += 2) {
+    const a = g.getNodeAttributes(String(i));
+    const b = g.getNodeAttributes(String(i + 1));
+    const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+    for (const c of centers) assert.ok(Math.hypot(x - c.x, y - c.y) > 53);
+    centers.push({ x, y });
+  }
+  assert.notDeepEqual(layoutInput(g, { 1: "changed" }), input);
+  g.addEdge("0", "3");
+  assert.notDeepEqual(layoutInput(g, {}), input);
+});
+
+test("large connected layout keeps every node finite with reversed edges and isolated groups", () => {
+  const g = new Graph({ type: "directed" });
+  const groups = {};
+  for (let i = 0; i < 750; i++) {
+    g.addNode(String(i));
+    groups[i] = String(i % 120);
+    if (i > 0 && i < 520) g.addEdge(String(i), String(i - 1));
+  }
+  const input = layoutInput(g, groups);
+  const result = computeLayout(input);
+  assert.equal(applyLayout(g, input.ids, result), true);
+  result.positions[1] = NaN;
+  assert.equal(applyLayout(g, input.ids, result), false);
+  const seen = new Set();
+  for (const id of input.ids) {
+    const { x, y } = g.getNodeAttributes(id);
+    seen.add([x, y].join());
+  }
+  assert.equal(seen.size, g.order);
 });

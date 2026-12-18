@@ -17,6 +17,7 @@ from app.prompts.relation_claims import (
     RELATION_CLAIM_EXTRACTION_PROMPT,
 )
 from app.services.llm import get_llm, invoke_structured
+from app.services.token_budget import model_budget
 
 RELATION_TYPES = {
     "contains", "depends", "prerequisite", "cause", "contrast",
@@ -57,13 +58,15 @@ class RelationClaimError(ValueError):
     """Raised when a source claim or node mapping cannot be validated."""
 
 
-def _source_windows(source: str) -> list[tuple[int, int, str]]:
+def _source_windows(source: str, llm=None) -> list[tuple[int, int, str]]:
     """Split source into exact, overlapping windows with absolute offsets."""
     from app.memory.source_structure import window_ranges
 
+    template = RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", "")
+    size = model_budget(llm).window_size(template, source, MAX_WINDOW_CHARS)
     return [
         (start, end, source[start:end])
-        for start, end in window_ranges(source, MAX_WINDOW_CHARS, WINDOW_OVERLAP_CHARS)
+        for start, end in window_ranges(source, size, min(WINDOW_OVERLAP_CHARS, size // 4))
     ]
 
 
@@ -421,7 +424,7 @@ def generate_source_first_relations(
 
     claims: list[dict[str, Any]] = []
     quality_issues: list[dict[str, str]] = []
-    for window_index, (window_start, _window_end, window_text) in enumerate(_source_windows(source)):
+    for window_index, (window_start, _window_end, window_text) in enumerate(_source_windows(source, current_llm)):
         _ensure_relation_budget(45.0)
         prompt = RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", window_text)
         response = invoke_structured(prompt, llm=current_llm, retries=1)
@@ -479,22 +482,45 @@ def generate_source_first_relations(
             for claim in unique_claims
         )
     endpoint_node_by_id: dict[str, dict[str, Any]] = {}
-    for offset in range(0, len(unique_claims), ALIGNMENT_BATCH_SIZE):
-        batch = unique_claims[offset:offset + ALIGNMENT_BATCH_SIZE]
+    budget = model_budget(current_llm)
+    pending = [unique_claims[i:i + ALIGNMENT_BATCH_SIZE]
+               for i in range(0, len(unique_claims), ALIGNMENT_BATCH_SIZE)]
+    pending.reverse()
+    while pending:
+        batch = pending.pop()
         if len(node_ids) < 2 and not include_source_endpoints:
             break
         mapping_nodes = relation_nodes
         batch_endpoint_pairs: dict[str, tuple[str, str]] = {}
         if include_source_endpoints:
             batch_endpoint_nodes, batch_endpoint_pairs = _source_endpoint_candidates(batch, relation_nodes)
-            endpoint_node_by_id.update({node["id"]: node for node in batch_endpoint_nodes})
             mapping_nodes = [*relation_nodes, *batch_endpoint_nodes]
+        prompt = _alignment_prompt(mapping_nodes, batch)
+        if not budget.fits(prompt):
+            if len(batch) > 1:
+                mid = len(batch) // 2
+                pending.extend((batch[mid:], batch[:mid]))
+                continue
+            # Never map a claim against an arbitrary prefix of the node list.
+            # Retain its exact endpoints and remove optional explanatory notes.
+            claim = batch[0]
+            ids = set(batch_endpoint_pairs.get(claim["claim_id"], ()))
+            for key in ("subject_quote", "object_quote"):
+                ids.add(_exact_existing_endpoint_id(claim[key], relation_nodes))
+            mapping_nodes = [{**node, "note": ""} for node in mapping_nodes if str(node["id"]) in ids]
+            prompt = _alignment_prompt(mapping_nodes, batch)
+            if len(mapping_nodes) < 2 or not budget.fits(prompt):
+                quality_issues.append(_issue(
+                    "relation_claim_budget", f"relation_claims.{claim['claim_id']}",
+                    "关系映射超出模型预算，未提交不完整命题",
+                ))
+                continue
+        if include_source_endpoints:
+            endpoint_node_by_id.update({node["id"]: node for node in batch_endpoint_nodes})
         mapping_node_ids = {str(node["id"]) for node in mapping_nodes}
         _ensure_relation_budget(45.0)
         try:
-            response = invoke_structured(
-                _alignment_prompt(mapping_nodes, batch), llm=current_llm, retries=1
-            )
+            response = invoke_structured(prompt, llm=current_llm, retries=1)
             batch_decisions, batch_issues = _validate_alignment(response, batch, mapping_node_ids)
             if include_source_endpoints:
                 batch_virtual_ids = {node["id"] for node in mapping_nodes if node.get("source_claim_id")}
