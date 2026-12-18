@@ -167,6 +167,15 @@ export default function GalaxyPage() {
   } | null>(null);
   const [refreshingDomains, setRefreshingDomains] = useState(false);
 
+  const revision = data?.snapshot?.data_revision;
+  const pathRequest = useRef(0);
+  useEffect(() => {
+    pathRequest.current += 1;
+    setPathResult(null);
+    setPathError("");
+    setPathLoading(false);
+  }, [revision]);
+
   const concepts = data?.concepts ?? [];
   const links = data?.links ?? [];
   const domains = data?.domains ?? [];
@@ -437,10 +446,12 @@ export default function GalaxyPage() {
       setPathError("请选择两个不同的起点和终点概念。");
       return;
     }
+    const request = ++pathRequest.current;
     setPathLoading(true);
     setPathError("");
     try {
       const res = await api.conceptPath(pathStart, pathEnd);
+      if (request !== pathRequest.current) return;
       setPathResult({
         labels: res.path.map((n) => n.canonical_label),
         nodeIds: res.path.map((n) => n.id),
@@ -448,10 +459,11 @@ export default function GalaxyPage() {
         explanation: res.explanation || "",
       });
     } catch (err) {
+      if (request !== pathRequest.current) return;
       setPathResult(null);
       setPathError(errorMessage(err, "这两个概念之间暂未找到连通路径。"));
     } finally {
-      setPathLoading(false);
+      if (request === pathRequest.current) setPathLoading(false);
     }
   };
 
@@ -631,6 +643,11 @@ export default function GalaxyPage() {
           }
         />
 
+        {data?.totals?.outdated_graph_count ? (
+          <p role="status" className="px-4 py-1 text-xs text-[var(--ink-secondary)] bg-[var(--bg-subtle)]">
+            已隐藏 {data.totals.outdated_graph_count} 张旧版脉络。可在知识脉络查看历史，或从最新版资料重新提取。
+          </p>
+        ) : null}
         <div className="flex-1 min-h-0 flex overflow-hidden">
           {/* Full-bleed Stage */}
           <div className="flex-1 min-w-0 h-full relative overflow-hidden">

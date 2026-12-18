@@ -36,13 +36,13 @@ VALIDATION_ISSUE_CODES = {
     "invalid_parent_endpoint", "invalid_related_endpoint", "self_related_endpoint", "hierarchy_cycle",
     "invalid_relation", "invalid_relation_type", "duplicate_relation_identity", "duplicate_relation_id",
     "invalid_relation_endpoint", "self_relation", "invalid_relation_status", "relation_missing_evidence",
-    "question_relation_endpoint", "relation_direction_mismatch",
+    "question_relation_endpoint", "relation_direction_mismatch", "ambiguous_evidence", "qualified_cause",
 }
 RELATION_STORAGE_BLOCKING_ISSUE_CODES = {
     "invalid_relation_type", "duplicate_relation_identity", "duplicate_relation_id",
     "invalid_relation_endpoint", "self_relation", "invalid_relation_status",
     "relation_missing_evidence", "evidence_outside_source", "empty_evidence",
-    "question_relation_endpoint", "relation_direction_mismatch",
+    "question_relation_endpoint", "relation_direction_mismatch", "ambiguous_evidence", "qualified_cause",
 }
 
 
@@ -279,18 +279,35 @@ def _normalize_evidence(value: Any, source_text: str, issues: list[dict[str, str
             continue
         start = item.get("start")
         end = item.get("end")
-        if isinstance(start, int) and isinstance(end, int):
-            valid = 0 <= start <= end <= len(source_text) and source_text[start:end] == quote
-        else:
+        if start is None and end is None:
             start = source_text.find(quote)
-            end = start + len(quote) if start >= 0 else -1
-            valid = start >= 0
+            if start >= 0 and source_text.find(quote, start + 1) >= 0:
+                _append_issue(issues, "ambiguous_evidence", item_path, "摘录在原文中多次出现，需要提供准确位置或更完整的引文")
+                normalized.append({"quote": quote, "start": None, "end": None, "valid": False})
+                continue
+            end = start + len(quote)
+        valid = (
+            type(start) is int and type(end) is int
+            and 0 <= start <= end <= len(source_text) and source_text[start:end] == quote
+        )
         if not valid:
             _append_issue(issues, "evidence_outside_source", item_path, "证据摘录不在指定原文范围内")
             normalized.append({"quote": quote, "start": None, "end": None, "valid": False})
         else:
             normalized.append({"quote": quote, "start": start, "end": end, "valid": True})
     return normalized
+
+
+def has_qualified_cause(quotes) -> bool:
+    """Flag explicit negation and uncertainty for review, not all causal language."""
+    return any(
+        re.search(
+            r"(?:不一定|不(?:会|能|足以)?|无法|未必|可能|或许|未能|没有)\s*(?:会)?(?:导致|造成|引起|使得)"
+            r"|\b(?:may|might|could|cannot|not|never)\s+(?:cause|lead to|result in)\b",
+            quote, re.IGNORECASE,
+        )
+        for quote in quotes
+    )
 
 
 def validate_knowledge_contract(contract: Any, source_text: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
@@ -467,6 +484,8 @@ def validate_knowledge_contract(contract: Any, source_text: str) -> tuple[dict[s
         evidence = _normalize_evidence(raw.get("evidence"), source_text, issues, f"{path}.evidence")
         if not evidence:
             _append_issue(issues, "relation_missing_evidence", f"{path}.evidence", "关系尚无可核验的原文依据", "warning")
+        if relation_type == "cause" and has_qualified_cause(span["quote"] for span in evidence):
+            _append_issue(issues, "qualified_cause", path, "引文包含否定或不确定的因果表述，需人工核实")
         relations.append({
             **raw,
             "id": relation_id,

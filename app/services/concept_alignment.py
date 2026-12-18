@@ -513,7 +513,7 @@ def prepare_concept_link_candidates(
 
     for graph in all_graphs:
         target_graph_id = str(graph.get("id") or "")
-        if not target_graph_id or target_graph_id == graph_id:
+        if graph.get("excluded_from_galaxy") or not target_graph_id or target_graph_id == graph_id:
             continue
         target_nodes = sorted(
             repository.get_nodes(target_graph_id),

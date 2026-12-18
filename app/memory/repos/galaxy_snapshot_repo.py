@@ -63,7 +63,83 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
            ON domains(generated_key)
            WHERE owner_kind = 'generated' AND generated_key IS NOT NULL"""
     )
+    _ensure_current_projection(conn)
     _install_projection_triggers(conn)
+
+
+def _ensure_current_projection(conn: sqlite3.Connection) -> None:
+    """Keep history intact. Only current graph mentions can support exploration."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS concept_link_supports (
+               link_id TEXT NOT NULL REFERENCES concept_links(id) ON DELETE CASCADE,
+               from_graph_id TEXT NOT NULL, from_node_id TEXT NOT NULL,
+               to_graph_id TEXT NOT NULL, to_node_id TEXT NOT NULL,
+               PRIMARY KEY(link_id, from_graph_id, from_node_id, to_graph_id, to_node_id)
+           )"""
+    )
+    # Keep obsolete supports after graph deletion. Otherwise the link would
+    # silently revert to the pre-migration policy for links of unknown origin.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_galaxy_mentions ON graph_nodes(concept_id, graph_id)")
+    conn.execute(
+        """CREATE VIEW IF NOT EXISTS galaxy_current_graphs AS
+           SELECT g.* FROM knowledge_graphs g
+           WHERE g.archived_at IS NULL AND (
+               (COALESCE(g.source_id, '') = '' AND COALESCE(g.source_version_id, '') = '')
+               OR EXISTS (
+                   SELECT 1 FROM source_documents d
+                   JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id
+                   WHERE d.id = g.source_id AND d.archived_at IS NULL AND d.deleted_at IS NULL
+                     AND v.id = g.source_version_id
+               )
+           )"""
+    )
+    conn.execute(
+        """CREATE VIEW IF NOT EXISTS galaxy_current_mentions AS
+           SELECT n.* FROM graph_nodes n JOIN galaxy_current_graphs g ON g.id = n.graph_id"""
+    )
+    conn.execute(
+        """CREATE VIEW IF NOT EXISTS galaxy_current_concepts AS
+           SELECT c.id, c.canonical_label, c.summary, c.domain_id, c.created_at, c.updated_at,
+                  CASE WHEN EXISTS (SELECT 1 FROM graph_nodes n WHERE n.concept_id = c.id)
+                       THEN (SELECT COUNT(*) FROM galaxy_current_mentions n WHERE n.concept_id = c.id)
+                       ELSE c.mention_count END AS mention_count
+           FROM concepts c
+           WHERE NOT EXISTS (SELECT 1 FROM graph_nodes n WHERE n.concept_id = c.id)
+              OR EXISTS (SELECT 1 FROM galaxy_current_mentions n WHERE n.concept_id = c.id)"""
+    )
+    # A shared concept name in another graph is not proof that a previous
+    # automatic link still holds. Legacy candidates have no precise lineage.
+    conn.execute(
+        """CREATE VIEW IF NOT EXISTS galaxy_current_links AS
+           SELECT l.* FROM concept_links l
+           JOIN galaxy_current_concepts a ON a.id = l.from_concept
+           JOIN galaxy_current_concepts b ON b.id = l.to_concept
+           WHERE COALESCE(l.source, '') NOT IN ('embedding_similarity', 'shared_label_fragment')
+              OR EXISTS (
+                  SELECT 1 FROM concept_link_supports s
+                  JOIN galaxy_current_mentions x ON x.id = s.from_node_id AND x.graph_id = s.from_graph_id
+                  JOIN galaxy_current_mentions y ON y.id = s.to_node_id AND y.graph_id = s.to_graph_id
+                  WHERE s.link_id = l.id AND x.concept_id = l.from_concept AND y.concept_id = l.to_concept
+              )
+              OR (NOT EXISTS (SELECT 1 FROM concept_link_supports s WHERE s.link_id = l.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM graph_nodes n
+                      WHERE n.concept_id IN (l.from_concept, l.to_concept)
+                        AND NOT EXISTS (SELECT 1 FROM galaxy_current_graphs g WHERE g.id = n.graph_id)
+                  ))"""
+    )
+    # Separate trigger also upgrades installations with the original data trigger.
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS tr_galaxy_source_visibility
+           AFTER UPDATE OF current_version_id, archived_at, deleted_at ON source_documents
+           WHEN OLD.current_version_id IS NOT NEW.current_version_id
+             OR OLD.archived_at IS NOT NEW.archived_at OR OLD.deleted_at IS NOT NEW.deleted_at
+           BEGIN
+             UPDATE knowledge_db_metadata SET data_revision = data_revision + 1,
+                    semantic_revision = semantic_revision + 1,
+                    domain_input_revision = domain_input_revision + 1 WHERE singleton_id = 1;
+           END"""
+    )
 
 
 def _ensure_domain_columns(conn: sqlite3.Connection) -> None:
@@ -102,6 +178,11 @@ def _install_projection_triggers(conn: sqlite3.Connection) -> None:
         "concepts": {
             "data": ("canonical_label", "summary", "domain_id", "mention_count"),
             "semantic": ("canonical_label", "summary"),
+        },
+        "concept_link_supports": {
+            "domain_input": ("link_id", "from_graph_id", "from_node_id", "to_graph_id", "to_node_id"),
+            "data": ("link_id", "from_graph_id", "from_node_id", "to_graph_id", "to_node_id"),
+            "semantic": ("link_id", "from_graph_id", "from_node_id", "to_graph_id", "to_node_id"),
         },
         "concept_links": {
             "data": ("from_concept", "to_concept", "relation_type", "confidence", "evidence", "source", "status", "created_at"),
@@ -182,6 +263,8 @@ def _install_projection_triggers(conn: sqlite3.Connection) -> None:
             if changed:
                 _install_simple_revision(conn, table, changed, revision)
 
+    _install_simple_revision(conn, "graph_nodes", ("graph_id", "concept_id"), "domain_input")
+    _install_simple_revision(conn, "knowledge_graphs", ("source_id", "source_version_id", "archived_at"), "domain_input")
     _install_concept_domain_input_triggers(conn)
     _install_link_triggers(conn)
     _install_domain_eligibility_triggers(conn)
@@ -540,7 +623,10 @@ def _metadata(conn: sqlite3.Connection):
 
 def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[str, Any]:
     row = conn.execute(
-        """SELECT COUNT(*) AS stored_concepts,
+        """SELECT (SELECT COUNT(*) FROM concepts) AS stored_concepts,
+                   (SELECT COUNT(*) FROM knowledge_graphs g JOIN source_documents d ON d.id = g.source_id
+                    WHERE g.archived_at IS NULL AND d.archived_at IS NULL AND d.deleted_at IS NULL
+                      AND g.source_version_id IS NOT d.current_version_id) AS outdated_graph_count,
                    COUNT(*) AS explorable_concepts,
                    SUM(CASE WHEN c.domain_id IS NULL OR gd.owner_kind = 'generated' THEN 1 ELSE 0 END)
                        AS clustering_eligible_concepts,
@@ -548,7 +634,7 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
                    SUM(CASE WHEN c.domain_id IS NOT NULL AND gd.id IS NULL THEN 1 ELSE 0 END) AS dangling_domain_concepts,
                    SUM(CASE WHEN c.domain_id IS NOT NULL AND gd.id IS NOT NULL
                                   AND gd.owner_kind IS NOT 'generated' THEN 1 ELSE 0 END) AS protected_concepts
-            FROM concepts c LEFT JOIN domains gd ON gd.id = c.domain_id"""
+            FROM galaxy_current_concepts c LEFT JOIN domains gd ON gd.id = c.domain_id"""
     ).fetchone()
     links = conn.execute(
         """SELECT (SELECT COUNT(*) FROM concept_links) AS stored_links,
@@ -557,11 +643,11 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
                    (SELECT COUNT(*) FROM concept_links WHERE status = 'confirmed') AS confirmed_links,
                    (SELECT COUNT(*) FROM concept_links
                      WHERE status IS NULL OR status NOT IN ('pending', 'confirmed', 'rejected')) AS unknown_status_links,
-                   (SELECT COUNT(*) FROM concept_links l
+                   (SELECT COUNT(*) FROM galaxy_current_links l
                      JOIN concepts a ON a.id = l.from_concept
                      JOIN concepts b ON b.id = l.to_concept
                     WHERE l.status IS NOT 'rejected' AND l.confidence >= ?) AS visible_links_after_cutoff,
-                   (SELECT COUNT(*) FROM concept_links l
+                   (SELECT COUNT(*) FROM galaxy_current_links l
                      JOIN concepts a ON a.id = l.from_concept
                      JOIN concepts b ON b.id = l.to_concept
                     WHERE l.status IS NOT 'rejected'
@@ -582,7 +668,7 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
         {"status": row["status"], "count": int(row["count"])}
         for row in conn.execute(
             """SELECT l.status, COUNT(*) AS count
-                 FROM concept_links l
+                 FROM galaxy_current_links l
                  JOIN concepts a ON a.id = l.from_concept
                  JOIN concepts b ON b.id = l.to_concept
                 WHERE l.status IS NOT 'rejected' AND l.confidence >= ?
@@ -600,7 +686,7 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
         {"relation_type": row["relation_type"], "count": int(row["count"])}
         for row in conn.execute(
             """SELECT l.relation_type, COUNT(*) AS count
-                 FROM concept_links l
+                 FROM galaxy_current_links l
                  JOIN concepts a ON a.id = l.from_concept
                  JOIN concepts b ON b.id = l.to_concept
                 WHERE l.status IS NOT 'rejected' AND l.confidence >= ?
@@ -611,7 +697,7 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
     visible_links = int(links["visible_links_after_cutoff"] or 0)
     return {
         **{key: int(row[key] or 0) for key in (
-            "stored_concepts", "explorable_concepts", "clustering_eligible_concepts", "unassigned_concepts",
+            "stored_concepts", "outdated_graph_count", "explorable_concepts", "clustering_eligible_concepts", "unassigned_concepts",
             "dangling_domain_concepts", "protected_concepts",
         )},
         **{key: int(links[key] or 0) for key in (
@@ -644,7 +730,7 @@ def list_domain_overview(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         """SELECT d.id, d.name, d.color, d.owner_kind,
                   COUNT(c.id) AS assigned_concept_count
-           FROM domains d LEFT JOIN concepts c ON c.domain_id = d.id
+           FROM domains d LEFT JOIN galaxy_current_concepts c ON c.domain_id = d.id
            GROUP BY d.id, d.name, d.color, d.owner_kind
            ORDER BY d.name COLLATE NOCASE, d.id"""
     ).fetchall()
@@ -661,7 +747,7 @@ def fetch_legacy_concepts(
     """Return legacy concept rows on the caller's snapshot connection."""
     rows = conn.execute(
         """SELECT id, canonical_label, summary, domain_id, mention_count, created_at, updated_at
-             FROM concepts
+             FROM galaxy_current_concepts
             ORDER BY mention_count DESC, updated_at DESC, id ASC
             LIMIT ?""",
         (limit,),
@@ -689,7 +775,7 @@ def fetch_legacy_links(
         params.extend((concept_id, concept_id))
     rows = conn.execute(
         f"""SELECT l.*, a.canonical_label AS from_label, b.canonical_label AS to_label
-             FROM concept_links l
+             FROM galaxy_current_links l
              JOIN concepts a ON a.id = l.from_concept
              JOIN concepts b ON b.id = l.to_concept
             WHERE l.confidence >= ? AND l.status IS NOT 'rejected'
@@ -726,15 +812,13 @@ def fetch_derived_graph_relation_links(
                   ca.canonical_label AS from_label, cb.canonical_label AS to_label,
                   g.title AS graph_title
              FROM graph_relations r
-             JOIN knowledge_graphs g ON g.id = r.graph_id
+             JOIN galaxy_current_graphs g ON g.id = r.graph_id
              JOIN graph_nodes na ON na.id = r.from_node_id AND na.graph_id = r.graph_id
              JOIN graph_nodes nb ON nb.id = r.to_node_id AND nb.graph_id = r.graph_id
              JOIN concepts ca ON ca.id = na.concept_id
              JOIN concepts cb ON cb.id = nb.concept_id
-             LEFT JOIN source_documents d ON d.id = g.source_id
-            WHERE g.archived_at IS NULL AND d.archived_at IS NULL AND d.deleted_at IS NULL
+            WHERE (r.review_status IS NULL OR r.review_status != 'rejected')
               {endpoint_filter}
-              AND (r.review_status IS NULL OR r.review_status != 'rejected')
               AND na.concept_id IS NOT NULL
               AND nb.concept_id IS NOT NULL
               AND na.concept_id != nb.concept_id
@@ -772,13 +856,16 @@ def fetch_derived_graph_relation_links(
 def fetch_legacy_domains(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return the legacy domain row shape using the same read transaction."""
     return [dict(row) for row in conn.execute(
-        "SELECT * FROM domains ORDER BY concept_count DESC, created_at ASC, id ASC"
+        """SELECT d.id, d.name, d.color, d.owner_kind, d.generated_key, d.created_at,
+                  (SELECT COUNT(*) FROM galaxy_current_concepts c WHERE c.domain_id = d.id) AS concept_count
+             FROM domains d
+            ORDER BY concept_count DESC, d.created_at ASC, d.id ASC"""
     ).fetchall()]
 
 
 def count_legacy_graphs(conn: sqlite3.Connection) -> int:
     return int(conn.execute(
-        "SELECT COUNT(*) FROM knowledge_graphs WHERE archived_at IS NULL"
+        "SELECT COUNT(*) FROM galaxy_current_graphs"
     ).fetchone()[0])
 
 
@@ -788,8 +875,7 @@ def fetch_legacy_graphs(conn: sqlite3.Connection, *, limit: int) -> list[dict[st
         """SELECT id, title, description, graph_type, source_type,
                   source_name, source_id, source_version_id, tags, archived_at,
                   created_at, updated_at
-             FROM knowledge_graphs
-            WHERE archived_at IS NULL
+             FROM galaxy_current_graphs
             ORDER BY updated_at DESC, id ASC
             LIMIT ?""",
         (limit,),
@@ -829,7 +915,7 @@ def count_concepts(
 ) -> int:
     where, args = concept_filter_sql(domain_id=domain_id, query=query)
     return int(conn.execute(
-        f"SELECT COUNT(*) FROM concepts c LEFT JOIN domains d ON d.id = c.domain_id WHERE {where}", args
+        f"SELECT COUNT(*) FROM galaxy_current_concepts c LEFT JOIN domains d ON d.id = c.domain_id WHERE {where}", args
     ).fetchone()[0])
 
 
@@ -857,7 +943,7 @@ def fetch_concepts(
                         ELSE 'protected' END AS domain_state,
                    1 AS is_explorable,
                    CASE WHEN c.domain_id IS NULL OR d.owner_kind = 'generated' THEN 1 ELSE 0 END AS clustering_eligible
-            FROM concepts c LEFT JOIN domains d ON d.id = c.domain_id
+            FROM galaxy_current_concepts c LEFT JOIN domains d ON d.id = c.domain_id
             WHERE {where}
             ORDER BY c.id ASC
             LIMIT ?""",
@@ -890,7 +976,7 @@ def fetch_concepts_by_ids(
                             ELSE 'protected' END AS domain_state,
                        1 AS is_explorable,
                        CASE WHEN c.domain_id IS NULL OR d.owner_kind = 'generated' THEN 1 ELSE 0 END AS clustering_eligible
-                FROM concepts c LEFT JOIN domains d ON d.id = c.domain_id
+                FROM galaxy_current_concepts c LEFT JOIN domains d ON d.id = c.domain_id
                 WHERE c.id IN ({placeholders})
                 ORDER BY c.id ASC""",
             batch,
@@ -937,7 +1023,7 @@ def _hydrate_concept_rows(
 
 def count_concept_mentions(conn: sqlite3.Connection, concept_id: str) -> int:
     return int(conn.execute(
-        "SELECT COUNT(*) FROM graph_nodes WHERE concept_id = ?", (concept_id,),
+        "SELECT COUNT(*) FROM galaxy_current_mentions WHERE concept_id = ?", (concept_id,),
     ).fetchone()[0])
 
 
@@ -955,7 +1041,7 @@ def fetch_concept_mentions(
                   g.source_id, d.source_name, g.source_version_id,
                   v.version_number
            FROM graph_nodes n
-           JOIN knowledge_graphs g ON g.id = n.graph_id
+           JOIN galaxy_current_graphs g ON g.id = n.graph_id
            LEFT JOIN source_documents d ON d.id = g.source_id
            LEFT JOIN source_versions v
              ON v.id = g.source_version_id AND v.source_id = g.source_id
@@ -1170,7 +1256,7 @@ def mastery_for_concepts(
     rows = conn.execute(
         f"""SELECT n.concept_id, rp.id, rp.repetitions, rp.stability, rp.retrievability,
                    rp.last_reviewed_at, rp.updated_at
-            FROM review_progress rp JOIN graph_nodes n ON n.id = rp.node_id
+            FROM review_progress rp JOIN galaxy_current_mentions n ON n.id = rp.node_id
             WHERE n.concept_id IN ({placeholders})
               AND (rp.last_reviewed_at IS NOT NULL OR rp.repetitions > 0)
             ORDER BY rp.updated_at DESC, rp.id DESC""",
@@ -1275,7 +1361,7 @@ def link_filter_sql(
 def count_links(conn: sqlite3.Connection, **filters: Any) -> int:
     where, args = link_filter_sql(**filters)
     return int(conn.execute(
-        f"""SELECT COUNT(*) FROM concept_links l
+        f"""SELECT COUNT(*) FROM galaxy_current_links l
             JOIN concepts a ON a.id = l.from_concept
             JOIN concepts b ON b.id = l.to_concept
             LEFT JOIN domains da ON da.id = a.domain_id
@@ -1299,7 +1385,7 @@ def fetch_links(
                    a.canonical_label AS from_label, b.canonical_label AS to_label,
                    a.domain_id AS from_domain_id, b.domain_id AS to_domain_id,
                    da.owner_kind AS from_domain_owner_kind, db.owner_kind AS to_domain_owner_kind
-            FROM concept_links l
+            FROM galaxy_current_links l
             JOIN concepts a ON a.id = l.from_concept
             JOIN concepts b ON b.id = l.to_concept
             LEFT JOIN domains da ON da.id = a.domain_id
@@ -1377,7 +1463,7 @@ def fetch_traversal_links(
                        a.domain_id AS from_domain_id, b.domain_id AS to_domain_id,
                        da.owner_kind AS from_domain_owner_kind,
                        db.owner_kind AS to_domain_owner_kind
-                FROM concept_links l
+                FROM galaxy_current_links l
                 JOIN concepts a ON a.id = l.from_concept
                 JOIN concepts b ON b.id = l.to_concept
                 LEFT JOIN domains da ON da.id = a.domain_id
@@ -1418,7 +1504,7 @@ def count_incident_links(
         domain_id=None, min_confidence=min_confidence, include_pending=include_pending,
     )
     return int(conn.execute(
-        f"""SELECT COUNT(*) FROM concept_links l
+        f"""SELECT COUNT(*) FROM galaxy_current_links l
             JOIN concepts a ON a.id = l.from_concept
             JOIN concepts b ON b.id = l.to_concept
             LEFT JOIN domains da ON da.id = a.domain_id
@@ -1445,7 +1531,7 @@ def fetch_incident_links(
                    a.canonical_label AS from_label, b.canonical_label AS to_label,
                    a.domain_id AS from_domain_id, b.domain_id AS to_domain_id,
                    da.owner_kind AS from_domain_owner_kind, db.owner_kind AS to_domain_owner_kind
-            FROM concept_links l
+            FROM galaxy_current_links l
             JOIN concepts a ON a.id = l.from_concept
             JOIN concepts b ON b.id = l.to_concept
             LEFT JOIN domains da ON da.id = a.domain_id
@@ -1465,7 +1551,7 @@ def fetch_link_by_id(conn: sqlite3.Connection, link_id: str) -> dict[str, Any] |
                   a.domain_id AS from_domain_id, b.domain_id AS to_domain_id,
                   da.owner_kind AS from_domain_owner_kind,
                   db.owner_kind AS to_domain_owner_kind
-           FROM concept_links l
+           FROM galaxy_current_links l
            LEFT JOIN concepts a ON a.id = l.from_concept
            LEFT JOIN concepts b ON b.id = l.to_concept
            LEFT JOIN domains da ON da.id = a.domain_id

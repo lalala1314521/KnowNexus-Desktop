@@ -45,6 +45,7 @@ export type GraphNode = {
 };
 
 export type Graph = {
+  excluded_from_galaxy?: boolean;
   id: string;
   title: string;
   description?: string;
@@ -186,7 +187,20 @@ export type SourceIndexStatus = {
   semantic_error?: string | null;
 };
 
+export type SourceStructure = {
+  id: string;
+  chapters: {
+    title: string;
+    level: number;
+    heading_index?: number | null;
+    char_start: number;
+    char_end: number;
+    subtree_end: number;
+  }[];
+};
+
 export type SourceVersion = {
+  structure?: SourceStructure;
   parent_version_id?: string | null;
   original_version_id?: string | null;
   original_content_hash?: string | null;
@@ -425,7 +439,14 @@ export type ConceptPath = {
 export type Domain = { id: string; name: string; color?: string; concept_count?: number };
 export type GalaxyLayer = { id: string; label: string; scope: string; status: string; count?: number | null; note?: string };
 
-export type GalaxyData = { concepts: Concept[]; links: ConceptLink[]; domains: Domain[]; layers?: GalaxyLayer[] };
+export type GalaxyData = {
+  concepts: Concept[];
+  links: ConceptLink[];
+  domains: Domain[];
+  layers?: GalaxyLayer[];
+  totals?: { outdated_graph_count?: number };
+  snapshot?: { data_revision: number };
+};
 
 export type GalaxySnapshotIdentity = {
   token: string;

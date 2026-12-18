@@ -401,7 +401,7 @@ def _child_initial(db_path: Path, runtime_dir: Path, result_path: Path, run_tag:
         raise AssertionError("quiz side effects escaped the failed receipt transaction")
     if _query_rows(db_path, "SELECT id FROM review_progress WHERE graph_id = ?", (graph_id,)):
         raise AssertionError("review side effects escaped the failed receipt transaction")
-    if model_calls["generate_fields"] != 1 or model_calls["agent_invoke"] < 1:
+    if model_calls["generate_fields"] != 1 or model_calls["agent_invoke"] != 0:
         raise AssertionError(f"initial real factory did not exercise only its synthetic model boundaries: {model_calls}")
     _wait_queue_idle(jobs)
     from app.web import dependencies
@@ -688,7 +688,7 @@ class GenerationStage4RestartAcceptanceTests(unittest.TestCase):
             })
             self.assertEqual(len(initial["effects"]["quiz_rows"]), 0)
             self.assertEqual(len(initial["effects"]["review_rows"]), 0)
-            self.assertGreaterEqual(initial["model_boundary_calls"]["agent_invoke"], 1)
+            self.assertEqual(initial["model_boundary_calls"]["agent_invoke"], 0)
             self.assertEqual(initial["model_boundary_calls"]["generate_fields"], 1)
 
             # Confirm the first process has actually exited while the durable

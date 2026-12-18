@@ -220,6 +220,8 @@ export function useInvalidateWorkspace() {
     void qc.invalidateQueries({ queryKey: ["libraryOverview"] });
     void qc.invalidateQueries({ queryKey: ["graphs"] });
     void qc.invalidateQueries({ queryKey: ["galaxy"] });
+    void qc.invalidateQueries({ queryKey: ["graph"] });
+    void qc.invalidateQueries({ queryKey: ["conceptDetail"] });
     void qc.invalidateQueries({ queryKey: ["conceptReviews"] });
     void qc.invalidateQueries({ queryKey: ["weeklyReport"] });
     void qc.invalidateQueries({ queryKey: ["achievements"] });

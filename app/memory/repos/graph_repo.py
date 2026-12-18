@@ -201,13 +201,16 @@ def get_graph(graph_id: str) -> dict | None:
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT * FROM knowledge_graphs WHERE id = ?", (graph_id,)
+            """SELECT g.*, NOT EXISTS (SELECT 1 FROM galaxy_current_graphs cg WHERE cg.id = g.id)
+                      AS excluded_from_galaxy
+               FROM knowledge_graphs g WHERE g.id = ?""", (graph_id,)
         ).fetchone()
     finally:
         conn.close()
     if not row:
         return None
     data = dict(row)
+    data["excluded_from_galaxy"] = bool(data["excluded_from_galaxy"])
     data["tags"] = json_list(data.get("tags"))
     return data
 
@@ -324,7 +327,9 @@ def list_graphs(limit: int = 50, include_archived: bool = False) -> list[dict]:
         rows = conn.execute(
             """SELECT id, title, description, graph_type, source_type,
                source_name, source_id, source_version_id, tags, archived_at,
-               created_at, updated_at
+               created_at, updated_at,
+               NOT EXISTS (SELECT 1 FROM galaxy_current_graphs cg WHERE cg.id = knowledge_graphs.id)
+                   AS excluded_from_galaxy
                FROM knowledge_graphs""" + ("" if include_archived else " WHERE archived_at IS NULL") + " ORDER BY updated_at DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -333,6 +338,7 @@ def list_graphs(limit: int = 50, include_archived: bool = False) -> list[dict]:
     results = []
     for r in rows:
         data = dict(r)
+        data["excluded_from_galaxy"] = bool(data["excluded_from_galaxy"])
         data["tags"] = json_list(data.get("tags"))
         results.append(data)
     return results

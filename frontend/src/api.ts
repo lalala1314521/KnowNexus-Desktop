@@ -630,9 +630,9 @@ export const api = {
     request<{ id: string; title?: string; nodes: unknown[] }>("/graphs/generate", {
       method: "POST", timeoutMs: API_TIMEOUT_LONG_MS, body: JSON.stringify({ content, output_format: "both", web_search_enabled: options.webSearchEnabled ?? false, auto_link: true, learning_goal: options.learningGoal || "理解主线", generation_depth: options.generationDepth || "standard", ...(options.sourceId ? { source_id: options.sourceId } : {}), ...(options.sourceVersionId ? { source_version_id: options.sourceVersionId } : {}) }),
     }),
-  generateAsync: (content: string, options: { webSearchEnabled?: boolean; learningGoal?: string; generationDepth?: string; sourceId?: string; sourceVersionId?: string } = {}) =>
+  generateAsync: (content: string, options: { chapterIndex?: number; structureId?: string; webSearchEnabled?: boolean; learningGoal?: string; generationDepth?: string; sourceId?: string; sourceVersionId?: string } = {}) =>
     request<{ id: string }>("/graphs/generate/async", {
-      method: "POST", body: JSON.stringify({ content, output_format: "both", web_search_enabled: options.webSearchEnabled ?? false, auto_link: true, learning_goal: options.learningGoal || "理解主线", generation_depth: options.generationDepth || "standard", ...(options.sourceId ? { source_id: options.sourceId } : {}), ...(options.sourceVersionId ? { source_version_id: options.sourceVersionId } : {}) }),
+      method: "POST", body: JSON.stringify({ content, output_format: "both", web_search_enabled: options.webSearchEnabled ?? false, auto_link: true, learning_goal: options.learningGoal || "理解主线", generation_depth: options.generationDepth || "standard", ...(options.sourceId ? { source_id: options.sourceId } : {}), ...(options.sourceVersionId ? { source_version_id: options.sourceVersionId } : {}), ...(options.chapterIndex !== undefined ? { selected_chapters: [options.chapterIndex], structure_id: options.structureId } : {}) }),
     }),
   job: (id: string, signal?: AbortSignal) => request<JobSnapshot>(`/jobs/${encodeURIComponent(id)}`, { signal }),
   cancelJob: (id: string) => request<Pick<JobSnapshot, "id" | "status" | "stage" | "cancellation_blocked">>(`/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),

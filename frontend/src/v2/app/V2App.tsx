@@ -93,7 +93,7 @@ function LegacyRouteNormalizer() {
 export function V2App() {
   useEffect(() => desktopBridge.window.onStateSync(({ domain, entityId }) => {
     if (domain !== "sources") return;
-    for (const key of ["sources", "libraryOverview", "askScopePreview", "search"]) {
+    for (const key of ["sources", "libraryOverview", "askScopePreview", "search", "graphs", "graph", "galaxy", "conceptDetail"]) {
       void queryClient.invalidateQueries({ queryKey: [key] });
     }
     for (const key of ["source", "sourceIndex", "relatedSources"]) {

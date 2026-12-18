@@ -25,13 +25,21 @@ def find_shortest_path_with_edges(
     max_depth: int = 8,
 ) -> tuple[list[dict], list[dict]]:
     """返回概念链和实际关系边，过滤 rejected 并尊重有向关系。"""
-    if start_id == end_id:
-        start = repository.get_concept(start_id)
-        return ([start] if start else []), []
-    from app.memory.repos.galaxy_snapshot_repo import SYMMETRIC_RELATION_TYPES
-    from app.services.galaxy_snapshot import exploration_links
+    from app.services.galaxy_snapshot import exploration_snapshot
 
-    links, truncated = exploration_links()
+    with exploration_snapshot() as (conn, links, truncated):
+        ids, edges = _path_ids(start_id, end_id, max_depth, links, truncated)
+        concepts = [repository.get_concept(cid, conn=conn, current_only=True) for cid in ids]
+        if any(item is None for item in concepts):
+            return [], []
+        return concepts, edges
+
+
+def _path_ids(start_id: str, end_id: str, max_depth: int, links: list[dict], truncated: bool):
+    from app.memory.repos.galaxy_snapshot_repo import SYMMETRIC_RELATION_TYPES
+
+    if start_id == end_id:
+        return [start_id], []
     symmetric = SYMMETRIC_RELATION_TYPES | {"contrasts"}
     adjacency: dict[str, list[tuple[str, dict]]] = {}
     for link in links:
@@ -59,8 +67,7 @@ def find_shortest_path_with_edges(
                 "evidence": link.get("evidence") or "", "source": link.get("source"),
             }]
             if neighbor == end_id:
-                concepts = [c for c in (repository.get_concept(cid) for cid in next_path) if c]
-                return concepts, steps_to_neighbor
+                return next_path, steps_to_neighbor
             visited.add(neighbor)
             queue.append((neighbor, next_path, steps_to_neighbor))
     if truncated:
@@ -76,7 +83,7 @@ def explain_path(path: list[dict], relations: list[dict] | None = None, llm=None
     labels = [c["canonical_label"] for c in path]
     unresolved = [
         item for item in (relations or [])
-        if item.get("status") != "confirmed" or item.get("source") in {"rule", "embedding_similarity"}
+        if item.get("status") != "confirmed" or item.get("source") in {"rule", "embedding_similarity", "shared_label_fragment"}
     ]
     if unresolved:
         return (

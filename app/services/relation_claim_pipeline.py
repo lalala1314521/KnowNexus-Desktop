@@ -59,24 +59,12 @@ class RelationClaimError(ValueError):
 
 def _source_windows(source: str) -> list[tuple[int, int, str]]:
     """Split source into exact, overlapping windows with absolute offsets."""
-    if not source:
-        return []
-    windows: list[tuple[int, int, str]] = []
-    start = 0
-    while start < len(source):
-        end = min(start + MAX_WINDOW_CHARS, len(source))
-        if end < len(source):
-            floor = start + MAX_WINDOW_CHARS // 2
-            boundary = max(source.rfind(mark, floor, end) for mark in ("\n", "。", "！", "？", ".", "!", "?"))
-            if boundary >= floor:
-                end = boundary + 1
-        if end <= start:
-            end = min(start + MAX_WINDOW_CHARS, len(source))
-        windows.append((start, end, source[start:end]))
-        if end == len(source):
-            break
-        start = max(start + 1, end - WINDOW_OVERLAP_CHARS)
-    return windows
+    from app.memory.source_structure import window_ranges
+
+    return [
+        (start, end, source[start:end])
+        for start, end in window_ranges(source, MAX_WINDOW_CHARS, WINDOW_OVERLAP_CHARS)
+    ]
 
 
 def _validate_claims(
@@ -447,19 +435,28 @@ def generate_source_first_relations(
                 local_start = window_text.find(quote)
                 if local_start < 0:
                     raise RelationClaimError("无法为关系命题证据计算原文偏移")
+                if window_text.find(quote, local_start + 1) >= 0:
+                    quality_issues.append({
+                        "code": "relation_claim_ambiguous_evidence",
+                        "path": f"windows[{window_index}]",
+                        "message": "关系引文在当前片段中重复，无法唯一定位", "severity": "warning",
+                    })
+                    break
                 absolute_start = window_start + local_start
                 claim["evidence_spans"].append({
                     "quote": quote,
                     "start": absolute_start,
                     "end": absolute_start + len(quote),
                 })
+            if len(claim["evidence_spans"]) != len(claim["evidence"]):
+                continue
             claims.append(claim)
             if len(claims) > MAX_CLAIMS:
                 raise RelationClaimError(f"关系命题超过单次处理上限 {MAX_CLAIMS}")
 
     # Overlapping source windows can yield the same proposition twice.
     unique_claims: list[dict[str, Any]] = []
-    seen_claims: set[tuple[str, str, str, tuple[str, ...]]] = set()
+    seen_claims: dict[tuple[str, str, str, tuple[str, ...]], dict] = {}
     for claim in claims:
         key = (
             re.sub(r"\s+", "", claim["subject"]).lower(),
@@ -468,8 +465,10 @@ def generate_source_first_relations(
             tuple(claim["evidence"]),
         )
         if key in seen_claims:
+            spans = seen_claims[key]["evidence_spans"]
+            spans.extend(item for item in claim["evidence_spans"] if item not in spans)
             continue
-        seen_claims.add(key)
+        seen_claims[key] = claim
         claim["claim_id"] = f"claim-{len(unique_claims) + 1}"
         unique_claims.append(claim)
 
@@ -612,9 +611,8 @@ def generate_source_first_relations(
             identity = (to_id, from_id, relation_type, directed)
         if identity in relation_by_identity:
             existing = relation_by_identity[identity]
-            known_quotes = {item["quote"] for item in existing["evidence"]}
             existing["evidence"].extend(
-                item for item in claim["evidence_spans"] if item["quote"] not in known_quotes
+                item for item in claim["evidence_spans"] if item not in existing["evidence"]
             )
             existing["claim"] = "；".join(dict.fromkeys((existing["claim"], f"{claim['subject']} {claim['predicate']} {claim['object']}")))
             audit_row["relation_id"] = existing["id"]

@@ -209,7 +209,7 @@ def capture_domain_input(
         )
         for row in conn.execute(
             """SELECT c.id, c.canonical_label, c.mention_count
-                 FROM concepts c
+                 FROM galaxy_current_concepts c
                  LEFT JOIN domains d ON d.id = c.domain_id
                 WHERE c.domain_id IS NULL OR d.owner_kind = 'generated'
                 ORDER BY c.id ASC"""
@@ -224,7 +224,7 @@ def capture_domain_input(
         )
         for row in conn.execute(
             """SELECT l.id, l.from_concept, l.to_concept, l.status
-                 FROM concept_links l
+                 FROM galaxy_current_links l
                  JOIN concepts a ON a.id = l.from_concept
                  LEFT JOIN domains da ON da.id = a.domain_id
                  JOIN concepts b ON b.id = l.to_concept
@@ -446,7 +446,12 @@ def apply_domain_plan(
             "SELECT 1 FROM concepts WHERE domain_id = ? LIMIT 1", (domain_id,),
         ).fetchone()
         if remaining is not None:
-            raise DomainRefreshPlanInvalid("obsolete generated domain still has concept references")
+            # History may still reference this group. A later source restore
+            # must not silently turn its membership into a dangling domain.
+            if conn.execute("SELECT 1 FROM galaxy_current_concepts WHERE domain_id = ? LIMIT 1",
+                            (domain_id,)).fetchone() is not None:
+                raise DomainRefreshPlanInvalid("obsolete generated domain still has concept references")
+            continue
         conn.execute("DELETE FROM domains WHERE id = ? AND owner_kind = 'generated'", (domain_id,))
         result["domains_removed"] += max(conn.execute("SELECT changes()").fetchone()[0], 0)
 

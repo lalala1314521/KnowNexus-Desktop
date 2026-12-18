@@ -307,11 +307,16 @@ def health():
 
 
 def _validate_chapter_scope(payload: GenerateRequest) -> None:
-    if payload.selected_chapters:
-        from app.services.chunking import detect_chapters
+    if payload.structure_id or payload.selected_chapters:
+        from app.memory.source_structure import chapter_ranges, structure_id
 
-        count = len(detect_chapters(payload.content))
-        if any(index >= count for index in payload.selected_chapters):
+        if payload.structure_id and (
+            not payload.selected_chapters
+            or payload.structure_id != structure_id(payload.content, payload.source_version_id or "")
+        ):
+            raise ValueError("章节目录与资料版本不一致，请刷新后重新选择章节")
+        count = len(chapter_ranges(payload.content))
+        if any(index >= count for index in payload.selected_chapters or []):
             raise ValueError(f"selected_chapters索引超出资料章节范围（共 {count} 章）")
 
 
@@ -416,6 +421,9 @@ def generate_graph(payload: GenerateRequest):
 def _graph_generation_runner_factory(payload_data: dict):
     """Rebuild an in-process runner from the validated persisted request only."""
 
+    # Version 1 jobs created before chapter manifests stored [] for the whole body.
+    if payload_data.get("selected_chapters") == [] and not payload_data.get("structure_id"):
+        payload_data = {**payload_data, "selected_chapters": None}
     payload = GenerateRequest.model_validate(payload_data)
     _validate_chapter_scope(payload)
     source_id, source_version_id = _validate_source_reference(
@@ -494,6 +502,8 @@ def _graph_generation_runner_factory(payload_data: dict):
                 raise ApiError(f"脉络生成失败: {exc}", status=502)
 
         graph_id = final.get("current_graph_id") or (job or {}).get("persisted_graph_id") or ""
+        if final.get("error") and not graph_id:
+            raise ApiError(final["error"], status=502)
         if (
             job is not None
             and job.get("_persisted") is True
@@ -679,9 +689,15 @@ def generate_graph_async(payload: GenerateRequest):
     )
     del source_id, source_version_id  # The trusted factory revalidates on execution and retry.
     try:
+        _validate_chapter_scope(payload)
+        request = payload.model_dump(mode="json")
+        if payload.selected_chapters:
+            from app.memory.source_structure import structure_id
+
+            request["structure_id"] = structure_id(payload.content, payload.source_version_id or "")
         job_id = start_persisted_job(
             "graph_generation",
-            payload.model_dump(mode="json"),
+            request,
             payload_version=1,
             title=payload.content[:40],
             timeout_seconds=300.0,

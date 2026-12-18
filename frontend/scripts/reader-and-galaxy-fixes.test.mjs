@@ -220,3 +220,20 @@ test("extractDocumentSections strips scraped web anchor links, ignores code bloc
   assert.equal(matchHeadingIndex(rendered, sections[3]), 3);
   assert.equal(matchHeadingIndex(rendered, sections[4]), 4);
 });
+
+test("server ranges drive chapter selection across emoji, CRLF and nested sections", () => {
+  const text = "🌱\r\n# A\n## B\n# C";
+  const sections = extractDocumentSections(text, {
+    id: "v1",
+    chapters: [
+      { title: "前言", level: 1, char_start: 0, char_end: 3, subtree_end: 3 },
+      { title: "A", level: 1, char_start: 3, char_end: 7, subtree_end: 12 },
+      { title: "B", level: 2, char_start: 7, char_end: 12, subtree_end: 12 },
+      { title: "C", level: 1, char_start: 12, char_end: 15, subtree_end: 15 },
+    ],
+  });
+  assert.equal(sections[1].offset, 4);
+  assert.equal(sections[1].charStart, 3);
+  assert.equal(text.slice(sections[1].offset, sections[1].endOffset), "# A\n## B\n");
+  assert.equal(sections[2].chapterIndex, 2);
+});

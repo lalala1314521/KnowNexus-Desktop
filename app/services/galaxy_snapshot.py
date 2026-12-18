@@ -177,11 +177,17 @@ def _exploration_links(
     return stored + derived[:remaining], len(derived) > remaining, len(derived)
 
 
-def exploration_links(concept_id: str | None = None) -> tuple[list[dict[str, Any]], bool]:
-    """Apply the same review and confidence policy as the legacy canvas."""
+@contextmanager
+def exploration_snapshot(concept_id: str | None = None):
+    """Read labels, mentions and paths at the same revision as the links."""
     with _read_transaction() as conn:
         links, truncated, _ = _exploration_links(conn, concept_id=concept_id)
-    return links, truncated
+        yield conn, links, truncated
+
+
+def exploration_links(concept_id: str | None = None) -> tuple[list[dict[str, Any]], bool]:
+    with exploration_snapshot(concept_id) as (_, links, truncated):
+        return links, truncated
 
 
 def legacy_galaxy(
@@ -205,7 +211,7 @@ def legacy_galaxy(
             source_graph_rows = conn.execute(
                 """SELECT gn.concept_id, gn.graph_id, kg.title, COUNT(*) AS cnt
                    FROM graph_nodes gn
-                   JOIN knowledge_graphs kg ON kg.id = gn.graph_id
+                   JOIN galaxy_current_graphs kg ON kg.id = gn.graph_id
                    WHERE gn.concept_id IS NOT NULL AND gn.concept_id != ''
                      AND kg.archived_at IS NULL
                    GROUP BY gn.concept_id, gn.graph_id, kg.title
@@ -225,7 +231,7 @@ def legacy_galaxy(
         links, links_truncated, derived_count = _exploration_links(conn)
         domains = repo.fetch_legacy_domains(conn)
         mastery = {str(item["id"]): item["mastery"] for item in concepts}
-        concept_total = int(totals["stored_concepts"])
+        concept_total = int(totals["explorable_concepts"])
         link_total = int(totals["explorable_links"]) + derived_count
         domain_total = int(totals["stored_domains"])
         truncated = concepts_truncated or links_truncated
@@ -308,7 +314,7 @@ def experience_overview(
         links_truncated = len(links_page) > EXPERIENCE_LINK_LIMIT
         links = links_page[:EXPERIENCE_LINK_LIMIT]
         domains = repo.fetch_legacy_domains(conn)
-        concept_total = int(totals["stored_concepts"])
+        concept_total = int(totals["explorable_concepts"])
         link_total = int(totals["explorable_links"])
         domain_total = int(totals["stored_domains"])
         truncation = {

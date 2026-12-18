@@ -953,12 +953,13 @@ def search_concepts(query: str, limit: int = 20) -> list[dict]:
         conn.close()
 
 
-def get_concept(concept_id: str) -> dict | None:
-    conn = get_connection()
+def get_concept(concept_id: str, *, conn=None, current_only: bool = False) -> dict | None:
+    owns_connection = conn is None
+    if owns_connection:
+        conn = get_connection()
     try:
-        row = conn.execute(
-            "SELECT * FROM concepts WHERE id = ?", (concept_id,)
-        ).fetchone()
+        table = "galaxy_current_concepts" if current_only else "concepts"
+        row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (concept_id,)).fetchone()
         if not row:
             return None
         concept = dict(row)
@@ -969,7 +970,8 @@ def get_concept(concept_id: str) -> dict | None:
         concept["aliases"] = [a["alias"] for a in aliases]
         return concept
     finally:
-        conn.close()
+        if owns_connection:
+            conn.close()
 
 
 def update_concept(concept_id: str, **kwargs) -> bool:
@@ -1084,8 +1086,10 @@ def get_concepts_for_graph(graph_id: str) -> list[dict]:
         conn.close()
 
 
-def list_concept_mentions(concept_id: str, limit: int = 100) -> list[dict]:
-    conn = get_connection()
+def list_concept_mentions(concept_id: str, limit: int = 100, *, conn=None) -> list[dict]:
+    owns_connection = conn is None
+    if owns_connection:
+        conn = get_connection()
     try:
         rows = conn.execute(
             """SELECT n.id AS node_id, n.label, n.note, n.graph_id,
@@ -1093,13 +1097,16 @@ def list_concept_mentions(concept_id: str, limit: int = 100) -> list[dict]:
                       g.source_id, g.source_version_id
                FROM graph_nodes n
                JOIN knowledge_graphs g ON g.id = n.graph_id
-               WHERE n.concept_id = ?
+               LEFT JOIN source_documents d ON d.id = g.source_id
+               WHERE n.concept_id = ? AND g.archived_at IS NULL
+                 AND (d.id IS NULL OR EXISTS (SELECT 1 FROM galaxy_current_graphs cg WHERE cg.id = g.id))
                ORDER BY n.created_at DESC LIMIT ?""",
             (concept_id, limit),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
-        conn.close()
+        if owns_connection:
+            conn.close()
 
 
 def count_concepts_created_since(days: int = 7) -> int:

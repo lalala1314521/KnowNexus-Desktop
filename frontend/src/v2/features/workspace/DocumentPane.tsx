@@ -1560,7 +1560,7 @@ export function DocumentPane({
       clearDomFindMarks(root);
     };
   }, [findOpen, findQuery, findActiveIndex, markdownRenderEpoch, text, squeezeMode]);
-  const sections = useMemo(() => extractDocumentSections(text), [text]);
+  const sections = useMemo(() => extractDocumentSections(text, version?.structure), [text, version?.structure]);
   const title = detail?.title || contentData?.source?.title || "原文阅读";
 
   const isPdfSource = useMemo(() => {
@@ -1611,11 +1611,12 @@ export function DocumentPane({
     const cur = sections[idx];
     const next = sections[idx + 1];
     const start = Math.max(0, Math.min(text.length, cur.offset));
-    const end = next ? Math.max(start, Math.min(text.length, next.offset)) : text.length;
+    const end = cur.endOffset ?? (next ? Math.max(start, Math.min(text.length, next.offset)) : text.length);
     return {
       title: cur.label,
       content: text.slice(start, end),
-      start: start - (text.slice(0, start).match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length ?? 0),
+      chapterIndex: cur.chapterIndex,
+      start: cur.charStart ?? start - (text.slice(0, start).match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length ?? 0),
     };
   }, [text, sections, activeOffset]);
 
@@ -2729,12 +2730,12 @@ export function DocumentPane({
     }
   };
 
-  const handleGenerateGraph = async () => {
+  const handleGenerateGraph = async (chapterIndex?: number) => {
     if (!version || !text.trim()) return;
     const taskId = `gen-${sourceId}-${Date.now()}`;
     addTask({
       id: taskId,
-      title,
+      title: chapterIndex === undefined ? title : `${title} · ${activeSectionSlice.title}`,
       status: "generating",
       stage: "正在启动脉络生成…",
       progress: 12,
@@ -2744,6 +2745,9 @@ export function DocumentPane({
     try {
       const job = await api.generateAsync(text, {
         sourceId,
+        ...(chapterIndex !== undefined && version.structure
+          ? { chapterIndex, structureId: version.structure.id }
+          : {}),
         sourceVersionId: version.id,
       });
       updateTask(taskId, { jobId: job.id, stage: "正在提取概念与关系…", progress: 22 });
@@ -2953,6 +2957,20 @@ export function DocumentPane({
           <span className="hidden lg:inline">提取脉络</span>
         </Button>
       </SimpleTooltip>
+
+      {sections.length > 1 && activeSectionSlice.chapterIndex !== undefined && version?.structure ? (
+        <SimpleTooltip label={`仅提取「${activeSectionSlice.title}」及其子章节`}>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void handleGenerateGraph(activeSectionSlice.chapterIndex)}
+            disabled={!activeSectionSlice.content.trim()}
+            className="h-7 px-2 text-xs"
+          >
+            提取本章
+          </Button>
+        </SimpleTooltip>
+      ) : null}
 
       {onToggleZen ? (
         <SimpleTooltip label={zenMode ? "退出沉浸无框阅读 (Esc)" : "沉浸无框阅读"}>

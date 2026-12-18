@@ -136,24 +136,31 @@ def ensure_generated_concept_link(
                     "generated concept-link mention changed after candidate selection"
                 )
         existing = tx.execute(
-            """SELECT id FROM concept_links
+            """SELECT id, source FROM concept_links
                WHERE from_concept = ? AND to_concept = ? AND relation_type = ?""",
             (from_concept, to_concept, relation_type),
         ).fetchone()
-        if existing:
-            return {"link_id": existing["id"], "created": False}
-        link_id = uuid.uuid4().hex[:12]
-        tx.execute(
-            """INSERT INTO concept_links
-               (id, from_concept, to_concept, relation_type, confidence,
-                evidence, source, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                link_id, from_concept, to_concept, relation_type,
-                float(confidence), evidence, source, status,
-            ),
-        )
-        return {"link_id": link_id, "created": True}
+        link_id = existing["id"] if existing else uuid.uuid4().hex[:12]
+        if not existing:
+            tx.execute(
+                """INSERT INTO concept_links
+                   (id, from_concept, to_concept, relation_type, confidence,
+                    evidence, source, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (link_id, from_concept, to_concept, relation_type,
+                 float(confidence), evidence, source, status),
+            )
+        mentions = {item["concept_id"]: item for item in expected_mentions or []}
+        if (from_concept in mentions and to_concept in mentions
+                and (existing["source"] if existing else source) in {"embedding_similarity", "shared_label_fragment"}):
+            left, right = mentions[from_concept], mentions[to_concept]
+            tx.execute(
+                """INSERT OR IGNORE INTO concept_link_supports
+                   (link_id, from_graph_id, from_node_id, to_graph_id, to_node_id)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (link_id, left["graph_id"], left["node_id"], right["graph_id"], right["node_id"]),
+            )
+        return {"link_id": link_id, "created": not existing}
 
 
 def list_concept_links(
@@ -164,7 +171,7 @@ def list_concept_links(
     sql = """
         SELECT cl.*, c1.canonical_label AS from_label,
                c2.canonical_label AS to_label
-        FROM concept_links cl
+        FROM galaxy_current_links cl
         JOIN concepts c1 ON c1.id = cl.from_concept
         JOIN concepts c2 ON c2.id = cl.to_concept
         WHERE cl.confidence >= ?
@@ -189,7 +196,7 @@ def list_concept_links_for_concept(concept_id: str) -> list[dict]:
         rows = conn.execute(
             """SELECT cl.*, c1.canonical_label AS from_label,
                       c2.canonical_label AS to_label
-               FROM concept_links cl
+               FROM galaxy_current_links cl
                JOIN concepts c1 ON c1.id = cl.from_concept
                JOIN concepts c2 ON c2.id = cl.to_concept
                WHERE (cl.from_concept = ? OR cl.to_concept = ?)
@@ -220,8 +227,10 @@ def list_concept_link_source_evidence(
     if owns_connection:
         conn = get_connection()
     try:
+        if owns_connection:
+            conn.execute("BEGIN")
         link = conn.execute(
-            "SELECT from_concept, to_concept, relation_type FROM concept_links WHERE id = ?",
+            "SELECT from_concept, to_concept, relation_type FROM galaxy_current_links WHERE id = ?",
             (link_id,),
         ).fetchone()
         if not link:
@@ -244,7 +253,7 @@ def list_concept_link_source_evidence(
                  ON n_from.id = r.from_node_id AND n_from.graph_id = r.graph_id
                JOIN graph_nodes n_to
                  ON n_to.id = r.to_node_id AND n_to.graph_id = r.graph_id
-               JOIN knowledge_graphs g ON g.id = r.graph_id
+               JOIN galaxy_current_graphs g ON g.id = r.graph_id
                JOIN source_versions v
                  ON v.id = g.source_version_id AND v.source_id = g.source_id
                JOIN source_documents d ON d.id = g.source_id

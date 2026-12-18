@@ -1,5 +1,8 @@
 export type DocumentSection = {
   offset: number;
+  endOffset?: number;
+  charStart?: number;
+  chapterIndex?: number;
   label: string;
   level?: number;
   headingIndex?: number;
@@ -58,8 +61,33 @@ export function normalizeHeadingLookupKey(raw: string | undefined | null): strin
  * Extract document TOC sections from Markdown / plain text while skipping fenced code blocks
  * so `# comments` inside code blocks are never misidentified as headings.
  */
-export function extractDocumentSections(text: string): DocumentSection[] {
+export function extractDocumentSections(
+  text: string,
+  structure?: import("../../types").SourceStructure,
+): DocumentSection[] {
   if (!text) return [];
+  if (structure) {
+    // Server offsets count Unicode codepoints. Convert each boundary once for JS and the DOM.
+    const offsets = new Map<number, number>();
+    let position = 0;
+    let units = 0;
+    for (const chapter of structure.chapters) {
+      while (position < chapter.char_start && units < text.length) {
+        units += (text.codePointAt(units) ?? 0) > 0xffff ? 2 : 1;
+        position += 1;
+      }
+      offsets.set(chapter.char_start, units);
+    }
+    return structure.chapters.map((chapter, chapterIndex) => ({
+      offset: offsets.get(chapter.char_start) ?? 0,
+      endOffset: offsets.get(chapter.subtree_end) ?? text.length,
+      charStart: chapter.char_start,
+      label: cleanHeadingText(chapter.title) || "未命名章节",
+      level: chapter.level,
+      headingIndex: chapter.heading_index ?? undefined,
+      chapterIndex,
+    }));
+  }
 
   const sections: DocumentSection[] = [];
   const lines = text.split(/\r?\n/);

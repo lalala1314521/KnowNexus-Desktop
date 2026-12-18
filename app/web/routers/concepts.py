@@ -118,18 +118,23 @@ def undo_merge_concepts(merge_id: str):
 
 @router.get("/concepts/{concept_id}")
 def get_concept(concept_id: str):
-    concept = repository.get_concept(concept_id)
-    if not concept:
-        raise ApiError("概念不存在", status=404)
-    from app.services.galaxy_snapshot import exploration_links
+    from app.services.galaxy_snapshot import exploration_snapshot
 
-    links, truncated = exploration_links(concept_id)
-    return ok({
-        "concept": concept,
-        "mentions": repository.list_concept_mentions(concept_id),
-        "links": links,
-        "links_truncated": truncated,
-    })
+    with exploration_snapshot(concept_id) as (conn, links, truncated):
+        concept = repository.get_concept(concept_id, conn=conn, current_only=True)
+        if not concept:
+            # A historical deep link may still resolve the identity, without
+            # attributing any of its obsolete mentions to the current dataset.
+            concept = repository.get_concept(concept_id, conn=conn)
+            if not concept:
+                raise ApiError("概念不存在", status=404)
+            concept["mention_count"] = 0
+        return ok({
+            "concept": concept,
+            "mentions": repository.list_concept_mentions(concept_id, conn=conn),
+            "links": links,
+            "links_truncated": truncated,
+        })
 
 
 @router.delete("/concepts/{concept_id}")

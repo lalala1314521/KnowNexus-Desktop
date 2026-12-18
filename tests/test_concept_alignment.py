@@ -344,6 +344,98 @@ class ConceptAlignmentTestCase(ConceptDbTestCase):
         repository.archive_source(source["id"])
         self.assertEqual(client.get("/api/v1/galaxy").json()["data"]["links"], [])
 
+    def test_revising_source_removes_historical_projection_but_preserves_graph(self):
+        from app.memory.repos import source_repo
+        from app.memory.repos.galaxy_snapshot_repo import SnapshotConflict
+        from app.services import galaxy_snapshot
+
+        text = "# 关系\n甲关联乙。"
+        source, version, graph = self._create_source_graph("历史", text)
+        link_id, _, _ = self._add_global_pair_and_source_relation(graph, text, "甲关联乙")
+        init_db()  # Existing installs must survive reinitialization.
+        client = TestClient(app)
+        original = client.get(f"/api/v1/sources/{source['id']}/versions/{version['id']}/content").json()["data"]
+        self.assertEqual(original["version"]["structure"]["chapters"][0]["title"], "关系")
+        before = galaxy_snapshot.legacy_galaxy()
+        self.assertEqual(len(before["links"]), 2)
+        self.assertEqual(len(before["concepts"]), 2)
+        self.assertFalse(repository.get_graph(graph)["excluded_from_galaxy"])
+        source_repo.append_revision(source["id"], version["id"], "新版不再提及", kind="edit")
+        after = galaxy_snapshot.legacy_galaxy()
+        self.assertEqual(after["concepts"], [])
+        self.assertEqual(after["links"], [])
+        self.assertEqual(after["coverage"]["concepts_total"], 0)
+        self.assertEqual(after["totals"]["stored_concepts"], 2)
+        self.assertEqual(after["totals"]["outdated_graph_count"], 1)
+        from app.memory.repos.domain_refresh_repo import capture_domain_input
+        from app.memory.database import get_connection
+        from contextlib import closing
+
+        with closing(get_connection()) as conn:
+            conn.execute("BEGIN")
+            inputs = capture_domain_input(conn, database_path=self.db_path)
+            self.assertFalse(inputs.concepts)
+            self.assertFalse(inputs.links)
+        self.assertEqual(galaxy_snapshot.page_concepts(after["snapshot"])["items"], [])
+        self.assertGreater(after["snapshot"]["semantic_revision"], before["snapshot"]["semantic_revision"])
+        with self.assertRaises(SnapshotConflict):
+            galaxy_snapshot.page_concepts(before["snapshot"])
+        for concept in before["concepts"]:
+            detail = client.get(f"/api/v1/concepts/{concept['id']}").json()["data"]
+            self.assertEqual(detail["links"], [])
+            self.assertEqual(detail["mentions"], [])
+            self.assertEqual(detail["concept"]["mention_count"], 0)
+            same = client.get(f"/api/v1/concepts/{concept['id']}/path/{concept['id']}").json()["data"]
+            self.assertEqual(same["path"], [])
+        self.assertFalse(repository.list_concept_link_source_evidence(link_id))
+        saved = repository.get_graph(graph)
+        self.assertTrue(saved["excluded_from_galaxy"])
+        self.assertEqual(saved["source_version_id"], version["id"])
+        self.assertEqual(saved["raw_content"], text)
+        self.assertEqual(len(repository.list_graph_relations(graph)), 1)
+
+    def test_automatic_link_requires_current_mentions_even_when_same_concept_returns(self):
+        from app.memory.repos import concept_link_repo, source_repo
+        from app.services import galaxy_snapshot
+
+        source, version, first = self._create_source_graph("第一份资料", "甲概念")
+        _, _, other = self._create_source_graph("另一份资料", "乙概念")
+        a = repository.create_concept("甲概念")
+        b = repository.create_concept("乙概念")
+
+        def mention(graph, concept, label):
+            node = repository.add_node(graph, label)
+            repository.update_node(node, concept_id=concept)
+            return {"node_id": node, "graph_id": graph, "concept_id": concept, "label": label}
+
+        left = mention(first, a, "甲概念")
+        right = mention(other, b, "乙概念")
+        created = concept_link_repo.ensure_generated_concept_link(
+            a, b, confidence=0.97, expected_mentions=[left, right],
+        )
+        self.assertTrue(created["created"])
+        self.assertEqual(len(galaxy_snapshot.legacy_galaxy()["links"]), 1)
+        current = source_repo.append_revision(source["id"], version["id"], "甲概念 新版", kind="edit")
+        new_graph = repository.create_graph(
+            title="新版", graph_type="markdown", source_id=source["id"], source_version_id=current["id"],
+        )
+        new_left = mention(new_graph, a, "甲概念")
+        updated = galaxy_snapshot.legacy_galaxy()
+        self.assertEqual(len(updated["concepts"]), 2)
+        self.assertEqual(updated["links"], [])
+        self.assertEqual(galaxy_snapshot.find_path(updated["snapshot"], a, b)["path"], [])
+        self.assertEqual([m["graph_id"] for m in repository.list_concept_mentions(a)], [new_graph])
+        self.assertEqual(next(c for c in updated["concepts"] if c["id"] == a)["mention_count"], 1)
+        rechecked = concept_link_repo.ensure_generated_concept_link(
+            a, b, confidence=0.97, expected_mentions=[new_left, right],
+        )
+        self.assertFalse(rechecked["created"])
+        restored = galaxy_snapshot.legacy_galaxy()
+        self.assertEqual([link["id"] for link in restored["links"]], [created["link_id"]])
+        self.assertEqual(len(galaxy_snapshot.find_path(restored["snapshot"], a, b)["path"]), 2)
+        repository.archive_source(source["id"])
+        self.assertEqual(galaxy_snapshot.legacy_galaxy()["links"], [])
+
     def test_galaxy_and_knowledge_path(self):
         graph_a = repository.create_graph(title="笔记A", graph_type="markdown")
         repository.add_node(graph_a, "梯度下降", note="沿负梯度方向更新参数")

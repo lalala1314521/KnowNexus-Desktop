@@ -8,6 +8,7 @@ from typing import Any
 
 from app.config import config
 from app.prompts.graph_gen import GRAPH_RELATION_AUDIT_PROMPT
+from app.services.knowledge_contract import _normalize_evidence
 from app.services.llm import get_llm, invoke_structured
 
 MAX_AUDIT_RELATIONS = 120
@@ -31,21 +32,11 @@ def _source_window(source: str, evidence: list[dict[str, Any]]) -> str:
     windows: list[str] = []
     seen: set[tuple[int, int]] = set()
     for item in evidence:
-        quote = str(item.get("quote") or item.get("text") or "").strip()
-        start = item.get("start")
-        end = item.get("end")
-        if (
-            isinstance(start, int) and isinstance(end, int)
-            and 0 <= start <= end <= len(source)
-            and source[start:end] == quote
-        ):
-            quote_start, quote_end = start, end
-        else:
-            quote_start = source.find(quote) if quote else -1
-            if quote_start < 0:
-                windows.append(f"[引文无法定位到原文] {quote}")
-                continue
-            quote_end = quote_start + len(quote)
+        spans = _normalize_evidence(item, source, [], "evidence")
+        if not spans or not spans[0]["valid"]:
+            windows.append(f"[引文无法定位到原文] {item.get('quote') or item.get('text') or ''}")
+            continue
+        quote_start, quote_end = spans[0]["start"], spans[0]["end"]
         window_start = max(0, quote_start - CONTEXT_RADIUS)
         window_end = min(len(source), quote_end + CONTEXT_RADIUS)
         span = (window_start, window_end)

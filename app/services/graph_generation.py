@@ -322,7 +322,7 @@ def _generate_single_shot(content: str, output_format: str, llm, directives: str
 
 def _enrich_node_payloads(mermaid: str, content: str, llm) -> str:
     """从 Mermaid + 源内容用一次 LLM 调用补全节点详情 JSON 数组。"""
-    if llm is None or not mermaid:
+    if llm is None or not mermaid or len(mermaid) + len(content) > config.MAX_CONTENT_LENGTH:
         return ""
     prompt = (
         "下面是已生成的 Mermaid 脉络图与源内容。请为图中的每个节点补充详情，"
@@ -335,7 +335,7 @@ def _enrich_node_payloads(mermaid: str, content: str, llm) -> str:
         "只输出 JSON。\n\nMermaid:\n{mermaid}\n\n源内容:\n{content}"
     )
     data = invoke_structured(
-        prompt.format(mermaid=mermaid[:4000], content=content[:6000]),
+        prompt.format(mermaid=mermaid, content=content),
         llm=llm,
         retries=1,
     )
@@ -475,17 +475,14 @@ def _merge_pending_relation_candidates(
         existing_index = positions.get(identity)
         if existing_index is not None:
             current = merged[existing_index]
-            known_quotes = {
-                str(item.get("quote") or "") for item in current.get("evidence", [])
-                if isinstance(item, dict)
-            }
-            evidence = current.get("evidence") if isinstance(current.get("evidence"), list) else []
-            incoming_evidence = relation.get("evidence") if isinstance(relation.get("evidence"), list) else []
-            for item in incoming_evidence:
-                quote = str(item.get("quote") or "") if isinstance(item, dict) else str(item or "")
-                if quote and quote not in known_quotes:
-                    evidence.append(item if isinstance(item, dict) else {"quote": quote})
-                    known_quotes.add(quote)
+            evidence = []
+            for candidate in (current, relation):
+                items = candidate.get("evidence") or []
+                for item in items if isinstance(items, list) else [items]:
+                    span = item if isinstance(item, dict) else {"quote": str(item)}
+                    key = (span.get("quote"), span.get("start"), span.get("end"))
+                    if not any((e.get("quote"), e.get("start"), e.get("end")) == key for e in evidence):
+                        evidence.append(span)
             current["evidence"] = evidence
             continue
         relation_id = str(relation.get("id") or "").strip()
@@ -509,6 +506,8 @@ def _generation_pipeline_fingerprint() -> str | None:
     try:
         from app.graph import mermaid_parser
         from app.prompts import relation_claims
+        from app.memory import source_structure
+        from app.services import knowledge_contract
         from app.services import chunking as chunking_service
         from app.services import longtext as longtext_service
         from app.services import relation_claim_pipeline as relation_service
@@ -526,11 +525,20 @@ def _generation_pipeline_fingerprint() -> str | None:
             longtext_service._extract_chunk_payload,
             longtext_service._parallel_extract_payloads,
             longtext_service._merge_extractions,
+            longtext_service._ground_chunk,
+            longtext_service._merge_spans,
+            longtext_service._representative,
+            knowledge_contract._normalize_evidence,
+            knowledge_contract.has_qualified_cause,
+            longtext_service._fallback_mermaid,
             longtext_service._merge_key_points,
             longtext_service.map_reduce,
             longtext_service.prepare_book_payload,
             chunking_service.chunk_content,
-            chunking_service._window_end,
+            source_structure.window_ranges,
+            source_structure._paragraph_end,
+            source_structure.chapter_ranges,
+            chunking_service.select_chapters,
             chunking_service.detect_chapters,
             chunking_service.classify_content,
             relation_service._source_windows,
@@ -555,6 +563,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             ).hexdigest()
         policy = {
             "schema_version": "graph-generation-pipeline/v1",
+            "source_structure_revision": source_structure.STRUCTURE_REVISION,
             "knowledge_contract_version": KNOWLEDGE_CONTRACT_VERSION,
             "prompts": {
                 "graph": GRAPH_GEN_PROMPT,
@@ -700,16 +709,12 @@ def _revalidate_cache_result(
             if not _chunk_spans_match(chunks, content):
                 return None, "long_text_chunk_shape_invalid"
     elif tier == "L":
-        from app.services.chunking import detect_chapters
+        from app.services.chunking import detect_chapters, select_chapters
 
         chapters = snapshot.get("chapter_payloads")
         if not isinstance(chapters, list) or not chapters:
             return None, "chapter_payload_shape_invalid"
-        detected = detect_chapters(content)
-        expected = (
-            [detected[index] for index in selected_chapters if 0 <= index < len(detected)]
-            if selected_chapters else detected
-        )
+        expected = select_chapters(detect_chapters(content), selected_chapters)
         if len(chapters) != len(expected):
             return None, "chapter_coverage_mismatch"
         for index, (chapter, source_chapter) in enumerate(zip(chapters, expected)):
@@ -1177,6 +1182,12 @@ def save_generated_graph(
     content = content or ""
     graph_type = _detect_graph_type(mermaid)
     title = _derive_graph_title(content, source_name)
+    if chapter_payloads and (
+        chapter_payloads[0].get("char_start") != 0 or chapter_payloads[-1].get("char_end") != len(content)
+        or any(a.get("char_end") != b.get("char_start") for a, b in zip(chapter_payloads, chapter_payloads[1:]))
+    ):
+        scope = chapter_payloads[0].get("title") or "所选章节"
+        title = f"{source_name[:40]} · {scope}"[:80] if source_name else scope[:80]
     begin_generation_commit()
     try:
         source_id, source_version_id = ensure_generation_source(
