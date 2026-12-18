@@ -1601,7 +1601,8 @@ def answer_question(
     emit({
         "type": "thought",
         "tool_name": "synthesize_answer",
-        "text": "证据不足，已停止推断" if gate.decision else f"调用模型综合推理（{active_model} · {effort_label}）…",
+        "text": ("已按原文核对常规服务时段" if gate.decision == "schedule" else
+                 "证据不足，已停止推断" if gate.decision else f"调用模型综合推理（{active_model} · {effort_label}）…"),
         "detail": (f"已核对 {len(sources)} 份本轮依据，未调用模型" if gate.decision else
                    f"上下文约 {est_prompt_tokens:,} / {context_window:,} tok · {len(sources)} 份依据"),
         "tokens": context_usage["prompt_tokens"],

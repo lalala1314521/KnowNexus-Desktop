@@ -559,6 +559,8 @@ def _generation_pipeline_fingerprint() -> str | None:
             evidence_selection.local_fences,
             evidence_selection.candidates,
             evidence_selection.distribute,
+            evidence_selection._coverage_rows,
+            evidence_selection._rank_coverage,
             evidence_selection.coverage_points,
             evidence_selection.select,
             evidence_selection.materialize,

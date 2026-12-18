@@ -71,6 +71,57 @@ def _facts(clause: str):
         yield (clause[:match.start()], action, clause[match.end():]), match[0] in {"允许", "可以", "支持", "接受"}
 
 
+def regular_schedule(question: str, passages: list[Passage]) -> str:
+    """Answer only a single explicit weekend query with an exclusive weekday rule."""
+    if len(passages) != 1:
+        return ""
+    query = _clean(question)
+    days = re.findall(r"周[六日]", query)
+    if len(days) != 1 or not re.search(r"吗|能否|是否|可否", query):
+        return ""
+    body = passages[0].text
+    if re.search(r"[本上下这今明]周|节假|调休", query):
+        return ""
+    if re.search(r"除外|例外|另行|加场|特殊|另外|调休|补班|节假|临时|暂停|可能|预计", body):
+        return ""
+    for sentence in re.finditer(r"([^。！？!?\n；;]+)[。；;]?", body):
+        raw = sentence[1]
+        rule = re.fullmatch(
+            r"([\u4e00-\u9fff]{2,18}?)(?:仅|只)在工作日(?:上午|下午|晚上)?"
+            r"(?:提供|供应|办理|开放)([\u4e00-\u9fff]{2,10})", _clean(raw)
+        )
+        if not rule:
+            continue
+        subject, service = rule.groups()
+        if body.count(service) != 1 or not re.fullmatch(
+            re.escape(subject) + r"(?:什么时候|何时|哪天)?(?:提供|供应|办理|开放)?"
+            + re.escape(service) + r"[，,]?周[六日](?:能否|是否|可否|能|可以|还有|有|能不能)"
+            r"(?:吃到|参加|提供|办理|使用|供应|去|用)?(?:吗|呢)?[？?]?", query
+        ):
+            continue
+        return (f"按资料所列的常规安排，{days[0]}不在{service}的服务时段内。"
+                "若当天调为工作日，需另行确认。\n\n> " + sentence[0].strip())
+    return ""
+
+
+def _statements(text: str, query: str):
+    """Resolve only explicit adjacent venue references in the same passage."""
+    previous = ""
+    end = previous_start = -1
+    for sentence in re.finditer(r"[^。！？!?；;\n]+", text):
+        raw = sentence[0].strip()
+        ref = re.match(r"该([馆站校店院园])", raw)
+        if ref and previous and sentence.start() == end and not _TIME.search(previous) and not _PERIOD.search(previous):
+            entity = re.fullmatch(r"([\u4e00-\u9fff]{1,15}?" + ref[1] + r")(?:位于|坐落于|设在)[^，,]{1,30}", previous)
+            if entity and entity[1] in query and not re.search(r"以及|与|和|及|、", entity[1]):
+                yield entity[1] + raw[2:], text[previous_start:sentence.end()].strip()
+                previous = ""
+                continue
+        previous_start, end = sentence.start(), sentence.end() + 1
+        previous = raw if text[sentence.end():end] == "。" else ""
+        yield raw, raw
+
+
 def disagreement(question: str, passages: list[Passage], normalize: _Normalize) -> str:
     """Report incompatible claims, without choosing a winner by retrieval rank."""
     if len({p.identity for p in passages}) < 2 or re.search(r"分别|比较|相差|对比|区别", question):
@@ -80,11 +131,10 @@ def disagreement(question: str, passages: list[Passage], normalize: _Normalize) 
     seen = {}
     for p in passages:
         # Keep comma-separated time qualifiers with their statements.
-        for raw in re.split(r"[。！？!?；;\n]", p.text):
-            raw = raw.strip()
+        for statement, raw in _statements(p.text, query):
             if not 4 <= len(raw) <= 220:
                 continue
-            for key, value in _facts(normalize(raw)):
+            for key, value in _facts(normalize(statement)):
                 head, _, tail = key
                 subject = head + tail
                 if len(subject) < 4 or len(_terms(subject) & terms) < 2:
@@ -133,6 +183,50 @@ def _contradiction(claim: str, original: str) -> bool:
             if not re.search(r"禁止|未|不|无|严禁|否", claim):
                 return True
     return False
+
+
+_EXCLUSIVE = re.compile(r"只能|只可|只允许|只接受|仅可|仅限|仅能|唯一|必须通过|仅通过")
+_CHANNEL = re.compile(r"线上|网上|网络|线下|现场|窗口|电话|邮件|邮寄|短信|微信|小程序")
+_DENIAL = re.compile(r"(?:不支持|不提供|不包含|不具备|没有提供|没有包含)(.{2,})")
+_SCOPE = re.compile(r"全局|跨[\u4e00-\u9fff]{1,4}?(?=搜索|检索|查询|同步|复制|导出|导入)|批量|离线|在线|远程|自动")
+_OPERATION = re.compile(r"搜索|检索|查询|同步|复制|导出|导入")
+_OUTCOME = re.compile(r"(?:一定|必然|保证|肯定|确保)(?:会|能|可以|被)?(录取|通过|获批|成功|入选|中签)")
+
+
+def _overstates(claim: str, indexed: list[tuple[str, str, set[str]]]) -> bool:
+    """Mention of a channel is not support for its exclusivity or guaranteed success."""
+    if re.search(r"并非|不是|不代表|不意味|不保证|未必|无法|不能|不一定|不确定|是否|不等于|不表示|尚未|没有说|未说明|不必|不限", claim):
+        return False
+    # A positive description of one mode does not rule out other modes.
+    denial = _DENIAL.search(claim)
+    if denial and _OPERATION.search(denial[1]):
+        for part in re.split(r"或|以及|、", denial[1]):
+            scope, operation = _SCOPE.search(part), _OPERATION.search(part)
+            if not scope or not operation:
+                continue
+            if not any(
+                (negative := _DENIAL.search(segment)) and scope[0] in negative[1]
+                and operation[0] in negative[1]
+                for _, text, _ in indexed for segment in _CLAUSE.split(text)
+                if not re.search(r"并非|不是|无法确定|未说明|不代表|是否", segment)
+            ):
+                return True
+    outcome = _OUTCOME.search(claim)
+    if outcome and any(
+        outcome[1] in text and re.search(r"不保证|不代表|不一定|不能保证|不等于|不意味", text)
+        for _, text, _ in indexed
+    ):
+        return True
+    channels = set(_CHANNEL.findall(claim))
+    if not channels or not _EXCLUSIVE.search(claim):
+        return False
+    action = re.search(r"报名|登记|支付|申请|领取|预约|提交|办理|购票|缴费|注册", claim)
+    return not any(
+        _EXCLUSIVE.search(text) and set(_CHANNEL.findall(text)) == channels
+        and (action[0] in text if action else bool(_terms(claim) & _terms(text) - channels))
+        and not re.search(r"并非|不是|不只|不限|不仅|不必|未必|无法", text)
+        for _, text, _ in indexed
+    )
 
 
 def review(question: str, answer: str, body: str, normalize: _Normalize) -> str:
@@ -185,7 +279,14 @@ def review(question: str, answer: str, body: str, normalize: _Normalize) -> str:
         polarity = score >= 1 and _contradiction(claim, original)
         if not polarity and "互相" in claim:
             polarity = any("互不" in t and _contradiction(claim, t) for _, t, _ in indexed)
-        if not (unsupported or swapped or causal or polarity):
+        if (not causal and not _UNCERTAIN.search(claim)
+                and re.search(r"导致|造成|引起|归因于|得益于|是因为", claim)
+                and re.search(r"此后|随后|之后|此前|后来|同期|与此同时", body)
+                and not any(re.search(r"导致|造成|引起|归因于|得益于|因为", text)
+                            and not _UNCERTAIN.search(text) and len(words & terms) >= 2
+                            for _, text, words in indexed)):
+            causal = True
+        if not (unsupported or swapped or causal or polarity or _overstates(claim, indexed)):
             continue
         # Return a coherent evidence-only answer rather than leaking an
         # unchecked prefix or deleting just the negation from a sentence.

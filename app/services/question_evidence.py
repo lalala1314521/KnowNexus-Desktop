@@ -121,6 +121,9 @@ def assess(question: str, sources: list[dict]) -> EvidenceCheck:
     conflict = answer_facts.disagreement(question, passages, _canonical) if _QUESTION.search(question) else ""
     if conflict:
         return EvidenceCheck(decision="conflict", answer=conflict)
+    schedule = answer_facts.regular_schedule(question, passages)
+    if schedule:
+        return EvidenceCheck(decision="schedule", answer=schedule)
     if not _QUESTION.search(question):
         return EvidenceCheck(body=body)
     if (re.search(r"最终|确切|哪(?:条|份|个).{0,6}(?:正确|准确|可信)|到底", question)
