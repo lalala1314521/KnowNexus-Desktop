@@ -201,16 +201,22 @@ class Phase5TestCase(unittest.TestCase):
         original = config.DEEPSEEK_API_KEY
         config.DEEPSEEK_API_KEY = ""
         try:
-            graph_id = repository.create_graph(title="问答降级", graph_type="markdown")
-            repository.add_node(graph_id, "监督学习", note="使用带标签数据训练")
+            from app.services.source_storage import persist_source
+            from app.services.source_index import ensure_source_index
+
+            doc = persist_source(source_type="text", title="问答降级", source_name="问答降级",
+                                 content="监督学习使用带标签数据训练。", parse_status="ready")
+            ensure_source_index(doc["version"]["id"])
             response = self.client.post(
                 "/api/v1/ask",
-                json={"question": "什么是监督学习？", "use_database": True, "thread_id": "api-thread"},
+                json={"question": "什么是监督学习？", "use_database": True, "thread_id": "api-thread",
+                      "web_fallback": False, "source_version_ids": [doc["version"]["id"]]},
             )
         finally:
             config.DEEPSEEK_API_KEY = original
         self.assertEqual(response.status_code, 200)
         self.assertIn("已收录知识", response.json()["data"]["answer"])
+        self.assertIn("监督学习使用带标签数据训练。", response.json()["data"]["answer"])
         self.assertIn("## 直接回答", response.json()["data"]["answer"])
         self.assertIn("未完成跨资料综合", response.json()["data"]["answer"])
         self.assertIn("不能据此给出超出原文", response.json()["data"]["answer"])
@@ -222,19 +228,18 @@ class Phase5TestCase(unittest.TestCase):
     def test_ask_prompt_requires_explanatory_answer_contract(self):
         from app.services.knowledge import _ASK_SYSTEM
 
-        self.assertIn("## 直接回答", _ASK_SYSTEM)
-        self.assertIn("## 理解路径", _ASK_SYSTEM)
-        self.assertIn("## 边界与例子", _ASK_SYSTEM)
-        self.assertIn("## 依据", _ASK_SYSTEM)
-        self.assertIn("填空题", _ASK_SYSTEM)
-        self.assertIn("不同章节不要重复同一事实", _ASK_SYSTEM)
-        self.assertIn("300-600 个中文字", _ASK_SYSTEM)
-        self.assertIn("只有用户要求深入展开时才更长", _ASK_SYSTEM)
+        # The current contract varies length with the evidence. A fixed
+        # outline and word quota would force padding for missing facts.
+        for requirement in (
+            "先给直接结论", "条件、证据边界和对象差异", "填空题", "不要固定章节",
+            "具体事实", "明确其余缺口", "目录或列表", "固定版本", "相应主张准确对应",
+        ):
+            self.assertIn(requirement, _ASK_SYSTEM)
 
     def test_ask_thread_carries_bounded_context_and_can_be_cleared(self):
         calls = []
 
-        def fake_ask(question, context, conversation_context=""):
+        def fake_ask(question, context, conversation_context="", **kwargs):
             calls.append((question, context, conversation_context))
             return f"回答：{question}"
 
@@ -272,11 +277,11 @@ class Phase5TestCase(unittest.TestCase):
 
         queries = []
 
-        def fake_context(query, source_version_ids=None, context_budget=8000):
+        def fake_context(query, source_version_ids=None, context_budget=8000, *, source_scope_id=None):
             queries.append(query)
-            return f"证据：{query}", [{"type": "node", "id": query, "title": query, "context_excerpt": f"证据：{query}"}]
+            return f"证据：{query}", [{"type": "node", "id": query, "title": query, "context_excerpt": f"证据：{query}"}], {}
 
-        with patch.object(knowledge, "build_knowledge_context", side_effect=fake_context), \
+        with patch.object(knowledge, "build_knowledge_context_detailed", side_effect=fake_context), \
                 patch.object(knowledge, "ask_llm", return_value="结构化回答"):
             result = answer_question(
                 "监督学习和过拟合有什么关系？",
@@ -291,7 +296,7 @@ class Phase5TestCase(unittest.TestCase):
         self.assertEqual(result["retrieval_queries"], queries)
         self.assertEqual(len(result["sources"]), len(set(queries)))
 
-    def test_ask_chunk_source_exposes_reproducible_locator(self):
+    def test_ask_chunk_without_version_does_not_claim_reproducible_offsets(self):
         graph_id = repository.create_graph(title="泛化材料", graph_type="markdown")
         repository.save_content_chunks(graph_id, [{
             "chunk_index": 2,
@@ -307,8 +312,8 @@ class Phase5TestCase(unittest.TestCase):
         self.assertEqual(chunk_source["locator"], {
             "kind": "content_chunk",
             "chunk_index": 2,
-            "char_start": 120,
-            "char_end": 143,
+            # Raw graph offsets cannot be replayed without a verified source version.
+            "locator_status": "unverified",
         })
 
     def test_ask_context_deduplicates_same_graph_text_and_prefers_exact_chunk(self):
@@ -430,6 +435,8 @@ class Phase5TestCase(unittest.TestCase):
             "turn_count": 1,
             "retrieval_queries": ["范围验证"],
             "source_version_ids": [version["id"]],
+            "source_scope_id": None,
+            "retrieval_diagnostics": {},
         }
         with patch.object(knowledge_router, "answer_question", return_value=answer) as ask:
             response = self.client.post(
@@ -456,7 +463,8 @@ class Phase5TestCase(unittest.TestCase):
             "/api/v1/ask",
             json={"question": "范围验证", "source_version_ids": ["missing-version"]},
         )
-        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.status_code, 409, invalid.text)
+        self.assertFalse(invalid.json()["ok"])
 
     def test_ask_cancel_interrupts_async_model_and_does_not_store_turn(self):
         import asyncio
@@ -777,11 +785,11 @@ class Phase5TestCase(unittest.TestCase):
 
         queries = []
 
-        def fake_context(query, source_version_ids=None, context_budget=8000):
+        def fake_context(query, source_version_ids=None, context_budget=8000, *, source_scope_id=None):
             queries.append(query)
-            return f"证据：{query}", [{"type": "node", "id": query, "title": query, "context_excerpt": f"证据：{query}"}]
+            return f"证据：{query}", [{"type": "node", "id": query, "title": query, "context_excerpt": f"证据：{query}"}], {}
 
-        with patch.object(knowledge, "build_knowledge_context", side_effect=fake_context), \
+        with patch.object(knowledge, "build_knowledge_context_detailed", side_effect=fake_context), \
                 patch.object(knowledge, "ask_llm", return_value="结构化回答"):
             result = answer_question(
                 "监督学习是什么？它与过拟合有什么关系？",
@@ -801,7 +809,7 @@ class Phase5TestCase(unittest.TestCase):
         context_calls = []
         model_contexts = []
 
-        def fake_context(query, source_version_ids=None, context_budget=8000):
+        def fake_context(query, source_version_ids=None, context_budget=8000, *, source_scope_id=None):
             context_calls.append((query, context_budget))
             marker = f"证据<{query}>"
             target_length = min(context_budget, 7800 if query == "完整问题" else context_budget)
@@ -812,14 +820,14 @@ class Phase5TestCase(unittest.TestCase):
                 "id": query,
                 "title": query,
                 "context_excerpt": context,
-            }]
+            }], {}
 
         def capture_answer(_question, context, **_kwargs):
             model_contexts.append(context)
             return "结构化回答"
 
         with patch.object(knowledge, "retrieval_queries", return_value=retrieval_queries), \
-                patch.object(knowledge, "build_knowledge_context", side_effect=fake_context), \
+                patch.object(knowledge, "build_knowledge_context_detailed", side_effect=fake_context), \
                 patch.object(knowledge, "ask_llm", side_effect=capture_answer):
             result = answer_question(
                 "总问题",
@@ -847,7 +855,7 @@ class Phase5TestCase(unittest.TestCase):
         retrieval_queries = ["完整问题", "子问题一", "子问题二"]
         model_contexts = []
 
-        def fake_context(query, source_version_ids=None, context_budget=8000):
+        def fake_context(query, source_version_ids=None, context_budget=8000, *, source_scope_id=None):
             source_a = {
                 "type": "chunk",
                 "id": "chunk-a",
@@ -864,14 +872,14 @@ class Phase5TestCase(unittest.TestCase):
                 selected = [source_a, source_b]
             else:
                 selected = [source_b]
-            return "\n\n".join(source["context_excerpt"] for source in selected), selected
+            return "\n\n".join(source["context_excerpt"] for source in selected), selected, {}
 
         def capture_answer(_question, context, **_kwargs):
             model_contexts.append(context)
             return "结构化回答"
 
         with patch.object(knowledge, "retrieval_queries", return_value=retrieval_queries), \
-                patch.object(knowledge, "build_knowledge_context", side_effect=fake_context), \
+                patch.object(knowledge, "build_knowledge_context_detailed", side_effect=fake_context), \
                 patch.object(knowledge, "ask_llm", side_effect=capture_answer):
             result = answer_question(
                 "总问题",
@@ -904,7 +912,7 @@ class Phase5TestCase(unittest.TestCase):
         self.assertEqual(len(context), 24)
         self.assertEqual(len(sources), 1)
         self.assertEqual(sources[0]["context_excerpt"], context)
-        self.assertEqual(sources[0]["snippet"], context[:240])
+        self.assertEqual(sources[0]["snippet"], context.partition("\n")[2][:240])
 
     def test_ask_drops_web_citations_cut_from_final_model_context(self):
         from app.services import knowledge
@@ -945,7 +953,8 @@ class Phase5TestCase(unittest.TestCase):
             )
 
         self.assertEqual(len(model_contexts), 1)
-        self.assertEqual(len(model_contexts[0]), 14000)
+        self.assertLessEqual(len(model_contexts[0]), 14000)
+        self.assertEqual(model_contexts[0], "## 联网搜索结果\n" + first_part)
         self.assertIn(first_part, model_contexts[0])
         self.assertNotIn(second_part, model_contexts[0])
         self.assertEqual([source["url"] for source in result["sources"]], ["https://example.com/a"])

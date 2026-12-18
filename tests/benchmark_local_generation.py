@@ -14,12 +14,14 @@ from langchain_core.messages import AIMessage
 
 
 class LocalModel:
-    model_name = "Qwen3-4B-Instruct-2507-Q4_K_M"
     context_window = 16384
     max_tokens = 2048
 
     def __init__(self, port):
         self.url = f"http://127.0.0.1:{port}"
+        models = httpx.get(self.url + "/v1/models", timeout=10, trust_env=False)
+        models.raise_for_status()
+        self.model_name = models.json()["data"][0]["id"]
         self.calls = []
         self.lock = threading.Lock()
 
@@ -34,6 +36,8 @@ class LocalModel:
             }, timeout=240, trust_env=False)
             r.raise_for_status()
             data = r.json()
+            if data["model"] != self.model_name:
+                raise ValueError("model changed during benchmark")
             choice = data["choices"][0]
             self.calls.append({
                 "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
@@ -122,7 +126,8 @@ def compare(paths, samples):
         if set(rows) != set(by_id):
             raise ValueError("incomplete run")
         total = {k: sum(row[k] for row in rows.values()) for k in rows["long"]}
-        runs.append({"samples": rows, "total": total})
+        gold = {k: total[k] - rows["long"][k] for k in total}
+        runs.append({"samples": rows, "gold_samples": gold, "total": total})
     if len(models) != 1:
         raise ValueError("expected one model across both runs")
     print(json.dumps({"model": models.pop(), "before": runs[0], "after": runs[1]}, ensure_ascii=False))

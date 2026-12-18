@@ -25,7 +25,7 @@ from app.memory.repository import (
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.memory.repos import generation_cache_repo
 from app.prompts.graph_gen import GRAPH_GEN_PROMPT
-from app.services import generation_cache
+from app.services import evidence_context, generation_cache
 from app.services.chunking import chunk_content, classify_content
 from app.services.llm import (
     clear_last_llm_error,
@@ -323,6 +323,9 @@ def _generate_single_shot(content: str, output_format: str, llm, directives: str
         output["knowledge_contract"] = _extract_knowledge_contract(
             text, output["node_payloads"],
         )
+    contract = output.get("knowledge_contract")
+    if isinstance(contract, dict):
+        output["knowledge_contract"] = evidence_context.restore_single_contract(contract, content)
     if output_format == "mermaid":
         output["graph_markdown"] = ""
     elif output_format == "markdown":
@@ -549,6 +552,16 @@ def _generation_pipeline_fingerprint() -> str | None:
             longtext_service._parallel_extract_payloads,
             longtext_service._merge_extractions,
             longtext_service._ground_chunk,
+            evidence_context.restore_single_contract,
+            evidence_context.restore_points,
+            evidence_context._restore_point,
+            evidence_context.Sentences.split,
+            evidence_context.Sentences.containing,
+            evidence_context.Sentences.linked,
+            evidence_context.Sentences.expand,
+            evidence_context._extractive,
+            evidence_context._subject_matches,
+            evidence_context._directory,
             longtext_service._verify_quantities,
             longtext_service._quantities,
             longtext_service._merge_spans,
@@ -590,6 +603,14 @@ def _generation_pipeline_fingerprint() -> str | None:
             "schema_version": "graph-generation-pipeline/v1",
             "source_structure_revision": source_structure.STRUCTURE_REVISION,
             "knowledge_contract_version": KNOWLEDGE_CONTRACT_VERSION,
+            "evidence_context": {
+                "patterns": [(pattern.pattern, pattern.flags) for pattern in (
+                    evidence_context._BOUNDARY, evidence_context._CONTINUATION,
+                    evidence_context._PROPOSITION, evidence_context._LIST_ITEM,
+                )],
+                "max_statement": evidence_context._MAX_STATEMENT,
+                "max_node_additions": evidence_context._MAX_NODE_ADDITIONS,
+            },
             "prompts": {
                 "graph": GRAPH_GEN_PROMPT,
                 "select": hierarchical_reduce.SELECT,

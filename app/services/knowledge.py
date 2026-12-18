@@ -24,6 +24,7 @@ from app.memory.repos.source_scope_repo import (
     validate_source_version_ids,
 )
 from app.services import source_index
+from app.services.evidence_context import Sentences
 from app.services.token_budget import check_messages, model_budget
 from app.services.llm import (
     estimate_tokens,
@@ -73,7 +74,9 @@ def _normalize_thread_id(thread_id: str | None) -> str | None:
     return thread_id
 
 
-def _conversation_context_with_count(thread_id: str | None) -> tuple[str, int]:
+def _conversation_context_with_count(
+    thread_id: str | None, *, max_bytes: int | None = None, meta: dict | None = None,
+) -> tuple[str, int]:
     key = _normalize_thread_id(thread_id)
     if not key:
         return "", 0
@@ -110,7 +113,21 @@ def _conversation_context_with_count(thread_id: str | None) -> tuple[str, int]:
         f"第 {index} 轮问题：{turn['question']}\n第 {index} 轮回答：{turn['answer']}"
         for index, turn in enumerate(turns, start=1)
     ]
-    return "\n\n".join(sections)[-_ASK_HISTORY_CHARS:], len(turns)
+    history = ""
+    count = 0
+    for turn, section in zip(reversed(turns), reversed(sections)):
+        if turn.get("omitted"):
+            break
+        candidate = section + ("\n\n" + history if history else "")
+        if len(candidate) > _ASK_HISTORY_CHARS or (
+            max_bytes is not None and len(candidate.encode("utf8")) > max_bytes
+        ):
+            break
+        history = candidate
+        count += 1
+    if meta is not None:
+        meta.update(omitted=count < len(turns), last_question=turns[-1]["question"] if count else "")
+    return history, count
 
 
 def _conversation_context(thread_id: str | None) -> str:
@@ -134,7 +151,12 @@ def _remember_ask_turn(thread_id: str | None, question: str, answer: str) -> int
                 loaded = []
             turns = loaded if isinstance(loaded, list) else []
             turns = [item for item in turns if isinstance(item, dict)][-_ASK_TURN_LIMIT:]
-            turns.append({"question": question[:2000], "answer": answer[:4000]})
+            # Never save a severed answer as a complete turn or silently skip
+            # back to an older subject after an oversized exchange.
+            if len(question) + len(answer) + 32 > _ASK_HISTORY_CHARS:
+                turns.append({"question": "", "answer": "", "omitted": True})
+            else:
+                turns.append({"question": question, "answer": answer})
             turns = turns[-_ASK_TURN_LIMIT:]
             conn.execute(
                 """INSERT INTO ask_threads(thread_id, turns, updated_at)
@@ -256,7 +278,7 @@ def retrieval_queries(question: str) -> list[str]:
     for segment in segments or [base]:
         segment_base = knowledge_query(segment)
         for fragment in re.split(r"(?:和|与|及|以及|并且|分别)", segment_base):
-            fragment = re.sub(r"(?:有关系|关系|区别|差异|原理|用途|作用|是什么|是)$", "", fragment).strip()
+            fragment = re.sub(r"(?:有\s*(?:关系|区别|差异)|关系|区别|差异|原理|用途|作用|是什么|是)$", "", fragment).strip()
             if len(fragment) >= 2 and fragment not in queries:
                 queries.append(fragment)
     return queries[:5]
@@ -297,21 +319,37 @@ def _resolve_ask_scope(
     return source_version_ids, source_scope_id, resolved_fingerprint
 
 
-def _evidence_start(body: str, budget: int, query: str) -> int:
-    """Keep a matching phrase and surrounding conditions when a window must shrink."""
-    if len(body) <= budget or budget <= 0:
-        return 0
-    # Regex offsets refer to the original Unicode text, even when case folding
-    # would change its length. A semantic-only hit keeps its original start.
+def _evidence_window(body: str, budget: int, query: str) -> tuple[int, str]:
+    """Return one verbatim slice, preferring complete sentences around a hit."""
+    if budget <= 0 or len(body) <= budget:
+        return 0, body if budget > 0 else ""
+    match = None
     terms = sorted(_query_signals(query), key=lambda term: (-len(term), term))
     for term in terms[:32]:
-        if len(term) > budget:
-            continue
-        match = re.search(re.escape(term), body, re.IGNORECASE)
-        if match:
-            padding = min(budget // 3, budget - len(term))
-            return max(0, min(len(body) - budget, match.start() - padding))
-    return 0
+        if len(term) <= budget:
+            match = re.search(re.escape(term), body, re.IGNORECASE)
+            if match:
+                break
+    sentences = Sentences.split(body)
+    if not sentences.starts:
+        return 0, body[:budget]
+    start, end = match.span() if match else (sentences.starts[0], sentences.starts[0] + 1)
+    i = sentences.containing(start, end)
+    if i is None or sentences.ends[i] - sentences.starts[i] > budget:
+        padding = min(budget // 3, budget - (end - start))
+        offset = max(0, min(len(body) - budget, start - padding))
+        return offset, body[offset:offset + budget]
+
+    # Keep the antecedent of a dependent sentence first, then its limitations.
+    left = right = i
+    if sentences.linked(i) and sentences.ends[i] - sentences.starts[i - 1] <= budget:
+        left -= 1
+    while right + 1 < len(sentences.ends) and sentences.ends[right + 1] - sentences.starts[left] <= budget:
+        right += 1
+    while left and sentences.ends[right] - sentences.starts[left - 1] <= budget:
+        left -= 1
+    offset = sentences.starts[left]
+    return offset, body[offset:sentences.ends[right]]
 
 
 def _uncovered_spans(start: int, end: int, covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -382,6 +420,7 @@ def build_knowledge_context_detailed(
     context_chars = 0
     seen_contexts: dict[tuple[object, ...], int] = {}
     delivered_ranges: dict[str, list[tuple[int, int]]] = {}
+    exact_graph_bodies: set[tuple[str, str]] = set()
 
     def source_precision(source: dict) -> int:
         locator = source.get("locator") or {}
@@ -440,6 +479,14 @@ def build_knowledge_context_detailed(
                 graph_id,
                 body,
             )
+        # A graph, its local summary and an unlinked node may all repeat
+        # the exact same chunk. Keep the versioned citation for that graph.
+        if (graph_id, body) in exact_graph_bodies and (
+            source.get("type") in {"graph", "memory"}
+            or (source.get("type") == "node" and not source.get("concept_id")
+                and source.get("label") and source["label"] in body)
+        ):
+            return
         existing_index = seen_contexts.get(context_key)
         if existing_index is not None:
             existing_source = sources[existing_index]
@@ -495,13 +542,14 @@ def build_knowledge_context_detailed(
                 span[1] - span[0],
             ))
             segment = body_text[left - start:right - start]
-            offset = _evidence_start(segment, budget, query)
-            delivered_body = segment[offset:offset + budget]
+            offset, delivered_body = _evidence_window(segment, budget, query)
             if not delivered_body.strip():
                 return
             locator["char_start"] = left + offset
             locator["char_end"] = left + offset + len(delivered_body)
             covered.append((locator["char_start"], locator["char_end"]))
+            if source.get("graph_id"):
+                exact_graph_bodies.add((graph_id, delivered_body))
             source["locator"] = locator
             if "text" in source:
                 source["text"] = delivered_body[:200]
@@ -1072,8 +1120,7 @@ def _focused_evidence(passage: dict, question: str, budget: int) -> tuple[str, l
         remaining = budget - used - len(header) - (2 if sources else 0)
         if remaining <= 0:
             break
-        offset = _evidence_start(body, remaining, question)
-        excerpt = body[offset:offset + remaining]
+        offset, excerpt = _evidence_window(body, remaining, question)
         if not excerpt.strip():
             continue
         start = passage["char_start"] + window["char_start"] + offset
@@ -1095,7 +1142,12 @@ def _focused_evidence(passage: dict, question: str, budget: int) -> tuple[str, l
 
 def _ask_user_message(question: str, context: str, conversation: str) -> str:
     history = f"## 对话上下文（仅用于承接，不作为证据）\n{conversation}\n\n" if conversation else ""
-    return f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}"
+    return (
+        f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}\n\n"
+        "请直接回答用户问题。历史只用来确定追问对象。逐项回答所问的每个对象，保留原句的条件和否定，"
+        "不要把相关性说成因果。记录冲突且没有裁决依据时，先说无法确定，再列出各条记录。"
+        "若材料没有提供所问信息，只说明缺少什么，禁止猜测或复述无关数据。"
+    )
 
 
 def answer_question(
@@ -1165,7 +1217,6 @@ def answer_question(
     # Prior turns can contain claims from outside the requested passage.
     if passage is not None:
         history_key = None
-    conversation, history_turns = _conversation_context_with_count(history_key)
     active_provider, active_model = _active_model_descriptor()
     budget = model_budget(provider=active_provider, model=active_model)
 
@@ -1174,8 +1225,16 @@ def answer_question(
         # Include section headings and leave room for any Unicode code point.
         return max(0, (budget.input_limit - fixed) // 4 - 64)
 
-    history_omitted = bool(conversation and available_chars(conversation) < context_budget_limit)
-    if history_omitted:
+    # Reserve at least two thirds of the remaining input for new evidence.
+    # A configured retrieval ceiling is not a minimum that history must leave free.
+    history_budget = (available_chars("") * 4) // (3 if use_database or web_fallback or force_web_search else 1)
+    history_meta = {}
+    conversation, history_turns = _conversation_context_with_count(
+        history_key, max_bytes=history_budget, meta=history_meta,
+    )
+    history_omitted = bool(history_meta.get("omitted"))
+    if len(conversation.encode("utf8")) > history_budget:
+        history_omitted = True
         conversation, history_turns = "", 0
     answer_limit = min(_ASK_ANSWER_CONTEXT_CHARS, available_chars(conversation))
     context_budget_limit = min(context_budget_limit, answer_limit)
@@ -1206,6 +1265,13 @@ def answer_question(
     planned_queries = (
         retrieval_queries(question)[:max_subqueries] if use_database and passage is None else [question]
     )
+    previous = history_meta.get("last_question", "").strip()
+    if (use_database and passage is None and conversation and 0 < len(previous) <= 256
+            and re.match(r"^(?:那(?:么)?|请问|所以)?[，,\s]*(?:前者|后者|上述|它|该|这一|这些|其中|"
+                         r"the former\b|the latter\b|what about\b|how about\b)", question.strip(), re.I)):
+        # Only the user's previous question supplies local search terms. The
+        # original question remains unchanged for the model and any web search.
+        planned_queries[0] = f"{question} {previous}"
     while len(planned_queries) > 1 and context_budget_limit < len(planned_queries) * (_ASK_SUBQUERY_RESERVE_CHARS + 64):
         planned_queries.pop()
     plan_parts = [f"思考强度：{effort_label}"]
@@ -1696,7 +1762,7 @@ def local_answer(question: str, context: str, *, error_reason: str = "") -> str:
         "- 逐条核对下方片段明确记载的对象、数值和条件。\n"
         "- 原文未提供的评价标准或前提应视为未知；补充这些信息后再重试综合。\n\n"
         "## 依据\n"
-        f"{context[:1600]}\n\n"
+        f"{context}\n\n"
         "## 下一步\n"
         "稍后重试以获得结构化解释；若仍无结果，请补充材料或缩小问题范围。"
     )
@@ -1960,6 +2026,8 @@ def ask_llm(
                 answer, reasoning_text, usage = _run_with_llm(llm)
             else:
                 raise
+        if not answer.strip():
+            raise ValueError("模型未返回可用的回答正文")
         if meta_out is not None:
             meta_out["provider"] = provider
             meta_out["model"] = selected_model

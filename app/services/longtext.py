@@ -11,6 +11,7 @@ from app.memory import repository
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.services.chunking import chunk_content, detect_chapters, select_chapters
 from app.services.llm import invoke_structured
+from app.services.evidence_context import restore_points
 from app.services.hierarchical_reduce import candidates, reduce_prompt, render_outline, supplement_outline
 from app.services.token_budget import model_budget
 from app.services.jobs import ensure_job_active
@@ -30,9 +31,9 @@ _MAP_PROMPT = """你是知识脉络抽取器。请从下面文本中提取能回
   "concepts": [{{"label": "概念名", "note": "解释、条件或例子", "evidence": "原文短摘录", "node_type": "question|concept|method|case|formula|conclusion|source"}}],
   "relations": [{{"from": "概念名", "to": "概念名", "relation_type": "contains|depends|prerequisite|cause|contrast|extends|example|supports|related", "evidence": ["原文逐字连续摘录"]}}]
 }}
-要求：key_points 是首要输出，不是节点标题集合；先保留主要对象/系统及其表示、核心结论/机制、决策条件和主要限制；未来建议和次要试验不能挤掉主对象。目录材料的唯一重点必须逐项复述目录主题与顺序，不能只写“这是目录/不可推断”。重点类型只能使用枚举。concepts.node_type 只能是 question|concept|method|case|formula|conclusion|source；其他重点类别不能用作节点类型。关系数量可以为零。分两遍提取关系：先逐句识别明确的谓词/结构，再将命题主语、宾语映射到节点；禁止先列节点再按同文、相邻段落或主题补边。每条 evidence.quote 只取同时含两个端点和关系词的最短完整子句，一个子句最多产生一条边，除非它包含不同的独立谓词；不得复用同一引文连接不同端点对。输出前把边改写为“A与B是X关系”，引用必须能直接推出该句，否则删边。contains 仅用于包括/构成/分为/明确表示组件，不用于目标、用途、试验、指标、限制；depends 用于取决于/依赖/需要，方向是依赖项→条件；prerequisite 用于先做后做的必要操作；cause 仅用于同一子句内明确的导致/使/造成/因为所以/因此，不可从先后顺序推断；contrast 用于明示的不同/不等于/不表示/不可互换；extends 用于基于基础的明确扩展；example 用于明确举例；supports 只用于原文明确指出的证据支持/验证/限制结论；related 只用于原文明说关联。不合任何类型时省略。列表用一个汇总节点，不将每个列项展开成重复边；流程只连明示的相邻操作。矛盾记录须以两个独立 evidence.quote 呈现两边再建 contrast；“后续研究”不自动成为因果。系统节点只连原文明示为其组件、输入、输出或约束的对象。否定、假设、可能性和限制条件必须原样保留，不得升级为确定的因果结论。所有证据须为本片段内可唯一定位的原文逐字连续子串，节点类型与关系类型逐项核对枚举；不得输出 Markdown 或 JSON 以外内容。
+要求：key_points 是首要输出，不是节点标题集合；先保留主要对象/系统及其表示、核心结论/机制、决策条件和主要限制；未来建议和次要试验不能挤掉主对象。目录材料的唯一重点必须逐项复述目录主题与顺序，不能只写“这是目录/不可推断”。重点类型只能使用枚举。concepts.node_type 只能是 question|concept|method|case|formula|conclusion|source；其他重点类别不能用作节点类型。关系数量可以为零。分两遍提取关系：先逐句识别明确的谓词/结构，再将命题主语、宾语映射到节点；禁止先列节点再按同文、相邻段落或主题补边。仅 relations 的每条 evidence 只取同时含两个端点和关系词的最短完整子句，一个子句最多产生一条边，除非它包含不同的独立谓词；不得复用同一引文连接不同端点对。输出前把边改写为“A与B是X关系”，引用必须能直接推出该句，否则删边。contains 仅用于包括/构成/分为/明确表示组件，不用于目标、用途、试验、指标、限制；depends 用于取决于/依赖/需要，方向是依赖项→条件；prerequisite 用于先做后做的必要操作；cause 仅用于同一子句内明确的导致/使/造成/因为所以/因此，不可从先后顺序推断；contrast 用于明示的不同/不等于/不表示/不可互换；extends 用于基于基础的明确扩展；example 用于明确举例；supports 只用于原文明确指出的证据支持/验证/限制结论；related 只用于原文明说关联。不合任何类型时省略。列表用一个汇总节点，不将每个列项展开成重复边；流程只连明示的相邻操作。矛盾记录须以两个独立 evidence.quote 呈现两边再建 contrast；“后续研究”不自动成为因果。系统节点只连原文明示为其组件、输入、输出或约束的对象。否定、假设、可能性和限制条件必须原样保留，不得升级为确定的因果结论。所有证据须为本片段内可唯一定位的原文逐字连续子串，节点类型与关系类型逐项核对枚举；不得输出 Markdown 或 JSON 以外内容。
 
-每个独立判断须保留其完整条件与结论。重点依据请逐字复制完整原句（含句末标点）；若同时陈述两项相反条件，两项均须引用。忽略页眉页脚与无新增信息的重复内容，不把它们当作新的结论。若某段只有一条有效信息，只需一个重点和对应概念。
+先抽取 key_points，再抽概念和关系。逐段核对是否漏掉不同对象、两种情形、先后步骤或反例。每个重点的 evidence 必须从下文连续复制完整原句，含句末标点，保留原语言和数值。若结论用代词承接前句、原因和结果分属两句，或后句限定前句的适用范围，一起引用相连的原句。相反记录保留双方，不替材料裁决。忽略重复页眉和无新增信息的日志，只有一条有效信息时只需一个重点和对应概念。禁止照抄 JSON 模板的占位符。
 文本：
 {content}"""
 
@@ -421,20 +422,26 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     for index, ((nodes, edges, question, points), chunk) in enumerate(zip(extracted, chunks, strict=True)):
         ensure_job_active()
         prefix = f"chunks[{index}]"
+        bound_nodes = _ground_chunk(nodes, chunk, f"{prefix}.nodes", evidence_issues)
+        bound_points = _verify_quantities(
+            _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues),
+            chunk, evidence_issues, f"{prefix}.key_points",
+        )
         grounded.append((
-            _ground_chunk(nodes, chunk, f"{prefix}.nodes", evidence_issues),
+            bound_nodes,
             _ground_chunk(edges, chunk, f"{prefix}.relations", evidence_issues),
             question,
-            _verify_quantities(
-                _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues),
-                chunk, evidence_issues, f"{prefix}.key_points",
-            ),
+            restore_points(bound_points, bound_nodes, chunk["text"], chunk["char_start"]),
         ))
     extracted = grounded
     concepts, relations = _merge_extractions([(item[0], item[1]) for item in extracted])
     # Rule-only results are useful for a local preview, never a model success.
     incomplete_chunks = [
-        index for index, item in enumerate(extracted) if llm is None or not item[0]
+        index for index, (nodes, edges, _, points) in enumerate(extracted)
+        if llm is None or not nodes or (
+            not any(item.get("spans") for item in (*nodes, *edges, *points))
+            and not any(node["label"] in chunks[index]["text"] for node in nodes)
+        )
     ]
     ensure_job_active()
     merged_points = _merge_key_points([item[3] for item in extracted])
