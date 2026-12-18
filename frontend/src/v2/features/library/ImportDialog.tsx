@@ -10,6 +10,7 @@ import {
 } from "react";
 import { CheckCircle2, FileUp, FolderOpen, Globe, Loader2, Sparkles, Type, Video, X } from "lucide-react";
 import { api } from "../../../api";
+import { readerIndexState } from "../../lib/sourceRevision";
 import { useInvalidateWorkspace } from "../../api/queries";
 import { Button } from "../../components/ui/Button";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
@@ -364,6 +365,7 @@ export function ImportDialog() {
           }),
         );
         invalidateWorkspace();
+        desktopBridge.window.emitStateSync("sources");
         pushToast({
           kind: "success",
           title: `目录导入完成：新增 ${result.imported} 份资料`,
@@ -383,6 +385,7 @@ export function ImportDialog() {
       setBatchResult(null);
       const queue = [...files];
       let importedCount = 0;
+      let unindexedCount = 0;
       const errors: string[] = [];
 
       for (let idx = 0; idx < queue.length; idx += 1) {
@@ -396,6 +399,7 @@ export function ImportDialog() {
             setRecentImports(recordRecentImport({ title: current.name, kind: "file", ok: false, error: msg }));
           } else {
             importedCount += 1;
+            if (!parsed.index_state?.active_matches_current) unindexedCount += 1;
             const title = parsed.source_name || current.name;
             setRecentImports(recordRecentImport({ title, kind: "file", ok: true }));
           }
@@ -415,10 +419,14 @@ export function ImportDialog() {
       });
       setFiles([]);
       invalidateWorkspace();
+      if (importedCount) desktopBridge.window.emitStateSync("sources");
       pushToast({
-        kind: importedCount > 0 ? "success" : "error",
+        kind: importedCount === 0 ? "error" : unindexedCount ? "info" : "success",
         title: `批量导入完成：成功 ${importedCount} / ${queue.length} 份`,
-        description: errors.length > 0 ? `${errors.length} 份未能导入，可在弹窗中查看详情` : undefined,
+        description: [
+          errors.length ? `${errors.length} 份未能导入，可在弹窗中查看详情。` : "",
+          unindexedCount ? `${unindexedCount} 份已保存，全文索引待完成，可在阅读器重建。` : "",
+        ].join("") || undefined,
       });
       setSubmitting(false);
       return;
@@ -467,8 +475,13 @@ export function ImportDialog() {
       const versionId = parsed.version_id;
       setRecentImports(recordRecentImport({ title, kind: tab, ok: true }));
       invalidateWorkspace();
+      desktopBridge.window.emitStateSync("sources", sourceId);
+      const indexInfo = parsed.index_state ? readerIndexState(parsed.index_state) : null;
 
       if (autoGenerate && parsed.content?.trim()) {
+        if (indexInfo && !parsed.index_state?.active_matches_current) {
+          pushToast({ kind: "info", title: "资料已保存", description: indexInfo.description });
+        }
         addTask({
           id: taskId,
           title,
@@ -507,12 +520,16 @@ export function ImportDialog() {
           id: taskId,
           title,
           status: "done",
-          stage: "资料已入库并建立索引",
+          stage: indexInfo ? `资料已入库，${indexInfo.label}` : "资料已入库，索引状态待核对",
           progress: 100,
           sourceId,
           versionId,
         });
-        pushToast({ kind: "success", title: `已导入「${title}」` });
+        pushToast({
+          kind: parsed.index_state?.active_matches_current ? "success" : "info",
+          title: `已导入「${title}」`,
+          description: indexInfo?.description ?? "可在阅读器核对索引状态。",
+        });
         reset();
         setOpen(false);
         setSubmitting(false);

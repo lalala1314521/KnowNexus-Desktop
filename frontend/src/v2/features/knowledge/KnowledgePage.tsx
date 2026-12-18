@@ -900,7 +900,10 @@ export default function KnowledgePage() {
         {/* Unified Desktop Page Header */}
         <DesktopPageHeader
           title={activeTitle}
-          subtitle={pendingCount > 0 ? `${pendingCount} 条待审关系` : undefined}
+          subtitle={[
+            detail?.graph.excluded_from_galaxy ? "未纳入当前星图" : "",
+            pendingCount > 0 ? `${pendingCount} 条待审关系` : "",
+          ].filter(Boolean).join(" · ") || undefined}
           leading={
             <Popover open={switcherOpen} onOpenChange={setSwitcherOpen}>
               <SimpleTooltip label="切换知识脉络" side="bottom" disabled={switcherOpen}>

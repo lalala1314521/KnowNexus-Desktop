@@ -41,6 +41,10 @@ def _route_after_router(state: AgentState) -> str:
         "get_graph": "get_graph",
         "manage_graph": "manage_graph",
     }
+    # Explicit material is already parsed. Do not send it to the conversational
+    # agent again after saving, especially when only a chapter was requested.
+    if action == "generate_graph" and state.get("parsed_content"):
+        return _route_after_parse(state)
     if action in _ACTIONS_TO_REACT:
         return "prepare_conversation"
     return route_map.get(action, "prepare_conversation")
@@ -90,6 +94,9 @@ def build_graph(checkpointer=None):
         "get_graph": "get_graph",
         "manage_graph": "manage_graph",
         "prepare_conversation": "prepare_conversation",
+        "web_search": "web_search",
+        "generate_graph": "generate_graph",
+        END: END,
     })
     builder.add_conditional_edges("parse_content", _route_after_parse, {
         "web_search": "web_search",

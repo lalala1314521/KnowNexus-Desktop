@@ -3,6 +3,7 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { AppShell } from "./AppShell";
+import { desktopBridge } from "../lib/desktopBridge";
 import { ErrorBoundary } from "../components/desktop/ErrorBoundary";
 import { normalizeLegacyLocation } from "../lib/navigation";
 import { useUiStore } from "../stores/uiStore";
@@ -90,6 +91,15 @@ function LegacyRouteNormalizer() {
 }
 
 export function V2App() {
+  useEffect(() => desktopBridge.window.onStateSync(({ domain, entityId }) => {
+    if (domain !== "sources") return;
+    for (const key of ["sources", "libraryOverview", "askScopePreview", "search", "graphs", "graph", "galaxy", "conceptDetail"]) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+    for (const key of ["source", "sourceIndex", "relatedSources"]) {
+      void queryClient.invalidateQueries({ queryKey: entityId ? [key, entityId] : [key] });
+    }
+  }), []);
   const location = useLocation();
   return (
     <ErrorBoundary variant="app" title="界面渲染遇到意外异常">

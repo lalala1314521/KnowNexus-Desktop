@@ -33,6 +33,7 @@ import {
   Sparkles,
   StickyNote,
 } from "lucide-react";
+import { useInRouterContext, useNavigate } from "react-router-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api } from "../../../api";
@@ -44,7 +45,7 @@ import { cleanHeadingText } from "../../lib/documentToc";
 import { cleanDisplayTitle, cleanPlainSummary } from "../../lib/format";
 import { normalizeDisplayMarkdown } from "../../lib/markdownNormalize";
 import { hasMathSyntax, parseNoteTokens, type NoteObjectEmbed } from "../../lib/noteSyntax";
-import { splitCitationTokens } from "../../lib/studioLogic";
+import { parseInternalWorkspaceHref, splitCitationTokens } from "../../lib/studioLogic";
 import type { ReaderHeadingStyle } from "../../stores/uiStore";
 import "../../styles/markdown.css";
 
@@ -135,9 +136,66 @@ const SKIP_DECORATE_TAGS = new Set([
   "g",
 ]);
 
-function MarkdownLink({ href, children, ...props }: ComponentPropsWithoutRef<"a">) {
+function RouterAwareInternalLink({
+  internalRoute,
+  children,
+  className,
+  onClick,
+  ...props
+}: ComponentPropsWithoutRef<"a"> & { internalRoute: string }) {
+  const navigate = useNavigate();
   return (
-    <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
+    <a
+      href={`#${internalRoute}`}
+      {...props}
+      onClick={(e) => {
+        onClick?.(e);
+        if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        navigate(internalRoute);
+      }}
+      className={cn(
+        "inline-flex items-baseline gap-1 text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 hover:decoration-[var(--accent)]",
+        className,
+      )}
+    >
+      {children}
+    </a>
+  );
+}
+
+function MarkdownLink({ href, children, onClick, className, ...props }: ComponentPropsWithoutRef<"a">) {
+  const inRouter = useInRouterContext();
+  const internalRoute = parseInternalWorkspaceHref(href);
+  if (internalRoute) {
+    if (inRouter) {
+      return (
+        <RouterAwareInternalLink
+          internalRoute={internalRoute}
+          onClick={onClick}
+          className={className}
+          {...props}
+        >
+          {children}
+        </RouterAwareInternalLink>
+      );
+    }
+    return (
+      <a
+        href={`#${internalRoute}`}
+        onClick={onClick}
+        className={cn(
+          "inline-flex items-baseline gap-1 text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 hover:decoration-[var(--accent)]",
+          className,
+        )}
+        {...props}
+      >
+        {children}
+      </a>
+    );
+  }
+  return (
+    <a href={href} target="_blank" rel="noreferrer noopener" onClick={onClick} className={className} {...props}>
       {children}
     </a>
   );

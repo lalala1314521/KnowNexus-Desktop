@@ -38,6 +38,7 @@ export const queryKeys = {
 export function useSourcesQuery(includeArchived = false, limit = 100) {
   return useQuery({
     queryKey: queryKeys.sources(includeArchived, limit),
+    refetchOnWindowFocus: "always",
     queryFn: ({ signal }) => api.sources("", limit, includeArchived, signal),
     staleTime: 30_000,
   });
@@ -46,6 +47,7 @@ export function useSourcesQuery(includeArchived = false, limit = 100) {
 export function useLibraryPageQuery(filters: LibraryFilterParams) {
   return useInfiniteQuery({
     queryKey: queryKeys.libraryPage(filters),
+    refetchOnWindowFocus: "always",
     initialPageParam: 0,
     queryFn: ({ pageParam, signal }) =>
       api.sourcesPage(
@@ -80,6 +82,7 @@ export function useLibraryOverviewQuery() {
 export function useSourceDetailQuery(sourceId: string) {
   return useQuery({
     queryKey: queryKeys.source(sourceId),
+    refetchOnWindowFocus: "always",
     queryFn: () => api.source(sourceId),
     enabled: Boolean(sourceId),
     staleTime: 30_000,
@@ -98,6 +101,7 @@ export function useSourceContentQuery(sourceId: string, versionId: string) {
 export function useSourceIndexQuery(sourceId: string, versionId: string) {
   return useQuery({
     queryKey: queryKeys.sourceIndex(sourceId, versionId),
+    refetchOnWindowFocus: "always",
     queryFn: () => api.sourceIndexStatus(sourceId, versionId),
     enabled: Boolean(sourceId && versionId),
     staleTime: 20_000,
@@ -216,6 +220,8 @@ export function useInvalidateWorkspace() {
     void qc.invalidateQueries({ queryKey: ["libraryOverview"] });
     void qc.invalidateQueries({ queryKey: ["graphs"] });
     void qc.invalidateQueries({ queryKey: ["galaxy"] });
+    void qc.invalidateQueries({ queryKey: ["graph"] });
+    void qc.invalidateQueries({ queryKey: ["conceptDetail"] });
     void qc.invalidateQueries({ queryKey: ["conceptReviews"] });
     void qc.invalidateQueries({ queryKey: ["weeklyReport"] });
     void qc.invalidateQueries({ queryKey: ["achievements"] });

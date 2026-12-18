@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 from app.memory.database import get_connection
+from app.memory.source_index_layout import CHUNK_SPEC
 
 
 _SCOPE_SQL_EXPRESSIONS = {
@@ -32,21 +33,17 @@ def _latest_version_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         """SELECT d.id AS source_id, v.id AS source_version_id,
                   v.version_number, v.parse_status,
                   CASE WHEN v.parse_status = 'ready'
-                                 AND active.status = 'ready'
+                                 AND active.status = 'ready' AND active.chunk_spec = ?
+                                 AND active.source_version_id = state.source_version_id
                                  AND active.content_sha256 = state.current_content_sha256
                        THEN 1 ELSE 0 END AS index_ready
            FROM source_documents d
-           JOIN source_versions v ON v.id = (
-               SELECT latest.id FROM source_versions latest
-               WHERE latest.source_id = d.id
-               ORDER BY latest.version_number DESC, latest.id DESC
-               LIMIT 1
-           )
+           JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id
            LEFT JOIN source_index_states state ON state.source_version_id = v.id
            LEFT JOIN source_index_generations active
              ON active.id = state.active_generation_id
-           WHERE d.archived_at IS NULL
-           ORDER BY d.id, v.id"""
+           WHERE d.archived_at IS NULL AND d.deleted_at IS NULL
+           ORDER BY d.id, v.id""", (CHUNK_SPEC,),
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -195,7 +192,8 @@ def _validate_scope_on_connection(
                   SUM(CASE WHEN version.parse_status = 'ready'
                            THEN 1 ELSE 0 END) AS parse_ready_count,
                   SUM(CASE WHEN version.parse_status = 'ready'
-                                 AND active.status = 'ready'
+                                 AND active.status = 'ready' AND active.chunk_spec = ?
+                                 AND active.source_version_id = state.source_version_id
                                  AND active.content_sha256 = state.current_content_sha256
                            THEN 1 ELSE 0 END) AS index_ready_count
            FROM source_scope_members member
@@ -204,7 +202,7 @@ def _validate_scope_on_connection(
            LEFT JOIN source_index_states state ON state.source_version_id = version.id
            LEFT JOIN source_index_generations active ON active.id = state.active_generation_id
            WHERE member.scope_id = ?""",
-        (source_scope_id,),
+        (CHUNK_SPEC, source_scope_id),
     ).fetchone()
     valid = (
         int(counts["version_count"] or 0) == int(row["version_count"])
@@ -353,10 +351,8 @@ def scope_sql(
             f"WHERE latest_scope_version.id = {version_expr} "
             f"AND latest_scope_version.source_id = {source_expr} "
             "AND latest_scope_source.archived_at IS NULL "
-            "AND latest_scope_version.id = ("
-            "SELECT newest.id FROM source_versions newest "
-            "WHERE newest.source_id = latest_scope_source.id "
-            "ORDER BY newest.version_number DESC, newest.id DESC LIMIT 1))",
+            "AND latest_scope_source.deleted_at IS NULL "
+            "AND latest_scope_version.id = latest_scope_source.current_version_id)",
             [],
         )
     return "1", []

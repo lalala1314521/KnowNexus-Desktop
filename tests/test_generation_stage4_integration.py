@@ -302,7 +302,7 @@ class _DeterministicGraphStream:
             "input_type": "text",
             "web_search_enabled": False,
         }
-        with mock.patch.object(nodes, "generate_graph_fields", return_value=_synthetic_fields(content)):
+        with mock.patch.object(nodes.graph_generation, "generate_graph_fields", return_value=_synthetic_fields(content)):
             fields = nodes.generate_graph_node(state)
         yield {"generate_graph": fields}
 
@@ -1128,14 +1128,14 @@ class GenerationStage4IntegrationTests(TestCase):
         compiled_graph = builder.build_graph(checkpointer=None)
         dependency_graph_before = dependencies._graph
         payload = GenerateRequest(
-            content=f"file:{source_path}",
+            content=source_path.read_text(encoding="utf-8"),
             web_search_enabled=False,
             auto_link=False,
         ).model_dump(mode="json")
 
         with (
             mock.patch.object(graphs, "get_graph_runner", return_value=compiled_graph),
-            mock.patch.object(nodes, "generate_graph_fields", side_effect=generate_with_stub),
+            mock.patch.object(graph_generation, "generate_graph_fields", side_effect=generate_with_stub),
             mock.patch.object(
                 graph_generation, "generate_source_first_relations",
                 return_value=self._relation_result(),
@@ -1147,7 +1147,9 @@ class GenerationStage4IntegrationTests(TestCase):
         ):
             job_id = jobs.start_persisted_job(
                 "graph_generation", payload, payload_version=1,
-                title="stage4 real LangGraph state", timeout_seconds=30.0,
+                # Keep the claim pass above its 45s reserve. The test itself
+                # still enforces a 20s wall-clock timeout.
+                title="stage4 real LangGraph state", timeout_seconds=90.0,
             )
             snapshot = self._wait_for_job(jobs, job_id, timeout=20.0)
 
@@ -1166,6 +1168,10 @@ class GenerationStage4IntegrationTests(TestCase):
                 "SELECT persisted_graph_id FROM generation_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
+            raw = connection.execute(
+                "SELECT raw_content FROM knowledge_graphs WHERE id = ?", (result["id"],)
+            ).fetchone()
+        self.assertEqual(raw[0], _SYNTHETIC_CONTENT)
         self.assertEqual(mapping[0], result["id"])
         self.assertEqual(job_pointer[0], result["id"])
 

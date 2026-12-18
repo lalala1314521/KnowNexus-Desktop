@@ -9,12 +9,19 @@ from unittest.mock import patch
 from langchain_core.messages import AIMessage
 
 from app.services.knowledge_eval import DEFAULT_DATASET
-from app.services.knowledge_kimi_eval import DEFAULT_PROMPT, run
+from app.services.knowledge_kimi_eval import run
 from app.services.knowledge_production_eval import run as run_production
 from app.services.llm import get_llm
 
 
 class KnowledgeModelEvalTest(unittest.TestCase):
+    def setUp(self):
+        # Selection is independent of the historical paid evaluation's frozen prompt.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.prompt = Path(directory.name) / "selection-test.txt"
+        self.prompt.write_text("Selection fixture: {source}", encoding="utf-8")
+
     def test_deepseek_probe_only_invokes_selected_sample(self):
         contract = {
             "schema_version": "knowledge-contract/v1",
@@ -34,7 +41,7 @@ class KnowledgeModelEvalTest(unittest.TestCase):
             with patch("app.services.knowledge_kimi_eval.get_llm") as get_llm, patch(
                 "app.services.knowledge_kimi_eval.invoke_safe", return_value=response
             ) as invoke:
-                result = run(DEFAULT_DATASET, DEFAULT_PROMPT, output, "deepseek-flash", limit=1, sample_ids={"ke-03"})
+                result = run(DEFAULT_DATASET, self.prompt, output, "deepseek-flash", limit=1, sample_ids={"ke-03"})
             get_llm.assert_called_once_with("deepseek-flash")
             invoke.assert_called_once()
             self.assertEqual([sample["sample_id"] for sample in result["samples"]], ["ke-03"])
@@ -47,7 +54,7 @@ class KnowledgeModelEvalTest(unittest.TestCase):
             "app.services.knowledge_kimi_eval.get_llm"
         ) as get_llm:
             with self.assertRaisesRegex(ValueError, "未知样本ID"):
-                run(DEFAULT_DATASET, DEFAULT_PROMPT, Path(directory) / "probe.json", "deepseek-flash", sample_ids={"ke-99"})
+                run(DEFAULT_DATASET, self.prompt, Path(directory) / "probe.json", "deepseek-flash", sample_ids={"ke-99"})
             get_llm.assert_not_called()
 
     def test_explicit_deepseek_cost_mode_does_not_change_default_factory(self):

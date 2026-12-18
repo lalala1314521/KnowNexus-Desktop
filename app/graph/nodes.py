@@ -11,7 +11,7 @@ from app.graph.state import AgentState
 from app.logging_config import get_logger
 from app.memory.repository import save_memory_snapshot
 from app.services.concept_alignment import align_graph_nodes
-from app.services.graph_generation import generate_graph_fields, save_generated_graph
+from app.services import graph_generation
 from app.services.llm import get_llm, invoke_structured
 from app.prompts.graph_gen import MEMORY_SUMMARY_PROMPT
 from app.tools.web_search import search_web
@@ -92,6 +92,9 @@ def _llm_intent(user_input: str) -> str:
 
 def router_node(state: AgentState) -> dict:
     """入口路由节点：规则快速路径优先，其次轻量 LLM 意图分类，默认走 ReAct。"""
+    # An explicit generation request carries material, even when it looks like a command.
+    if state.get("action") == "generate_graph":
+        return {"action": "generate_graph", "input_type": "text", "parsed_content": state.get("user_input", "")}
     user_input = state.get("user_input", "").strip()
     if not user_input:
         return {"action": "chat", "input_type": "text"}
@@ -169,6 +172,13 @@ def web_search_node(state: AgentState) -> dict:
     if not state.get("web_search_enabled", False):
         return {"supplementary_info": ""}
     content = state.get("parsed_content", "")
+    if state.get("selected_chapters"):
+        from app.services.chunking import detect_chapters, select_chapters
+
+        selected = select_chapters(detect_chapters(content), state["selected_chapters"])
+        content = "\n".join(item["text"] for item in selected)
+        if not content.strip():
+            return {"supplementary_info": ""}
     query = content[:200] if content else state.get("user_input", "")
     if len(content) > 2000:
         try:
@@ -197,8 +207,8 @@ def web_search_node(state: AgentState) -> dict:
 
 
 def generate_graph_node(state: AgentState) -> dict:
-    """确定性生成节点（文件 / URL 路径）：生成脉络图内容（不落库）。"""
-    fields = generate_graph_fields(
+    """确定性生成节点（正文、文件及 URL 路径）：生成脉络图内容（不落库）。"""
+    fields = graph_generation.generate_graph_fields(
         state.get("parsed_content", ""),
         output_format=state.get("output_format", "both"),
         supplementary_info=state.get("supplementary_info", ""),
@@ -219,7 +229,7 @@ def save_graph_node(state: AgentState) -> dict:
     markdown = state.get("graph_markdown", "")
     if not mermaid and not markdown:
         return {}
-    saved = save_generated_graph(
+    saved = graph_generation.save_generated_graph(
         content=state.get("parsed_content", ""),
         input_type=state.get("input_type", "text"),
         source_name=state.get("source_name", ""),
@@ -411,7 +421,10 @@ def persist_graph_memory_node(state: AgentState) -> dict:
     graph_id = state.get("current_graph_id", "")
     if not graph_id:
         return {}
-    source = state.get("graph_markdown") or state.get("parsed_content", "")
+    # The raw parent body may include content outside the selected chapters.
+    source = state.get("graph_markdown") or state.get("graph_mermaid")
+    if not source and not state.get("selected_chapters"):
+        source = state.get("parsed_content", "")
     if not source:
         return {}
     prompt = MEMORY_SUMMARY_PROMPT.replace(

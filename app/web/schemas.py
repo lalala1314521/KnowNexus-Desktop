@@ -2,7 +2,7 @@
 
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
 
 class GenerateRequest(BaseModel):
@@ -10,7 +10,8 @@ class GenerateRequest(BaseModel):
     output_format: str = Field("both", pattern="^(auto|both|mermaid|markdown)$")
     web_search_enabled: bool = False
     auto_link: bool = True
-    selected_chapters: list[int] = Field(default_factory=list)
+    selected_chapters: list[StrictInt] | None = Field(None, min_length=1)
+    structure_id: str | None = Field(None, min_length=1, max_length=64)
     learning_goal: str = Field("理解主线", max_length=120)
     generation_depth: str = Field("standard", pattern="^(overview|standard|deep)$")
     # 可选会话 ID：用于多轮对话状态隔离（缺省时每次请求为独立会话）
@@ -21,7 +22,9 @@ class GenerateRequest(BaseModel):
 
     @field_validator("selected_chapters")
     @classmethod
-    def selected_chapter_indices_are_unique_and_nonnegative(cls, value: list[int]) -> list[int]:
+    def selected_chapter_indices_are_unique_and_nonnegative(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
         if any(index < 0 for index in value):
             raise ValueError("selected_chapters索引必须为非负整数")
         if len(set(value)) != len(value):
@@ -102,7 +105,14 @@ class WeatherCurrentRequest(BaseModel):
     timezone: str = Field("auto", min_length=1, max_length=80)
 
 
+class AskFocus(BaseModel):
+    source_version_id: str = Field(..., min_length=1, max_length=64)
+    char_start: int | None = Field(None, ge=0)
+    quote: str = Field(..., min_length=1, max_length=2_000_000)
+
+
 class AskRequest(BaseModel):
+    focus: AskFocus | None = None
     question: str = Field(..., min_length=1, max_length=2000)
     use_database: bool = True
     web_search_enabled: bool = False

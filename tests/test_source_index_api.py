@@ -28,6 +28,7 @@ from app.memory import repository  # noqa: E402
 from app.memory.database import get_connection, init_db  # noqa: E402
 from app.services import knowledge, source_index  # noqa: E402
 from app.services.source_storage import persist_source  # noqa: E402
+from tests.source_legacy_writer import overwrite_legacy_version
 from app.web.server import app  # noqa: E402
 
 
@@ -57,6 +58,255 @@ class SourceIndexApiTests(unittest.TestCase):
         )
         source_index.ensure_source_index(stored["version"]["id"])
         return stored
+
+    def test_edit_appends_once_pins_old_citations_and_rejects_conflicting_writer(self):
+        stored = self._persist("concurrent", "historicalorchid")
+        source_id = stored["source"]["id"]
+        base = stored["version"]["id"]
+        url = f"/api/v1/sources/{source_id}/versions/{base}"
+        from app.memory.repos import annotation_repo
+        from app.memory.repos.source_scope_repo import create_all_latest_scope
+
+        frozen = create_all_latest_scope()["id"]
+        annotation = annotation_repo.create_source_annotation(
+            source_id, base, "historicalorchid", char_start=0, char_end=len("historicalorchid")
+        )
+        hit = source_index.search_source_index_chunks("historicalorchid")[0]
+
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        barrier = Barrier(2)
+
+        def edit(body):
+            barrier.wait(timeout=5)
+            return self.client.patch(url + "/content", json={"parsed_content": body})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(edit, ["secondcitrine", "secondonyx"]))
+        self.assertEqual(sorted(r.status_code for r in responses), [200, 409])
+        saved = next(r for r in responses if r.status_code == 200).json()["data"]
+        new = saved["version"]
+        self.assertNotEqual(new["id"], base)
+        self.assertEqual((new["parent_version_id"], new["version_kind"]), (base, "edit"))
+        self.assertEqual(saved["index_status"]["source_version_id"], new["id"])
+        repeat = self.client.patch(url + "/content", json={"parsed_content": new["parsed_content"]})
+        self.assertEqual(repeat.json()["data"]["version"]["id"], new["id"])
+        new_url = f"/api/v1/sources/{source_id}/versions/{new['id']}"
+        same = self.client.patch(new_url + "/content", json={"parsed_content": new["parsed_content"]})
+        self.assertEqual(same.json()["data"]["version"]["id"], new["id"])
+        detail = repository.get_source(source_id)
+        self.assertEqual((detail["current_version_id"], detail["revision"]), (new["id"], 2))
+        self.assertEqual(len(detail["versions"]), 2)
+        self.assertEqual(repository.list_sources()[0]["latest_version_id"], new["id"])
+        old_data = self.client.get(url + "/content").json()["data"]
+        self.assertEqual(old_data["version"]["parsed_content"], "historicalorchid")
+        self.assertEqual((old_data["source"]["latest_version_id"], old_data["source"]["version"]), (new["id"], 2))
+        self.assertEqual(self.client.get(url + "/chunks/" + hit["id"]).json()["data"]["locator_status"], "exact")
+        self.assertEqual(source_index.search_source_index_chunks("historicalorchid"), [])
+        self.assertEqual(source_index.search_source_index_chunks(new["parsed_content"])[0]["source_version_id"], new["id"])
+        self.assertTrue(source_index.search_source_index_chunks("historicalorchid", source_version_ids=[base]))
+        self.assertTrue(source_index.search_source_index_chunks("historicalorchid", source_scope_id=frozen))
+        self.assertNotEqual(create_all_latest_scope()["id"], frozen)
+        self.assertEqual(annotation_repo.list_source_annotations(source_id, base)[0]["id"], annotation["id"])
+        self.assertEqual(annotation_repo.list_source_annotations(source_id, new["id"]), [])
+        with self.assertRaises(ValueError):
+            repository.update_version(base, parsed_content="forbidden")
+
+    def test_derived_versions_keep_original_and_allow_reparse_without_duplicate_objects(self):
+        original = b"original-file"
+        stored = persist_source(source_type="text", source_name="origin.txt", title="origin",
+                                raw=original, original_filename="origin.txt", content="old")
+        source_id, base = stored["source"]["id"], stored["version"]["id"]
+        prefix = f"/api/v1/sources/{source_id}/versions/"
+        edited = self.client.patch(prefix + base + "/content", json={"parsed_content": "edited"}).json()["data"]["version"]
+        with patch("app.tools.doc_parser.parse_document", return_value={"content": "fresh"}):
+            result = self.client.post(prefix + edited["id"] + "/reparse")
+            self.assertEqual(result.status_code, 200, result.text)
+            fresh = result.json()["data"]["version"]
+        self.assertEqual((fresh["version_kind"], fresh["original_version_id"]), ("reparse", base))
+        self.assertEqual(fresh["parent_version_id"], edited["id"])
+        self.assertEqual(fresh["original_content_hash"], stored["version"]["content_hash"])
+        self.assertEqual(len({base, edited["id"], fresh["id"]}), 3)
+        for v, body in [(base, "old"), (edited["id"], "edited"), (fresh["id"], "fresh")]:
+            self.assertEqual(repository.get_version(v)["parsed_content"], body)
+            self.assertEqual(self.client.get(prefix + v + "/download").content, original)
+        self.assertTrue(repository.list_sources()[0]["latest_object_key"])
+        conn = get_connection()
+        try:
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_versions WHERE object_key != ''").fetchone()[0], 1)
+        finally:
+            conn.close()
+        repeated = persist_source(source_type="text", source_name="origin.txt", title="origin",
+                                  raw=original, original_filename="origin.txt", content="old")
+        self.assertTrue(repeated["deduplicated"])
+        self.assertEqual(repository.get_source(source_id)["current_version_id"], fresh["id"])
+
+    def test_edit_is_durable_if_index_start_fails_and_rebuild_only_indexes_new_version(self):
+        stored = self._persist("offline", "oldquartz")
+        source_id, base = stored["source"]["id"], stored["version"]["id"]
+        prefix = f"/api/v1/sources/{source_id}/versions/"
+        with patch.object(source_index, "ensure_source_index", side_effect=RuntimeError("offline")):
+            response = self.client.patch(prefix + base + "/content", json={"parsed_content": "newtopaz"})
+        self.assertEqual(response.status_code, 200)
+        result = response.json()["data"]
+        new = result["version"]["id"]
+        self.assertEqual(result["index_status"]["status"], "failed")
+        self.assertFalse(source_index.get_source_index_status(new)["active_matches_current"])
+        self.assertEqual(repository.get_version(new)["parsed_content"], "newtopaz")
+        self.assertEqual(source_index.search_source_index_chunks("oldquartz"), [])
+        self.assertTrue(source_index.search_source_index_chunks("oldquartz", source_version_ids=[base]))
+        rebuilt = self.client.post(prefix + new + "/index/rebuild").json()["data"]
+        self.assertTrue(rebuilt["active_matches_current"])
+        self.assertEqual(source_index.search_source_index_chunks("newtopaz")[0]["source_version_id"], new)
+
+    def test_legacy_snapshot_migration_is_repeatable_and_preserves_ids(self):
+        import hashlib
+        from app.memory.database import reset_init_cache
+
+        config.DATABASE_PATH = str(Path(self._temp.name) / "before-revisions.db")
+        conn = get_connection()
+        try:
+            conn.executescript("""
+                CREATE TABLE source_documents(id TEXT PRIMARY KEY, canonical_key TEXT NOT NULL UNIQUE,
+                    title TEXT, source_type TEXT, source_name TEXT, tags TEXT, created_at TIMESTAMP, updated_at TIMESTAMP);
+                CREATE TABLE source_versions(id TEXT PRIMARY KEY, source_id TEXT NOT NULL, version_number INTEGER,
+                    content_hash TEXT, original_filename TEXT, mime_type TEXT, original_size INTEGER, object_key TEXT,
+                    parsed_content TEXT, parse_status TEXT, parse_error TEXT, captured_at TIMESTAMP,
+                    UNIQUE(source_id, content_hash), UNIQUE(source_id, version_number));
+                INSERT INTO source_documents(id, canonical_key, title, source_type) VALUES ('book', 'legacy', 'Book', 'text');
+                INSERT INTO source_versions(id, source_id, version_number, content_hash, parsed_content, parse_status)
+                    VALUES ('earlier', 'book', 1, 'file1', 'old', 'ready'), ('current', 'book', 2, 'file2', 'new', 'ready');
+            """)
+        finally:
+            conn.close()
+        for _ in range(2):
+            reset_init_cache()
+            init_db()
+            doc = repository.get_source("book")
+            self.assertEqual((doc["current_version_id"], doc["revision"]), ("current", 2))
+            self.assertEqual([v["id"] for v in doc["versions"]], ["current", "earlier"])
+            self.assertEqual(repository.get_version("current")["body_sha256"], hashlib.sha256(b"new").hexdigest())
+            self.assertEqual(repository.get_version("earlier")["content_hash"], "file1")
+        edited = self.client.patch("/api/v1/sources/book/versions/current/content", json={"parsed_content": "next"})
+        self.assertEqual(edited.json()["data"]["version"]["version_number"], 3)
+
+    def test_damaged_index_stays_unavailable_until_rebuilt_and_abandoned_build_is_recovered(self):
+        from app.memory.repos import source_index_repo
+        version = self._persist("integrity", "violetagate " * 180)["version"]["id"]
+        before = source_index.get_source_index_status(version)
+        digest = before["current_content_sha256"]
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM source_index_chunks WHERE generation_id = ? AND chunk_index = 1",
+                         (before["active_generation_id"],))
+            conn.commit()
+            self.assertFalse(source_index.get_source_index_status(version)["active_matches_current"])
+            self.assertFalse(repository.list_sources()[0]["index_state"]["active"])
+            self.assertFalse(source_index.search_source_index_chunks("violetagate"))
+            source_index_repo.begin_generation(version, "abandoned", digest, source_index.CHUNK_SPEC, force=True)
+            self.assertFalse(source_index.get_source_index_status(version)["active_matches_current"])
+            self.assertFalse(source_index.search_source_index_chunks("violetagate"))
+            conn.execute("UPDATE source_index_generations SET created_at = '2000-01-01' WHERE id = 'abandoned'")
+            conn.commit()
+        finally:
+            conn.close()
+        repaired = source_index.ensure_source_index(version)
+        self.assertEqual(repaired["status"], "ready")
+        self.assertNotEqual(repaired["active_generation_id"], before["active_generation_id"])
+        self.assertEqual(source_index_repo.get_generation("abandoned")["status"], "failed")
+        self.assertTrue(source_index.search_source_index_chunks("violetagate"))
+
+    def test_wrong_chunk_spec_excluded_from_library_scope_and_vector_build(self):
+        from app.memory.repos.source_scope_repo import preview_all_latest_scope
+
+        stored = self._persist("spec", "peridot")
+        version = stored["version"]["id"]
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE source_index_generations SET chunk_spec = 'old' WHERE source_version_id = ?", (version,))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertFalse(repository.list_sources()[0]["index_state"]["active"])
+        self.assertEqual(preview_all_latest_scope()["index_ready_count"], 0)
+        self.assertTrue(source_index.get_source_index_status(version)["needs_rebuild"])
+        self.assertFalse(source_index.search_source_index_chunks("peridot"))
+        with patch.object(source_index, "embed_texts_detailed") as embed:
+            self.assertFalse(source_index.ensure_source_vector_index(version)["started"])
+            embed.assert_not_called()
+        self.assertTrue(source_index.ensure_source_index(version)["active_matches_current"])
+
+    def test_malformed_rebuild_and_late_failure_cannot_displace_verified_index(self):
+        from app.memory.repos import source_index_repo
+
+        stored = self._persist("corrupt", "greenquartz " * 195)
+        version = stored["version"]["id"]
+        before = source_index.get_source_index_status(version)
+        active = before["active_generation_id"]
+        chunker = source_index._chunk_content
+        for damage in ("gap", "wrong", "missing", "empty"):
+            def malformed(content, generation):
+                chunks = chunker(content, generation)
+                if damage == "gap":
+                    chunks[1]["char_start"] += 2
+                elif damage == "wrong":
+                    chunks[0]["text"] = "wrong"
+                elif damage == "empty":
+                    return []
+                else:
+                    chunks.pop()
+                return chunks
+            with patch.object(source_index, "_chunk_content", side_effect=malformed):
+                status = source_index.ensure_source_index(version, force=True)
+            self.assertEqual(status["status"], "failed", damage)
+            self.assertEqual(status["active_generation_id"], active)
+            self.assertTrue(status["active_matches_current"])
+        source_index_repo.fail_generation(version, active, before["current_content_sha256"], "late")
+        self.assertTrue(source_index.get_source_index_status(version)["active_matches_current"])
+        self.assertTrue(source_index.search_source_index_chunks("greenquartz"))
+
+    def test_focused_ask_uses_the_complete_verified_range_in_both_entry_points(self):
+        prefix = "🌱 Other chapter: not permitted.\n"
+        section = "# Chapter\n" + "原文。" * 1400 + "Only if approved."
+        version = self._persist("chapter", prefix + section + "\nNext chapter: excluded.")["version"]["id"]
+        request = {
+            "question": "What is the requirement?",
+            "source_version_ids": [version],
+            "focus": {"source_version_id": version, "char_start": len(prefix), "quote": section},
+        }
+        with patch("app.services.knowledge.ask_llm", return_value="test") as ask, \
+             patch("app.services.knowledge._web_retrieval") as web, \
+             patch("app.web.routers.knowledge.start_job", return_value="focused-job") as start:
+            response = self.client.post("/api/v1/ask", json=request)
+            self.assertEqual(response.status_code, 200, response.text[:200])
+            data = response.json()["data"]
+            self.assertEqual(self.client.post("/api/v1/ask/async", json=request).status_code, 200)
+            async_data = start.call_args.args[0]()
+            self.assertEqual(ask.call_count, 2)
+            for call in ask.call_args_list:
+                self.assertEqual(call.args[0], request["question"])
+                self.assertIn(section, call.args[1])
+                self.assertNotIn("not permitted", call.args[1])
+                self.assertNotIn("excluded", call.args[1])
+            web.assert_not_called()
+            for result in (data, async_data):
+                loc = result["sources"][0]["locator"]
+                self.assertEqual((loc["char_start"], loc["char_end"]), (len(prefix), len(prefix + section)))
+
+    def test_focus_fails_closed_on_mismatch_ambiguity_and_wrong_version(self):
+        version = self._persist("ambiguous", "duplicate 🌱 duplicate")["version"]["id"]
+        for focus in (
+            {"source_version_id": version, "quote": "duplicate"},
+            {"source_version_id": version, "quote": "different", "char_start": 0},
+            {"source_version_id": "other", "quote": "duplicate", "char_start": 0},
+        ):
+            with patch("app.services.knowledge.ask_llm", return_value="test") as ask:
+                response = self.client.post("/api/v1/ask", json={
+                    "question": "which", "source_version_ids": [version], "focus": focus,
+                })
+                self.assertEqual(response.status_code, 409)
+                ask.assert_not_called()
 
     def test_index_status_and_force_rebuild_routes_validate_source_version_pair(self):
         stored = self._persist("route-source", "route-sapphire-194 原文证据。")
@@ -104,6 +354,15 @@ class SourceIndexApiTests(unittest.TestCase):
         self.assertEqual(citation.json()["data"]["locator_status"], "exact")
         self.assertIn("citation-rose-219", citation.json()["data"]["text"])
 
+    def test_import_survives_unavailable_indexer_without_second_build(self):
+        with patch.object(source_index, "ensure_source_index", side_effect=RuntimeError("offline")) as attempt:
+            result = self.client.post("/api/v1/graphs/parse", data={"text": "durableaquamarine"})
+        self.assertEqual(result.status_code, 200)
+        data = result.json()["data"]
+        self.assertEqual(data["index_state"]["status"], "failed")
+        self.assertEqual(repository.get_version(data["version_id"])["parsed_content"], "durableaquamarine")
+        attempt.assert_called_once()
+
     def test_text_parse_response_includes_index_state_and_source_list_is_lightweight(self):
         response = self.client.post(
             "/api/v1/graphs/parse",
@@ -144,7 +403,8 @@ class SourceIndexApiTests(unittest.TestCase):
 
         model_contexts = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             model_contexts.append(context)
             return "Synthetic model response; no provider call was made."
 
@@ -213,7 +473,7 @@ class SourceIndexApiTests(unittest.TestCase):
         self.assertEqual(metadata_status["status"], "ready")
         self.assertEqual(metadata_status["active_generation_id"], active_before)
 
-        repository.update_version(version_id, parse_status="failed", parse_error="synthetic parse retry")
+        overwrite_legacy_version(version_id, parse_status="failed", parse_error="synthetic parse retry")
         failed_status = source_index.get_source_index_status(version_id)
         self.assertEqual(failed_status["parse_status"], "failed")
         self.assertFalse(failed_status["active_matches_current"])
@@ -233,7 +493,7 @@ class SourceIndexApiTests(unittest.TestCase):
         self.assertIn("orchid-524", old_citation["text"])
         self.assertEqual(chunk["active_generation_id"], active_before)
 
-        repository.update_version(
+        overwrite_legacy_version(
             version_id,
             parsed_content="updated text no longer contains orchid-524",
             parse_status="ready",

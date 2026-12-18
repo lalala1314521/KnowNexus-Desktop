@@ -285,19 +285,6 @@ def _validate_source_reference(source_id: str | None, source_version_id: str | N
     return resolved_source_id, source_version_id
 
 
-def _ensure_source_index(version_id: str) -> dict:
-    from app.services.source_index import ensure_source_index, get_source_index_status
-
-    status = get_source_index_status(version_id)
-    if (
-        status.get("parse_status") == "ready"
-        and status.get("status") == "ready"
-        and status.get("active_matches_current")
-    ):
-        return status
-    return ensure_source_index(version_id)
-
-
 def _concept_links_for_nodes(nodes: list[dict]) -> list[dict]:
     concept_ids = {
         node.get("concept_id")
@@ -319,14 +306,34 @@ def health():
     return ok({"status": "healthy"})
 
 
+def _validate_chapter_scope(payload: GenerateRequest) -> None:
+    if payload.structure_id or payload.selected_chapters:
+        from app.memory.source_structure import chapter_ranges, structure_id
+
+        if payload.structure_id and (
+            not payload.selected_chapters
+            or payload.structure_id != structure_id(payload.content, payload.source_version_id or "")
+        ):
+            raise ValueError("章节目录与资料版本不一致，请刷新后重新选择章节")
+        count = len(chapter_ranges(payload.content))
+        if any(index >= count for index in payload.selected_chapters or []):
+            raise ValueError(f"selected_chapters索引超出资料章节范围（共 {count} 章）")
+
+
 @router.post("/graphs/generate")
 def generate_graph(payload: GenerateRequest):
     source_id, source_version_id = _validate_source_reference(payload.source_id, payload.source_version_id, payload.content)
+    try:
+        _validate_chapter_scope(payload)
+    except ValueError as exc:
+        raise ApiError(str(exc), status=422) from exc
     thread_id = payload.thread_id or f"web-{uuid.uuid4().hex}"
     try:
         result = get_graph_runner().invoke(
             build_initial_state(
                 payload.content,
+                action="generate_graph",
+                selected_chapters=payload.selected_chapters,
                 output_format=payload.output_format,
                 web_search_enabled=payload.web_search_enabled,
                 learning_goal=payload.learning_goal,
@@ -357,6 +364,8 @@ def generate_graph(payload: GenerateRequest):
             })
         raise ApiError(result["error"], status=502)
     graph_id = result.get("current_graph_id", "")
+    if not graph_id:
+        raise ApiError("脉络生成未完成，未取得已保存的脉络 ID", status=502)
     warnings: list[str] = []
 
     def read_after_save(label: str, callback, fallback):
@@ -412,16 +421,11 @@ def generate_graph(payload: GenerateRequest):
 def _graph_generation_runner_factory(payload_data: dict):
     """Rebuild an in-process runner from the validated persisted request only."""
 
+    # Version 1 jobs created before chapter manifests stored [] for the whole body.
+    if payload_data.get("selected_chapters") == [] and not payload_data.get("structure_id"):
+        payload_data = {**payload_data, "selected_chapters": None}
     payload = GenerateRequest.model_validate(payload_data)
-    if payload.selected_chapters:
-        from app.services.chunking import detect_chapters
-
-        chapter_count = len(detect_chapters(payload.content))
-        invalid_indices = [index for index in payload.selected_chapters if index >= chapter_count]
-        if invalid_indices:
-            raise ValueError(
-                f"selected_chapters索引超出资料章节范围（有效索引为0至{chapter_count - 1}）"
-            )
+    _validate_chapter_scope(payload)
     source_id, source_version_id = _validate_source_reference(
         payload.source_id, payload.source_version_id, payload.content
     )
@@ -440,6 +444,7 @@ def _graph_generation_runner_factory(payload_data: dict):
                 resolved_source_name = str(src_row.get("title") or src_row.get("source_name") or "").strip()
         initial = build_initial_state(
             payload.content,
+            action="generate_graph",
             output_format=payload.output_format,
             web_search_enabled=payload.web_search_enabled,
             selected_chapters=payload.selected_chapters,
@@ -497,6 +502,8 @@ def _graph_generation_runner_factory(payload_data: dict):
                 raise ApiError(f"脉络生成失败: {exc}", status=502)
 
         graph_id = final.get("current_graph_id") or (job or {}).get("persisted_graph_id") or ""
+        if final.get("error") and not graph_id:
+            raise ApiError(final["error"], status=502)
         if (
             job is not None
             and job.get("_persisted") is True
@@ -682,9 +689,15 @@ def generate_graph_async(payload: GenerateRequest):
     )
     del source_id, source_version_id  # The trusted factory revalidates on execution and retry.
     try:
+        _validate_chapter_scope(payload)
+        request = payload.model_dump(mode="json")
+        if payload.selected_chapters:
+            from app.memory.source_structure import structure_id
+
+            request["structure_id"] = structure_id(payload.content, payload.source_version_id or "")
         job_id = start_persisted_job(
             "graph_generation",
-            payload.model_dump(mode="json"),
+            request,
             payload_version=1,
             title=payload.content[:40],
             timeout_seconds=300.0,
@@ -820,7 +833,7 @@ async def parse_source(
         }
         if saved:
             version_id = saved["version"]["id"]
-            index_state = await run_in_threadpool(_ensure_source_index, version_id)
+            index_state = saved.get("index_state")
             response.update({"source_id": saved["source"]["id"], "version_id": version_id, "version": saved["version"]["version_number"], "deduplicated": saved["deduplicated"], "index_state": index_state})
         return ok(response)
     if url:
@@ -853,7 +866,7 @@ async def parse_source(
                 content=parsed["content"],
             )
             version_id = saved["version"]["id"]
-            index_state = await run_in_threadpool(_ensure_source_index, version_id)
+            index_state = saved.get("index_state")
             response.update({"source_id": saved["source"]["id"], "version_id": version_id, "version": saved["version"]["version_number"], "deduplicated": saved["deduplicated"], "index_state": index_state})
         return ok(response)
     if text is not None:
@@ -882,7 +895,7 @@ async def parse_source(
                 content=text,
             )
             version_id = saved["version"]["id"]
-            index_state = await run_in_threadpool(_ensure_source_index, version_id)
+            index_state = saved.get("index_state")
             response.update({"source_id": saved["source"]["id"], "version_id": version_id, "version": saved["version"]["version_number"], "deduplicated": saved["deduplicated"], "index_state": index_state})
         return ok(response)
     raise ApiError("需要提供 file、url 或 text 之一")

@@ -979,7 +979,7 @@ class GenerationRecoveryTest(unittest.TestCase):
                 ]
                 self.completed = 0
 
-            def get(self):
+            def get(self, *, timeout=None):
                 if not self.items:
                     raise StopIteration
                 return self.items.pop(0)

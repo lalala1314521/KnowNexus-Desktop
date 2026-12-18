@@ -764,7 +764,8 @@ class HybridScopeContractTests(unittest.TestCase):
 
         model_contexts: list[tuple[str, str]] = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             model_contexts.append((context, conversation_context))
             return "Synthetic answer; no real model call."
 
@@ -804,7 +805,8 @@ class HybridScopeContractTests(unittest.TestCase):
         imported_during_answer: list[dict] = []
         model_contexts: list[str] = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             model_contexts.append(context)
             if not imported_during_answer:
                 imported_during_answer.append(
@@ -839,7 +841,8 @@ class HybridScopeContractTests(unittest.TestCase):
 
         model_calls: list[tuple[str, str]] = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             model_calls.append((context, conversation_context))
             return "A_SCOPE_SECRET_RESPONSE; synthetic, not a provider output."
 
@@ -870,7 +873,8 @@ class HybridScopeContractTests(unittest.TestCase):
         beta_id = beta["version"]["id"]
         calls: list[tuple[str, str]] = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             calls.append((context, conversation_context))
             return "Synthetic answer."
 
@@ -921,7 +925,8 @@ class HybridScopeContractTests(unittest.TestCase):
 
         conversations: list[str] = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             conversations.append(conversation_context)
             return "New scoped answer."
 
@@ -966,7 +971,8 @@ class HybridScopeContractTests(unittest.TestCase):
         conversations: list[tuple[str, str]] = []
         answers = iter(("Database-disabled synthetic response one.", "Database-disabled synthetic response two."))
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             conversations.append((context, conversation_context))
             return next(answers)
 
@@ -1010,7 +1016,8 @@ class HybridScopeContractTests(unittest.TestCase):
         thread_id = "database-disabled-scope-change"
         model_calls: list[str] = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             model_calls.append(context)
             return "Should not be called after changing scope."
 
@@ -1152,7 +1159,8 @@ class HybridScopeContractTests(unittest.TestCase):
         self.assertEqual(scope["index_ready_count"], 1)
 
         model_contexts: list[str] = []
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None):
             model_contexts.append(context)
             return "Synthetic answer grounded only in the provided context."
 
@@ -1235,7 +1243,8 @@ class HybridScopeContractTests(unittest.TestCase):
 
         model_contexts: list[str] = []
 
-        def synthetic_model(question, context, conversation_context="", check_active=None):
+        def synthetic_model(question, context, conversation_context="", check_active=None, *,
+                            reasoning_effort=None, meta_out=None, on_token=None, on_reasoning=None):
             model_contexts.append(context)
             return "Synthetic async answer."
 

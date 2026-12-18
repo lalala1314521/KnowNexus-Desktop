@@ -284,13 +284,18 @@ class AnthropicCompatibleChat:
     def _should_retry_bearer(self, status_code: int) -> bool:
         return status_code == 401 and "api.anthropic.com" not in self.messages_url.lower()
 
+    @property
+    def effective_max_tokens(self) -> int:
+        budget = {"low": 1024, "medium": 2048, "high": 4096}.get(str(self.reasoning_effort or "").lower())
+        return max(self.max_tokens, budget + 2048) if budget else self.max_tokens
+
     def _build_body(self, messages: list[BaseMessage], *, stream: bool = False) -> dict[str, Any]:
         system_text, converted = _convert_messages(messages)
         thinking_budgets = {"low": 1024, "medium": 2048, "high": 4096}
         budget = thinking_budgets.get(str(self.reasoning_effort or "").lower())
         body: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": max(self.max_tokens, budget + 2048) if budget else self.max_tokens,
+            "max_tokens": self.effective_max_tokens,
             "messages": converted,
             "temperature": 1.0 if budget else self.temperature,
         }

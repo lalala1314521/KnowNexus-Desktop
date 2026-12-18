@@ -336,11 +336,14 @@ DDL_STATEMENTS = [
     CREATE TABLE IF NOT EXISTS source_documents (
         id             TEXT PRIMARY KEY,
         canonical_key  TEXT NOT NULL UNIQUE,
+        current_version_id   TEXT,
+        revision             INTEGER NOT NULL DEFAULT 0,
         title          TEXT NOT NULL,
         source_type    TEXT NOT NULL,
         source_name    TEXT,
         tags           TEXT,
         archived_at    TIMESTAMP,
+        deleted_at     TIMESTAMP,
         created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
@@ -351,6 +354,10 @@ DDL_STATEMENTS = [
         id                TEXT PRIMARY KEY,
         source_id         TEXT NOT NULL REFERENCES source_documents(id) ON DELETE CASCADE,
         version_number    INTEGER NOT NULL,
+        parent_version_id    TEXT,
+        original_version_id  TEXT,
+        version_kind         TEXT NOT NULL DEFAULT 'original',
+        body_sha256          TEXT,
         content_hash      TEXT NOT NULL,
         original_filename TEXT,
         mime_type         TEXT,
@@ -371,6 +378,7 @@ DDL_STATEMENTS = [
         source_version_id TEXT NOT NULL REFERENCES source_versions(id) ON DELETE CASCADE,
         content_sha256 TEXT NOT NULL,
         chunk_spec TEXT NOT NULL,
+        chunk_count          INTEGER,
         status TEXT NOT NULL CHECK (status IN ('building', 'ready', 'failed')),
         error TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,

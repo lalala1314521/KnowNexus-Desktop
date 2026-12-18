@@ -517,12 +517,12 @@ class GenerationCacheTest(unittest.TestCase):
         self.assertIsNone(accepted)
         self.assertEqual(reason, "chapter_chunk_shape_invalid")
 
-    def test_chunk_plan_rejects_missing_or_duplicate_chunks_and_keeps_offsets_unverified(self):
+    def test_chunk_plan_rejects_missing_or_duplicate_chunks_and_requires_exact_source_offsets(self):
         text = "x" * (config.SINGLE_LLM_CHUNK_LIMIT + 100)
         canonical = longtext.chunk_content(text)
         self.assertGreater(len(canonical), 1)
         second = canonical[1]
-        self.assertNotEqual(text[second["char_start"]:second["char_end"]], second["text"])
+        self.assertEqual(text[second["char_start"]:second["char_end"]], second["text"])
         self.assertTrue(graph_generation._chunk_spans_match(canonical, text))
         self.assertFalse(graph_generation._chunk_spans_match(canonical[:-1], text))
         self.assertFalse(graph_generation._chunk_spans_match([*canonical, canonical[0]], text))

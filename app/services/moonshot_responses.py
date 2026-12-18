@@ -78,14 +78,18 @@ def _parse_response(payload: Any) -> AIMessage:
 
 
 class MoonshotResponses:
-    def __init__(self, model: str = "kimi-k3", api_key: str | None = None) -> None:
+    def __init__(self, model: str = "kimi-k3", api_key: str | None = None, *, max_output_tokens: int | None = None) -> None:
         self.model = model
+        self.max_output_tokens = max_output_tokens
         self.api_key = api_key or config.MOONSHOT_API_KEY
 
     def _request(self, messages: list[BaseMessage]) -> dict[str, Any]:
         if not self.api_key:
             raise MoonshotResponseError("MOONSHOT_API_KEY is not configured")
-        return {"model": self.model, "input": _input_messages(messages)}
+        body = {"model": self.model, "input": _input_messages(messages)}
+        if self.max_output_tokens:
+            body["max_output_tokens"] = self.max_output_tokens
+        return body
 
     def invoke(self, messages: list[BaseMessage]) -> AIMessage:
         body = self._request(messages)

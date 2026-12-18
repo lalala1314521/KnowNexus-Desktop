@@ -154,6 +154,29 @@ class SourceIndexHybridTests(unittest.TestCase):
         self.assertEqual(final["active_generation_id"], current_attempt_id)
         self.assertIsNone(final["building_generation_id"])
 
+    def test_missing_vector_or_late_unavailable_report_cannot_claim_coverage(self):
+        version = self._persist("damaged", "tangerine " * 160, detail=_semantic_detail)["version"]["id"]
+        state = source_index.get_source_index_status(version)
+        generation = state["semantic_active_generation_id"]
+        self.assertTrue(state["semantic_available"])
+        conn = get_connection()
+        try:
+            conn.execute(
+                "DELETE FROM source_index_vectors WHERE vector_generation_id = ? AND ordinal = 0",
+                (generation,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        damaged = source_index.get_source_index_status(version)
+        self.assertTrue(damaged["active_matches_current"])
+        self.assertFalse(damaged["semantic_available"])
+        with patch.object(source_index, "embed_texts_detailed", side_effect=_semantic_detail):
+            rebuilt = source_index.ensure_source_index(version, force=True)
+        self.assertTrue(rebuilt["semantic_available"])
+        source_index_repo.record_vector_unavailable(version, state["active_generation_id"], "late report")
+        self.assertEqual(source_index.get_source_index_status(version)["semantic_status"], "ready")
+
     def test_single_character_scans_scope_but_ordinary_fts_zero_does_not_scan(self):
         stored = self._persist("single-char-source", "正文里单独出现甲字，也包含普通词。")
         version_id = stored["version"]["id"]

@@ -118,35 +118,23 @@ def undo_merge_concepts(merge_id: str):
 
 @router.get("/concepts/{concept_id}")
 def get_concept(concept_id: str):
-    concept = repository.get_concept(concept_id)
-    if not concept:
-        raise ApiError("概念不存在", status=404)
-    stored_links = repository.list_concept_links_for_concept(concept_id)
-    try:
-        from app.memory.database import get_connection
-        from app.memory.repos.galaxy_snapshot_repo import fetch_derived_graph_relation_links
+    from app.services.galaxy_snapshot import exploration_snapshot
 
-        conn = get_connection()
-        try:
-            existing_pairs = {
-                (str(item["from_concept"]), str(item["to_concept"]))
-                for item in stored_links
-            }
-            derived = [
-                link
-                for link in fetch_derived_graph_relation_links(conn, existing_pairs=existing_pairs, limit=2000)
-                if link["from_concept"] == concept_id or link["to_concept"] == concept_id
-            ]
-            stored_links = [*stored_links, *derived]
-        finally:
-            conn.close()
-    except Exception:
-        pass
-    return ok({
-        "concept": concept,
-        "mentions": repository.list_concept_mentions(concept_id),
-        "links": stored_links,
-    })
+    with exploration_snapshot(concept_id) as (conn, links, truncated):
+        concept = repository.get_concept(concept_id, conn=conn, current_only=True)
+        if not concept:
+            # A historical deep link may still resolve the identity, without
+            # attributing any of its obsolete mentions to the current dataset.
+            concept = repository.get_concept(concept_id, conn=conn)
+            if not concept:
+                raise ApiError("概念不存在", status=404)
+            concept["mention_count"] = 0
+        return ok({
+            "concept": concept,
+            "mentions": repository.list_concept_mentions(concept_id, conn=conn),
+            "links": links,
+            "links_truncated": truncated,
+        })
 
 
 @router.delete("/concepts/{concept_id}")
@@ -224,10 +212,13 @@ def refresh_domains():
 
 @router.get("/concepts/{start_id}/path/{end_id}")
 def concept_path(start_id: str, end_id: str):
-    from app.services.knowledge_path import explain_path, find_shortest_path_with_edges
-    path, relations = find_shortest_path_with_edges(start_id, end_id)
+    from app.services.knowledge_path import PathSearchIncomplete, explain_path, find_shortest_path_with_edges
+    try:
+        path, relations = find_shortest_path_with_edges(start_id, end_id)
+    except PathSearchIncomplete as exc:
+        return ok({"path": [], "relations": [], "explanation": str(exc), "truncated": True})
     if not path:
-        return ok({"path": [], "explanation": "当前概念网络中没有连通路径"})
+        return ok({"path": [], "relations": [], "explanation": "当前概念网络中没有连通路径"})
     return ok({
         "path": path,
         "relations": relations,

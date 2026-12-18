@@ -73,8 +73,8 @@ def _source_item(row: dict) -> dict:
         "id": row["id"],
         "title": row.get("title") or row.get("source_name") or "未命名资料",
         "preview": row.get("source_name") or "",
-        "subtitle": f"已归档资料 · {row.get('source_type') or '文档'}",
-        "deleted_at": row.get("archived_at"),
+        "subtitle": f"已删除资料 · {row.get('source_type') or '文档'}",
+        "deleted_at": row.get("deleted_at"),
     }
 
 
@@ -126,7 +126,7 @@ def list_trash(limit: int = Query(100, ge=1, le=200)):
         _annotation_item(row) for row in annotation_repo.list_deleted_source_annotations(limit=limit)
     )
     items.extend(_space_item(row) for row in workspace_repo.list_deleted_spaces(limit=limit))
-    items.extend(_source_item(row) for row in source_repo.list_archived_sources(limit=limit))
+    items.extend(_source_item(row) for row in source_repo.list_deleted_sources(limit=limit))
     items.extend(_graph_item(row) for row in graph_repo.list_archived_graphs(limit=limit))
     items.sort(
         key=lambda item: (str(item.get("deleted_at") or "").replace("T", " "), item["id"]),
@@ -210,7 +210,7 @@ def empty_trash(confirm: bool = False):
         purged += int(annotation_repo.purge_source_annotation(row["id"]))
     for row in workspace_repo.list_deleted_spaces(limit=10000):
         purged += int(workspace_repo.purge_space(row["id"]))
-    for row in source_repo.list_archived_sources(limit=10000):
+    for row in source_repo.list_deleted_sources(limit=10000):
         purged += int(source_repo.purge_archived_source(row["id"]))
     for row in graph_repo.list_archived_graphs(limit=10000):
         purged += int(graph_repo.purge_archived_graph(row["id"]))

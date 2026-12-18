@@ -421,7 +421,7 @@ def system_source_object_path(source_id: str, version_id: str | None = None):
     if resolved.parent != object_dir or not resolved.is_file():
         raise ApiError("资料原件文件缺失或路径越界", status=404)
 
-    expected_hash = str(version.get("content_hash") or "").strip()
+    expected_hash = str(version.get("original_content_hash") or "").strip()
     if expected_hash and not source_storage._object_matches(resolved, expected_hash):
         raise ApiError("资料原件完整性校验失败", status=409)
 

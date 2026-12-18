@@ -858,7 +858,7 @@ class GenerationStage4LongRestartAcceptanceTests(unittest.TestCase):
             self.assertGreater(marker.get("alignment_mention_count", 0), 0)
             observed_model_calls = marker.get("model_calls_before_interrupt", {})
             self.assertEqual(observed_model_calls.get("generate_fields"), 1)
-            self.assertGreaterEqual(observed_model_calls.get("agent_invoke", 0), 1)
+            self.assertEqual(observed_model_calls["agent_invoke"], 0)
             self.assertTrue(child.poll() is None, "worker must remain parked after durable memory commit")
             job_id = str(marker["job_id"])
             graph_id = str(marker["graph_id"])

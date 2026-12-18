@@ -23,11 +23,12 @@ from app.memory.repos.source_scope_repo import (
     validate_source_scope,
     validate_source_version_ids,
 )
-from app.services import source_index
+from app.services import question_evidence, source_index
+from app.services.evidence_context import Sentences
+from app.services.token_budget import check_messages, model_budget
 from app.services.llm import (
     estimate_tokens,
     get_llm,
-    infer_model_context_window,
     invoke_cancellable,
     invoke_safe,
     llm_concurrency,
@@ -52,6 +53,7 @@ _ASK_SYSTEM = (
 # 覆盖率低于该字符数时触发联网兜底
 _KB_COVERAGE_THRESHOLD = 300
 _ASK_CONTEXT_CHARS = 8000
+_ASK_SOURCE_CANDIDATES = 24
 _ASK_SUBQUERY_RESERVE_CHARS = 720
 _ASK_ANSWER_CONTEXT_CHARS = 14000
 _ASK_THREAD_LIMIT = 64
@@ -72,7 +74,9 @@ def _normalize_thread_id(thread_id: str | None) -> str | None:
     return thread_id
 
 
-def _conversation_context_with_count(thread_id: str | None) -> tuple[str, int]:
+def _conversation_context_with_count(
+    thread_id: str | None, *, max_bytes: int | None = None, meta: dict | None = None,
+) -> tuple[str, int]:
     key = _normalize_thread_id(thread_id)
     if not key:
         return "", 0
@@ -109,7 +113,21 @@ def _conversation_context_with_count(thread_id: str | None) -> tuple[str, int]:
         f"第 {index} 轮问题：{turn['question']}\n第 {index} 轮回答：{turn['answer']}"
         for index, turn in enumerate(turns, start=1)
     ]
-    return "\n\n".join(sections)[-_ASK_HISTORY_CHARS:], len(turns)
+    history = ""
+    count = 0
+    for turn, section in zip(reversed(turns), reversed(sections)):
+        if turn.get("omitted"):
+            break
+        candidate = section + ("\n\n" + history if history else "")
+        if len(candidate) > _ASK_HISTORY_CHARS or (
+            max_bytes is not None and len(candidate.encode("utf8")) > max_bytes
+        ):
+            break
+        history = candidate
+        count += 1
+    if meta is not None:
+        meta.update(omitted=count < len(turns), last_question=turns[-1]["question"] if count else "")
+    return history, count
 
 
 def _conversation_context(thread_id: str | None) -> str:
@@ -133,7 +151,12 @@ def _remember_ask_turn(thread_id: str | None, question: str, answer: str) -> int
                 loaded = []
             turns = loaded if isinstance(loaded, list) else []
             turns = [item for item in turns if isinstance(item, dict)][-_ASK_TURN_LIMIT:]
-            turns.append({"question": question[:2000], "answer": answer[:4000]})
+            # Never save a severed answer as a complete turn or silently skip
+            # back to an older subject after an oversized exchange.
+            if len(question) + len(answer) + 32 > _ASK_HISTORY_CHARS:
+                turns.append({"question": "", "answer": "", "omitted": True})
+            else:
+                turns.append({"question": question, "answer": answer})
             turns = turns[-_ASK_TURN_LIMIT:]
             conn.execute(
                 """INSERT INTO ask_threads(thread_id, turns, updated_at)
@@ -255,7 +278,7 @@ def retrieval_queries(question: str) -> list[str]:
     for segment in segments or [base]:
         segment_base = knowledge_query(segment)
         for fragment in re.split(r"(?:和|与|及|以及|并且|分别)", segment_base):
-            fragment = re.sub(r"(?:有关系|关系|区别|差异|原理|用途|作用|是什么|是)$", "", fragment).strip()
+            fragment = re.sub(r"(?:有\s*(?:关系|区别|差异)|关系|区别|差异|原理|用途|作用|是什么|是)$", "", fragment).strip()
             if len(fragment) >= 2 and fragment not in queries:
                 queries.append(fragment)
     return queries[:5]
@@ -294,6 +317,54 @@ def _resolve_ask_scope(
             status=409,
         )
     return source_version_ids, source_scope_id, resolved_fingerprint
+
+
+def _evidence_window(body: str, budget: int, query: str) -> tuple[int, str]:
+    """Return one verbatim slice, preferring complete sentences around a hit."""
+    if budget <= 0 or len(body) <= budget:
+        return 0, body if budget > 0 else ""
+    match = None
+    terms = sorted(_query_signals(query), key=lambda term: (-len(term), term))
+    for term in terms[:32]:
+        if len(term) <= budget:
+            match = re.search(re.escape(term), body, re.IGNORECASE)
+            if match:
+                break
+    sentences = Sentences.split(body)
+    if not sentences.starts:
+        return 0, body[:budget]
+    start, end = match.span() if match else (sentences.starts[0], sentences.starts[0] + 1)
+    i = sentences.containing(start, end)
+    if i is None or sentences.ends[i] - sentences.starts[i] > budget:
+        padding = min(budget // 3, budget - (end - start))
+        offset = max(0, min(len(body) - budget, start - padding))
+        return offset, body[offset:offset + budget]
+
+    # Keep the antecedent of a dependent sentence first, then its limitations.
+    left = right = i
+    if sentences.linked(i) and sentences.ends[i] - sentences.starts[i - 1] <= budget:
+        left -= 1
+    while right + 1 < len(sentences.ends) and sentences.ends[right + 1] - sentences.starts[left] <= budget:
+        right += 1
+    while left and sentences.ends[right] - sentences.starts[left - 1] <= budget:
+        left -= 1
+    offset = sentences.starts[left]
+    return offset, body[offset:sentences.ends[right]]
+
+
+def _uncovered_spans(start: int, end: int, covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Subtract only ranges actually delivered for this exact source version."""
+    uncovered = []
+    cursor = start
+    for left, right in sorted(covered):
+        if left >= end:
+            break
+        if cursor < left:
+            uncovered.append((cursor, left))
+        cursor = max(cursor, right)
+    if cursor < end:
+        uncovered.append((cursor, end))
+    return uncovered
 
 
 def build_knowledge_context_detailed(
@@ -348,6 +419,8 @@ def build_knowledge_context_detailed(
     parts: list[str] = []
     context_chars = 0
     seen_contexts: dict[tuple[object, ...], int] = {}
+    delivered_ranges: dict[str, list[tuple[int, int]]] = {}
+    exact_graph_bodies: set[tuple[str, str]] = set()
 
     def source_precision(source: dict) -> int:
         locator = source.get("locator") or {}
@@ -406,6 +479,14 @@ def build_knowledge_context_detailed(
                 graph_id,
                 body,
             )
+        # A graph, its local summary and an unlinked node may all repeat
+        # the exact same chunk. Keep the versioned citation for that graph.
+        if (graph_id, body) in exact_graph_bodies and (
+            source.get("type") in {"graph", "memory"}
+            or (source.get("type") == "node" and not source.get("concept_id")
+                and source.get("label") and source["label"] in body)
+        ):
+            return
         existing_index = seen_contexts.get(context_key)
         if existing_index is not None:
             existing_source = sources[existing_index]
@@ -435,25 +516,50 @@ def build_knowledge_context_detailed(
             available = min(available, max(0, per_source_budget))
         if available <= 0:
             return
-        excerpt = text[:available]
-        header, header_separator, _body_text = text.partition("\n")
+        header, header_separator, body_text = text.partition("\n")
         body_start = len(header) + len(header_separator)
-        delivered_body = excerpt[body_start:] if header_separator else excerpt
-        if not delivered_body.strip():
-            return
-        parts.append(excerpt)
         source = dict(source)
         locator = dict(source.get("locator") or {})
-        if (
-            locator.get("kind") == "source_version_chunk"
-            and locator.get("char_start") is not None
-            and locator.get("char_end") is not None
-        ):
-            locator["char_end"] = min(
-                int(locator["char_end"]),
-                int(locator["char_start"]) + len(delivered_body),
-            )
+        exact = (
+            source_version_id and locator.get("kind") == "source_version_chunk"
+            and locator.get("locator_status") == "exact"
+            and locator.get("char_start") is not None and locator.get("char_end") is not None
+            and header_separator and source.get("type") in {"source_index_chunk", "chunk"}
+        )
+        if exact:
+            start, end = int(locator["char_start"]), int(locator["char_end"])
+            budget = available - body_start
+            if budget <= 0 or end - start != len(body_text):
+                return
+            covered = delivered_ranges.setdefault(source_version_id, [])
+            gaps = _uncovered_spans(start, end, covered)
+            if not gaps:
+                return
+            # Multiple gaps can occur when a wide legacy block contains smaller
+            # indexed hits. Each citation must still cover one contiguous slice.
+            left, right = max(gaps, key=lambda span: (
+                _query_signal_coverage(query, body_text[span[0] - start:span[1] - start]),
+                span[1] - span[0],
+            ))
+            segment = body_text[left - start:right - start]
+            offset, delivered_body = _evidence_window(segment, budget, query)
+            if not delivered_body.strip():
+                return
+            locator["char_start"] = left + offset
+            locator["char_end"] = left + offset + len(delivered_body)
+            covered.append((locator["char_start"], locator["char_end"]))
+            if source.get("graph_id"):
+                exact_graph_bodies.add((graph_id, delivered_body))
             source["locator"] = locator
+            if "text" in source:
+                source["text"] = delivered_body[:200]
+            excerpt = header + header_separator + delivered_body
+        else:
+            excerpt = text[:available]
+            delivered_body = excerpt[body_start:] if header_separator else excerpt
+            if not delivered_body.strip():
+                return
+        parts.append(excerpt)
         # Keep the citation payload tied to the exact text delivered to the
         # model. A longer pre-truncation snippet can otherwise point at text
         # that was never part of the answer context.
@@ -468,7 +574,7 @@ def build_knowledge_context_detailed(
         if detailed_search is None:
             source_index_hits = (
                 [] if source_scope_id is not None else source_index.search_source_index_chunks(
-                    query, limit=10, source_version_ids=source_version_ids
+                    query, limit=_ASK_SOURCE_CANDIDATES, source_version_ids=source_version_ids
                 )
             )
             source_index_diagnostics = {}
@@ -476,7 +582,7 @@ def build_knowledge_context_detailed(
         else:
             source_result = detailed_search(
                 query,
-                limit=10,
+                limit=_ASK_SOURCE_CANDIDATES,
                 source_version_ids=source_version_ids,
                 source_scope_id=source_scope_id,
             )
@@ -992,6 +1098,58 @@ def _active_model_descriptor() -> tuple[str, str]:
         return "local", "offline-fallback"
 
 
+def _focused_evidence(passage: dict, question: str, budget: int) -> tuple[str, list[dict]]:
+    """Rank bounded slices within a verified reader range, never the whole document."""
+    from app.services.chunking import chunk_content
+
+    text = passage["text"]
+    header = "[聚焦原文]\n"
+    if len(text) + len(header) <= budget:
+        windows = [{"char_start": 0, "text": text}]
+    else:
+        windows = chunk_content(text, max_chars=1200, overlap_ratio=0)
+        if _is_overview_question(question):
+            windows = [windows[0], windows[-1], *windows[1:-1]]
+        else:
+            windows.sort(key=lambda w: _query_signal_coverage(question, w["text"]), reverse=True)
+
+    used = 0
+    sources = []
+    for window in windows:
+        body = window["text"]
+        remaining = budget - used - len(header) - (2 if sources else 0)
+        if remaining <= 0:
+            break
+        offset, excerpt = _evidence_window(body, remaining, question)
+        if not excerpt.strip():
+            continue
+        start = passage["char_start"] + window["char_start"] + offset
+        end = start + len(excerpt)
+        sources.append({
+            "type": "chunk",
+            "id": f"focus-{passage['source_version_id']}-{start}-{end}",
+            "source_id": passage["source_id"], "source_version_id": passage["source_version_id"],
+            "version_number": passage["version_number"], "title": passage["title"],
+            "locator": {
+                "kind": "source_version_chunk", "locator_status": "exact",
+                "char_start": start, "char_end": end,
+            },
+            "context_excerpt": header + excerpt, "snippet": excerpt[:240],
+        })
+        used += len(header) + len(excerpt) + (2 if len(sources) > 1 else 0)
+    return "\n\n".join(item["context_excerpt"] for item in sources), sources
+
+
+def _ask_user_message(question: str, context: str, conversation: str) -> str:
+    history = f"## 对话上下文（仅用于承接，不作为证据）\n{conversation}\n\n" if conversation else ""
+    return (
+        f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}\n\n"
+        "请直接回答用户问题。历史只用来确定追问对象。逐项回答所问的每个对象，保留原句的条件和否定，"
+        "不要把相关性说成因果。记录冲突且没有裁决依据时，先说无法确定，再列出各条记录。"
+        "若材料没有提供所问信息，只说明缺少什么，禁止猜测或复述无关数据。"
+    )
+
+
 def answer_question(
     question: str,
     use_database: bool = True,
@@ -1008,6 +1166,7 @@ def answer_question(
     on_reasoning: Callable[[str], None] | None = None,
     on_context: Callable[[dict], None] | None = None,
     force_web_search: bool = False,
+    focus: dict | None = None,
 ) -> dict:
     """混合 RAG 问答：知识库检索 → 覆盖率不足时联网兜底 → LLM 综合回答。
 
@@ -1042,13 +1201,43 @@ def answer_question(
         source_scope_id=source_scope_id,
         scope_fingerprint_hint=scope_fingerprint,
     )
+    passage = None
+    if focus is not None:
+        if not use_database:
+            raise ScopeError("聚焦原文需要启用资料检索。", status=400)
+        from app.memory.repos.source_repo import read_focused_passage
+
+        passage = read_focused_passage(focus, source_version_ids, source_scope_id)
     thread_key = _normalize_thread_id(thread_id)
     history_key = (
         bind_ask_thread_scope(thread_key, resolved_scope_fingerprint)
         if thread_key is not None
         else None
     )
-    conversation, history_turns = _conversation_context_with_count(history_key)
+    # Prior turns can contain claims from outside the requested passage.
+    if passage is not None:
+        history_key = None
+    active_provider, active_model = _active_model_descriptor()
+    budget = model_budget(provider=active_provider, model=active_model)
+
+    def available_chars(history: str) -> int:
+        fixed = budget.cost(_ASK_SYSTEM, _ask_user_message(question, "", history))
+        # Include section headings and leave room for any Unicode code point.
+        return max(0, (budget.input_limit - fixed) // 4 - 64)
+
+    # Reserve at least two thirds of the remaining input for new evidence.
+    # A configured retrieval ceiling is not a minimum that history must leave free.
+    history_budget = (available_chars("") * 4) // (3 if use_database or web_fallback or force_web_search else 1)
+    history_meta = {}
+    conversation, history_turns = _conversation_context_with_count(
+        history_key, max_bytes=history_budget, meta=history_meta,
+    )
+    history_omitted = bool(history_meta.get("omitted"))
+    if len(conversation.encode("utf8")) > history_budget:
+        history_omitted = True
+        conversation, history_turns = "", 0
+    answer_limit = min(_ASK_ANSWER_CONTEXT_CHARS, available_chars(conversation))
+    context_budget_limit = min(context_budget_limit, answer_limit)
     sources: list[dict] = []
     parts: list[str] = []
     kb_context = ""
@@ -1073,7 +1262,18 @@ def answer_question(
                             "indexed_versions": 0, "semantic_versions": 0},
         "legacy_candidate_counts": {},
     }
-    planned_queries = retrieval_queries(question)[:max_subqueries] if use_database else [question]
+    planned_queries = (
+        retrieval_queries(question)[:max_subqueries] if use_database and passage is None else [question]
+    )
+    previous = history_meta.get("last_question", "").strip()
+    if (use_database and passage is None and conversation and 0 < len(previous) <= 256
+            and re.match(r"^(?:那(?:么)?|请问|所以)?[，,\s]*(?:前者|后者|上述|它|该|这一|这些|其中|"
+                         r"the former\b|the latter\b|what about\b|how about\b)", question.strip(), re.I)):
+        # Only the user's previous question supplies local search terms. The
+        # original question remains unchanged for the model and any web search.
+        planned_queries[0] = f"{question} {previous}"
+    while len(planned_queries) > 1 and context_budget_limit < len(planned_queries) * (_ASK_SUBQUERY_RESERVE_CHARS + 64):
+        planned_queries.pop()
     plan_parts = [f"思考强度：{effort_label}"]
     if use_database:
         plan_parts.append(f"拆解 {len(planned_queries)} 个检索子句")
@@ -1096,7 +1296,18 @@ def answer_question(
     })
 
     kb_started = time.perf_counter()
-    if use_database:
+    if passage is not None:
+        kb_context, sources = _focused_evidence(passage, question, context_budget_limit)
+        retrieval_diagnostics.update({
+            "lexical_backend": "focused_passage", "scope_versions": 1,
+            "candidate_counts": {"delivered": len(sources)},
+        })
+        sampled = sum(len(s["context_excerpt"].partition("\n")[2]) for s in sources) < len(passage["text"])
+        if sampled:
+            retrieval_diagnostics["degraded_reasons"].append("focus_sampled")
+        scope_label = "聚焦范围内的部分原文" if sampled else "聚焦原文"
+        parts.append(f"## {scope_label}\n{kb_context}")
+    elif use_database:
         context_blocks: list[str] = []
         seen_evidence: set[tuple] = set()
         context_chars = 0
@@ -1235,6 +1446,8 @@ def answer_question(
     ann_sources = [s for s in sources if s.get("type") == "source_annotation"]
     graph_sources = [s for s in sources if s.get("type") in ("graph", "node", "memory")]
     mode_label = "向量+词法混合" if retrieval_diagnostics.get("semantic_available") else "FTS5 词法索引"
+    if passage is not None:
+        mode_label = "聚焦原文抽样" if sampled else "聚焦原文"
 
     if use_database:
         chunk_items = _dedupe_labels([_format_source_trace_label(s) for s in chunk_sources], limit=6)
@@ -1297,34 +1510,24 @@ def answer_question(
         base_context_chars = len("\n\n".join(parts))
         separator_chars = 2 if parts else 0
         remaining_chars = (
-            _ASK_ANSWER_CONTEXT_CHARS
+            answer_limit
             - base_context_chars
             - separator_chars
             - len(web_section)
         )
         if web_parts and web_sources and remaining_chars > 0:
-            delivered_web_context = "\n".join(web_parts)[:remaining_chars]
+            packed_parts: list[str] = []
+            used_chars = 0
+            for part in web_parts:
+                cost = len(part) + int(bool(packed_parts))
+                if used_chars + cost <= remaining_chars:
+                    packed_parts.append(part)
+                    used_chars += cost
+            delivered_web_context = "\n".join(packed_parts)
             delivered_web_sources = [
                 source for source in web_sources
-                if source.get("context_excerpt")
-                and source["context_excerpt"] in delivered_web_context
+                if source.get("context_excerpt") and source["context_excerpt"] in delivered_web_context
             ]
-            # 若首段过长被截断导致零来源匹配，则逐段挑出可完整落入预算的联网片段
-            if not delivered_web_sources and remaining_chars > 80:
-                packed_parts: list[str] = []
-                used_chars = 0
-                for part in web_parts:
-                    sep_len = 1 if packed_parts else 0
-                    if used_chars + sep_len + len(part) <= remaining_chars:
-                        packed_parts.append(part)
-                        used_chars += sep_len + len(part)
-                if packed_parts:
-                    delivered_web_context = "\n".join(packed_parts)
-                    delivered_web_sources = [
-                        source for source in web_sources
-                        if source.get("context_excerpt")
-                        and source["context_excerpt"] in delivered_web_context
-                    ]
             if delivered_web_context.strip() and delivered_web_sources:
                 web_used = True
                 sources.extend(delivered_web_sources)
@@ -1358,8 +1561,9 @@ def answer_question(
             })
 
     context = "\n\n".join(parts)
-    active_provider, active_model = _active_model_descriptor()
-    context_window = infer_model_context_window(active_provider, active_model)
+    gate = (question_evidence.assess(question, sources)
+            if use_database or web_fallback or force_web_search else question_evidence.EvidenceCheck())
+    context_window = budget.window
     system_tokens = estimate_tokens(_ASK_SYSTEM)
     history_tokens = estimate_tokens(conversation) if conversation else 0
     evidence_tokens = estimate_tokens(context) if context else 0
@@ -1371,6 +1575,7 @@ def answer_question(
         "provider": active_provider,
         "reasoning_effort": effective_effort or "medium",
         "context_window": context_window,
+        "token_budget": {**budget.report(), "history_omitted": history_omitted},
         "prompt_tokens": est_prompt_tokens,
         "completion_tokens": 0,
         "reasoning_tokens": 0,
@@ -1387,15 +1592,19 @@ def answer_question(
             "context_chars": len(context),
         },
     }
+    if gate.decision:
+        context_usage.update(prompt_tokens=0, completion_tokens=0, total_tokens=0, usage_ratio=0.0,
+                             estimated=False, evidence_gate=gate.decision)
     if on_context is not None:
         on_context(dict(context_usage))
 
     emit({
         "type": "thought",
         "tool_name": "synthesize_answer",
-        "text": f"调用模型综合推理（{active_model} · {effort_label}）…",
-        "detail": f"上下文约 {est_prompt_tokens:,} / {context_window:,} tok · {len(sources)} 份依据",
-        "tokens": est_prompt_tokens,
+        "text": "证据不足，已停止推断" if gate.decision else f"调用模型综合推理（{active_model} · {effort_label}）…",
+        "detail": (f"已核对 {len(sources)} 份本轮依据，未调用模型" if gate.decision else
+                   f"上下文约 {est_prompt_tokens:,} / {context_window:,} tok · {len(sources)} 份依据"),
+        "tokens": context_usage["prompt_tokens"],
     })
 
     checkpoint()
@@ -1407,12 +1616,30 @@ def answer_question(
     }
     if check_active is not None:
         ask_options["check_active"] = check_active
+    # Grounded answers must be checked as a whole, including qualifications
+    # after the first sentence. Keep the provider stream cancellable.
+    guarded = bool(gate.body or gate.field)
     if on_token is not None:
-        ask_options["on_token"] = on_token
-    if on_reasoning is not None:
+        ask_options["on_token"] = (lambda _: None) if guarded else on_token
+    if on_reasoning is not None and not gate.field:
         ask_options["on_reasoning"] = on_reasoning
     llm_started = time.perf_counter()
-    answer = ask_llm(question, context, **ask_options)
+    answer = gate.answer if gate.decision else ask_llm(question, context, **ask_options)
+    decision = gate.decision
+    checkpoint()
+    if guarded and not decision and not llm_meta.get("llm_error"):
+        value_error = gate.verify(answer)
+        replacement = value_error or gate.review(question, answer)
+        if replacement:
+            decision = "unsupported_value" if value_error else "unsupported_claim"
+            answer = replacement
+            llm_meta.pop("reasoning", None)
+            emit({"type": "tool", "tool_name": "synthesize_answer",
+                  "text": "回答中有未经本轮资料支持的表述，已停止推断", "tokens": 0})
+        elif gate.field and on_reasoning is not None and llm_meta.get("reasoning"):
+            on_reasoning(llm_meta["reasoning"])
+    if on_token is not None and (guarded or decision):
+        on_token(answer)
     llm_duration_ms = max(1, int((time.perf_counter() - llm_started) * 1000))
     # Do not write cancelled or timed-out turns into conversation memory after
     # an in-flight model request returns.
@@ -1438,6 +1665,7 @@ def answer_question(
         "provider": str(llm_meta.get("provider") or active_provider),
         "reasoning_effort": effective_effort or "medium",
         "context_window": context_window,
+        "token_budget": {**budget.report(), "history_omitted": history_omitted},
         "prompt_tokens": final_prompt_tokens,
         "completion_tokens": final_completion_tokens,
         "reasoning_tokens": final_reasoning_tokens,
@@ -1454,6 +1682,11 @@ def answer_question(
             "context_chars": len(context),
         },
     }
+    if decision:
+        context_usage["evidence_gate"] = decision
+        if gate.decision:
+            context_usage.update(prompt_tokens=0, completion_tokens=0, total_tokens=0,
+                                 usage_ratio=0.0, estimated=False)
     if on_context is not None:
         on_context(dict(context_usage))
 
@@ -1487,12 +1720,17 @@ def answer_question(
             "tokens": 0,
         })
         turn_count = history_turns
+    elif llm_meta.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"}:
+        answer += "\n\n> 已达到模型输出上限，回答可能不完整。请缩小问题范围后重试。"
+        turn_count = history_turns
     else:
         turn_count = _remember_ask_turn(history_key, question, answer)
     sources = _prioritize_cited_sources(answer, sources)
     return {
         "question": question,
         "answer": answer,
+        "finish_reason": llm_meta.get("finish_reason"),
+        "partial": llm_meta.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"},
         "reasoning": reasoning_text,
         "reasoning_effort": effective_effort or "medium",
         "context_usage": context_usage,
@@ -1553,7 +1791,7 @@ def local_answer(question: str, context: str, *, error_reason: str = "") -> str:
         "- 逐条核对下方片段明确记载的对象、数值和条件。\n"
         "- 原文未提供的评价标准或前提应视为未知；补充这些信息后再重试综合。\n\n"
         "## 依据\n"
-        f"{context[:1600]}\n\n"
+        f"{context}\n\n"
         "## 下一步\n"
         "稍后重试以获得结构化解释；若仍无结果，请补充材料或缩小问题范围。"
     )
@@ -1720,14 +1958,17 @@ def ask_llm(
     from app.services.model_profiles import model_available
     if not model_available():
         return local_answer(question, context)
-    history = (
-        f"## 对话上下文（仅用于承接，不作为证据）\n{conversation_context}\n\n"
-        if conversation_context else ""
-    )
-    user = f"{history}## 用户问题\n{question}\n\n## 检索结果\n{context or '（未检索到相关内容）'}"
+    user = _ask_user_message(question, context, conversation_context)
     messages = [SystemMessage(content=_ASK_SYSTEM), HumanMessage(content=user)]
 
+    def record_stop(message) -> None:
+        metadata = getattr(message, "response_metadata", None) or {}
+        reason = metadata.get("finish_reason") or metadata.get("stop_reason")
+        if meta_out is not None and reason:
+            meta_out["finish_reason"] = str(reason).lower()
+
     def _run_with_llm(llm) -> tuple[str, str, dict[str, int] | None]:
+        check_messages(llm, messages)
         answer_parts: list[str] = []
         reason_parts: list[str] = []
         usage_acc: dict[str, int] | None = None
@@ -1739,6 +1980,7 @@ def ask_llm(
                     for chunk in llm.stream(messages):
                         if check_active is not None:
                             check_active()
+                        record_stop(chunk)
                         native_reason = _chunk_reasoning(chunk)
                         if native_reason:
                             reason_parts.append(native_reason)
@@ -1788,6 +2030,7 @@ def ask_llm(
                 context="ask",
             )
         )
+        record_stop(response)
         raw_content = _chunk_text(response) if hasattr(response, "content") else str(response)
         native_reason = _chunk_reasoning(response)
         clean_answer, tag_reason = split_think_blocks(raw_content)
@@ -1812,6 +2055,8 @@ def ask_llm(
                 answer, reasoning_text, usage = _run_with_llm(llm)
             else:
                 raise
+        if not answer.strip():
+            raise ValueError("模型未返回可用的回答正文")
         if meta_out is not None:
             meta_out["provider"] = provider
             meta_out["model"] = selected_model

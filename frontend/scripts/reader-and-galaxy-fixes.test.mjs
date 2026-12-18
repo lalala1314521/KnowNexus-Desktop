@@ -2,11 +2,73 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import Graph from "graphology";
 import {
+  inspectReaderVersionState,
+  readerIndexState,
+  resolveReaderVersion,
+} from "../src/v2/lib/sourceRevision.ts";
+
+test("explicit references and unsaved drafts stay pinned across version refresh", () => {
+  const source = { current_version_id: "v2", versions: [{ id: "v3" }, { id: "v2" }] };
+  assert.equal(resolveReaderVersion(source), "v2");
+  assert.equal(resolveReaderVersion(source, "v1"), "v1");
+  assert.equal(resolveReaderVersion(source, "v2", "v1"), "v1");
+  assert.equal(resolveReaderVersion(undefined, "missing"), "missing");
+});
+
+test("inspectReaderVersionState distinguishes latest, valid historical, and missing citation version fallback", () => {
+  const source = {
+    current_version_id: "v2",
+    versions: [
+      { id: "v2", version_number: 2, captured_at: "2026-12-18T08:00:00Z" },
+      { id: "v1", version_number: 1, captured_at: "2026-12-10T08:00:00Z" },
+    ],
+  };
+
+  // Default latest version
+  const latest = inspectReaderVersionState(source);
+  assert.equal(latest.effectiveVersionId, "v2");
+  assert.equal(latest.isHistorical, false);
+  assert.equal(latest.requestedMissing, false);
+
+  // Explicit valid historical version
+  const old = inspectReaderVersionState(source, "v1");
+  assert.equal(old.effectiveVersionId, "v1");
+  assert.equal(old.isHistorical, true);
+  assert.equal(old.requestedMissing, false);
+  assert.equal(old.activeVersion?.version_number, 1);
+  assert.equal(old.latestVersion?.version_number, 2);
+
+  // Missing citation version falls back explicitly to available version without silent failure
+  const missing = inspectReaderVersionState(source, "deleted-v0");
+  assert.equal(missing.effectiveVersionId, "v2");
+  assert.equal(missing.requestedMissing, true);
+  assert.equal(missing.isHistorical, false);
+  assert.equal(missing.requestedVersionId, "deleted-v0");
+
+  // Unloaded detail stays pinned to requested id without falsely flagging missing
+  const unloaded = inspectReaderVersionState(undefined, "v1");
+  assert.equal(unloaded.effectiveVersionId, "v1");
+  assert.equal(unloaded.requestedMissing, false);
+  assert.equal(unloaded.isHistorical, false);
+});
+
+test("reader distinguishes persisted text, verified lexical fallback and semantic readiness", () => {
+  const ready = { status: "ready", active_matches_current: true, semantic_available: true };
+  assert.equal(readerIndexState(ready).complete, true);
+  assert.equal(readerIndexState({ ...ready, semantic_available: false }).label, "全文可检索");
+  assert.equal(readerIndexState({ ...ready, status: "failed" }).label, "沿用同版索引");
+  assert.equal(readerIndexState({ ...ready, active_matches_current: false }).label, "索引需重建");
+  assert.equal(readerIndexState({ status: "pending" }).complete, false);
+});
+import {
   cleanCitationPreview,
   selectDefaultAskSession,
 } from "../src/v2/lib/citationPreview.ts";
 import {
+  applyLayout,
   assignComponentAwareGalaxyLayout,
+  computeLayout,
+  layoutInput,
   consolidateGalaxyCommunities,
   shouldUseBackendDomains,
 } from "../src/v2/features/galaxy/galaxyLayout.ts";
@@ -201,4 +263,67 @@ test("extractDocumentSections strips scraped web anchor links, ignores code bloc
   assert.equal(matchHeadingIndex(rendered, sections[2]), 2);
   assert.equal(matchHeadingIndex(rendered, sections[3]), 3);
   assert.equal(matchHeadingIndex(rendered, sections[4]), 4);
+});
+
+test("server ranges drive chapter selection across emoji, CRLF and nested sections", () => {
+  const text = "🌱\r\n# A\n## B\n# C";
+  const sections = extractDocumentSections(text, {
+    id: "v1",
+    chapters: [
+      { title: "前言", level: 1, char_start: 0, char_end: 3, subtree_end: 3 },
+      { title: "A", level: 1, char_start: 3, char_end: 7, subtree_end: 12 },
+      { title: "B", level: 2, char_start: 7, char_end: 12, subtree_end: 12 },
+      { title: "C", level: 1, char_start: 12, char_end: 15, subtree_end: 15 },
+    ],
+  });
+  assert.equal(sections[1].offset, 4);
+  assert.equal(sections[1].charStart, 3);
+  assert.equal(text.slice(sections[1].offset, sections[1].endOffset), "# A\n## B\n");
+  assert.equal(sections[2].chapterIndex, 2);
+});
+
+test("large galaxy worker transfers topology only and rejects partial coordinates", () => {
+  const g = new Graph({ type: "directed" });
+  for (let i = 0; i < 600; i++) {
+    g.addNode(String(i), { label: "Private", x: -1 });
+    if (i % 2) g.addEdge(String(i - 1), String(i));
+  }
+  const input = layoutInput(g, {});
+  assert.equal(JSON.stringify(input).includes("Private"), false);
+  const result = computeLayout(structuredClone(input));
+  assert.equal(applyLayout(g, input.ids, { span: 10, positions: new Float64Array(8) }), false);
+  assert.equal(g.getNodeAttribute("0", "x"), -1);
+  assert.equal(applyLayout(g, input.ids, result), true);
+  const centers = [];
+  for (let i = 0; i < g.order; i += 2) {
+    const a = g.getNodeAttributes(String(i));
+    const b = g.getNodeAttributes(String(i + 1));
+    const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+    for (const c of centers) assert.ok(Math.hypot(x - c.x, y - c.y) > 53);
+    centers.push({ x, y });
+  }
+  assert.notDeepEqual(layoutInput(g, { 1: "changed" }), input);
+  g.addEdge("0", "3");
+  assert.notDeepEqual(layoutInput(g, {}), input);
+});
+
+test("large connected layout keeps every node finite with reversed edges and isolated groups", () => {
+  const g = new Graph({ type: "directed" });
+  const groups = {};
+  for (let i = 0; i < 750; i++) {
+    g.addNode(String(i));
+    groups[i] = String(i % 120);
+    if (i > 0 && i < 520) g.addEdge(String(i), String(i - 1));
+  }
+  const input = layoutInput(g, groups);
+  const result = computeLayout(input);
+  assert.equal(applyLayout(g, input.ids, result), true);
+  result.positions[1] = NaN;
+  assert.equal(applyLayout(g, input.ids, result), false);
+  const seen = new Set();
+  for (const id of input.ids) {
+    const { x, y } = g.getNodeAttributes(id);
+    seen.add([x, y].join());
+  }
+  assert.equal(seen.size, g.order);
 });

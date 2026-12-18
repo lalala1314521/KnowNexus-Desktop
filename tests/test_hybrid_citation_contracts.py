@@ -84,7 +84,7 @@ def _unavailable_detail(texts, *, semantic_only=False, batch_size=128):
 
 
 def _capture_model(captured: dict):
-    def ask(question, context, conversation_context="", check_active=None):
+    def ask(question, context, conversation_context="", check_active=None, *, reasoning_effort=None, meta_out=None):
         captured["question"] = question
         captured["context"] = context
         return "fixture answer"
@@ -117,6 +117,46 @@ class HybridCitationContracts(unittest.TestCase):
                 source_type="text", source_name=name, title=name,
                 content=content, parse_status="ready",
             )
+
+    def test_late_evidence_survives_candidate_cutoff_and_context_budget(self):
+        for count in (1, 10, 11):
+            content = "".join(
+                (f"note {i:04d} ORBIT deadline " + "details " * 95)[:680] for i in range(count)
+            ) + "final date is 29 February 2040.".rjust(120, " ")
+            version = self._persist(f"orbit-{count}", content)["version"]["id"]
+            captured = {}
+            with patch.object(knowledge, "ask_llm", side_effect=_capture_model(captured)):
+                result = knowledge.answer_question(
+                    "ORBIT deadline", web_fallback=False, source_version_ids=[version],
+                )
+            self.assertIn("29 February 2040", captured["context"], count)
+            self.assertLessEqual(len(captured["context"]), knowledge._ASK_CONTEXT_CHARS)
+            spans = []
+            for source in result["sources"]:
+                loc = source["locator"]
+                a, b = loc["char_start"], loc["char_end"]
+                excerpt = source["context_excerpt"]
+                self.assertEqual(content[a:b], excerpt.partition("\n")[2])
+                self.assertIn(excerpt, captured["context"])
+                self.assertTrue(all(b <= x or a >= y for x, y in spans))
+                spans.append((a, b))
+
+    def test_tight_budget_retains_middle_match_and_correct_offsets(self):
+        content = "🌱" * 460 + "ORBIT deadline only if approved." + "后" * 300
+        version = self._persist("middle", content)["version"]["id"]
+        context, sources, _ = knowledge.build_knowledge_context_detailed(
+            "ORBIT deadline", source_version_ids=[version], context_budget=150,
+        )
+        self.assertIn("ORBIT deadline only if approved.", context)
+        loc = sources[0]["locator"]
+        self.assertEqual(content[loc["char_start"]:loc["char_end"]], context.partition("\n")[2])
+
+    def test_overview_samples_end_and_paragraph_retreat_is_bounded(self):
+        content = "a" * 19 + "\n\n" + "b" * 8250 + "LAST"
+        chunks = source_index._chunk_content(content, "fixture")
+        self.assertLessEqual(chunks[0]["char_end"] - chunks[1]["char_start"], 240)
+        version = self._persist("overview", content)["version"]["id"]
+        self.assertTrue(source_index.sample_overview_chunks([version])[-1]["text"].endswith("LAST"))
 
     def test_source_index_semantic_only_hit_reaches_model_context_for_fixed_version(self):
         query = "semanticonlymarker77491"

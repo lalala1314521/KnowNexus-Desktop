@@ -12,6 +12,7 @@ from app.memory.database import get_connection, init_db
 from app.memory.repos import chunk_repo, source_index_repo
 from app.services import source_index
 from app.services.source_storage import object_matches_hash, persist_source
+from tests.source_legacy_writer import overwrite_legacy_version
 
 
 class SourceIndexTestCase(unittest.TestCase):
@@ -187,7 +188,7 @@ class SourceIndexTestCase(unittest.TestCase):
         original_chunker = source_index._chunk_content
 
         def update_while_building(content, generation_id):
-            repository.update_version(version_id, parsed_content="并发更新后的不同正文。")
+            overwrite_legacy_version(version_id, parsed_content="并发更新后的不同正文。")
             return original_chunker(content, generation_id)
 
         with patch("app.services.source_index._chunk_content", side_effect=update_while_building):
@@ -214,7 +215,7 @@ class SourceIndexTestCase(unittest.TestCase):
         indexed_chunk = next(item for item in generation_chunk if item["generation_id"])
         legacy_chunk = next(item for item in generation_chunk if not item["generation_id"])
 
-        repository.update_version(version_id, parsed_content="更新后的正文，不再包含旧引用。")
+        overwrite_legacy_version(version_id, parsed_content="更新后的正文，不再包含旧引用。")
 
         legacy_resolved = chunk_repo.get_version_chunk(version_id, legacy_chunk["id"])
         index_resolved = chunk_repo.get_version_chunk(version_id, indexed_chunk["id"])

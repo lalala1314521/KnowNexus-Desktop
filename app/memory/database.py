@@ -1,5 +1,6 @@
 """SQLite 数据库连接管理与初始化。"""
 
+import hashlib
 import logging
 import os
 import sqlite3
@@ -141,6 +142,9 @@ def init_db(database_path: str | Path | None = None) -> None:
             _ensure_column(conn, "knowledge_graphs", "archived_at", "TIMESTAMP")
             _ensure_column(conn, "generation_jobs", "metrics_json", "TEXT NOT NULL DEFAULT '{}'")
             _ensure_column(conn, "source_documents", "archived_at", "TIMESTAMP")
+            # Never infer deletion from a legacy archive timestamp.
+            _ensure_column(conn, "source_documents", "deleted_at", "TIMESTAMP")
+            _ensure_source_revisions(conn)
             _ensure_column(conn, "standalone_notes", "deleted_at", "TIMESTAMP")
             _ensure_column(conn, "source_annotations", "deleted_at", "TIMESTAMP")
             _ensure_column(conn, "source_annotations", "page", "INTEGER")
@@ -295,6 +299,93 @@ def _ensure_concept_review_decisions_schema(conn: sqlite3.Connection) -> None:
     conn.execute(f"INSERT INTO {replacement} ({columns}) SELECT {columns} FROM concept_alignment_review_decisions")
     conn.execute("DROP TABLE concept_alignment_review_decisions")
     conn.execute(f"ALTER TABLE {replacement} RENAME TO concept_alignment_review_decisions")
+
+
+def _ensure_source_revisions(conn: sqlite3.Connection) -> None:
+    """Migrate in place, keeping legacy version IDs, source objects and citation offsets."""
+    _ensure_column(conn, "source_documents", "current_version_id", "TEXT")
+    _ensure_column(conn, "source_documents", "revision", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "source_versions", "parent_version_id", "TEXT")
+    _ensure_column(conn, "source_versions", "original_version_id", "TEXT")
+    _ensure_column(conn, "source_versions", "version_kind", "TEXT NOT NULL DEFAULT 'original'")
+    _ensure_column(conn, "source_versions", "body_sha256", "TEXT")
+    _ensure_column(conn, "source_index_generations", "chunk_count", "INTEGER")
+    conn.execute(
+        """UPDATE source_documents AS d
+           SET current_version_id = (SELECT v.id FROM source_versions v
+                                     WHERE v.source_id = d.id ORDER BY version_number DESC LIMIT 1),
+               revision = MAX(1, (SELECT MAX(version_number) FROM source_versions v WHERE v.source_id = d.id))
+           WHERE current_version_id IS NULL AND EXISTS
+                 (SELECT 1 FROM source_versions v WHERE v.source_id = d.id)"""
+    )
+    # Hash the observed legacy snapshot only. Its original upload hash may describe a binary file.
+    for row in conn.execute("SELECT id, parsed_content FROM source_versions WHERE body_sha256 IS NULL"):
+        digest = hashlib.sha256((row["parsed_content"] or "").encode("utf-8")).hexdigest()
+        conn.execute("UPDATE source_versions SET body_sha256 = ? WHERE id = ?", (digest, row["id"]))
+        conn.execute(
+            """INSERT INTO source_index_states(source_version_id, current_content_sha256, status)
+               VALUES (?, ?, 'pending')
+               ON CONFLICT(source_version_id) DO UPDATE SET current_content_sha256 = excluded.current_content_sha256,
+                   status = 'needs_rebuild', building_generation_id = NULL
+               WHERE current_content_sha256 IS NOT excluded.current_content_sha256""",
+            (row["id"], digest),
+        )
+    # Cover the importer and the legacy graph migrator, including direct inserts by older clients.
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS source_version_insert AFTER INSERT ON source_versions
+           BEGIN
+             UPDATE source_documents SET current_version_id = NEW.id, revision = revision + 1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = NEW.source_id AND (current_version_id IS NULL OR NEW.version_number >
+                 (SELECT version_number FROM source_versions WHERE id = current_version_id));
+             INSERT INTO source_index_states(source_version_id, current_content_sha256, status)
+             VALUES(NEW.id, NEW.body_sha256, 'pending');
+           END"""
+    )
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS source_version_removed AFTER DELETE ON source_versions
+           BEGIN
+             UPDATE source_documents SET current_version_id =
+                 (SELECT id FROM source_versions WHERE source_id = OLD.source_id ORDER BY version_number DESC LIMIT 1),
+                 revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+             WHERE id = OLD.source_id AND current_version_id = OLD.id;
+           END"""
+    )
+    # A legacy writer may bypass the repository. Never serve its previous chunks as current.
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS source_body_changed AFTER UPDATE OF parsed_content, parse_status
+           ON source_versions WHEN OLD.parsed_content IS NOT NEW.parsed_content OR OLD.parse_status IS NOT NEW.parse_status
+           BEGIN
+             UPDATE source_versions SET body_sha256 = NULL WHERE id = NEW.id;
+             UPDATE source_index_generations SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                    error = 'source changed during indexing'
+             WHERE source_version_id = NEW.id AND status = 'building';
+             UPDATE source_index_states SET current_content_sha256 = NULL, building_generation_id = NULL,
+                    status = CASE WHEN NEW.parse_status = 'ready' THEN 'needs_rebuild' ELSE 'pending' END
+             WHERE source_version_id = NEW.id;
+           END"""
+    )
+    for event in ("UPDATE", "DELETE"):
+        conn.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS source_chunk_{event.lower()} AFTER {event} ON source_index_chunks
+                BEGIN
+                  UPDATE source_index_states SET active_generation_id = NULL, status = 'needs_rebuild'
+                  WHERE source_version_id = OLD.source_version_id AND active_generation_id = OLD.generation_id;
+                END"""
+        )
+
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS source_vector_removed AFTER DELETE ON source_index_vectors
+           BEGIN
+             UPDATE source_index_vector_generations SET state = 'failed', error = 'incomplete vectors'
+             WHERE id = OLD.vector_generation_id AND state = 'ready';
+             UPDATE source_index_vector_states SET active_generation_id = NULL,
+                    semantic_status = 'failed', semantic_error = 'incomplete vectors'
+             WHERE source_version_id = (SELECT source_version_id FROM source_index_vector_generations
+                                        WHERE id = OLD.vector_generation_id)
+               AND active_generation_id = OLD.vector_generation_id;
+           END"""
+    )
 
 
 def _ensure_source_index_fts(conn: sqlite3.Connection) -> bool:

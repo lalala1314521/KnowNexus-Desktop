@@ -415,6 +415,7 @@ def _memory_runtime() -> tuple[dict[str, Any], Any]:
     code_sha = _source_sha256(
         _run_memory,
         _prepare_memory_work,
+        _memory_source,
         invoke_structured,
         ensure_generated_memory_snapshot,
         MEMORY_SUMMARY_PROMPT,
@@ -774,7 +775,9 @@ def _memory_source(graph_id: str) -> str:
     graph = repository.get_graph(graph_id)
     if not isinstance(graph, dict):
         raise PostprocessUnavailable("记忆摘要的已保存图谱不存在")
-    source = graph.get("markdown_outline") or graph.get("raw_content") or ""
+    # A chapter-only mother graph retains the complete immutable source for
+    # coordinates. Its generated outline or Mermaid represents the chosen scope.
+    source = graph.get("markdown_outline") or graph.get("mermaid_code") or graph.get("raw_content") or ""
     if not isinstance(source, str) or not source:
         raise PostprocessUnavailable("记忆摘要的已保存内容为空")
     return source

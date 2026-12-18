@@ -3,9 +3,9 @@
 资料正文复用既有 ``source_index`` 的 CJK 二元组分词与 ``source_index_fts``
 （BM25 排序）；随记、划线、白板与空间复用同一分词器写入统一虚表
 ``workspace_search_fts``（BM25 标题加权，支持 ``title_only`` 列限定）。
-FTS 候选统一经过归一化子串后验，避免 bigram 误召回；FTS 不可用或查询过短
-（如单字 CJK、1–2 字符拉丁词）时自动退回有界扫描 / 参数化 LIKE 扫描，并在
-响应中如实标记 ``degraded=True``，同时始终排除软删除与归档数据。
+FTS 候选统一经过归一化子串后验，避免 bigram 误召回；单字 CJK、1–2 字符拉丁词等短关键词
+走正常的按字精确扫描（``scan_mode="short_query"``、``degraded=False``），仅在 FTS 不可用
+或查询异常回退时才标记 ``degraded=True``（``scan_mode="fallback"``），同时始终排除软删除与归档数据。
 """
 
 from __future__ import annotations
@@ -271,12 +271,15 @@ def search(
         logger.warning(
             "检索耗时 %sms（query=%r, types=%s）", took_ms, clean_query, ",".join(selected)
         )
+    short_query = _is_short_query(clean_query)
+    scan_mode = "fallback" if degraded else ("short_query" if short_query else "fts")
     return {
         "query": clean_query,
         "took_ms": took_ms,
         "total": sum(counts.values()),
         "counts": counts,
         "degraded": bool(degraded),
+        "scan_mode": scan_mode,
         "indexing_count": _count_indexing_sources(),
         "groups": groups,
     }
@@ -372,12 +375,7 @@ def _resolve_filtered_source_versions(
         rows = conn.execute(
             f"""SELECT v.id AS source_version_id, d.updated_at, d.created_at
                 FROM source_documents d
-                JOIN source_versions v ON v.id = (
-                    SELECT newest.id FROM source_versions newest
-                    WHERE newest.source_id = d.id
-                    ORDER BY newest.version_number DESC, newest.id DESC
-                    LIMIT 1
-                )
+                JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                 WHERE {' AND '.join(clauses)}""",
             params,
         ).fetchall()
@@ -433,10 +431,7 @@ def _search_sources(
         if allowed_version_ids is None or len(allowed_version_ids) > 0:
             short_query = _is_short_query(query)
             rows: list[dict] | None = None
-            if short_query:
-                # CJK 单字/拉丁 1–2 字符无法可靠使用二元组 FTS，直接走有界扫描。
-                degraded = True
-            else:
+            if not short_query:
                 try:
                     if _fts_available():
                         rows = source_index_repo.search_fts(
@@ -457,7 +452,8 @@ def _search_sources(
             if rows is None:
                 probe = normalized_query if short_query else _longest_token(tokens)
                 rows = _scan_active_chunks(probe, allowed_version_ids=allowed_version_ids)
-                degraded = True
+                if not short_query:
+                    degraded = True
 
             matched = [
                 row for row in rows
@@ -778,15 +774,11 @@ def _search_source_metadata(
             f"""SELECT d.id AS source_id, d.title, d.source_name,
                        d.created_at AS source_created_at,
                        d.updated_at AS source_updated_at,
-                       v.id AS source_version_id, v.original_filename,
+                       v.id AS source_version_id, COALESCE(v.original_filename,
+                       (SELECT original_filename FROM source_versions o WHERE o.id = v.original_version_id)) AS original_filename,
                        substr(COALESCE(v.parsed_content, ''), 1, 600) AS content_head
                 FROM source_documents d
-                JOIN source_versions v ON v.id = (
-                    SELECT newest.id FROM source_versions newest
-                    WHERE newest.source_id = d.id
-                    ORDER BY newest.version_number DESC, newest.id DESC
-                    LIMIT 1
-                )
+                JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                 WHERE {' AND '.join(clauses)}
                 ORDER BY d.updated_at DESC, d.id ASC""",
             params,
@@ -916,12 +908,7 @@ def _scan_active_chunks(
                   ON d.id = v.source_id AND d.archived_at IS NULL
                 WHERE g.content_sha256 = s.current_content_sha256
                   AND g.chunk_spec = ?
-                  AND v.id = (
-                      SELECT newest.id FROM source_versions newest
-                      WHERE newest.source_id = v.source_id
-                      ORDER BY newest.version_number DESC, newest.id DESC
-                      LIMIT 1
-                  ){version_clause}
+                  AND v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL{version_clause}
                   AND instr(lower(c.text), ?) > 0
                 ORDER BY d.id, c.chunk_index, c.id
                 LIMIT ?""",
@@ -990,12 +977,7 @@ def _load_version_metadata(version_ids: list[str]) -> dict[str, dict]:
                 LEFT JOIN source_index_generations g ON g.id = s.active_generation_id
                 WHERE v.id IN ({placeholders})
                   AND d.archived_at IS NULL
-                  AND v.id = (
-                      SELECT newest.id FROM source_versions newest
-                      WHERE newest.source_id = v.source_id
-                      ORDER BY newest.version_number DESC, newest.id DESC
-                      LIMIT 1
-                  )""",
+                  AND v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL""",
             version_ids,
         ).fetchall()
     finally:
@@ -1113,6 +1095,7 @@ def _search_notes(
 
     tokens = source_index._lexical_tokens(query)
     has_symbol = _has_significant_symbol(query)
+    short_query = _is_short_query(query)
     rows: list[Any] | None = None
     used_fts = False
     degraded = False
@@ -1165,11 +1148,12 @@ def _search_notes(
             degraded = True
         finally:
             conn.close()
-    else:
+    elif not short_query:
         degraded = True
 
     if rows is None:
-        degraded = True
+        if not short_query:
+            degraded = True
         pattern = _like_pattern(query)
         clauses = ["deleted_at IS NULL"]
         params = []
@@ -1273,6 +1257,7 @@ def _search_annotations(
 
     tokens = source_index._lexical_tokens(query)
     has_symbol = _has_significant_symbol(query)
+    short_query = _is_short_query(query)
     rows: list[Any] | None = None
     used_fts = False
     degraded = False
@@ -1328,11 +1313,12 @@ def _search_annotations(
             degraded = True
         finally:
             conn.close()
-    else:
+    elif not short_query:
         degraded = True
 
     if rows is None:
-        degraded = True
+        if not short_query:
+            degraded = True
         pattern = _like_pattern(query)
         clauses = ["a.deleted_at IS NULL"]
         params = []
@@ -1454,6 +1440,7 @@ def _search_graphs(
 
     tokens = source_index._lexical_tokens(query)
     has_symbol = _has_significant_symbol(query)
+    short_query = _is_short_query(query)
     rows: list[Any] | None = None
     used_fts = False
     degraded = False
@@ -1506,11 +1493,12 @@ def _search_graphs(
             degraded = True
         finally:
             conn.close()
-    else:
+    elif not short_query:
         degraded = True
 
     if rows is None:
-        degraded = True
+        if not short_query:
+            degraded = True
         pattern = _like_pattern(query)
         clauses = ["archived_at IS NULL", "title LIKE ? ESCAPE '!'"]
         params = [pattern]
@@ -1587,6 +1575,7 @@ def _search_spaces(
 
     tokens = source_index._lexical_tokens(query)
     has_symbol = _has_significant_symbol(query)
+    short_query = _is_short_query(query)
     rows: list[Any] | None = None
     used_fts = False
     degraded = False
@@ -1631,11 +1620,12 @@ def _search_spaces(
             degraded = True
         finally:
             conn.close()
-    else:
+    elif not short_query:
         degraded = True
 
     if rows is None:
-        degraded = True
+        if not short_query:
+            degraded = True
         pattern = _like_pattern(query)
         clauses = ["deleted_at IS NULL", "name LIKE ? ESCAPE '!'"]
         params = [pattern]
@@ -1871,12 +1861,7 @@ def _count_indexing_sources() -> int:
                           s.current_content_sha256 AS state_sha256,
                           g.chunk_spec AS chunk_spec
                    FROM source_documents d
-                   JOIN source_versions v ON v.id = (
-                       SELECT newest.id FROM source_versions newest
-                       WHERE newest.source_id = d.id
-                       ORDER BY newest.version_number DESC, newest.id DESC
-                       LIMIT 1
-                   )
+                   JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                    LEFT JOIN source_index_states s ON s.source_version_id = v.id
                    LEFT JOIN source_index_generations g ON g.id = s.active_generation_id
                    WHERE d.archived_at IS NULL AND v.parse_status = 'ready'
@@ -1884,7 +1869,7 @@ def _count_indexing_sources() -> int:
                WHERE NOT (
                    active_generation_id IS NOT NULL
                    AND generation_status = 'ready'
-                   AND generation_sha256 = state_sha256
+                   AND state_sha256 IS NOT NULL AND generation_sha256 = state_sha256
                    AND chunk_spec = ?
                )""",
             (source_index.CHUNK_SPEC,),
@@ -1955,12 +1940,7 @@ def find_related_sources(source_id: str, limit: int = 6) -> list[dict]:
             """SELECT d.id, d.title, d.source_name,
                       v.id AS version_id, v.parsed_content
                FROM source_documents d
-               JOIN source_versions v ON v.id = (
-                   SELECT newest.id FROM source_versions newest
-                   WHERE newest.source_id = d.id
-                   ORDER BY newest.version_number DESC, newest.id DESC
-                   LIMIT 1
-               )
+               JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                WHERE d.id = ? AND d.archived_at IS NULL AND v.parse_status = 'ready'""",
             (source_id,),
         ).fetchone()
@@ -1975,15 +1955,11 @@ def find_related_sources(source_id: str, limit: int = 6) -> list[dict]:
 
         others = conn.execute(
             """SELECT d.id AS source_id, d.title, d.source_name, d.updated_at,
-                      v.id AS version_id, v.original_filename,
+                      v.id AS version_id, COALESCE(v.original_filename,
+                      (SELECT original_filename FROM source_versions o WHERE o.id = v.original_version_id)) AS original_filename,
                       substr(COALESCE(v.parsed_content, ''), 1, 3600) AS content_slice
                FROM source_documents d
-               JOIN source_versions v ON v.id = (
-                   SELECT newest.id FROM source_versions newest
-                   WHERE newest.source_id = d.id
-                   ORDER BY newest.version_number DESC, newest.id DESC
-                   LIMIT 1
-               )
+               JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id AND d.deleted_at IS NULL
                WHERE d.id != ?
                  AND d.archived_at IS NULL
                  AND v.parse_status = 'ready'

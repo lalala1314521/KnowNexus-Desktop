@@ -154,11 +154,41 @@ class AskTelemetryIntegrationTest(unittest.TestCase):
         self.patch_db.stop()
         self.directory.cleanup()
 
+    def test_length_stop_is_visible_and_not_remembered_in_both_call_modes(self):
+        class LimitedModel:
+            def stream(self, _messages):
+                yield AIMessageChunk(content="期限为")
+                yield AIMessageChunk(content="", response_metadata={"finish_reason": "length"})
+                yield AIMessageChunk(content="")
+
+        response = AIMessage(content="期限为", response_metadata={"finish_reason": "length"})
+        for streaming in (False, True):
+            with patch("app.services.model_profiles.model_available", return_value=True), \
+                 patch("app.services.knowledge.get_llm", return_value=LimitedModel()), \
+                 patch("app.services.knowledge.invoke_safe", return_value=response), \
+                 patch("app.services.knowledge._remember_ask_turn") as remember:
+                result = answer_question(
+                    "问期限", use_database=False, web_fallback=False,
+                    on_token=(lambda _: None) if streaming else None,
+                )
+            self.assertTrue(result["answer"].startswith("期限为"))
+            self.assertIn("输出上限", result["answer"])
+            self.assertEqual(result["finish_reason"], "length")
+            self.assertTrue(result["partial"])
+            remember.assert_not_called()
+
     def test_answer_question_streams_reasoning_tool_trace_and_context_usage(self):
         events: list[dict] = []
         reason_chunks: list[str] = []
         token_chunks: list[str] = []
         context_snapshots: list[dict] = []
+        from app.services.source_storage import persist_source
+        from app.services.source_index import ensure_source_index
+
+        doc = persist_source(source_type="text", title="初始化说明", source_name="模块",
+                             content="模块初始化有两种方式。", parse_status="ready")
+        version = doc["version"]["id"]
+        self.assertEqual(ensure_source_index(version)["status"], "ready")
 
         with (
             patch("app.services.model_profiles.model_available", return_value=True),
@@ -170,6 +200,7 @@ class AskTelemetryIntegrationTest(unittest.TestCase):
         ):
             result = answer_question(
                 "模块初始化有哪些方式？",
+                source_version_ids=[version],
                 use_database=True,
                 web_fallback=False,
                 reasoning_effort="high",
@@ -179,6 +210,7 @@ class AskTelemetryIntegrationTest(unittest.TestCase):
                 on_context=context_snapshots.append,
             )
 
+        self.assertTrue(result["has_sources"])
         self.assertEqual(result["answer"], "这是最终回答。")
         self.assertEqual(result["reasoning"], "逐步核对原文依据。")
         self.assertEqual(result["reasoning_effort"], "high")

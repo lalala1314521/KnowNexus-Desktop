@@ -26,6 +26,7 @@ def tool_generate_graph(
     source_version_id: str = "",
     source_name: str = "",
     supplementary_info: str = "",
+    selected_chapters: list[int] | None = None,
 ) -> str:
     """根据用户提供的文本内容生成一张知识脉络图并保存到知识库，返回脉络图信息。
 
@@ -57,6 +58,7 @@ def tool_generate_graph(
             source_version_id=resolved_version_id,
             learning_goal=learning_goal,
             generation_depth=generation_depth,
+            selected_chapters=selected_chapters,
         )
     except JobPartialFailure as exc:
         if current_job() is not None:

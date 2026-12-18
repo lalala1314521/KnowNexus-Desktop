@@ -9,7 +9,10 @@ import {
 import Graph from "graphology";
 import Sigma, { DEPTHLESS_STYLES } from "sigma";
 import {
+  applyLayout,
   assignComponentAwareGalaxyLayout,
+  layoutInput,
+  type LayoutResult,
   consolidateGalaxyCommunities,
 } from "./galaxyLayout";
 import { layerBorder } from "@sigma/node-border";
@@ -239,7 +242,7 @@ interface EdgeAttrs {
   edgeKind: "directed" | "undirected";
   relationType: string;
   label: string;
-  linkId: string;
+  linkIds: string[];
 }
 
 export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanvasProps>(
@@ -302,7 +305,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
 
     // Build Graphology graph + consolidated communities + component-aware layout.
     // Depends ONLY on [data] so toggling dark/light theme never re-runs layout or destroys WebGL.
-    const { graph, rawCommunities, minScore, maxScore, graphSpan } = useMemo(() => {
+    const { graph, rawCommunities, minScore, maxScore, initialSpan, layoutGroups } = useMemo(() => {
       const g = new Graph<NodeAttrs, EdgeAttrs>({ type: "directed", multi: false });
       const concepts = data.concepts;
       const links = data.links;
@@ -347,23 +350,30 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         });
       });
 
-      // Add deduplicated edges
-      const edgePairs = new Set<string>();
-      for (const l of links) {
-        if (!g.hasNode(l.from_concept) || !g.hasNode(l.to_concept)) continue;
-        if (l.from_concept === l.to_concept) continue;
-        const pairKey = `${l.from_concept}__${l.to_concept}`;
-        if (edgePairs.has(pairKey)) continue;
-        edgePairs.add(pairKey);
-        const directed = isDirectedRelation(
-          l.relation_type,
-          l.directed == null ? undefined : Boolean(l.directed),
-        );
-        g.addEdgeWithKey(l.id, l.from_concept, l.to_concept, {
+      // Preserve every source relation while drawing one line per ordered pair.
+      const groups = new Map<string, GalaxyData["links"]>();
+      for (const link of links) {
+        if (!g.hasNode(link.from_concept) || !g.hasNode(link.to_concept)) continue;
+        if (link.from_concept === link.to_concept) continue;
+        const key = JSON.stringify([link.from_concept, link.to_concept]);
+        const group = groups.get(key);
+        if (group) group.push(link);
+        else groups.set(key, [link]);
+      }
+      for (const group of groups.values()) {
+        const first = group[0];
+        const directed = group.some((l) => isDirectedRelation(
+          l.relation_type, l.directed == null ? undefined : Boolean(l.directed),
+        ));
+        const labels = new Set(group.map((link) => {
+          const label = relationTypeLabel(link.relation_type || "related");
+          return link.status === "confirmed" ? label : label + "（待确认）";
+        }));
+        g.addEdgeWithKey(first.id, first.from_concept, first.to_concept, {
           edgeKind: directed ? "directed" : "undirected",
-          relationType: l.relation_type || "related",
-          label: relationTypeLabel(l.relation_type || "related"),
-          linkId: l.id,
+          relationType: first.relation_type || "related",
+          label: [...labels].join(" / "),
+          linkIds: group.map((link) => link.id),
         });
       }
 
@@ -433,17 +443,63 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         g.setNodeAttribute(id, "rank", rank);
       });
 
-      // Run component-aware ForceAtlas2 + anti-overlap relaxation + tidy outer isolated arcs.
-      const span = assignComponentAwareGalaxyLayout(g, consolidated.nodeCommunityId);
+      const span = g.order < 400 ? assignComponentAwareGalaxyLayout(g, consolidated.nodeCommunityId) : 0;
 
       return {
         graph: g,
         rawCommunities: consolidated.communities,
         minScore: sMin,
         maxScore: sMax,
-        graphSpan: span,
+        initialSpan: span,
+        layoutGroups: consolidated.nodeCommunityId,
       };
     }, [data]);
+
+    const cachedLayout = useRef<{ key: string; result: LayoutResult } | null>(null);
+    const [finished, setFinished] = useState<{ graph: typeof graph; span: number } | null>(null);
+    const graphSpan = initialSpan || (finished?.graph === graph ? finished.span : 0);
+
+    useEffect(() => {
+      if (initialSpan) return;
+      const input = layoutInput(graph, layoutGroups);
+      const key = JSON.stringify(input);
+      const cached = cachedLayout.current;
+      if (cached?.key === key && applyLayout(graph, input.ids, cached.result)) {
+        setFinished({ graph, span: cached.result.span });
+        return;
+      }
+      let active = true;
+      let worker: Worker | undefined;
+      const stop = () => {
+        active = false;
+        worker?.terminate();
+      };
+      const fallback = () => {
+        if (!active) return;
+        stop();
+        // Older WebViews can block worker URLs. Use the same deterministic layout.
+        setFinished({ graph, span: assignComponentAwareGalaxyLayout(graph, layoutGroups) });
+      };
+      try {
+        worker = new Worker(new URL("./galaxyLayout.worker.ts", import.meta.url), { type: "module" });
+        worker.onerror = fallback;
+        worker.onmessageerror = fallback;
+        worker.onmessage = ({ data }: MessageEvent<LayoutResult>) => {
+          if (!active) return;
+          if (!applyLayout(graph, input.ids, data)) {
+            fallback();
+            return;
+          }
+          stop();
+          cachedLayout.current = { key, result: data };
+          setFinished({ graph, span: data.span });
+        };
+        worker.postMessage(input);
+      } catch {
+        fallback();
+      }
+      return stop;
+    }, [graph, initialSpan, layoutGroups]);
 
     const { communities, conceptCommunityMap } = useMemo(() => {
       const summaries: CommunitySummary[] = rawCommunities.map((c) => ({
@@ -479,7 +535,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
     // Mount Sigma v4 renderer with official depthLayers + GPU WebGL overlay veil + labelAttachment
     useEffect(() => {
       const container = containerRef.current;
-      if (!container) return;
+      if (!container || !graphSpan) return;
 
       setWebglError(null);
 
@@ -887,8 +943,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         });
         graph.forEachEdge((edge, attrs, source, target) => {
           const inPath =
-            pathEdgeSet.has(attrs.linkId) ||
-            (pathNodeSet.has(source) && pathNodeSet.has(target));
+            attrs.linkIds.some((id) => pathEdgeSet.has(id)) ||
+            (pathEdgeSet.size === 0 && pathNodeSet.has(source) && pathNodeSet.has(target));
           renderer.setEdgeState(edge, { status: inPath ? "path" : "normal" });
         });
       } else if (focusId && graph.hasNode(focusId)) {
@@ -967,6 +1023,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       renderer.setGraphState({ hasActiveSubgraph });
     }, [
       graph,
+      graphSpan,
       hoveredId,
       selectedId,
       domainFilter,
@@ -1035,6 +1092,13 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           className="w-full h-full relative select-none cursor-grab active:cursor-grabbing"
           style={{ backgroundColor: background }}
         />
+        <div
+          hidden={Boolean(graphSpan)}
+          role="status"
+          className="absolute inset-0 place-content-center text-center text-xs text-[var(--ink-muted)]"
+        >
+          正在排列 {graph.order.toLocaleString()} 个概念…
+        </div>
         <div
           ref={clusterOverlayRef}
           aria-hidden="true"

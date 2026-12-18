@@ -357,7 +357,17 @@ export default function SearchPage() {
     });
   }, [updateParams]);
 
+  const resetAllFilters = useCallback(() => {
+    updateParams((next) => {
+      next.delete("type");
+      next.delete("space");
+      next.delete("range");
+      next.delete("title_only");
+    });
+  }, [updateParams]);
+
   const hasAdvancedFilters = Boolean(spaceId) || timeRange !== "all" || titleOnly;
+  const hasAnyFilters = typeFilter.length > 0 || hasAdvancedFilters;
 
   const spaceOptions = useMemo<ReadonlyArray<SelectOption<string>>>(() => {
     const options: SelectOption<string>[] = [
@@ -673,6 +683,11 @@ export default function SearchPage() {
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warn)]" aria-hidden="true" />
                 <span>全文索引暂不可用，已使用降级扫描，结果可能不完整。</span>
               </div>
+            ) : data?.scan_mode === "short_query" ? (
+              <div className="flex items-start gap-2 rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                <Search className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                <span>短关键词，已按字精确匹配。</span>
+              </div>
             ) : null}
 
             {data && data.indexing_count > 0 ? (
@@ -766,12 +781,16 @@ export default function SearchPage() {
             <EmptyState
               icon={<Search className="h-5 w-5" />}
               title={`没有找到“${queryParam.trim().slice(0, 40)}”`}
-              description="可以换更短的关键词、切换筛选类型，或让伴读用语义方式检索整座资料库。"
+              description={
+                hasAnyFilters
+                  ? "当前已限定检索范围，可先清除筛选查看全库命中，或让伴读用语义方式检索。"
+                  : "可以换更短的关键词、切换筛选类型，或让伴读用语义方式检索整座资料库。"
+              }
               action={
                 <>
-                  {hasAdvancedFilters ? (
-                    <Button size="sm" variant="secondary" onClick={resetAdvancedFilters}>
-                      重置筛选
+                  {hasAnyFilters ? (
+                    <Button size="sm" variant="primary" onClick={resetAllFilters}>
+                      清除筛选
                     </Button>
                   ) : null}
                   <Button size="sm" variant="secondary" onClick={clearQuery}>
@@ -779,7 +798,7 @@ export default function SearchPage() {
                   </Button>
                   <Button
                     size="sm"
-                    variant="primary"
+                    variant={hasAnyFilters ? "secondary" : "primary"}
                     onClick={() => navigate(`/ask?question=${encodeURIComponent(queryParam.trim())}`)}
                   >
                     <Sparkles className="h-3.5 w-3.5" />

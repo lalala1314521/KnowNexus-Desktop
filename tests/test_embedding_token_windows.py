@@ -411,6 +411,7 @@ class EmbeddingTokenWindowTests(unittest.TestCase):
             "parse_status": "ready",
             "lexical_generation_status": "ready",
             "lexical_generation_id": "lexical-fixture",
+            "chunk_spec": source_index.CHUNK_SPEC,
             "content_sha256": "same-sha",
             "current_content_sha256": "same-sha",
         }

@@ -45,6 +45,7 @@ export type GraphNode = {
 };
 
 export type Graph = {
+  excluded_from_galaxy?: boolean;
   id: string;
   title: string;
   description?: string;
@@ -181,9 +182,30 @@ export type SourceIndexStatus = {
   error?: string | null;
   needs_rebuild: boolean;
   lexical_backend?: string;
+  semantic_status?: string | null;
+  semantic_available?: boolean;
+  semantic_error?: string | null;
+};
+
+export type SourceStructure = {
+  id: string;
+  chapters: {
+    title: string;
+    level: number;
+    heading_index?: number | null;
+    char_start: number;
+    char_end: number;
+    subtree_end: number;
+  }[];
 };
 
 export type SourceVersion = {
+  structure?: SourceStructure;
+  parent_version_id?: string | null;
+  original_version_id?: string | null;
+  original_content_hash?: string | null;
+  body_sha256?: string | null;
+  version_kind?: "original" | "edit" | "reparse";
   id: string;
   source_id: string;
   version_number: number;
@@ -216,6 +238,8 @@ export type SourceVersionChunkPage = {
 };
 
 export type SourceDetail = {
+  current_version_id?: string | null;
+  revision?: number;
   id: string;
   title: string;
   canonical_key?: string;
@@ -254,6 +278,7 @@ export type ConceptDetail = {
   concept: Concept;
   mentions: ConceptMention[];
   links: ConceptLink[];
+  links_truncated?: boolean;
 };
 
 export type ConceptAlignmentReviewState = "pending" | "needs_refresh" | "confirmed" | "rejected" | "superseded";
@@ -349,7 +374,7 @@ export type ConceptLink = {
   to_concept: string;
   relation_type?: string;
   directed?: boolean | 0 | 1;
-  confidence?: number;
+  confidence?: number | null;
   status?: string;
   evidence?: string;
   source?: string;
@@ -408,12 +433,20 @@ export type ConceptPath = {
   path: Array<{ id: string; canonical_label: string; description?: string }>;
   relations: ConceptLink[];
   explanation: string;
+  truncated?: boolean;
 };
 
 export type Domain = { id: string; name: string; color?: string; concept_count?: number };
 export type GalaxyLayer = { id: string; label: string; scope: string; status: string; count?: number | null; note?: string };
 
-export type GalaxyData = { concepts: Concept[]; links: ConceptLink[]; domains: Domain[]; layers?: GalaxyLayer[] };
+export type GalaxyData = {
+  concepts: Concept[];
+  links: ConceptLink[];
+  domains: Domain[];
+  layers?: GalaxyLayer[];
+  totals?: { outdated_graph_count?: number };
+  snapshot?: { data_revision: number };
+};
 
 export type GalaxySnapshotIdentity = {
   token: string;
@@ -807,7 +840,15 @@ export type AskRetrievalDiagnostics = {
   legacy_candidate_counts?: Record<string, number>;
 };
 
+export type AskFocus = {
+  source_version_id: string;
+  char_start?: number;
+  quote: string;
+};
+
 export type AskResult = {
+  finish_reason?: string | null;
+  partial?: boolean;
   question: string;
   answer: string;
   reasoning?: string;
@@ -886,12 +927,15 @@ export type SearchGroup = {
   items: SearchItem[];
 };
 
+export type SearchScanMode = "fts" | "short_query" | "fallback";
+
 export type SearchResponse = {
   query: string;
   took_ms: number;
   total: number;
   counts: Record<string, number>;
   degraded: boolean;
+  scan_mode?: SearchScanMode;
   indexing_count: number;
   groups: SearchGroup[];
 };

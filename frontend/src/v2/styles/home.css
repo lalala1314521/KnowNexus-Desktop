@@ -143,17 +143,18 @@
   background-color: var(--bg-surface);
 }
 
-/* Bold, unmistakable editorial title presence */
+/* Editorial title presence: softly recedes in resting third-layer state, sharpens on hover/focus */
 .v2-orbit-title {
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 650;
   line-height: 1.28;
   letter-spacing: -0.015em;
-  color: var(--ink-primary);
+  color: var(--ink-secondary);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  transition: color 200ms ease;
 }
 
 .v2-orbit-book[data-size="lg"] .v2-orbit-title {
@@ -208,11 +209,12 @@
   font-size: 13.5px;
   font-weight: 600;
   line-height: 1.5;
-  color: var(--ink-primary);
+  color: var(--ink-secondary);
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  transition: color 200ms ease;
 }
 
 .v2-orbit-meta {
@@ -273,6 +275,22 @@
   transform: perspective(900px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg)) translate3d(0, -6px, 0) scale(1.06);
   border-color: var(--border-strong);
   box-shadow: 0 22px 44px rgba(15, 23, 42, 0.15);
+  outline: none;
+}
+
+.v2-orbit-book:hover .v2-orbit-title,
+.v2-orbit-book:focus-visible .v2-orbit-title,
+.v2-orbit-note:hover .v2-orbit-note-title,
+.v2-orbit-note:focus-visible .v2-orbit-note-title {
+  color: var(--ink-primary);
+}
+
+.v2-orbit-book:focus-visible,
+.v2-orbit-note:focus-visible {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 3px var(--accent-soft),
+    0 22px 44px rgba(15, 23, 42, 0.16);
 }
 
 .v2-tilt-card:hover::after {

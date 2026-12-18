@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit, urlunsplit
 
 from app.memory.repos import generation_cache_repo
+from app.services.token_budget import model_budget
 
 
 CACHE_FORMAT_VERSION = "graph-generation-artifact/v1"
@@ -209,30 +210,16 @@ def verified_source_identity(
         if not isinstance(source_version_id, str) or not source_version_id.strip():
             return None
         try:
-            if database_path is None:
-                from app.memory.repos import source_repo
+            from app.memory.repos import source_repo
 
-                version = source_repo.get_version(source_version_id)
-            else:
-                from app.memory.database import get_connection
-
-                conn = get_connection(database_path)
-                try:
-                    row = conn.execute(
-                        "SELECT id, source_id, parsed_content, content_hash, parse_status "
-                        "FROM source_versions WHERE id = ?",
-                        (source_version_id,),
-                    ).fetchone()
-                    version = dict(row) if row is not None else None
-                finally:
-                    conn.close()
+            version = source_repo.get_version(source_version_id, database_path=database_path)
         except Exception:
             return None
         if not isinstance(version, dict):
             return None
         stored_source_id = str(version.get("source_id") or "")
         stored_content = version.get("parsed_content")
-        original_content_sha = str(version.get("content_hash") or "").lower()
+        original_content_sha = str(version.get("original_content_hash") or "").lower()
         if (
             not stored_source_id
             or (source_id and source_id != stored_source_id)
@@ -291,6 +278,7 @@ def build_cache_key(
         "selected_chapters": list(selected_chapters or []),
         "output_format": output_format,
         "model": model_id,
+        "token_budget": model_budget(model).report(),
         "pipeline_sha256": pipeline_fingerprint,
     }
     return sha256_text(_canonical_json(material)), ""

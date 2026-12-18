@@ -157,3 +157,119 @@ export function buildStudyHeatmap(
 
   return { cells, streak, activeDays, latestActiveDate };
 }
+
+export type ThreadCitationInput = {
+  title: string;
+  locator?: string;
+  snippet?: string;
+  sourceId?: string;
+  versionId?: string;
+  chunkId?: string;
+  start?: number;
+  end?: number;
+  graphId?: string;
+  nodeId?: string;
+  url?: string;
+  external?: boolean;
+};
+
+/**
+ * Build a canonical clickable deep link for an AI Companion citation when saving
+ * a thread into a standalone note. Never invents coordinates for ungrounded claims.
+ */
+export function buildCitationDeepLink(cite: ThreadCitationInput): string | null {
+  if (cite.external && cite.url) {
+    try {
+      const parsed = new URL(cite.url.trim());
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.toString();
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  if (cite.sourceId && cite.sourceId.trim()) {
+    const query = new URLSearchParams();
+    if (cite.versionId && cite.versionId.trim()) query.set("version_id", cite.versionId.trim());
+    if (cite.chunkId && cite.chunkId.trim()) query.set("chunk", cite.chunkId.trim());
+    if (typeof cite.start === "number" && Number.isFinite(cite.start) && cite.start >= 0) {
+      query.set("start", String(Math.floor(cite.start)));
+    }
+    if (typeof cite.end === "number" && Number.isFinite(cite.end) && cite.end >= 0) {
+      query.set("end", String(Math.floor(cite.end)));
+    }
+    const cleanSnippet = (cite.snippet ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+    if (cleanSnippet) query.set("snippet", cleanSnippet);
+    const qs = query.toString();
+    return `/sources/${encodeURIComponent(cite.sourceId.trim())}${qs ? `?${qs}` : ""}`;
+  }
+
+  if (cite.graphId && cite.graphId.trim()) {
+    const query = new URLSearchParams();
+    query.set("graph", cite.graphId.trim());
+    if (cite.nodeId && cite.nodeId.trim()) query.set("focus", cite.nodeId.trim());
+    return `/knowledge?${query.toString()}`;
+  }
+
+  return null;
+}
+
+/**
+ * Format a single reference entry for an archived AI Companion note, preserving
+ * exact clickable deep links whenever real source/graph/external provenance exists.
+ */
+export function formatThreadCitationMarkdown(
+  cite: ThreadCitationInput,
+  index: number,
+  displayTitle: string,
+): string {
+  const safeTitle = (displayTitle || cite.title || "参考资料").replace(/[\r\n]+/g, " ").trim();
+  const locator = (cite.locator || "").replace(/[\r\n]+/g, " ").trim();
+  const labelText = `${safeTitle}${locator ? `（${locator}）` : ""}`;
+  const href = buildCitationDeepLink(cite);
+  if (!href) {
+    return `- [${index + 1}] ${labelText}`;
+  }
+  const escapedLabel = labelText.replace(/\\/g, "\\\\").replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+  const safeHref = href.replace(/\(/g, "%28").replace(/\)/g, "%29");
+  return `- [${index + 1}] [${escapedLabel}](${safeHref})`;
+}
+
+const INTERNAL_WORKSPACE_ROUTE_RE = /^\/(?:sources(?:\/[^?#\s]+)?|notes|knowledge|galaxy|search)(?:\?[^#\s]*)?$/;
+
+/**
+ * Validate whether an anchor `href` inside Markdown targets an internal KnowNexus
+ * workspace route (supports `/sources/...` and `#/sources/...` forms) while rejecting
+ * protocol-relative or external URLs.
+ */
+export function parseInternalWorkspaceHref(href?: string | null): string | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  if (!trimmed || trimmed.startsWith("//")) return null;
+  const normalized = trimmed.startsWith("#/") ? trimmed.slice(1) : trimmed;
+  if (!INTERNAL_WORKSPACE_ROUTE_RE.test(normalized)) return null;
+  return normalized;
+}
+
+export type CompareCaptureRecord = {
+  sourceId: string;
+  versionId?: string;
+  title: string;
+  text: string;
+};
+
+/**
+ * Resolve a side's captured excerpt strictly by `sourceId` so swapping left/right
+ * documents or switching the right-hand document never leaks quotes across sources.
+ */
+export function resolveCompareCaptureForSource(
+  capturesBySource: Readonly<Record<string, CompareCaptureRecord>>,
+  sourceId?: string | null,
+): CompareCaptureRecord | null {
+  if (!sourceId) return null;
+  const rec = capturesBySource[sourceId];
+  if (!rec || rec.sourceId !== sourceId || !rec.text.trim()) return null;
+  return rec;
+}

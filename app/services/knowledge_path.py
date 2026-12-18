@@ -6,6 +6,10 @@ from app.memory import repository
 from app.services.llm import get_llm
 
 
+class PathSearchIncomplete(RuntimeError):
+    """Search reached its budget before connectivity could be determined."""
+
+
 def find_shortest_path(
     start_id: str,
     end_id: str,
@@ -21,57 +25,55 @@ def find_shortest_path_with_edges(
     max_depth: int = 8,
 ) -> tuple[list[dict], list[dict]]:
     """返回概念链和实际关系边，过滤 rejected 并尊重有向关系。"""
-    if start_id == end_id:
-        start = repository.get_concept(start_id)
-        return ([start] if start else []), []
-    links = [
-        link for link in repository.list_concept_links(limit=100000, min_confidence=0.0)
-        if link.get("status") != "rejected"
-    ]
-    # Include projected intra-graph semantic relations so path exploration works
-    # seamlessly even within a single document or before cross-doc links exist.
-    try:
-        from app.memory.database import get_connection
-        from app.memory.repos.galaxy_snapshot_repo import fetch_derived_graph_relation_links
+    from app.services.galaxy_snapshot import exploration_snapshot
 
-        conn = get_connection()
-        try:
-            existing_pairs = {(str(item["from_concept"]), str(item["to_concept"])) for item in links}
-            derived = fetch_derived_graph_relation_links(conn, existing_pairs=existing_pairs, limit=5000)
-            links.extend(derived)
-        finally:
-            conn.close()
-    except Exception:
-        pass
-    symmetric = {"related", "contrast", "same", "同义", "对比", "相关"}
+    with exploration_snapshot() as (conn, links, truncated):
+        ids, edges = _path_ids(start_id, end_id, max_depth, links, truncated)
+        concepts = [repository.get_concept(cid, conn=conn, current_only=True) for cid in ids]
+        if any(item is None for item in concepts):
+            return [], []
+        return concepts, edges
+
+
+def _path_ids(start_id: str, end_id: str, max_depth: int, links: list[dict], truncated: bool):
+    from app.memory.repos.galaxy_snapshot_repo import SYMMETRIC_RELATION_TYPES
+
+    if start_id == end_id:
+        return [start_id], []
+    symmetric = SYMMETRIC_RELATION_TYPES | {"contrasts"}
     adjacency: dict[str, list[tuple[str, dict]]] = {}
     for link in links:
         source, target = link["from_concept"], link["to_concept"]
         adjacency.setdefault(source, []).append((target, link))
-        if (link.get("relation_type") or "related").lower() in symmetric:
+        if link.get("directed") is False or (link.get("relation_type") or "related").lower() in symmetric:
             adjacency.setdefault(target, []).append((source, link))
-    queue = deque([(start_id, [start_id])])
+    queue = deque([(start_id, [start_id], [])])
     visited = {start_id}
+    depth_limited = False
     while queue:
-        current, path = queue.popleft()
+        current, path, steps = queue.popleft()
         if len(path) > max_depth:
+            if any(neighbor not in visited for neighbor, _ in adjacency.get(current, [])):
+                depth_limited = True
             continue
         for neighbor, link in adjacency.get(current, []):
             if neighbor in visited:
                 continue
             next_path = path + [neighbor]
+            steps_to_neighbor = [*steps, {
+                "id": link.get("id"), "from_concept": current, "to_concept": neighbor,
+                "relation_type": link.get("relation_type") or "related",
+                "confidence": link.get("confidence"), "status": link.get("status"),
+                "evidence": link.get("evidence") or "", "source": link.get("source"),
+            }]
             if neighbor == end_id:
-                concepts = [c for c in (repository.get_concept(cid) for cid in next_path) if c]
-                relations = []
-                for left, right in zip(next_path, next_path[1:]):
-                    edge = next((item for item in links if item["from_concept"] == left and item["to_concept"] == right), None)
-                    if edge is None:
-                        edge = next((item for item in links if item["from_concept"] == right and item["to_concept"] == left), None)
-                    if edge:
-                        relations.append({"id": edge.get("id"), "from_concept": left, "to_concept": right, "relation_type": edge.get("relation_type") or "related", "confidence": edge.get("confidence"), "status": edge.get("status"), "evidence": edge.get("evidence") or "", "source": edge.get("source")})
-                return concepts, relations
+                return next_path, steps_to_neighbor
             visited.add(neighbor)
-            queue.append((neighbor, next_path))
+            queue.append((neighbor, next_path, steps_to_neighbor))
+    if truncated:
+        raise PathSearchIncomplete("关系数量超出本次检索范围，暂时无法判断是否连通")
+    if depth_limited:
+        raise PathSearchIncomplete("已达到路径搜索深度上限，暂时无法判断是否连通")
     return [], []
 
 
@@ -81,7 +83,7 @@ def explain_path(path: list[dict], relations: list[dict] | None = None, llm=None
     labels = [c["canonical_label"] for c in path]
     unresolved = [
         item for item in (relations or [])
-        if item.get("status") != "confirmed" or item.get("source") in {"rule", "embedding_similarity"}
+        if item.get("status") != "confirmed" or item.get("source") in {"rule", "embedding_similarity", "shared_label_fragment"}
     ]
     if unresolved:
         return (
@@ -90,7 +92,7 @@ def explain_path(path: list[dict], relations: list[dict] | None = None, llm=None
             "不能视作资料已经证明这些概念之间存在该关系。"
         )
     relation_summary = "；".join(
-        f"{item.get('relation_type') or '相关'}（置信度 {float(item.get('confidence') or 0):.2f}）"
+        f"{item.get('relation_type') or '相关'}（依据：{item.get('evidence') or '未提供'}）"
         for item in (relations or [])
     )
     if llm is not None or _has_api_key():

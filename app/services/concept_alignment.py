@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 
 from app.config import config
@@ -32,6 +33,9 @@ from app.services.concept_embeddings import (
 )
 from app.services.llm import invoke_structured
 
+# Fixed stripes bound memory even for large imports. Database snapshot checks
+# remain authoritative for other processes, concurrent edits and aliases.
+_MENTION_LOCKS = tuple(threading.RLock() for _ in range(256))
 _PUNCT_RE = re.compile(r"[\s_\-—:：,，.。;；!！?？()（）\[\]【】]+")
 CONCEPT_LINK_CANDIDATE_POLICY = "alignment-concept-links/v2"
 
@@ -513,7 +517,7 @@ def prepare_concept_link_candidates(
 
     for graph in all_graphs:
         target_graph_id = str(graph.get("id") or "")
-        if not target_graph_id or target_graph_id == graph_id:
+        if graph.get("excluded_from_galaxy") or not target_graph_id or target_graph_id == graph_id:
             continue
         target_nodes = sorted(
             repository.get_nodes(target_graph_id),
@@ -785,22 +789,22 @@ def align_graph_nodes(
     else:
         candidate_catalog = []
 
-    for node in nodes:
+    def align_one(node: dict) -> None:
         node_id = str(node.get("id") or "")
         if not node_id:
-            continue
+            return
         state = states_by_node_id.get(node_id)
         if state is None:
-            continue
+            return
         expected_label = str(node.get("label") or "")
         expected_note = str(node.get("note") or "")
         if state["status"] in {"already_applied", "legacy_binding"}:
             result.aligned += 1
-            continue
+            return
         if state["status"] == "review_rejected":
             # A human rejection is final for this source semantic and policy.
             # Do not recreate a review or attempt an automatic binding.
-            continue
+            return
         if state["status"] in {"review_pending", "review_needs_refresh"}:
             result.pending_mentions.append({
                 "status": (
@@ -816,20 +820,20 @@ def align_graph_nodes(
                 "semantic_sha256": state.get("review_semantic_sha256"),
                 "created": False,
             })
-            continue
+            return
         if state["status"] == "concept_deleted":
             result.errors.append(
                 f"concept mention {node_id} has a deleted prior binding and needs review"
             )
-            continue
+            return
 
         label = str(expected_label).strip()
         if not label:
-            continue
+            return
         note = str(expected_note)
         vector = active_vectors.get(node_id)
         if vector is None:
-            continue
+            return
         if active_job is not None:
             from app.services.jobs import ensure_job_active
 
@@ -856,7 +860,7 @@ def align_graph_nodes(
                     result.errors.append(
                         f"concept mention {node_id} pending record has no review id"
                     )
-                    continue
+                    return
                 candidate_ids = pending.get("candidate_ids")
                 if not isinstance(candidate_ids, list):
                     candidate_ids = [
@@ -875,9 +879,9 @@ def align_graph_nodes(
                     "semantic_sha256": pending.get("semantic_sha256"),
                     "created": pending.get("created") is True,
                 })
-                continue
+                return
             if status == "already_rejected":
-                continue
+                return
             if status == "needs_refresh":
                 review_id = pending.get("review_id") if isinstance(pending, dict) else None
                 candidate_ids = pending.get("candidate_ids") if isinstance(pending, dict) else None
@@ -892,9 +896,9 @@ def align_graph_nodes(
                     "semantic_sha256": pending.get("semantic_sha256") if isinstance(pending, dict) else None,
                     "created": False,
                 })
-                continue
+                return
             if status == "superseded":
-                continue
+                return
             if status == "already_bound":
                 bound_id = pending.get("concept_id")
                 if isinstance(bound_id, str) and bound_id:
@@ -903,16 +907,16 @@ def align_graph_nodes(
                     result.errors.append(
                         f"concept mention {node_id} pending resolution returned no bound concept id"
                     )
-                continue
+                return
             if status == "source_changed":
                 result.errors.append(
                     f"concept mention {node_id} changed before its pending review could be saved"
                 )
-                continue
+                return
             result.errors.append(
                 f"concept mention {node_id} pending alignment returned an invalid status"
             )
-            continue
+            return
 
         expected_candidate_snapshot = None
         write_canonical_label = label
@@ -928,7 +932,7 @@ def align_graph_nodes(
                 result.errors.append(
                     f"concept mention {node_id} selected candidate has no unique reviewed snapshot"
                 )
-                continue
+                return
             candidate_snapshot = selected_snapshot_records[0]["candidate_snapshot"]
             required_snapshot_keys = {"canonical_label", "summary", "domain_id"}
             if (
@@ -946,7 +950,7 @@ def align_graph_nodes(
                 result.errors.append(
                     f"concept mention {node_id} selected candidate snapshot is invalid"
                 )
-                continue
+                return
             expected_candidate_snapshot = candidate_snapshot
             write_canonical_label = candidate_snapshot["canonical_label"]
             write_domain_id = candidate_snapshot.get("domain_id")
@@ -989,10 +993,10 @@ def align_graph_nodes(
             result.errors.append(
                 f"concept mention {node_id} alignment changed during apply and needs review: {exc}"
             )
-            continue
+            return
         concept_id = binding.get("concept_id")
         if binding["status"] == "already_rejected":
-            continue
+            return
         if binding["status"] in {"already_pending", "needs_refresh"}:
             result.pending_mentions.append({
                 "status": (
@@ -1008,12 +1012,12 @@ def align_graph_nodes(
                 "semantic_sha256": binding.get("semantic_sha256") or state.get("review_semantic_sha256"),
                 "created": False,
             })
-            continue
+            return
         if binding["status"] == "concept_deleted":
             result.errors.append(
                 f"concept mention {node_id} has a deleted prior binding and needs review"
             )
-            continue
+            return
         if binding["status"] in {"created", "reinforced"}:
             _sync_candidate_snapshot(
                 candidate_catalog,
@@ -1039,6 +1043,13 @@ def align_graph_nodes(
                 "decision": decision,
             })
         result.aligned += 1
+
+    # Serialize candidate selection through commit for a shared canonical label.
+    # Keep vector preparation parallel and never hold locks for two nodes.
+    for node in nodes:
+        key = _normalize(str(node.get("label") or ""))
+        with _MENTION_LOCKS[hash(key) % len(_MENTION_LOCKS)]:
+            align_one(node)
 
     aligned = [
         {

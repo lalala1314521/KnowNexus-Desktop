@@ -20,6 +20,7 @@ import {
   FileCode2,
   FileText,
   GripVertical,
+  List,
   Maximize2,
   Minimize2,
   Pencil,
@@ -32,7 +33,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "../../../api";
+import { api, ApiHttpError } from "../../../api";
+import type { SourceIndexStatus, SourceVersion } from "../../../types";
+import { inspectReaderVersionState, readerIndexState } from "../../lib/sourceRevision";
 import {
   useInvalidateWorkspace,
   useSourceContentQuery,
@@ -55,9 +58,9 @@ import { DocumentSkeleton } from "../../components/ui/Skeleton";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
-import { copyPlainText } from "../../lib/desktopBridge";
+import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
 import { registerPendingFlush } from "../../lib/flushRegistry";
-import { cleanDisplayTitle, errorMessage, formatDate, indexStatusLabel } from "../../lib/format";
+import { cleanDisplayTitle, errorMessage, formatDate } from "../../lib/format";
 import { applyDomFindMarks, clearDomFindMarks } from "../../lib/inPageFind";
 import { toggleLinePrefix, wrapSelection, type EditResult } from "../../lib/markdownEdit";
 import { prefersReducedMotion, scrollIntoViewSafe } from "../../lib/motion";
@@ -202,6 +205,7 @@ export type ReaderMetaSnapshot = {
   annotations: DocumentAnnotation[];
   activeSectionTitle?: string;
   activeSectionContent?: string;
+  activeSectionStart?: number;
   activeSelectionText?: string;
 };
 
@@ -1196,6 +1200,7 @@ export function DocumentPane({
   locator,
   zenMode = false,
   showPageHeader = false,
+  tocOpen = false,
   jumpToHighlightSignal,
   jumpToSectionSignal,
   squeezeTriggerNonce,
@@ -1206,6 +1211,7 @@ export function DocumentPane({
   onSendExcerptToBoard,
   onSendImageToBoard,
   onOpenNotesIsland,
+  onOpenTocIsland,
   onReaderMetaChange,
   onClose,
 }: {
@@ -1214,13 +1220,14 @@ export function DocumentPane({
   locator?: DocumentLocator | null;
   zenMode?: boolean;
   showPageHeader?: boolean;
+  tocOpen?: boolean;
   jumpToHighlightSignal?: { id: string; nonce: number } | null;
   jumpToSectionSignal?: { section: DocumentSection; nonce: number } | null;
   squeezeTriggerNonce?: number;
   onToggleZen?: () => void;
   onVersionChange?: (versionId: string) => void;
   onClearLocator?: () => void;
-  onAskSelection?: (selectedText: string) => void;
+  onAskSelection?: (selectedText: string, versionId?: string) => void;
   onSendExcerptToBoard?: (anchor: {
     sourceId: string;
     versionId?: string;
@@ -1239,6 +1246,7 @@ export function DocumentPane({
     sourceTitle: string;
   }) => void;
   onOpenNotesIsland?: (createdId?: string) => void;
+  onOpenTocIsland?: () => void;
   onReaderMetaChange?: (meta: ReaderMetaSnapshot) => void;
   onClose?: () => void;
 }) {
@@ -1279,16 +1287,25 @@ export function DocumentPane({
     refetch: refetchDetail,
   } = useSourceDetailQuery(sourceId);
 
-  const selectedVersion = useMemo(() => {
-    if (!detail?.versions?.length) return null;
-    if (requestedVersionId) {
-      const exact = detail.versions.find((v) => v.id === requestedVersionId);
-      if (exact) return exact;
-    }
-    return detail.versions[0];
-  }, [detail, requestedVersionId]);
-
-  const activeVersionId = selectedVersion?.id || requestedVersionId || "";
+  const [editBase, setEditBase] = useState<{ sourceId: string; versionId: string } | null>(null);
+  const editingContent = editBase?.sourceId === sourceId;
+  const versionState = useMemo(
+    () =>
+      inspectReaderVersionState(
+        detail,
+        requestedVersionId,
+        editingContent ? editBase.versionId : undefined,
+      ),
+    [detail, requestedVersionId, editingContent, editBase],
+  );
+  const activeVersionId = versionState.effectiveVersionId;
+  const selectedVersion = versionState.activeVersion;
+  const historical = versionState.isHistorical;
+  const viewing = useRef("");
+  useLayoutEffect(() => {
+    viewing.current = sourceId + ":" + activeVersionId;
+    return () => { viewing.current = ""; };
+  }, [sourceId, activeVersionId]);
   const {
     data: contentData,
     isLoading: contentLoading,
@@ -1333,7 +1350,7 @@ export function DocumentPane({
   const [findQuery, setFindQuery] = useState("");
   const [findMatchCount, setFindMatchCount] = useState(0);
   const [findActiveIndex, setFindActiveIndex] = useState(0);
-  const [editingContent, setEditingContent] = useState(false);
+  const [editConflict, setEditConflict] = useState(false);
   const [editDraft, setEditDraft] = useState("");
   const [editSplitPreview, setEditSplitPreview] = useState(true);
   const [savingContent, setSavingContent] = useState(false);
@@ -1356,7 +1373,8 @@ export function DocumentPane({
     setFindQuery("");
     setFindMatchCount(0);
     setFindActiveIndex(0);
-    setEditingContent(false);
+    setEditBase(null);
+    setEditConflict(false);
     setEditDraft("");
   }, [sourceId, activeVersionId]);
 
@@ -1554,7 +1572,7 @@ export function DocumentPane({
       clearDomFindMarks(root);
     };
   }, [findOpen, findQuery, findActiveIndex, markdownRenderEpoch, text, squeezeMode]);
-  const sections = useMemo(() => extractDocumentSections(text), [text]);
+  const sections = useMemo(() => extractDocumentSections(text, version?.structure), [text, version?.structure]);
   const title = detail?.title || contentData?.source?.title || "原文阅读";
 
   const isPdfSource = useMemo(() => {
@@ -1590,7 +1608,7 @@ export function DocumentPane({
 
   const activeSectionSlice = useMemo(() => {
     if (!text || sections.length === 0) {
-      return { title: "", content: "" };
+      return { title: "", content: "", start: 0, index: -1 };
     }
     let idx = sections.findIndex((sec) => sec.offset === activeOffset);
     if (idx < 0) {
@@ -1605,10 +1623,13 @@ export function DocumentPane({
     const cur = sections[idx];
     const next = sections[idx + 1];
     const start = Math.max(0, Math.min(text.length, cur.offset));
-    const end = next ? Math.max(start, Math.min(text.length, next.offset)) : text.length;
+    const end = cur.endOffset ?? (next ? Math.max(start, Math.min(text.length, next.offset)) : text.length);
     return {
       title: cur.label,
-      content: text.slice(start, end).trim().slice(0, 3500),
+      content: text.slice(start, end),
+      chapterIndex: cur.chapterIndex,
+      start: cur.charStart ?? start - (text.slice(0, start).match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length ?? 0),
+      index: idx,
     };
   }, [text, sections, activeOffset]);
 
@@ -1623,6 +1644,7 @@ export function DocumentPane({
       annotations,
       activeSectionTitle: activeSectionSlice.title || undefined,
       activeSectionContent: activeSectionSlice.content || undefined,
+      activeSectionStart: activeSectionSlice.start,
       activeSelectionText: activeSelectionText || undefined,
     });
   }, [
@@ -1634,6 +1656,7 @@ export function DocumentPane({
     annotations,
     activeSectionSlice.title,
     activeSectionSlice.content,
+    activeSectionSlice.start,
     activeSelectionText,
     onReaderMetaChange,
   ]);
@@ -1706,7 +1729,7 @@ export function DocumentPane({
     if (activeVersionId && version && pdfAutoInitKeyRef.current !== docKey) {
       pdfAutoInitKeyRef.current = docKey;
       // PDF 原件可用时默认打开原件视图，保留原始排版与页码标注，随时可切换至智能排版。
-      setPdfMode(isPdfSource && canDownload);
+      setPdfMode(isPdfSource && canDownload && version.version_kind !== "edit");
     }
   }, [hasLocator, locatorKey, locator?.page, isPdfSource, canDownload, sourceId, activeVersionId, version]);
 
@@ -2270,7 +2293,7 @@ export function DocumentPane({
       preferredPlacement: "above",
     });
 
-    setActiveSelectionText(selectedText.slice(0, 1200));
+    setActiveSelectionText(selectedText);
     setSelectionPopup({
       text: selectedText.slice(0, 600),
       anchor,
@@ -2448,7 +2471,9 @@ export function DocumentPane({
 
   const computeOffsets = (quoteText: string): { charStart: number | null; charEnd: number | null } => {
     const matchIdx = text ? text.indexOf(quoteText) : -1;
-    if (matchIdx < 0) return { charStart: null, charEnd: null };
+    if (matchIdx < 0 || text.indexOf(quoteText, matchIdx + 1) !== -1) {
+      return { charStart: null, charEnd: null };
+    }
     const charStart = Array.from(text.slice(0, matchIdx)).length;
     return { charStart, charEnd: charStart + Array.from(quoteText).length };
   };
@@ -2590,13 +2615,52 @@ export function DocumentPane({
     }
   };
 
+  const exportBody = () => {
+    if (!version) return;
+    const data = new Blob([editingContent ? editDraft : text], { type: "text/markdown;charset=utf-8" });
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(data);
+    link.href = url;
+    const basename = title.replace(/[\\/:*?"<>|]/g, "_");
+    link.download = `${basename}-v${version.version_number}${editingContent ? "-草稿" : ""}.md`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+  };
+
+  const refreshSource = () => {
+    invalidateWorkspace();
+    void refetchDetail();
+    desktopBridge.window.emitStateSync("sources", sourceId);
+  };
+
+  const showRevision = (saved: SourceVersion, status: SourceIndexStatus) => {
+    refreshSource();
+    if (viewing.current !== sourceId + ":" + activeVersionId) return;
+    const changed = saved.id !== activeVersionId;
+    setEditBase(null);
+    if (changed) onVersionChange?.(saved.id);
+    else void refetchIndex();
+    const info = readerIndexState(status);
+    pushToast({
+      kind: info.complete ? "success" : "info",
+      title: changed ? `已保存正文 v${saved.version_number}` : "正文没有变化，已保留当前版本",
+      description: info.description,
+    });
+  };
+
   const handleRebuildIndex = async () => {
     if (!version) return;
     setBusyAction(true);
     try {
-      await api.rebuildSourceIndex(sourceId, version.id);
-      await refetchIndex();
-      pushToast({ kind: "success", title: "索引已重建" });
+      const status = await api.rebuildSourceIndex(sourceId, version.id);
+      refreshSource();
+      void refetchIndex();
+      const info = readerIndexState(status);
+      pushToast({
+        kind: info.complete ? "success" : status.status === "failed" ? "error" : "info",
+        title: info.label,
+        description: info.description,
+      });
     } catch (err) {
       pushToast({ kind: "error", title: "重建索引失败", description: errorMessage(err) });
     } finally {
@@ -2608,15 +2672,10 @@ export function DocumentPane({
     if (!version || !canDownload) return;
     setBusyAction(true);
     try {
-      await api.reparseSourceVersion(sourceId, version.id);
-      await Promise.all([refetchContent(), refetchIndex()]);
-      invalidateWorkspace();
-      pushToast({
-        kind: "success",
-        title: "已使用新版解析器重新排版",
-        description: "正文结构与全文检索索引均已更新。",
-      });
+      const saved = await api.reparseSourceVersion(sourceId, version.id);
+      showRevision(saved.version, saved.index_status);
     } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 409) void refetchDetail();
       pushToast({ kind: "error", title: "重新解析失败", description: errorMessage(err) });
     } finally {
       setBusyAction(false);
@@ -2667,28 +2726,29 @@ export function DocumentPane({
     }
     setSavingContent(true);
     try {
-      await api.updateSourceVersionContent(sourceId, version.id, editDraft);
-      await Promise.all([refetchContent(), refetchIndex()]);
-      invalidateWorkspace();
-      setEditingContent(false);
-      pushToast({
-        kind: "success",
-        title: "已保存正文修改",
-        description: "排版视图与全文搜索索引均已同步更新。",
-      });
+      const saved = await api.updateSourceVersionContent(sourceId, version.id, editDraft);
+      showRevision(saved.version, saved.index_status);
     } catch (err) {
-      pushToast({ kind: "error", title: "保存正文失败", description: errorMessage(err) });
+      if (err instanceof ApiHttpError && err.status === 409) {
+        setEditConflict(true);
+        void refetchDetail();
+      }
+      pushToast({
+        kind: "error",
+        title: err instanceof ApiHttpError && err.status === 0 ? "保存结果待核对，草稿已保留" : "保存正文失败",
+        description: errorMessage(err),
+      });
     } finally {
       setSavingContent(false);
     }
   };
 
-  const handleGenerateGraph = async () => {
+  const handleGenerateGraph = async (chapterIndex?: number) => {
     if (!version || !text.trim()) return;
     const taskId = `gen-${sourceId}-${Date.now()}`;
     addTask({
       id: taskId,
-      title,
+      title: chapterIndex === undefined ? title : `${title} · ${activeSectionSlice.title}`,
       status: "generating",
       stage: "正在启动脉络生成…",
       progress: 12,
@@ -2698,6 +2758,9 @@ export function DocumentPane({
     try {
       const job = await api.generateAsync(text, {
         sourceId,
+        ...(chapterIndex !== undefined && version.structure
+          ? { chapterIndex, structureId: version.structure.id }
+          : {}),
         sourceVersionId: version.id,
       });
       updateTask(taskId, { jobId: job.id, stage: "正在提取概念与关系…", progress: 22 });
@@ -2722,14 +2785,14 @@ export function DocumentPane({
     () =>
       (detail?.versions ?? []).map((v) => ({
         value: v.id,
-        label: `v${v.version_number} (${formatDate(v.captured_at)})`,
+        label: `v${v.version_number}${v.id === detail?.current_version_id ? " · 当前" : ""} (${formatDate(v.captured_at)})`,
       })),
-    [detail?.versions],
+    [detail?.versions, detail?.current_version_id],
   );
 
   const headerActions = (
     <>
-      {versionOptions.length > 1 ? (
+      {versionOptions.length > 1 && onVersionChange && !editingContent && !busyAction ? (
         <CompactSelect
           value={activeVersionId}
           onValueChange={(nextVer) => onVersionChange?.(nextVer)}
@@ -2742,7 +2805,7 @@ export function DocumentPane({
       ) : null}
 
       {/* PDF Dual-Mode Toggle (Smart Typeset vs Original PDF) */}
-      {isPdfSource && canDownload ? (
+      {isPdfSource && canDownload && !editingContent ? (
         <AnimatedTabs<"markdown" | "pdf">
           value={pdfMode ? "pdf" : "markdown"}
           onValueChange={(next) => {
@@ -2785,7 +2848,7 @@ export function DocumentPane({
               size="sm"
               variant="ghost"
               disabled={savingContent}
-              onClick={() => setEditingContent(false)}
+              onClick={() => setEditBase(null)}
               className="h-7 px-2 text-xs"
             >
               取消
@@ -2801,17 +2864,21 @@ export function DocumentPane({
               {savingContent ? "保存中…" : "保存"}
             </Button>
           </div>
+        ) : historical ? (
+          <Badge variant="neutral">历史版本 · 只读</Badge>
         ) : (
-          <SimpleTooltip label="直接编辑该资料的 Markdown 排版正文">
+          <SimpleTooltip label="编辑后保存为新版本，原有引用和批注保持不变">
             <Button
               size="sm"
               variant="ghost"
+              disabled={busyAction}
               onClick={() => {
                 setSqueezeMode(false);
                 setSelectionPopup(null);
                 setMarkPopover(null);
                 setEditDraft(text);
-                setEditingContent(true);
+                setEditConflict(false);
+                setEditBase({ sourceId, versionId: version.id });
               }}
               className="h-7 px-2 text-xs"
             >
@@ -2863,8 +2930,8 @@ export function DocumentPane({
         </SimpleTooltip>
       ) : null}
 
-      {canDownload && !pdfMode ? (
-        <SimpleTooltip label="从保存的原件重新解析排版并更新索引（适用于旧版导入的 DOCX/PDF）">
+      {canDownload && !pdfMode && !historical && !editingContent ? (
+        <SimpleTooltip label="从原件重新解析，正文有变化时另存为新版本">
           <button
             type="button"
             onClick={() => void handleReparseVersion()}
@@ -2877,8 +2944,8 @@ export function DocumentPane({
         </SimpleTooltip>
       ) : null}
 
-      {indexStatus ? (
-        <SimpleTooltip label="点击重建全文索引">
+      {version && !editingContent ? (
+        <SimpleTooltip label={indexStatus ? readerIndexState(indexStatus).description + " 点击重建索引。" : "索引状态待核对，点击重试"}>
           <button
             type="button"
             onClick={() => void handleRebuildIndex()}
@@ -2886,7 +2953,7 @@ export function DocumentPane({
             className="v2-pressable hidden md:inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
           >
             <RefreshCw className={cn("h-3 w-3", busyAction && "animate-spin")} />
-            {indexStatusLabel(indexStatus.status)}
+            {indexStatus ? readerIndexState(indexStatus).label : "核对索引"}
           </button>
         </SimpleTooltip>
       ) : null}
@@ -2904,6 +2971,20 @@ export function DocumentPane({
         </Button>
       </SimpleTooltip>
 
+      {sections.length > 1 && activeSectionSlice.chapterIndex !== undefined && version?.structure ? (
+        <SimpleTooltip label={`仅提取「${activeSectionSlice.title}」及其子章节`}>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void handleGenerateGraph(activeSectionSlice.chapterIndex)}
+            disabled={!activeSectionSlice.content.trim()}
+            className="h-7 px-2 text-xs"
+          >
+            提取本章
+          </Button>
+        </SimpleTooltip>
+      ) : null}
+
       {onToggleZen ? (
         <SimpleTooltip label={zenMode ? "退出沉浸无框阅读 (Esc)" : "沉浸无框阅读"}>
           <Button
@@ -2914,6 +2995,15 @@ export function DocumentPane({
             className="h-7 w-7"
           >
             {zenMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </Button>
+        </SimpleTooltip>
+      ) : null}
+
+      {version && (text || editingContent) ? (
+        <SimpleTooltip label={editingContent ? "导出草稿" : "导出当前版本正文"}>
+          <Button size="icon" variant="ghost" aria-label={editingContent ? "导出草稿" : "导出当前版本正文"}
+            onClick={exportBody} className="h-7 w-7">
+            <FileCode2 className="h-3.5 w-3.5" />
           </Button>
         </SimpleTooltip>
       ) : null}
@@ -3023,6 +3113,53 @@ export function DocumentPane({
         />
       </div>
 
+      {/* Explicit Historical / Missing Citation Version Banner */}
+      {versionState.requestedMissing ? (
+        <div
+          role="status"
+          aria-label="版本回退提示"
+          className="mx-4 sm:mx-6 mt-1.5 px-3.5 py-1.5 rounded-xl bg-[var(--warn-soft)] border border-[var(--warn)]/20 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-primary)] shrink-0"
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            <AlertCircle className="h-3.5 w-3.5 text-[var(--warn)] shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              原引用版本不可用，正在查看可用版本（第 {selectedVersion?.version_number ?? 1} 版
+              {selectedVersion?.captured_at ? ` · ${formatDate(selectedVersion.captured_at)}` : ""}）· 定位仅供参考
+            </span>
+          </span>
+          {versionState.latestVersionId && onVersionChange ? (
+            <button
+              type="button"
+              onClick={() => onVersionChange(versionState.latestVersionId)}
+              className="text-[var(--accent)] font-medium hover:underline shrink-0"
+            >
+              确认查看当前版本
+            </button>
+          ) : null}
+        </div>
+      ) : versionState.isHistorical && selectedVersion ? (
+        <div
+          role="status"
+          aria-label="历史版本阅读提示"
+          className="mx-4 sm:mx-6 mt-1.5 px-3.5 py-1.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-default)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-secondary)] shrink-0"
+        >
+          <span className="truncate tabular-nums">
+            当前阅读：旧版 · 第 {selectedVersion.version_number} 版
+            {selectedVersion.captured_at ? ` · ${formatDate(selectedVersion.captured_at)}` : ""}（只读）
+          </span>
+          {versionState.latestVersionId && onVersionChange ? (
+            <button
+              type="button"
+              onClick={() => onVersionChange(versionState.latestVersionId)}
+              className="text-[var(--accent)] font-medium hover:underline shrink-0"
+            >
+              切回最新版
+              {versionState.latestVersion ? `（第 ${versionState.latestVersion.version_number} 版）` : ""}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* Citation Locator Strip */}
       {hasLocator && !pdfMode ? (
         <div
@@ -3032,11 +3169,15 @@ export function DocumentPane({
           <span className="truncate">
             {locatorLoading
               ? "正在定位原文引用…"
-              : renderMode === "markdown" && citeMatchState === "markdown"
-                ? "已定位原文对应段落"
-                : renderMode === "raw" && activeRange
-                  ? "已定位至精确字符偏移视图"
-                  : "已打开对应资料"}
+              : versionState.requestedMissing
+                ? renderMode === "markdown" && citeMatchState === "markdown"
+                  ? "原引用版本不可用，已在可用版本中匹配相近段落（仅供参考）"
+                  : "原引用版本不可用，已打开可用版本（仅供参考）"
+                : renderMode === "markdown" && citeMatchState === "markdown"
+                  ? "已定位原文对应段落"
+                  : renderMode === "raw" && activeRange
+                    ? "已定位至精确字符偏移视图"
+                    : "已打开对应资料"}
           </span>
           <div className="flex items-center gap-2.5 shrink-0">
             {renderMode === "raw" ? (
@@ -3063,6 +3204,49 @@ export function DocumentPane({
                 className="underline underline-offset-2"
               >
                 清除
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Single-Line Current Section Strip when TOC is collapsed (never obscures highlights; omitted on PDF/headingless docs) */}
+      {!tocOpen && !pdfMode && !editingContent && !squeezeMode && sections.length > 0 && activeSectionSlice.title ? (
+        <div
+          aria-label="当前所在章节"
+          className="h-8 px-4 sm:px-6 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-3 shrink-0"
+        >
+          {onOpenTocIsland ? (
+            <button
+              type="button"
+              onClick={onOpenTocIsland}
+              title={`当前章节：${activeSectionSlice.title}（点击展开目录）`}
+              className="group flex items-center gap-1.5 min-w-0 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+            >
+              <List className="h-3.5 w-3.5 text-[var(--ink-muted)] group-hover:text-[var(--accent)] shrink-0 transition-colors" aria-hidden="true" />
+              <span className="text-[11px] text-[var(--ink-muted)] shrink-0">当前章节</span>
+              <span className="font-medium truncate">{activeSectionSlice.title}</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-1.5 min-w-0 text-xs text-[var(--ink-secondary)]">
+              <List className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
+              <span className="text-[11px] text-[var(--ink-muted)] shrink-0">当前章节</span>
+              <span className="font-medium truncate">{activeSectionSlice.title}</span>
+            </div>
+          )}
+          <div className="flex items-center gap-2 shrink-0 text-[11px] text-[var(--ink-muted)] tabular-nums">
+            {sections.length > 1 && activeSectionSlice.index >= 0 ? (
+              <span>
+                {activeSectionSlice.index + 1} / {sections.length}
+              </span>
+            ) : null}
+            {onOpenTocIsland ? (
+              <button
+                type="button"
+                onClick={onOpenTocIsland}
+                className="text-[var(--accent)] hover:underline font-medium"
+              >
+                展开目录
               </button>
             ) : null}
           </div>
@@ -3099,6 +3283,12 @@ export function DocumentPane({
         </ErrorBoundary>
       ) : editingContent ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
+          {editConflict || historical ? (
+            <div role="alert" className="px-4 py-2 text-xs bg-[var(--bg-subtle)] text-[var(--ink-primary)]">
+              资料版本已变化，草稿保留在编辑器中。请先导出草稿，再取消编辑并核对最新版。
+              <Button size="sm" variant="ghost" onClick={exportBody}>导出草稿</Button>
+            </div>
+          ) : null}
           {/* Compact Markdown Formatting Bar */}
           <div className="px-4 sm:px-6 py-2 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex flex-wrap items-center gap-1">
@@ -3118,6 +3308,7 @@ export function DocumentPane({
                 <button
                   key={btn.id}
                   type="button"
+                  disabled={savingContent}
                   onClick={() => applyDocEditAction(btn.id)}
                   className="h-7 px-2 rounded-lg text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] transition-colors"
                 >
@@ -3151,15 +3342,16 @@ export function DocumentPane({
           >
             <textarea
               ref={editTextareaRef}
+              readOnly={savingContent}
               value={editDraft}
               onChange={(e) => setEditDraft(e.target.value)}
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
                   e.preventDefault();
                   void handleSaveEditedContent();
-                } else if (e.key === "Escape") {
+                } else if (e.key === "Escape" && !savingContent && !editConflict && !historical) {
                   e.preventDefault();
-                  setEditingContent(false);
+                  setEditBase(null);
                 }
               }}
               spellCheck={false}
@@ -3570,11 +3762,11 @@ export function DocumentPane({
                 <button
                   type="button"
                   onClick={() => {
-                    const q = selectionPopup.text;
+                    const q = activeSelectionText || selectionPopup.text;
                     window.getSelection()?.removeAllRanges();
                     setSelectionPopup(null);
                     setActiveSelectionText("");
-                    onAskSelection(q);
+                    onAskSelection(q, activeVersionId);
                   }}
                   className="inline-flex items-center gap-1 px-2.5 h-6 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium whitespace-nowrap"
                 >
