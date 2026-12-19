@@ -57,27 +57,57 @@ def _resolve(sentences: Sentences, claim: str):
             {"start": a, "end": b, "quote": text[a:b]})
 
 
-def decode(data: dict, sentences: Sentences, count: int):
-    nodes, points, seen = [], [], set()
+def _passage(sentences, item):
+    """Decompose only complete, uniquely addressed verbatim passages. Never salvage a rewrite."""
+    if not isinstance(item, str):
+        return
+    claim = item.strip()
+    match = _resolve(sentences, claim)
+    if match:
+        yield match
+        return
+    if not 16 <= len(claim) <= 320:
+        return
+    start = sentences.text.find(claim)
+    if start < 0 or sentences.text.find(claim, start + 1) >= 0:
+        return
+    end = start + len(claim)
+    first, last = sentences.containing(start, start + 1), sentences.containing(end - 1, end)
+    if first is None or last is None or not 1 <= last - first <= 3:
+        return
+    if start != sentences.starts[first] or end != sentences.ends[last]:
+        return
+    for i in range(first, last + 1):
+        resolved = _resolve(sentences, sentences.text[sentences.starts[i]:sentences.ends[i]])
+        if resolved:
+            yield resolved
+
+
+def decode(data: dict, sentences: Sentences, count: int, *, reserve: int = 0):
+    nodes, points = [], []
     quotes = data.get("quotes")
-    for item in quotes[:count * 2] if isinstance(quotes, list) else []:
-        match = _resolve(sentences, item.strip()) if isinstance(item, str) else None
-        if not match:
-            continue
-        span, context = match
-        key = context["start"], context["end"]
-        if key in seen:
-            continue
-        seen.add(key)
+    unique = {}
+    for item in quotes[:(count + reserve) * 3] if isinstance(quotes, list) else []:
+        for span, context in _passage(sentences, item):
+            key = context["start"], context["end"]
+            if key not in unique or len(span["quote"]) > len(unique[key][0]["quote"]):
+                unique[key] = (span, context)
+    matches = list(unique.values())
+    # Retain the requested set. Spare capacity may add late evidence but must
+    # not displace original selections or change the gap the model will review.
+    overflow = sorted(matches[count:], key=lambda pair: pair[1]["start"])
+    extra = min(len(overflow), reserve)
+    late = [overflow[(i + 1) * len(overflow) // extra - 1] for i in range(extra)]
+    for index, (span, context) in enumerate(matches[:count] + late):
         points.append({"_direct_quote": True, "text": span["quote"], "kind": "evidence",
                        "importance_reason": "模型从原文直接摘录的重点", "evidence": [span]})
+        if index >= count:
+            points[-1]["_extra_context"] = (context["start"], context["end"])
         quote = context["quote"]
         label = source_label(quote)
         if label:
             nodes.append({"label": label, "note": quote, "node_type": "source",
                           "evidence": [quote], "source_evidence": [context]})
-        if len(points) >= count:
-            break
     return nodes, [], "", points
 
 
@@ -95,9 +125,8 @@ def coverage_gap(spans: list[dict], base: int, size: int) -> tuple[int, int] | N
     return None
 
 
-REDUCE = """综合全文，先辨明主题，再按主线选择最多8个不同P编号。叙事按起因、行动、转折、结局；论述按核心结论、前提、证据、例外。兼顾首尾，限定条件紧随对应事实，保留相反说法，不得把推测当事实。
-只输出JSON。order用可见编号，main_question是贯穿全文的疑问句。关系可省略，若整句明示包含、依赖、因果或对比，可给出links，每项为[P编号,原文起点,原文终点]。
-{{"order":["P0","P3"],"title":"主题","main_question":"主问题？","links":[]}}
+REDUCE = """按全篇主线选最多8个P编号，覆盖首中尾。保留转折、结局和反例，限定条件紧随对应事实。只输出JSON。order只列可见编号，title摘原文主题词，main_question问原文如何描述该主题，禁止假定事实。仅明确关系可附links，每项为[P编号,原文起点,原文终点]。
+{{"order":["P编号"],"title":"主题词","main_question":"关于主题词，文中有哪些具体说明？","links":[]}}
 {concepts}
 {relations}
 原文候选：

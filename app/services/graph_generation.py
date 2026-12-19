@@ -25,7 +25,7 @@ from app.memory.repository import (
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.memory.repos import generation_cache_repo
 from app.prompts.graph_gen import GRAPH_GEN_PROMPT
-from app.services import evidence_context, evidence_selection, generation_cache
+from app.services import evidence_context, evidence_selection, generation_cache, question_grounding
 from app.services.chunking import chunk_content, classify_content
 from app.services.llm import (
     clear_last_llm_error,
@@ -325,7 +325,8 @@ def _generate_single_shot(content: str, output_format: str, llm, directives: str
         )
     contract = output.get("knowledge_contract")
     if isinstance(contract, dict):
-        output["knowledge_contract"] = evidence_context.restore_single_contract(contract, content)
+        restored = evidence_context.restore_single_contract(contract, content)
+        output["knowledge_contract"] = question_grounding.check_single(restored, content)
     if output_format == "mermaid":
         output["graph_markdown"] = ""
     elif output_format == "markdown":
@@ -557,6 +558,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             longtext_service._extract_chunk_payload,
             longtext_service._legacy_map,
             longtext_service._parse_map,
+            layered_extraction._passage,
             layered_extraction.prepare,
             layered_extraction._resolve,
             layered_extraction.decode,
@@ -581,6 +583,11 @@ def _generation_pipeline_fingerprint() -> str | None:
             evidence_selection.coverage_points,
             evidence_selection.select,
             evidence_selection.materialize,
+            question_grounding.repeated_topic,
+            question_grounding.ground,
+            question_grounding._topic,
+            question_grounding._supported,
+            question_grounding.check_single,
             evidence_context.restore_single_contract,
             evidence_context.restore_points,
             evidence_context._restore_point,

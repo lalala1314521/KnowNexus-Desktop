@@ -48,14 +48,13 @@ def _order_keys(data):
             yield key
 
 
-def point_order(data, allowed, points, *, limit=8):
+def point_order(data, allowed, points, *, limit=8, balanced=False):
     """Accept only visible references. Keep fallback IDs separate from model decisions."""
     visible = {f"P{i}": p for i, p in enumerate(points) if f"P{i}" in allowed and p.get("spans")}
     chosen = []
     for key in _order_keys(data):
         if key in visible and key not in chosen:
             chosen.append(key)
-    chosen = chosen[:limit]
     if not visible:
         return chosen, []
 
@@ -66,15 +65,27 @@ def point_order(data, allowed, points, *, limit=8):
     # attribute a position-based choice to the model.
     ordered = sorted(visible, key=start)
     bands = min(4, len(ordered))
+    regions = [ordered[i * len(ordered) // bands:(i + 1) * len(ordered) // bands] for i in range(bands)]
+    if balanced and len(ordered) > limit >= bands:
+        # Reserve one place per region. Keep the model's relative order and
+        # record separately every place filled without a model vote.
+        region = {key: i for i, group in enumerate(regions) for key in group}
+        first = {}
+        for key in chosen:
+            first.setdefault(region[key], key)
+        reserved = set(first.values())
+        others = [key for key in chosen if key not in reserved][:limit - bands]
+        chosen = [key for key in chosen if key in reserved or key in others]
+    chosen = chosen[:limit]
     extra = []
-    for index in range(bands):
-        band = ordered[index * len(ordered) // bands:(index + 1) * len(ordered) // bands]
+    for band in regions:
         if any(key in chosen for key in band):
             continue
 
         def score(key):
             q = visible[key]["text"]
-            return (bool(re.search(r"然而|但是|却|卻|因此|最终|最後|只有|必须|不得|除外|包括|取决于|定义|结论", q)),
+            return (not balanced or "补充主线" not in visible[key].get("importance_reason", ""),
+                    bool(re.search(r"然而|但是|却|卻|因此|最终|最後|只有|必须|不得|除外|包括|取决于|定义|结论", q)),
                     key in (ordered[0], ordered[-1]), -abs(len(q) - 48))
 
         if len(chosen) + len(extra) < limit:
@@ -146,7 +157,8 @@ def candidates(concepts, relations, points):
                 body = f"{item['text']}（{item.get('kind', 'conclusion')}）"
             quotes = list(dict.fromkeys(s["quote"] for s in spans))
             if prefix == "P" and len(quotes) == 1 and item["text"] in quotes[0]:
-                body = f"{quotes[0]}（{item.get('kind', 'conclusion')}）"
+                body = (quotes[0] if item.get("kind") == "evidence"
+                        else f"{quotes[0]}（{item.get('kind', 'conclusion')}）")
             elif quotes and not (prefix == "C" and quotes == [item.get("note")]):
                 body += " 依据：" + " / ".join(quotes)
             rows.append(Candidate(f"{prefix}{i}", body, spans[0]["start"] if spans else -1))

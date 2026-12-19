@@ -11,7 +11,7 @@ from app.memory import repository
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.services.chunking import chunk_content, detect_chapters, select_chapters
 from app.services.llm import invoke_structured
-from app.services import evidence_selection, layered_extraction
+from app.services import evidence_selection, layered_extraction, question_grounding
 from app.services.evidence_context import claim_risk, restore_points
 from app.services.hierarchical_reduce import (
     candidates, distinct_evidence, order_retry, point_order,
@@ -135,7 +135,8 @@ def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dic
         if not isinstance(data, dict):
             return [], [], "", []
         if "quotes" in data:
-            return layered_extraction.decode(data, sentences, count)
+            reserve = min(4, 24 - count, budget.output // 160 - count)
+            return layered_extraction.decode(data, sentences, count, reserve=reserve)
         # Some configured providers enforce the original schema.
     else:
         data = _legacy_map(body, content, budget, llm)
@@ -518,6 +519,9 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 ensure_job_active()
         retried = prefetched == []
         direct = sum(bool(point.pop("_direct_quote", False)) for point in points)
+        extras = [p.pop("_extra_context") for p in points if "_extra_context" in p]
+        if extras:
+            recovery.setdefault("extra_quotes", {})[str(index)] = len(extras)
         if direct:
             recovery["direct_windows"].append(index)
         selected_count = nodes[0].get("_selected_count", 0) if nodes else 0
@@ -545,6 +549,11 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             recovery["compacted"].append(index)
         # A short, ordinary passage should not pay for an extra model call.
         covered = [span for p in bound_points for span in p.get("spans", [])]
+        if extras:
+            base = chunk["char_start"]
+            covered = [s for s in covered if not any(
+                s["start"] < base + end and base + start < s["end"] for start, end in extras
+            )]
         gap = None
         if direct >= 3 and bound_nodes:
             gap = layered_extraction.coverage_gap(covered, chunk["char_start"], len(body))
@@ -677,7 +686,9 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 concepts, relations = _merge_extractions([(concepts, relations), enumerations])
                 supported = _supported_relations(relations)
             reduction["enumerated_links"] = len(enumerations[1])
-        chosen_ids, extra_ids = point_order(data, allowed, key_points, limit=8 if layered else 16)
+        chosen_ids, extra_ids = point_order(
+            data, allowed, key_points, limit=8 if layered else 16, balanced=layered,
+        )
         if len(chosen_ids) < 3 and len(chunks) >= 4 and len(key_points) >= 12:
             retry_prompt, visible = order_retry(key_points, allowed, budget, directives)
             if retry_prompt:
@@ -685,7 +696,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 ensure_job_active()
                 mapped = retry_order(retry, visible, key_points)
                 if len(mapped) > len(chosen_ids):
-                    chosen_ids, extra_ids = point_order({"order": mapped}, allowed, key_points, limit=6)
+                    chosen_ids, extra_ids = point_order({"order": mapped}, allowed, key_points, limit=6, balanced=layered)
                     reduction["order_quote_match"] = any(
                         isinstance(item, str) and len(item) >= 12 for item in retry["order"]
                     )
@@ -701,6 +712,14 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 "code": "reduce_display_fallback", "path": "summary",
                 "message": "部分候选未能按模型顺序归并，已保留可定位的分段依据", "severity": "warning",
             })
+    if llm is not None and re.search("[一-鿿]", content):
+        # Prefer primary evidence. Locally supplemented statements must not validate a premise.
+        priority = reduction.get("ordered_ids", [])
+        primary = {f"P{i}": p for i, p in enumerate(extracted_points)}
+        keys = dict.fromkeys([*priority, *primary])
+        spans = [s for key in keys if key in primary for s in primary[key]["spans"]]
+        main_question, origin = question_grounding.ground(main_question, title, content, spans)
+        reduction["question_origin"] = origin
     # Keep IDs stable between Mermaid, node_payloads and the validated contract.
     # Only source-verified edges can reach the rendered graph.
     mermaid, fallback_markdown = _fallback_mermaid(concepts, supported)
