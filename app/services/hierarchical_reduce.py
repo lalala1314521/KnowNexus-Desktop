@@ -1,5 +1,6 @@
 """Bounded, source-ordered tree reduction. Models select references, never rewrite evidence."""
 from dataclasses import dataclass
+import re
 
 from app.services.jobs import ensure_job_active
 from app.services.token_budget import BudgetExceeded, TokenBudget
@@ -17,6 +18,110 @@ class Candidate:
 
 SELECT = """从本组原文候选中选择最多 {limit} 个编号供上层整合。优先保留不同段落的结论、前提、反例、限制、数字和否定，不把相关改成因果。只输出 JSON，例如 {{"keep":["P1","C3"]}}。严禁创造编号或改写引文。\n"""
 MAX_ROWS = 64
+
+
+def distinct_evidence(points: list[dict]) -> list[dict]:
+    """Collapse only literal extracts fully contained at the same source offsets."""
+    intervals = []
+    for i, point in enumerate(points):
+        spans = point.get("spans", [])
+        if len(spans) == 1 and point.get("kind") == "evidence" and point["text"] == spans[0]["quote"]:
+            intervals.append((spans[0]["start"], -spans[0]["end"], i))
+    redundant = set()
+    end = -1
+    for _, negative_end, index in sorted(intervals):
+        if -negative_end <= end:
+            redundant.add(index)
+        else:
+            end = -negative_end
+    return [p for i, p in enumerate(points) if i not in redundant]
+
+
+def _order_keys(data):
+    order = data.get("order") if isinstance(data, dict) else None
+    if isinstance(order, str) and re.fullmatch(r"P\d+(?:[\s,，、]+P\d+)*", order.strip()):
+        order = re.findall(r"P\d+", order)
+    for key in order if isinstance(order, list) else []:
+        if type(key) is int or (isinstance(key, str) and key.isascii() and key.isdigit()):
+            key = f"P{key}"
+        if isinstance(key, str):
+            yield key
+
+
+def point_order(data, allowed, points, *, limit=8):
+    """Accept only visible references. Keep fallback IDs separate from model decisions."""
+    visible = {f"P{i}": p for i, p in enumerate(points) if f"P{i}" in allowed and p.get("spans")}
+    chosen = []
+    for key in _order_keys(data):
+        if key in visible and key not in chosen:
+            chosen.append(key)
+    chosen = chosen[:limit]
+    if not visible:
+        return chosen, []
+
+    def start(key):
+        return visible[key]["spans"][0]["start"]
+
+    # Fill missing regions only. Never duplicate a selected passage or
+    # attribute a position-based choice to the model.
+    ordered = sorted(visible, key=start)
+    bands = min(4, len(ordered))
+    extra = []
+    for index in range(bands):
+        band = ordered[index * len(ordered) // bands:(index + 1) * len(ordered) // bands]
+        if any(key in chosen for key in band):
+            continue
+
+        def score(key):
+            q = visible[key]["text"]
+            return (bool(re.search(r"然而|但是|却|卻|因此|最终|最後|只有|必须|不得|除外|包括|取决于|定义|结论", q)),
+                    key in (ordered[0], ordered[-1]), -abs(len(q) - 48))
+
+        if len(chosen) + len(extra) < limit:
+            extra.append(max(band, key=score))
+    return chosen, extra
+
+
+def order_retry(points, allowed, budget, directives):
+    """When full synthesis fails, ask only for order on a small, visible subset."""
+    ids = sorted((i for i in range(len(points)) if f"P{i}" in allowed and points[i].get("spans")),
+                 key=lambda i: points[i]["spans"][0]["start"])
+    instruction = "按阅读顺序选 4 个关键编号，仅输出 JSON 对象，order 字段是整数数组。不要复述原文。"
+    if directives:
+        instruction += "\n生成约束：" + directives
+    for count in (12, 8, 4):
+        if len(ids) < 4:
+            break
+        n = min(len(ids), count)
+        chosen = [ids[i * (len(ids) - 1) // (n - 1)] for i in range(n)]
+        body = "\n".join(f"{pos}. {points[i]['text']}" for pos, i in enumerate(chosen, 1))
+        prompt = body + "\n\n" + instruction
+        if budget.fits(prompt):
+            return prompt, [f"P{i}" for i in chosen]
+    return "", []
+
+
+def retry_order(data, visible, points=None):
+    raw = data.get("order") if isinstance(data, dict) else None
+    if not isinstance(raw, list) or len(raw) > 6:
+        return []
+    result = []
+    for number in raw:
+        if isinstance(number, str) and re.fullmatch(r"[0-9]{1,2}", number):
+            number = int(number)
+        elif points is not None and isinstance(number, str) and 12 <= len(number) <= 320:
+            # Small models may copy a phrase instead of its ID. Remap only an
+            # exact, unique substring and display the full original evidence.
+            matches = [i for i, key in enumerate(visible, 1)
+                       if number in points[int(key[1:])]["text"]]
+            if len(matches) != 1:
+                return []
+            number = matches[0]
+        if type(number) is not int or not 1 <= number <= len(visible):
+            return []
+        if visible[number - 1] not in result:
+            result.append(visible[number - 1])
+    return result[:4]
 
 
 def candidates(concepts, relations, points):
@@ -48,7 +153,7 @@ def candidates(concepts, relations, points):
     return sorted(rows, key=lambda r: r.offset)
 
 
-def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, invoke):
+def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, invoke, dense_ids=False):
     suffix = f"\n\n生成约束：{directives}" if directives else ""
 
     def render(items):
@@ -95,7 +200,7 @@ def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, in
             if len(group) == 1:
                 next_rows.extend(group)
                 continue
-            keep = max(1, len(group) // 2)
+            keep = min(12, max(1, len(group) // 2))
             prompt = SELECT.format(limit=keep) + suffix + "\n" + "\n".join(r.line() for r in group)
             budget.require(prompt)
             stats["groups"] += 1
@@ -113,6 +218,8 @@ def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, in
             anchors = points or [r.key for r in group]
             preferred = [anchors[0], anchors[-1]] if keep >= 2 else []
             preferred.extend(k for k in keys if k.startswith("P"))
+            if points and len(points) > keep:
+                preferred.extend(points[i * (len(points) - 1) // max(1, keep - 1)] for i in range(keep))
             preferred.extend(points)
             preferred.extend(keys)
             preferred.extend(r.key for r in group)
@@ -127,10 +234,33 @@ def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, in
             if len(next_rows) > 1:
                 next_rows[-1] = current[-1]
         current = next_rows
+    # A failed intermediate group signals difficulty with long lists of sparse
+    # IDs. Keep full evidence in the contract and use dense aliases only here.
+    points = [r for r in current if r.key.startswith("P")]
+    if dense_ids and chunks >= 4 and stats["fallback_groups"] and len(points) > 12:
+        selected = [points[i * (len(points) - 1) // 11] for i in range(12)]
+        aliases = {f"P{i}": row.key for i, row in enumerate(selected)}
+        current = [r for r in current if not r.key.startswith("P")]
+        current.extend(Candidate(key, row.body, row.offset)
+                       for key, row in zip(aliases, selected, strict=True))
+        stats["point_aliases"] = aliases
     stats["output_rows"] = len(current)
     prompt = render(current)
     budget.require(prompt)
-    return prompt, stats, {row.key for row in current}
+    aliases = stats.get("point_aliases", {})
+    return prompt, stats, {aliases.get(row.key, row.key) for row in current}
+
+
+def restore_order_ids(data, aliases):
+    """Resolve overview IDs before checking the underlying evidence or rendering."""
+    if not aliases or not isinstance(data, dict):
+        return data
+    mapped = [aliases[key] for key in _order_keys(data) if key in aliases]
+    links = data.get("links")
+    resolved = [[aliases[item[0]], *item[1:]] for item in links
+                if isinstance(item, list) and len(item) == 3
+                and isinstance(item[0], str) and item[0] in aliases] if isinstance(links, list) else []
+    return {**data, "order": mapped, "links": resolved}
 
 
 def render_outline(plan, allowed, key_points):

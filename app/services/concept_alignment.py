@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from app.config import config
 from app.memory import repository
+from app.memory.repos.graph_repo import iter_link_mentions
 from app.memory.repos.concept_link_repo import ensure_generated_concept_link
 from app.memory.repos.concept_repo import (
     ALIGNMENT_POLICY_VERSION,
@@ -18,6 +19,7 @@ from app.memory.repos.concept_repo import (
     ensure_pending_alignment,
     find_concept_alias_candidates,
     get_generated_alignment_state,
+    link_concept_texts,
     concept_representation_sha256,
     merge_concept_summary,
     iter_concept_embedding_candidates,
@@ -398,16 +400,42 @@ def _match_concept(
     return None, "new", top_sim
 
 
-def _shared_bigram(a: str, b: str) -> bool:
-    def grams(text: str) -> set[str]:
-        compact = _PUNCT_RE.sub("", (text or "").lower())
-        return {
-            compact[i:i + 2]
-            for i in range(len(compact) - 1)
-            if not compact[i:i + 2].isdigit()
-        }
+def _label_grams(text: str) -> set[str]:
+    compact = _PUNCT_RE.sub("", (text or "").casefold())
+    return {compact[i:i + 2] for i in range(len(compact) - 1) if not compact[i:i + 2].isdigit()}
 
-    return bool(grams(a) & grams(b))
+
+def _overlap(first, second):
+    return len(first & second) / max(1, len(first | second))
+
+
+def _link_targets(graph_id, source_nodes, limit, job):
+    """Keep high-overlap mentions regardless of age plus a bounded recent semantic pool."""
+    from app.services.jobs import ensure_job_active
+
+    sources = [_label_grams(n["label"]) for n in source_nodes]
+    if not sources:
+        return ()
+    wanted = set().union(*sources)
+    lexical, recent = {}, {}
+    capacity = max(500, limit * 8)
+    for index, node in enumerate(iter_link_mentions(graph_id)):
+        if job and index % 256 == 0:
+            ensure_job_active(job)
+        cid = node["concept_id"]
+        if len(recent) < capacity:
+            recent.setdefault(cid, node)
+        grams = _label_grams(node["label"])
+        if not grams.intersection(wanted):
+            continue
+        score = max((_overlap(grams, source) for source in sources), default=0)
+        if cid not in lexical or score > lexical[cid][0]:
+            lexical[cid] = (score, node)
+        if len(lexical) >= capacity * 2:
+            lexical = dict(sorted(lexical.items(), key=lambda item: -item[1][0])[:capacity])
+    for cid, (_, node) in sorted(lexical.items(), key=lambda item: -item[1][0])[:capacity]:
+        recent[cid] = node
+    return recent.values()
 
 
 def _canonical_sha256(value: dict) -> str:
@@ -484,20 +512,19 @@ def prepare_concept_link_candidates(
         ),
         key=lambda current: (current["concept_id"], current["id"], current["label"]),
     )
-    all_graphs = sorted(
-        repository.list_graphs(limit=500), key=lambda graph: str(graph.get("id") or "")
-    )
+    targets = _link_targets(graph_id, source_nodes, candidate_limit, active_job)
+    concept_texts = link_concept_texts(
+        {n["concept_id"] for n in source_nodes} | {n["concept_id"] for n in targets}
+    ) if targets else {}
     concept_representations: dict[str, tuple[str, str, str]] = {}
     vectors: dict[tuple[str, str], list[float]] = {}
-    seen: set[tuple[str, str]] = set()
+    best = {}
 
     def concept_vector(concept_id: str) -> tuple[list[float], str]:
         if concept_id not in concept_representations:
-            concept = repository.get_concept(concept_id)
-            if not concept or concept.get("id") != concept_id:
+            if concept_id not in concept_texts:
                 raise RuntimeError("concept-link concept disappeared before candidate selection")
-            canonical_label = str(concept.get("canonical_label") or "")
-            summary = str(concept.get("summary") or "")
+            canonical_label, summary = concept_texts[concept_id]
             if not canonical_label.strip():
                 raise RuntimeError("concept-link concept has no canonical label")
             concept_representations[concept_id] = (
@@ -515,85 +542,75 @@ def prepare_concept_link_candidates(
             )
         return vectors[representation], representation_sha
 
-    for graph in all_graphs:
-        target_graph_id = str(graph.get("id") or "")
-        if graph.get("excluded_from_galaxy") or not target_graph_id or target_graph_id == graph_id:
-            continue
-        target_nodes = sorted(
-            repository.get_nodes(target_graph_id),
-            key=lambda node: (
-                str(node.get("concept_id") or ""),
-                str(node.get("id") or ""),
-                str(node.get("label") or ""),
-            ),
-        )
-        for node in target_nodes:
-            target_concept = str(node.get("concept_id") or "")
-            target_node_id = str(node.get("id") or "")
-            target_label = str(node.get("label") or "")
-            if not target_concept or not target_node_id or not target_label:
+    source_grams = {n["id"]: _label_grams(n["label"]) for n in source_nodes}
+    for node in targets:
+        if active_job is not None:
+            from app.services.jobs import ensure_job_active
+            ensure_job_active(active_job)
+        target_graph_id = node["graph_id"]
+        target_concept = node["concept_id"]
+        target_node_id = node["id"]
+        target_label = node["label"]
+        target_grams = _label_grams(target_label)
+        for current in source_nodes:
+            source_concept = current["concept_id"]
+            if source_concept == target_concept:
                 continue
-            for current in source_nodes:
-                source_concept = current["concept_id"]
-                if source_concept == target_concept:
-                    continue
-                pair = (source_concept, target_concept)
-                reverse = (target_concept, source_concept)
-                if pair in seen or reverse in seen:
-                    continue
-                seen.add(pair)
+            pair = tuple(sorted((source_concept, target_concept)))
+            source_label = current["label"]
+            source_vector, source_representation_sha = concept_vector(source_concept)
+            target_vector, target_representation_sha = concept_vector(target_concept)
+            compatible_space = _same_compatible_space(source_vector, target_vector)
+            overlap = _overlap(source_grams[current["id"]], target_grams)
+            shared_bigram = overlap > 0
+            similarity = (
+                float(cosine_similarity(source_vector, target_vector))
+                if compatible_space else 0.0
+            )
+            if not math.isfinite(similarity):
+                raise ValueError("concept-link candidate similarity is non-finite")
+            if compatible_space and similarity < 0.25 and not shared_bigram:
+                continue
+            if not compatible_space and not shared_bigram:
+                continue
 
-                source_label = current["label"]
-                source_vector, source_representation_sha = concept_vector(source_concept)
-                target_vector, target_representation_sha = concept_vector(target_concept)
-                compatible_space = _same_compatible_space(source_vector, target_vector)
-                shared_bigram = _shared_bigram(source_label, target_label)
-                similarity = (
-                    float(cosine_similarity(source_vector, target_vector))
-                    if compatible_space else 0.0
-                )
-                if not math.isfinite(similarity):
-                    raise ValueError("concept-link candidate similarity is non-finite")
-                if compatible_space and similarity < 0.25 and not shared_bigram:
-                    continue
-                if not compatible_space and not shared_bigram:
-                    continue
+            confidence = round(max(0.55, 0.5 + similarity * 0.4), 2)
+            source = "embedding_similarity" if compatible_space else "shared_label_fragment"
+            evidence = (
+                f"系统按同空间概念表示相似度提出候选（{similarity:.2f}）；"
+                "这只是跨资料关联线索，不是原文关系证据，需核对共同来源后确认。"
+                if compatible_space else
+                "系统按标签共享字片段提出待核对候选；没有可比较的同空间语义向量，"
+                "这不是原文关系证据，需核对共同来源后确认。"
+            )
+            rank = (0.75 * max(0.0, similarity) + 0.25 * overlap if compatible_space else 0.5 * overlap,
+                    overlap, similarity)
+            if pair in best and best[pair][0] >= rank:
+                continue
+            best[pair] = (rank, {
+                "from_concept": source_concept,
+                "from_label": source_label,
+                "from_graph": graph_id,
+                "from_node_id": current["id"],
+                "from_representation_sha256": source_representation_sha,
+                "to_concept": target_concept,
+                "to_label": target_label,
+                "to_graph": target_graph_id,
+                "to_node_id": target_node_id,
+                "to_representation_sha256": target_representation_sha,
+                "to_graph_title": str(node.get("title") or ""),
+                "similarity": similarity,
+                "relation_type": "related",
+                "confidence": confidence,
+                "evidence": evidence,
+                "source": source,
+                "status": "pending",
+            })
+        if len(best) > 2 * candidate_limit:
+            best = dict(sorted(best.items(), key=lambda item: item[1][0], reverse=True)[:candidate_limit])
 
-                confidence = round(max(0.55, 0.5 + similarity * 0.4), 2)
-                source = "embedding_similarity" if compatible_space else "shared_label_fragment"
-                evidence = (
-                    f"系统按同空间概念表示相似度提出候选（{similarity:.2f}）；"
-                    "这只是跨资料关联线索，不是原文关系证据，需核对共同来源后确认。"
-                    if compatible_space else
-                    "系统按标签共享字片段提出待核对候选；没有可比较的同空间语义向量，"
-                    "这不是原文关系证据，需核对共同来源后确认。"
-                )
-                candidates.append({
-                    "from_concept": source_concept,
-                    "from_label": source_label,
-                    "from_graph": graph_id,
-                    "from_node_id": current["id"],
-                    "from_representation_sha256": source_representation_sha,
-                    "to_concept": target_concept,
-                    "to_label": target_label,
-                    "to_graph": target_graph_id,
-                    "to_node_id": target_node_id,
-                    "to_representation_sha256": target_representation_sha,
-                    "to_graph_title": str(graph.get("title") or ""),
-                    "similarity": similarity,
-                    "relation_type": "related",
-                    "confidence": confidence,
-                    "evidence": evidence,
-                    "source": source,
-                    "status": "pending",
-                })
-                if len(candidates) >= candidate_limit:
-                    break
-            if len(candidates) >= candidate_limit:
-                break
-        if len(candidates) >= candidate_limit:
-            break
-
+    candidates = [item for _, item in sorted(best.values(), key=lambda entry: entry[0],
+                                             reverse=True)[:candidate_limit]]
     payload = {
         "graph_id": graph_id,
         "policy_version": CONCEPT_LINK_CANDIDATE_POLICY,

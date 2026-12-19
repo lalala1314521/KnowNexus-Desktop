@@ -953,6 +953,28 @@ def search_concepts(query: str, limit: int = 20) -> list[dict]:
         conn.close()
 
 
+def link_concept_texts(concept_ids: set[str]) -> dict[str, tuple[str, str]]:
+    """Load only the fields hashed by cross-graph candidate preparation."""
+    if not concept_ids:
+        return {}
+    ids = sorted(concept_ids)
+    result = {}
+    conn = get_connection()
+    try:
+        for start in range(0, len(ids), 400):
+            batch = ids[start:start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT id, canonical_label, summary FROM concepts WHERE id IN ({placeholders})",
+                batch,
+            )
+            for row in rows:
+                result[row["id"]] = (row["canonical_label"] or "", row["summary"] or "")
+    finally:
+        conn.close()
+    return result
+
+
 def get_concept(concept_id: str, *, conn=None, current_only: bool = False) -> dict | None:
     owns_connection = conn is None
     if owns_connection:

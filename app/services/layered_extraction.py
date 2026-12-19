@@ -95,13 +95,10 @@ def coverage_gap(spans: list[dict], base: int, size: int) -> tuple[int, int] | N
     return None
 
 
-REDUCE = """根据下列原文候选提炼全篇主问题并组织主线。叙事按起因、转折、变化与结局，论述按结论、依据、适用条件与反例。对照不同章节，限定条件紧随对应事实；矛盾保留两方，猜测不得写成事实。
-只返回 JSON，title 用原文主题，main_question 为疑问句，order 从下列 P 编号选最多16条，不重写原文。
-{{"title":"...","main_question":"...","order":["P0","P2"],"links":[]}}
-仅原句明确写出 A包含B、A依赖B、A导致B 或 A不同于B 时，links 可填最多3项 ["P编号","原文A","原文B"]。禁止从共现或先后推断。
-概念：
+REDUCE = """综合全文，先辨明主题，再按主线选择最多8个不同P编号。叙事按起因、行动、转折、结局；论述按核心结论、前提、证据、例外。兼顾首尾，限定条件紧随对应事实，保留相反说法，不得把推测当事实。
+只输出JSON。order用可见编号，main_question是贯穿全文的疑问句。关系可省略，若整句明示包含、依赖、因果或对比，可给出links，每项为[P编号,原文起点,原文终点]。
+{{"order":["P0","P3"],"title":"主题","main_question":"主问题？","links":[]}}
 {concepts}
-关系：
 {relations}
 原文候选：
 {key_points}"""
@@ -137,4 +134,39 @@ def explicit_links(data: dict, allowed: set[str], points: list[dict]):
                           "evidence": [q], "spans": [row]})
         edges.append({"from": left, "to": right, "relation_type": cues[predicate],
                       "evidence": [q], "spans": [row]})
+    return nodes, edges
+
+
+def memberships(points: list[dict], limit: int = 12):
+    """Only literal, affirmative enumerations from verified, non-supplemental points."""
+    nodes, edges = [], []
+    seen = set()
+    for point in points:
+        for row in point["spans"]:
+            q = row["quote"]
+            if not q.endswith(("。", ".")) or len(q) > 180:
+                continue
+            clause = re.sub(r"^第[零一二三四五六七八九十百千\d]+条\s*", "", q[:-1])
+            match = re.fullmatch(r"([\w-]{2,24}?)(?:包括|包含|分为|分為)[：:]?([\w、-]{2,120})", clause)
+            if not match or re.search(r"不|非|未|没有|或|可能|应当|可以|例如|只有|如果|假设|避免|禁止|仅|是否|比如", clause):
+                continue
+            left = match[1]
+            items = match[2].removesuffix("等").split("、")
+            if len(items) < 2:
+                continue
+            # A conjunction may be part of a name. Do not split or assert a composite.
+            items = [v for v in items if not re.search("[和及与]", v)]
+            if not all(2 <= len(v) <= 20 and v != left for v in items):
+                continue
+            for right in items:
+                if (left, right) in seen:
+                    continue
+                seen.add((left, right))
+                for label in (left, right):
+                    nodes.append({"label": label, "note": q, "node_type": "concept",
+                                  "evidence": [q], "spans": [row]})
+                edges.append({"from": left, "to": right, "relation_type": "contains",
+                              "evidence": [q], "spans": [row]})
+                if len(edges) >= limit:
+                    return nodes, edges
     return nodes, edges

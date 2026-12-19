@@ -13,7 +13,10 @@ from app.services.chunking import chunk_content, detect_chapters, select_chapter
 from app.services.llm import invoke_structured
 from app.services import evidence_selection, layered_extraction
 from app.services.evidence_context import claim_risk, restore_points
-from app.services.hierarchical_reduce import candidates, reduce_prompt, render_outline, supplement_outline
+from app.services.hierarchical_reduce import (
+    candidates, distinct_evidence, order_retry, point_order,
+    reduce_prompt, render_outline, restore_order_ids, retry_order, supplement_outline,
+)
 from app.services.token_budget import OutputTruncated, model_budget
 from app.services.jobs import ensure_job_active
 from app.services.knowledge_contract import (
@@ -588,6 +591,9 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     merged_points = _merge_key_points([item[3] for item in extracted])
     key_points = [point for point in merged_points if point["spans"]]
     unverified = len(merged_points) - len(key_points)
+    compact_points = distinct_evidence(key_points)
+    recovery["redundant_points"] = len(key_points) - len(compact_points)
+    key_points = compact_points
     # Keep the original P indices and evidence for relation checks. Supplements
     # may extend the outline but cannot supply endpoints or a new edge.
     extracted_points = key_points
@@ -638,10 +644,12 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     reduction = {}
     truncated_reductions = 0
     if llm is not None and concepts:
-        def invoke(prompt):
+        def invoke(prompt, *, final=False):
             nonlocal truncated_reductions
             ensure_job_active()
             try:
+                if final:
+                    return invoke_structured(prompt, llm=llm, retries=1, array_key="order")
                 return invoke_structured(prompt, llm=llm, retries=1)
             except OutputTruncated:
                 truncated_reductions += 1
@@ -651,9 +659,9 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         prompt, reduction, allowed = reduce_prompt(
             candidates(concepts, supported, key_points), chunks=len(chunks),
             template=layered_extraction.REDUCE if layered else _REDUCE_PROMPT,
-            directives=directives, budget=budget, invoke=invoke,
+            directives=directives, budget=budget, invoke=invoke, dense_ids=layered,
         )
-        data = invoke(prompt)
+        data = restore_order_ids(invoke(prompt, final=layered), reduction.get("point_aliases"))
         ensure_job_active()
         if isinstance(data, dict):
             title = str(data.get("title") or "").strip()
@@ -663,8 +671,30 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 if additions[1]:
                     concepts, relations = _merge_extractions([(concepts, relations), additions])
                     supported = _supported_relations(relations)
-        markdown, chosen = render_outline(data, allowed, key_points)
-        reduction["ordered_points"] = chosen
+        if layered:
+            enumerations = layered_extraction.memberships(extracted_points)
+            if enumerations[1]:
+                concepts, relations = _merge_extractions([(concepts, relations), enumerations])
+                supported = _supported_relations(relations)
+            reduction["enumerated_links"] = len(enumerations[1])
+        chosen_ids, extra_ids = point_order(data, allowed, key_points, limit=8 if layered else 16)
+        if len(chosen_ids) < 3 and len(chunks) >= 4 and len(key_points) >= 12:
+            retry_prompt, visible = order_retry(key_points, allowed, budget, directives)
+            if retry_prompt:
+                retry = invoke(retry_prompt, final=True)
+                ensure_job_active()
+                mapped = retry_order(retry, visible, key_points)
+                if len(mapped) > len(chosen_ids):
+                    chosen_ids, extra_ids = point_order({"order": mapped}, allowed, key_points, limit=6)
+                    reduction["order_quote_match"] = any(
+                        isinstance(item, str) and len(item) >= 12 for item in retry["order"]
+                    )
+                reduction["ordering_retry"] = True
+        plan = {"order": chosen_ids + extra_ids}
+        markdown, displayed = render_outline(plan, allowed, key_points)
+        chosen = len(chosen_ids)
+        reduction.update(ordered_points=chosen, ordered_ids=chosen_ids,
+                         local_order_ids=extra_ids, displayed_points=displayed)
         reduction["truncated"] = truncated_reductions
         if reduction["fallback_groups"] or reduction["oversize_rows"] or not chosen:
             quality_issues.append({

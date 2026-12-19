@@ -321,6 +321,25 @@ def search_graphs(
     return results
 
 
+def iter_link_mentions(graph_id: str):
+    """Scan current aligned mentions only. Do not load node bodies or graph JSON."""
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            """SELECT n.id, n.label, n.concept_id, n.graph_id, g.title
+               FROM galaxy_current_graphs g
+               JOIN graph_nodes n ON n.graph_id = g.id
+               WHERE g.id != ? AND n.concept_id IS NOT NULL AND n.concept_id != ''
+                 AND n.label != ''
+               ORDER BY g.updated_at DESC, g.id, n.id""",
+            (graph_id,),
+        )
+        for row in cursor:
+            yield dict(row)
+    finally:
+        conn.close()
+
+
 def list_graphs(limit: int = 50, include_archived: bool = False) -> list[dict]:
     conn = get_connection()
     try:
