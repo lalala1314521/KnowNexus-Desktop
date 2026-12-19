@@ -24,6 +24,19 @@ class LayeredExtractionTests(unittest.TestCase):
         self.rows = [{"quote": self.source[a:b], "start": a, "end": b}
                      for a, b in zip(self.sentences.starts, self.sentences.ends)]
 
+    def test_short_dense_tail_uses_the_same_protocol_only_in_a_multi_window_run(self):
+        tail = "\n".join(f"第{i}场验收须经项目组和档案中心共同复核方可通过。" for i in range(20))
+        self.assertIsNone(layer.prepare(tail, self.budget))
+        prompt, sentences, _ = layer.prepare(tail, self.budget, multi_window=True)
+        self.assertTrue(prompt.endswith(tail))
+        self.assertEqual(sentences.text, tail)
+        self.assertIsNone(layer.prepare(tail + "\n~~~", self.budget, multi_window=True))
+        self.assertIsNone(layer.prepare("这是单句。" * 3, self.budget, multi_window=True))
+        self.assertIsNone(layer.prepare(tail, TokenBudget(1024, 768, 128), multi_window=True))
+        with patch.object(longtext, "invoke_structured", return_value={"quotes": []}) as invoke:
+            longtext._parallel_extract_payloads([self.source, tail], self.llm)
+            self.assertCountEqual([c.args[0] for c in invoke.call_args_list], [self.prompt, prompt])
+
     def test_prompt_preserves_every_character_and_respects_budget(self):
         self.budget.require(self.prompt)
         self.assertTrue(self.prompt.endswith(self.source))

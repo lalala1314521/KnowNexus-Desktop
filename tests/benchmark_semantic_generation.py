@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from benchmark_layered_generation import run_one
+from independent_semantic_cases import EDITIONS
 
 CASES = (
     ("library", "中华人民共和国公共图书馆法", 0, 43),
@@ -96,7 +97,7 @@ ACCEPTANCE = (
 
 def documents(folder: Path, group="initial"):
     groups = {"independent": INDEPENDENT, "confirmation": CONFIRMATION, "unseen": HOLDOUT,
-              "acceptance": ACCEPTANCE}
+              "acceptance": ACCEPTANCE, "diagnostic": EDITIONS}
     cases = groups.get(group, [
         (*case, digest) for case, digest in zip(CASES, DIGESTS, strict=True)
         if (case[0] in {"archives", "science"}) == (group == "holdout")
@@ -113,15 +114,37 @@ def documents(folder: Path, group="initial"):
         yield {"id": name, "source_text": text}
 
 
-def trace_one(sample, port):
+def trace_one(sample, port, prior=None):
     """Offline public fixtures only. Preserve raw proposals for stage attribution."""
     from unittest.mock import patch
     from benchmark_local_generation import LocalModel
+    from langchain_core.messages import AIMessage
 
     original = LocalModel.invoke
     replies = []
+    prefix = []
+    if prior is not None:
+        if prior["id"] != sample["id"] or prior["sha256"] != hashlib.sha256(
+            sample["source_text"].encode()
+        ).hexdigest():
+            raise ValueError("different document")
+        prefix = list(zip(prior["calls"], prior["replies"], strict=True))
+        if not prefix or {c["model"] for c, _ in prefix} != {LocalModel(port).model_name}:
+            raise ValueError("different replay model")
+    matched = 0
 
     def observe(model, messages):
+        nonlocal matched
+        # Reuse only the unbroken prefix from this document and model. In
+        # particular never substitute a baseline reduction after a changed map.
+        if matched == len(replies) and matched < len(prefix):
+            call, raw = prefix[matched]
+            if (model.model_name == call["model"]
+                    and call["prompt_sha256"] == hashlib.sha256(messages[0].content.encode()).hexdigest()):
+                model.calls.append(call)
+                replies.append(raw)
+                matched += 1
+                return AIMessage(content=raw, response_metadata={"finish_reason": call["finish"]})
         response = original(model, messages)
         replies.append(response.content)
         return response
@@ -130,6 +153,9 @@ def trace_one(sample, port):
         result = run_one(sample, port)
     if len(replies) != len(result["calls"]):
         raise ValueError("missing raw inference")
+    if prior is not None:
+        result["replayed"] = matched
+        result["seconds"] = round(sum(c["seconds"] for c in result["calls"]), 3)
     return {**result, "replies": replies}
 
 
@@ -139,7 +165,9 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--app-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--group", choices=("initial", "holdout", "independent", "confirmation", "unseen", "acceptance"), default="initial")
+    parser.add_argument("--group", choices=("initial", "holdout", "independent", "confirmation",
+                                            "unseen", "acceptance", "diagnostic"), default="initial")
+    parser.add_argument("--reuse-prefix", type=Path, help="only for paired runs with identical inference settings")
     args = parser.parse_args()
     sys.path.insert(0, str(args.app_root.resolve()))
     with tempfile.TemporaryDirectory(prefix="kn-semantic-") as tmp:
@@ -147,9 +175,16 @@ def main():
                           DATABASE_PATH=str(Path(tmp) / "test.db"), EMBEDDING_PROVIDER="ngram",
                           HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", LLM_MAX_CONCURRENCY="1",
                           SINGLE_LLM_CHUNK_LIMIT="6000", LLM_CONTEXT_WINDOW="16384", LLM_OUTPUT_TOKENS="2048")
+        traced = args.group in ("acceptance", "diagnostic")
+        samples = list(documents(args.texts, args.group))
+        previous = [None] * len(samples)
+        if args.reuse_prefix:
+            if not traced:
+                parser.error("reuse requires acceptance or diagnostic traces")
+            previous = [json.loads(line) for line in args.reuse_prefix.read_text(encoding="utf8").splitlines()]
         with args.output.open("x", encoding="utf8") as out:
-            for sample in documents(args.texts, args.group):
-                row = (trace_one if args.group == 'acceptance' else run_one)(sample, args.port)
+            for sample, prior in zip(samples, previous, strict=True):
+                row = trace_one(sample, args.port, prior) if traced else run_one(sample, args.port)
                 print(json.dumps(row, ensure_ascii=False), file=out, flush=True)
                 print(row["id"], flush=True)
 

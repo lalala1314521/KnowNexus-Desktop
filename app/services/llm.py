@@ -449,7 +449,18 @@ def invoke_structured(
                 if raw.startswith("```") and raw.endswith("```"):
                     raw = raw[3:-3].strip().removeprefix("json").strip()
                 if raw.startswith("["):
-                    parsed = json.loads(raw)
+                    try:
+                        parsed = json.loads(raw)
+                    except json.JSONDecodeError:
+                        # Some extractors emit one singleton array per line. Only the
+                        # verbatim channel can validate each record against the source.
+                        if array_key != "quotes" or "\n" not in raw:
+                            raise
+                        rows = [json.loads(line) for line in raw.split("\n")]
+                        if not all(isinstance(row, list) and len(row) == 1
+                                   and isinstance(row[0], str) and row[0].strip() for row in rows):
+                            raise
+                        parsed = [row[0] for row in rows]
                     if isinstance(parsed, list):
                         return {array_key: parsed}
             data = _extract_json_object(text)

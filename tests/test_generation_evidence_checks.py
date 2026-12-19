@@ -74,6 +74,32 @@ class LongRecoveryTests(unittest.TestCase):
                 self.assertEqual(llm.invoke_structured("selection", llm=self.model, array_key="ids"),
                                  {"ids": [1, 2]})
 
+    def test_quote_records_are_atomic_and_do_not_enable_other_selectors(self):
+        records = '["第一句"]\r\n["第二句"]'
+        for content in (records, "```json\n" + records + "\n```"):
+            with patch.object(llm, "invoke_safe", return_value=SimpleNamespace(content=content)) as call:
+                self.assertEqual(llm.invoke_structured("map", self.model, array_key="quotes"),
+                                 {"quotes": ["第一句", "第二句"]})
+                call.assert_called_once()
+                for key in ("order", "ids", None):
+                    self.assertIsNone(llm.invoke_structured("map", self.model, array_key=key))
+
+    def test_quote_records_reject_partial_mixed_or_ambiguous_responses(self):
+        for suffix in ('["截断"', '["附加"]解释', '[1]', '["多项","另一项"]', '{"quotes":[]}',
+                       '[""]', '[]', '\n["跨空行"]', '["合法"]\n错误', '["合法"] ["同一行"]'):
+            value = '["开头"]\n' + suffix
+            with self.subTest(suffix=suffix), patch.object(
+                llm, "invoke_safe", return_value=SimpleNamespace(content=value)
+            ):
+                self.assertIsNone(llm.invoke_structured("map", self.model, array_key="quotes"))
+
+    def test_quote_records_still_require_unique_verbatim_evidence(self):
+        rows = [f"来自第{i}个站点的原始记录尚待复核。" for i in range(90)]
+        raw = f'["{rows[12]}"]\n["{rows[12]}"]\n["所有站点的记录已经通过验收。"]'
+        with patch.object(llm, "invoke_safe", return_value=SimpleNamespace(content=raw)):
+            _, _, _, points = longtext._extract_chunk_payload("\n".join(rows), self.model)
+        self.assertEqual([p["text"] for p in points], [rows[12]])
+
     def test_sparse_selection_preserves_local_offset_then_rebases_once(self):
         with patch.object(longtext, "invoke_structured", return_value={"ids": [1, 2]}) as call:
             nodes, edges, _, points = longtext._extract_chunk_payload(self.body, llm=self.model)

@@ -106,7 +106,9 @@ def _extract_chunk(content: str, llm=None) -> tuple[list[dict], list[dict]]:
     return concepts, relations
 
 
-def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dict], str, list[dict]]:
+def _extract_chunk_payload(
+    content: str, llm=None, *, multi_window: bool = False,
+) -> tuple[list[dict], list[dict], str, list[dict]]:
     ensure_job_active()
     if len(content) > config.SINGLE_LLM_CHUNK_LIMIT:
         raise ValueError("提取片段超过模型输入上限，请重新分块")
@@ -127,11 +129,15 @@ def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dic
                 return recovered_nodes, [], "", recovered_points
     body = evidence_selection.compact_runs(content)
     budget = model_budget(llm)
-    plan = layered_extraction.prepare(body, budget) if body == content else None
+    grouped = native_extraction.enabled(llm, config.NATIVE_EXTRACTION_MODELS)
+    use_object = not grouped and native_extraction.enabled(llm, config.OBJECT_EXTRACTION_MODELS)
+    plan = layered_extraction.prepare(
+        body, budget, multi_window=multi_window, object_mode=use_object,
+    ) if body == content else None
     if plan:
         prompt, sentences, count = plan
         selection = None
-        if native_extraction.enabled(llm, config.NATIVE_EXTRACTION_MODELS):
+        if grouped:
             selection = native_extraction.prepare(sentences, budget)
         data = invoke_structured(selection.prompt if selection else prompt, llm=llm, retries=1, array_key="quotes")
         ensure_job_active()
@@ -275,7 +281,7 @@ def _parallel_extract_with_context(texts: list[str], llm, extractor):
 def _parallel_extract_payloads(texts: list[str], llm=None) -> list[tuple[list[dict], list[dict], str, list[dict]] | None]:
     def guarded(text, llm):
         try:
-            return _extract_chunk_payload(text, llm=llm)
+            return _extract_chunk_payload(text, llm=llm, multi_window=len(texts) > 1)
         except OutputTruncated:
             if len(texts) == 1 and len(text) < 600:
                 raise
@@ -530,7 +536,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         # Only a non-truncated dense request with no usable result can fall
         # back to the richer schema. Reuse the ID pass, never repeat it.
         if (llm is not None and payload is not None and not nodes and not points and not compacted
-                and layered_extraction.prepare(body, budget)):
+                and layered_extraction.prepare(body, budget, multi_window=len(chunks) > 1)):
             prefetched = evidence_selection.select(
                 body, llm, invoke_structured, [],
                 fences=evidence_selection.local_fences(fences, chunk["char_start"], chunk["char_end"]),

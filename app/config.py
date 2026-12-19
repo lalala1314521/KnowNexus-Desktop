@@ -87,6 +87,9 @@ class Config:
     NATIVE_EXTRACTION_MODELS = frozenset(filter(None, map(
         str.strip, os.getenv("NATIVE_EXTRACTION_MODELS", "").split(",")
     )))
+    OBJECT_EXTRACTION_MODELS = frozenset(filter(None, map(
+        str.strip, os.getenv("OBJECT_EXTRACTION_MODELS", "").split(",")
+    )))
     QUESTION_VERIFICATION_MODELS = frozenset(filter(None, map(
         str.strip, os.getenv("QUESTION_VERIFICATION_MODELS", "").split(",")
     )))

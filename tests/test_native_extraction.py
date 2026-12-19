@@ -21,6 +21,45 @@ class NativeSelectionTests(unittest.TestCase):
         self.model = SimpleNamespace(model_name="tested", context_window=16384, max_tokens=2048)
         self.ids = {key: [1, 7, 14] for key in self.plan.groups}
 
+    def test_object_protocol_is_opt_in_and_cache_sensitive(self):
+        self.enterContext(patch.object(config, "NATIVE_EXTRACTION_MODELS", frozenset()))
+        self.enterContext(patch.object(config, "OBJECT_EXTRACTION_MODELS", frozenset()))
+        baseline = graph_generation._generation_pipeline_fingerprint()
+        with patch.object(config, "OBJECT_EXTRACTION_MODELS", frozenset({"tested"})):
+            fingerprint = graph_generation._generation_pipeline_fingerprint()
+            self.assertNotEqual(baseline, fingerprint)
+            with patch.object(layered_extraction, "OBJECT_PROMPT", "different"):
+                self.assertNotEqual(fingerprint, graph_generation._generation_pipeline_fingerprint())
+            with patch.object(longtext, "invoke_structured", return_value={"quotes": self.rows[:2]}) as invoke:
+                payload = longtext._extract_chunk_payload(self.source, self.model)
+            prompt = invoke.call_args.args[0]
+            self.assertIn("<原文>\n" + self.source + "\n</原文>", prompt)
+            self.assertIn("quotes", prompt)
+            self.assertEqual([p["text"] for p in payload[3]], self.rows[:2])
+
+    def test_object_protocol_keeps_original_global_order_request(self):
+        with patch.object(config, "NATIVE_EXTRACTION_MODELS", frozenset()), \
+                patch.object(config, "OBJECT_EXTRACTION_MODELS", frozenset({"tested"})), \
+                patch.object(longtext, "invoke_structured", side_effect=[
+                    {"quotes": self.rows[::6]}, {"order": ["P0", "P1", "P2"]},
+                ]) as invoke:
+            longtext.map_reduce(self.source, llm=self.model)
+        self.assertEqual(invoke.call_count, 2)
+        self.assertIn(layered_extraction.REDUCE.split("。")[0], invoke.call_args.args[0])
+
+    def test_object_protocol_never_trims_text_to_fit(self):
+        budget = TokenBudget(16384, 2048, 512)
+        default = layered_extraction.prepare(self.source, budget)[0]
+        exact = TokenBudget(budget.cost(default) + 2048 + 512, 2048, 512)
+        prompt = layered_extraction.prepare(self.source, exact, object_mode=True)[0]
+        self.assertEqual(prompt, default)
+
+    def test_grouped_protocol_keeps_precedence(self):
+        with patch.object(config, "OBJECT_EXTRACTION_MODELS", frozenset({"tested"})), \
+                patch.object(longtext, "invoke_structured", return_value=self.ids) as invoke:
+            longtext._extract_chunk_payload(self.source, self.model)
+        self.assertEqual(invoke.call_args.args[0], self.plan.prompt)
+
     def test_only_exactly_enabled_models_change_protocol_and_cache(self):
         fingerprint = graph_generation._generation_pipeline_fingerprint()
         with patch.object(config, "NATIVE_EXTRACTION_MODELS", frozenset({"tested-v2"})):
