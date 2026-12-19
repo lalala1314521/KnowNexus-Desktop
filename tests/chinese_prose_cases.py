@@ -37,7 +37,10 @@ if __name__ == "__main__":
 
     folder = Path(sys.argv[1])
     folder.mkdir(parents=True, exist_ok=True)
-    for _, title, *_ in _CASES:
+    titles = [entry[1] for entry in _CASES]
+    if "--with-kong" in sys.argv[2:]:
+        titles.append("孔乙己")
+    for title in titles:
         page = httpx.get("https://zh.wikisource.org/wiki/" + title, follow_redirects=True, timeout=30,
                          headers={"User-Agent": "KnowNexus-Desktop/0.4.2 (local offline reading evaluation; "
                                                 "https://github.com/lalala1314521/KnowNexus-Desktop) httpx"})

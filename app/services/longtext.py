@@ -11,7 +11,7 @@ from app.memory import repository
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.services.chunking import chunk_content, detect_chapters, select_chapters
 from app.services.llm import invoke_structured
-from app.services import evidence_selection
+from app.services import evidence_selection, layered_extraction
 from app.services.evidence_context import claim_risk, restore_points
 from app.services.hierarchical_reduce import candidates, reduce_prompt, render_outline, supplement_outline
 from app.services.token_budget import OutputTruncated, model_budget
@@ -123,8 +123,25 @@ def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dic
                 recovered_nodes[0]["_selected_count"] = len(recovered_points)
                 return recovered_nodes, [], "", recovered_points
     body = evidence_selection.compact_runs(content)
-    prompt = _MAP_PROMPT.format(content=body)
     budget = model_budget(llm)
+    plan = layered_extraction.prepare(body, budget) if body == content else None
+    if plan:
+        prompt, sentences, count = plan
+        data = invoke_structured(prompt, llm=llm, retries=1, array_key="quotes")
+        ensure_job_active()
+        if not isinstance(data, dict):
+            return [], [], "", []
+        if "quotes" in data:
+            return layered_extraction.decode(data, sentences, count)
+        # Some configured providers enforce the original schema.
+    else:
+        data = _legacy_map(body, content, budget, llm)
+    ensure_job_active()
+    return _parse_map(data)
+
+
+def _legacy_map(body, content, budget, llm):
+    prompt = _MAP_PROMPT.format(content=body)
     if len(body) >= 1200 and body == content and budget.output <= 4096:
         # Verbatim evidence, concepts and edges all compete for the same
         # output budget. Constrain repetition, never truncate input or JSON.
@@ -136,12 +153,10 @@ def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dic
         )
         if budget.fits(prompt + limit):
             prompt += limit
-    data = invoke_structured(
-        prompt,
-        llm=llm,
-        retries=1,
-    )
-    ensure_job_active()
+    return invoke_structured(prompt, llm=llm, retries=1)
+
+
+def _parse_map(data):
     if not isinstance(data, dict) or not data:
         return [], [], "", []
     concepts = []
@@ -445,6 +460,14 @@ def extraction_chunks(content: str, llm=None) -> list[dict]:
     return chunk_content(content, max_chars=size)
 
 
+def _supported_relations(relations):
+    return [
+        edge for edge in relations
+        if any(edge["from"] in q and edge["to"] in q for q in edge["evidence"])
+        and not (edge["relation_type"] == "causes" and has_qualified_cause(edge["evidence"]))
+    ]
+
+
 def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     ensure_job_active()
     budget = model_budget(llm)
@@ -456,6 +479,13 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     semantic_issues = []
     recovery = {"compacted": [], "selected_first": [], "attempted": [], "recovered": [], "points": 0}
     grounded = []
+    # Track distinct final texts, not raw attempts from overlapping windows.
+    proposed_texts = set()
+    selected_texts = set()
+    recovery["direct_windows"] = []
+    recovery["gap_windows"] = []
+    recovery["schema_retries"] = []
+    retry_texts = set()
     recovery["truncated"] = []
     fences = evidence_selection._fenced_ranges(content)
     for index, (payload, chunk) in enumerate(zip(extracted, chunks, strict=True)):
@@ -464,16 +494,40 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         nodes, edges, question, points = payload or ([], [], "", [])
         ensure_job_active()
         prefix = f"chunks[{index}]"
+        body = chunk["text"]
+        compacted = evidence_selection.compact_runs(body) != body
+        prefetched = None
+        # Only a non-truncated dense request with no usable result can fall
+        # back to the richer schema. Reuse the ID pass, never repeat it.
+        if (llm is not None and payload is not None and not nodes and not points and not compacted
+                and layered_extraction.prepare(body, budget)):
+            prefetched = evidence_selection.select(
+                body, llm, invoke_structured, [],
+                fences=evidence_selection.local_fences(fences, chunk["char_start"], chunk["char_end"]),
+            )
+            if not prefetched:
+                recovery["schema_retries"].append(index)
+                ensure_job_active()
+                try:
+                    nodes, edges, question, points = _parse_map(_legacy_map(body, body, budget, llm))
+                except OutputTruncated:
+                    recovery["truncated"].append(index)
+                ensure_job_active()
+        retried = prefetched == []
+        direct = sum(bool(point.pop("_direct_quote", False)) for point in points)
+        if direct:
+            recovery["direct_windows"].append(index)
         selected_count = nodes[0].get("_selected_count", 0) if nodes else 0
         bound_nodes = _ground_chunk(nodes, chunk, f"{prefix}.nodes", evidence_issues)
         if selected_count:
             bound_nodes[0].pop("_selected_count", None)
-        bound_points = _verify_quantities(
-            _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues),
-            chunk, evidence_issues, f"{prefix}.key_points",
-        )
+        bound_points = _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues)
+        texts = selected_texts if selected_count else proposed_texts
+        if retried:
+            texts = retry_texts
+        texts.update(p["text"] for p in bound_points if p["spans"])
+        bound_points = _verify_quantities(bound_points, chunk, evidence_issues, f"{prefix}.key_points")
         bound_edges = _ground_chunk(edges, chunk, f"{prefix}.relations", evidence_issues)
-        body = chunk["text"]
         checks = []
         bound_points = restore_points(bound_points, bound_nodes, body, chunk["char_start"], issues=checks)
         for i, node in enumerate(bound_nodes):
@@ -484,23 +538,27 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 checks.append({"code": "claim_" + reason, "path": f"nodes[{i}].note",
                                "message": "节点说明与依据可能不一致，已改用原文", "severity": "warning"})
         semantic_issues.extend({**issue, "path": f"{prefix}.{issue['path']}"} for issue in checks)
-        compacted = evidence_selection.compact_runs(body) != body
         if compacted:
             recovery["compacted"].append(index)
         # A short, ordinary passage should not pay for an extra model call.
         covered = [span for p in bound_points for span in p.get("spans", [])]
+        gap = None
+        if direct >= 3 and bound_nodes:
+            gap = layered_extraction.coverage_gap(covered, chunk["char_start"], len(body))
+            if gap:
+                recovery["gap_windows"].append(index)
         if selected_count:
             recovery["selected_first"].append(index)
             recovery["points"] += selected_count
-        elif llm is not None and compacted and evidence_selection.sparse_rows(body):
+        elif retried or (llm is not None and compacted and evidence_selection.sparse_rows(body)):
             # Selection was already attempted before the ordinary map.
             recovery["attempted"].append(index)
-        elif llm is not None and (compacted or (
+        elif llm is not None and (compacted or gap or 0 < direct < 3 or (
             (len(body) >= 600 or len(chunks) > 1) and (not covered or not bound_nodes)
         )):
             recovery["attempted"].append(index)
-            selected = evidence_selection.select(
-                body, llm, invoke_structured, covered if bound_nodes else [],
+            selected = prefetched if prefetched is not None else evidence_selection.select(
+                body, llm, invoke_structured, covered if bound_nodes else [], within=gap,
                 fences=evidence_selection.local_fences(fences, chunk["char_start"], chunk["char_end"]),
             )
             if selected:
@@ -508,7 +566,10 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 # An ungrounded first pass must not contaminate the recovered graph.
                 if not covered and not any(n["spans"] for n in bound_nodes):
                     bound_nodes, bound_edges, question = [], [], ""
+                if not bound_nodes and not extra_nodes:
+                    extra_nodes = evidence_selection.reference_nodes(extra_points)
                 bound_nodes.extend(extra_nodes)
+                selected_texts.update(p["text"] for p in extra_points)
                 bound_points.extend(extra_points)
                 recovery["recovered"].append(index)
                 recovery["points"] += len(extra_points)
@@ -526,6 +587,11 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     ensure_job_active()
     merged_points = _merge_key_points([item[3] for item in extracted])
     key_points = [point for point in merged_points if point["spans"]]
+    unverified = len(merged_points) - len(key_points)
+    # Keep the original P indices and evidence for relation checks. Supplements
+    # may extend the outline but cannot supply endpoints or a new edge.
+    extracted_points = key_points
+    extracted_texts = {p["text"] for p in extracted_points}
     # Coverage is a display and evidence supplement only. It must never
     # turn failed model extraction into a publishable document.
     supplements = []
@@ -538,13 +604,20 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         if supplements:
             key_points = _merge_key_points([key_points, supplements])
     recovery["supplemented"] = len(supplements)
+    recovery["point_origins"] = {
+        "model_statement": len(extracted_texts & proposed_texts),
+        "model_selection": len((extracted_texts & selected_texts) - proposed_texts),
+        "model_retry": len((extracted_texts & retry_texts) - proposed_texts - selected_texts),
+        "local_repair": len(extracted_texts - proposed_texts - selected_texts - retry_texts),
+        "local_supplement": len(key_points) - len(extracted_texts),
+    }
     ensure_job_active()
     questions = list(dict.fromkeys(item[2] for item in extracted if item[2]))
     quality_issues = [
         {**issue, "code": "chunk_" + issue["code"]} for issue in evidence_issues
     ]
     quality_issues.extend(semantic_issues)
-    if len(merged_points) > len(key_points):
+    if unverified:
         quality_issues.append({
             "code": "unverified_chunk_point", "path": "key_points",
             "message": "未能定位原文的重点未进入大纲和引用", "severity": "warning",
@@ -561,11 +634,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     title = ""
     # A true quote alone does not justify its association with arbitrary nodes.
     # Keep weaker mappings in the pending review contract, off the rendered graph.
-    supported = [
-        edge for edge in relations
-        if any(edge["from"] in q and edge["to"] in q for q in edge["evidence"])
-        and not (edge["relation_type"] == "causes" and has_qualified_cause(edge["evidence"]))
-    ]
+    supported = _supported_relations(relations)
     reduction = {}
     truncated_reductions = 0
     if llm is not None and concepts:
@@ -578,15 +647,22 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 truncated_reductions += 1
                 return None
 
+        layered = bool(recovery["direct_windows"])
         prompt, reduction, allowed = reduce_prompt(
             candidates(concepts, supported, key_points), chunks=len(chunks),
-            template=_REDUCE_PROMPT, directives=directives, budget=budget, invoke=invoke,
+            template=layered_extraction.REDUCE if layered else _REDUCE_PROMPT,
+            directives=directives, budget=budget, invoke=invoke,
         )
         data = invoke(prompt)
         ensure_job_active()
         if isinstance(data, dict):
             title = str(data.get("title") or "").strip()
             main_question = str(data.get("main_question") or main_question).strip()
+            if layered:
+                additions = layered_extraction.explicit_links(data, allowed, extracted_points)
+                if additions[1]:
+                    concepts, relations = _merge_extractions([(concepts, relations), additions])
+                    supported = _supported_relations(relations)
         markdown, chosen = render_outline(data, allowed, key_points)
         reduction["ordered_points"] = chosen
         reduction["truncated"] = truncated_reductions
@@ -596,7 +672,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 "message": "部分候选未能按模型顺序归并，已保留可定位的分段依据", "severity": "warning",
             })
     # Keep IDs stable between Mermaid, node_payloads and the validated contract.
-    # The final model response can never inject its own edge or explanatory prose.
+    # Only source-verified edges can reach the rendered graph.
     mermaid, fallback_markdown = _fallback_mermaid(concepts, supported)
     markdown = markdown or fallback_markdown
     node_payloads = []
@@ -701,7 +777,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             "source_chars": len(content),
             "overlap_chars": sum(len(chunk["text"]) for chunk in chunks) - len(content),
             "invalid_chunk_evidence": len(evidence_issues),
-            "unverified_points": len(merged_points) - len(key_points),
+            "unverified_points": unverified,
             "withheld_relations": len(relations) - len(supported),
             "key_points": len(key_points),
             "concepts": len(contract_nodes),

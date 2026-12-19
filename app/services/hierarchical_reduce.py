@@ -21,10 +21,17 @@ MAX_ROWS = 64
 
 def candidates(concepts, relations, points):
     rows = []
+    # A source node and its proposition often point to the same sentence.
+    # Keep every node in the graph, send the evidence only once to reduction.
+    point_ranges = {(s["start"], s["end"]) for p in points for s in p.get("spans", [])}
     for prefix, items in (("C", concepts), ("R", relations), ("P", points)):
         for i, item in enumerate(items):
             spans = item.get("spans") or []
             if prefix == "C":
+                if (item.get("node_type") == "source" and spans
+                        and all((s["start"], s["end"]) in point_ranges for s in spans)
+                        and item.get("note") in {s["quote"] for s in spans}):
+                    continue
                 body = f"{item['label']}：{item.get('note', '')}"
             elif prefix == "R":
                 body = f"{item['from']} --{item['relation_type']}--> {item['to']}"
@@ -32,8 +39,11 @@ def candidates(concepts, relations, points):
                 if not spans:
                     continue
                 body = f"{item['text']}（{item.get('kind', 'conclusion')}）"
-            if spans:
-                body += " 依据：" + " / ".join(dict.fromkeys(s["quote"] for s in spans))
+            quotes = list(dict.fromkeys(s["quote"] for s in spans))
+            if prefix == "P" and len(quotes) == 1 and item["text"] in quotes[0]:
+                body = f"{quotes[0]}（{item.get('kind', 'conclusion')}）"
+            elif quotes and not (prefix == "C" and quotes == [item.get("note")]):
+                body += " 依据：" + " / ".join(quotes)
             rows.append(Candidate(f"{prefix}{i}", body, spans[0]["start"] if spans else -1))
     return sorted(rows, key=lambda r: r.offset)
 

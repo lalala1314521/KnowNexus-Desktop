@@ -78,12 +78,14 @@ def candidates(text: str, *, fences: list[tuple[int, int]] | None = None) -> lis
     return list(rows.values())
 
 
-def select(text: str, llm, invoke, covered: list[dict], *, fences=None) -> list[dict]:
+def select(text: str, llm, invoke, covered: list[dict], *, fences=None,
+           within: tuple[int, int] | None = None) -> list[dict]:
     """One bounded call. The model may choose IDs but cannot write evidence."""
     ensure_job_active()
     rows = [
         row for row in candidates(text, fences=fences)
-        if not any(row["quote"] in span["quote"] for span in covered)
+        if (within is None or within[0] <= row["start"] < row["end"] <= within[1])
+        and not any(row["quote"] in span["quote"] for span in covered)
     ]
     if not rows:
         return []
@@ -138,6 +140,20 @@ def select(text: str, llm, invoke, covered: list[dict], *, fences=None) -> list[
     return [choices[i - 1] for i in sorted(selected)[:_MAX_SELECTED]]
 
 
+def source_label(quote: str) -> str:
+    label = re.split(r"[。！？!?；;\n]", quote, maxsplit=1)[0].strip()
+    if len(label) > 60:
+        label = re.split(r"[，,：:]", label, maxsplit=1)[0].strip()
+    heading = re.match(r"^(?:[-*]\s+)?\*\*(.{2,60}?)\*\*", quote)
+    if heading:
+        label = heading[1]
+    if len(label) > 60:
+        # A display label may abbreviate a long English sentence. The
+        # evidence and point remain intact, including any qualification.
+        label = label[:60].rsplit(" ", 1)[0] if " " in label[:60] else ""
+    return label if 1 < len(label) <= 60 else ""
+
+
 def materialize(rows: list[dict], base: int) -> tuple[list[dict], list[dict]]:
     """Extractive points and leaf nodes. Never infer edges from selected order."""
     nodes, points = [], []
@@ -149,19 +165,25 @@ def materialize(rows: list[dict], base: int) -> tuple[list[dict], list[dict]]:
         }
         points.append({**evidence, "text": quote, "kind": "evidence",
                        "importance_reason": "按分段原句编号选取的可核验依据"})
-        label = re.split(r"[。！？!?；;\n]", quote, maxsplit=1)[0].strip()
-        if len(label) > 60:
-            label = re.split(r"[，,：:]", label, maxsplit=1)[0].strip()
-        heading = re.match(r"^(?:[-*]\s+)?\*\*(.{2,60}?)\*\*", quote)
-        if heading:
-            label = heading[1]
-        if len(label) > 60:
-            # A display label may abbreviate a long English sentence. The
-            # evidence and point remain intact, including any qualification.
-            label = label[:60].rsplit(" ", 1)[0] if " " in label[:60] else ""
-        if 1 < len(label) <= 60:
+        label = source_label(quote)
+        if label:
             nodes.append({**evidence, "label": label, "note": quote, "node_type": "source"})
     return nodes, points
+
+
+def reference_nodes(points: list[dict]) -> list[dict]:
+    """Use a literal link title or filename when a selected row has no short clause."""
+    nodes = []
+    for point in points:
+        quote = point["text"]
+        title = re.search(r"(?<!!)\[([^\[\]\n]{2,60})\]\([^\n)]+\)", quote)
+        filename = re.search(r"[/\\]([\w.-]{1,48}\.[A-Za-z0-9]{1,10})(?![\w./\\])", quote, re.ASCII)
+        name = title or filename
+        if not name or len(name[1].strip()) < 2:
+            continue
+        nodes.append({"label": name[1].strip(), "note": quote, "node_type": "source",
+                      "evidence": point["evidence"], "spans": point["spans"]})
+    return nodes
 
 
 def sparse_rows(text: str) -> list[dict]:

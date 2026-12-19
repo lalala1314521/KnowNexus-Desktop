@@ -523,7 +523,7 @@ def _generation_pipeline_fingerprint() -> str | None:
         from app.graph import mermaid_parser
         from app.prompts import relation_claims
         from app.memory import source_structure
-        from app.services import hierarchical_reduce, knowledge_contract, token_budget
+        from app.services import hierarchical_reduce, knowledge_contract, layered_extraction, token_budget
         from app.services import chunking as chunking_service
         from app.services import longtext as longtext_service
         from app.services import relation_claim_pipeline as relation_service
@@ -549,6 +549,16 @@ def _generation_pipeline_fingerprint() -> str | None:
             _revalidate_cache_result,
             _chunk_spans_match,
             longtext_service._extract_chunk_payload,
+            longtext_service._legacy_map,
+            longtext_service._parse_map,
+            layered_extraction.prepare,
+            layered_extraction._resolve,
+            layered_extraction.decode,
+            layered_extraction.coverage_gap,
+            layered_extraction.explicit_links,
+            evidence_selection.source_label,
+            evidence_selection.reference_nodes,
+            longtext_service._supported_relations,
             longtext_service._parallel_extract_payloads,
             longtext_service._merge_extractions,
             longtext_service._ground_chunk,
@@ -616,6 +626,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             "schema_version": "graph-generation-pipeline/v1",
             "source_structure_revision": source_structure.STRUCTURE_REVISION,
             "knowledge_contract_version": KNOWLEDGE_CONTRACT_VERSION,
+            "layered_extraction": [layered_extraction.PROMPT, layered_extraction.REDUCE],
             "selection": [evidence_selection._SELECT, evidence_selection._MAX_CHOICES,
                           evidence_selection._MAX_SELECTED],
             "evidence_context": {
