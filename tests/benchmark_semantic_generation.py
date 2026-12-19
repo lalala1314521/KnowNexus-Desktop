@@ -70,8 +70,33 @@ HOLDOUT = (
 )
 
 
+ACCEPTANCE = (
+    ("light", "白光", 0, 38,
+     "7d3a54b348c806939cd33a7415a1e9d68d5e580ef546e784b8c155269fe00ffb"),
+    ("duck", "鴨的喜劇", 0, 24,
+     "a62df2e1e13da48f6693d4afd4da74998bcd650ac791639354d85152d8ae6f6e"),
+    ("mother", "我的母親 (胡適)", 0, 13,
+     "e4213c1082242e3f4a5d9fed0840af66631fdcd7ec170864229c4c99263ac1c5"),
+    ("spring", "春末閒談", 0, 8,
+     "c42c032074c98ce6345ae4482fa4d60588c7243da0e7285f2b0d6646aa5ab072"),
+    ("kids", "兒女", 0, 7,
+     "3306dd02d4e93f05f56a53eb41ef1eddd4c50e77e4377a6293c14fd881633775"),
+    ("land", "中华人民共和国黑土地保护法", 20, 56,
+     "1150afab5f00f021863029bad1895bcfe493da4d07aebfe9873efc542e9761b9"),
+    ("lang", "中华人民共和国国家通用语言文字法", 0, 65,
+     "8b78e9b6f03462845dec3155492644bdc17f49a68a694766e1edc9b46eaa7e19"),
+    ("grain", "中华人民共和国粮食安全保障法", 38, 84,
+     "7eca88a02361e82b026c336b3056a2f876ba66d76d8bdb5d68eadb73b03e23c2"),
+    ("river", "中华人民共和国长江保护法", 40, 69,
+     "d658c29136f9bb52df3a77d2e30464cbdf86f17611044b326b227e70ac8472b8"),
+    ("school", "中华人民共和国义务教育法", 0, 117,
+     "73264f0e7deb03c710780be72d9baaab9972909aaecf0a0e61e6035e2d3f6278"),
+)
+
+
 def documents(folder: Path, group="initial"):
-    groups = {"independent": INDEPENDENT, "confirmation": CONFIRMATION, "unseen": HOLDOUT}
+    groups = {"independent": INDEPENDENT, "confirmation": CONFIRMATION, "unseen": HOLDOUT,
+              "acceptance": ACCEPTANCE}
     cases = groups.get(group, [
         (*case, digest) for case, digest in zip(CASES, DIGESTS, strict=True)
         if (case[0] in {"archives", "science"}) == (group == "holdout")
@@ -88,13 +113,33 @@ def documents(folder: Path, group="initial"):
         yield {"id": name, "source_text": text}
 
 
+def trace_one(sample, port):
+    """Offline public fixtures only. Preserve raw proposals for stage attribution."""
+    from unittest.mock import patch
+    from benchmark_local_generation import LocalModel
+
+    original = LocalModel.invoke
+    replies = []
+
+    def observe(model, messages):
+        response = original(model, messages)
+        replies.append(response.content)
+        return response
+
+    with patch.object(LocalModel, "invoke", observe):
+        result = run_one(sample, port)
+    if len(replies) != len(result["calls"]):
+        raise ValueError("missing raw inference")
+    return {**result, "replies": replies}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--texts", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--app-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--group", choices=("initial", "holdout", "independent", "confirmation", "unseen"), default="initial")
+    parser.add_argument("--group", choices=("initial", "holdout", "independent", "confirmation", "unseen", "acceptance"), default="initial")
     args = parser.parse_args()
     sys.path.insert(0, str(args.app_root.resolve()))
     with tempfile.TemporaryDirectory(prefix="kn-semantic-") as tmp:
@@ -104,7 +149,7 @@ def main():
                           SINGLE_LLM_CHUNK_LIMIT="6000", LLM_CONTEXT_WINDOW="16384", LLM_OUTPUT_TOKENS="2048")
         with args.output.open("x", encoding="utf8") as out:
             for sample in documents(args.texts, args.group):
-                row = run_one(sample, args.port)
+                row = (trace_one if args.group == 'acceptance' else run_one)(sample, args.port)
                 print(json.dumps(row, ensure_ascii=False), file=out, flush=True)
                 print(row["id"], flush=True)
 

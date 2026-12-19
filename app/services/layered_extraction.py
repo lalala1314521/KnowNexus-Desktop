@@ -57,7 +57,31 @@ def _resolve(sentences: Sentences, claim: str):
             {"start": a, "end": b, "quote": text[a:b]})
 
 
-def _passage(sentences, item):
+def _paragraph_index(sentences):
+    """Index complete adjacent sentences when only the paragraph delimiters differ."""
+    text = sentences.text
+    index = {}
+    for first, start in enumerate(sentences.starts):
+        end = sentences.ends[first]
+        key = text[start:end]
+        joined = False
+        for last in range(first + 1, min(first + 4, len(sentences.starts))):
+            left, right = sentences.starts[last], sentences.ends[last]
+            if right - start > 320:
+                break
+            gap = text[end:left]
+            if gap:
+                if gap.strip("\r\n") or not key.endswith(("。", "！", "？", "!", "?")):
+                    break
+                joined = True
+            key += text[left:right]
+            end = right
+            if joined:
+                index[key] = None if key in index else (first, last)
+    return index
+
+
+def _passage(sentences, item, paragraphs=None):
     """Decompose only complete, uniquely addressed verbatim passages. Never salvage a rewrite."""
     if not isinstance(item, str):
         return
@@ -69,14 +93,20 @@ def _passage(sentences, item):
     if not 16 <= len(claim) <= 320:
         return
     start = sentences.text.find(claim)
-    if start < 0 or sentences.text.find(claim, start + 1) >= 0:
-        return
-    end = start + len(claim)
-    first, last = sentences.containing(start, start + 1), sentences.containing(end - 1, end)
-    if first is None or last is None or not 1 <= last - first <= 3:
-        return
-    if start != sentences.starts[first] or end != sentences.ends[last]:
-        return
+    if start < 0:
+        bounds = paragraphs.get(claim) if paragraphs else None
+        if not bounds:
+            return
+        first, last = bounds
+    else:
+        if sentences.text.find(claim, start + 1) >= 0:
+            return
+        end = start + len(claim)
+        first, last = sentences.containing(start, start + 1), sentences.containing(end - 1, end)
+        if first is None or last is None or not 1 <= last - first <= 3:
+            return
+        if start != sentences.starts[first] or end != sentences.ends[last]:
+            return
     for i in range(first, last + 1):
         resolved = _resolve(sentences, sentences.text[sentences.starts[i]:sentences.ends[i]])
         if resolved:
@@ -86,21 +116,32 @@ def _passage(sentences, item):
 def decode(data: dict, sentences: Sentences, count: int, *, reserve: int = 0):
     nodes, points = [], []
     quotes = data.get("quotes")
-    unique = {}
+    unique, restored = {}, {}
+    paragraphs = _paragraph_index(sentences)
     for item in quotes[:(count + reserve) * 3] if isinstance(quotes, list) else []:
-        for span, context in _passage(sentences, item):
+        claim = item.strip() if isinstance(item, str) else ""
+        bucket = restored if claim in paragraphs and claim not in sentences.text else unique
+        for span, context in _passage(sentences, item, paragraphs):
             key = context["start"], context["end"]
-            if key not in unique or len(span["quote"]) > len(unique[key][0]["quote"]):
-                unique[key] = (span, context)
+            if key not in bucket or len(span["quote"]) > len(bucket[key][0]["quote"]):
+                bucket[key] = (span, context)
     matches = list(unique.values())
     # Retain the requested set. Spare capacity may add late evidence but must
     # not displace original selections or change the gap the model will review.
     overflow = sorted(matches[count:], key=lambda pair: pair[1]["start"])
     extra = min(len(overflow), reserve)
     late = [overflow[(i + 1) * len(overflow) // extra - 1] for i in range(extra)]
-    for index, (span, context) in enumerate(matches[:count] + late):
+    original = matches[:count] + late
+    additions = [pair for key, pair in restored.items() if key not in unique]
+    room = max(0, count + reserve - len(original))
+    for index, (span, context) in enumerate(original + additions[:room]):
         points.append({"_direct_quote": True, "text": span["quote"], "kind": "evidence",
                        "importance_reason": "模型从原文直接摘录的重点", "evidence": [span]})
+        if index >= len(original):
+            points[-1]["_restored_boundary"] = True
+            points[-1]["importance_reason"] = "按原文句界还原模型摘录的换行"
+            # Display-only restoration cannot introduce concepts or change the model's plan.
+            continue
         if index >= count:
             points[-1]["_extra_context"] = (context["start"], context["end"])
         quote = context["quote"]
@@ -127,6 +168,14 @@ def coverage_gap(spans: list[dict], base: int, size: int) -> tuple[int, int] | N
 
 REDUCE = """按全篇主线选最多8个P编号，覆盖首中尾。保留转折、结局和反例，限定条件紧随对应事实。只输出JSON。order只列可见编号，title摘原文主题词，main_question问原文如何描述该主题，禁止假定事实。仅明确关系可附links，每项为[P编号,原文起点,原文终点]。
 {{"order":["P编号"],"title":"主题词","main_question":"关于主题词，文中有哪些具体说明？","links":[]}}
+{concepts}
+{relations}
+原文候选：
+{key_points}"""
+
+
+NATIVE_REDUCE = """从原文证据中选出贯穿全文的主线，按原文先后列出最多8个不同P编号。读者应能看懂起因、行动、转折和结局，或对象、核心规定、适用条件和例外。限定条件紧随对应事实。
+只返回JSON对象，order是编号数组，title为原文主题，main_question是能用选中原句直接作答的具体问题，不预设事件。原文明示关系才附links，每项为[P编号,原文起点,原文终点]。
 {concepts}
 {relations}
 原文候选：

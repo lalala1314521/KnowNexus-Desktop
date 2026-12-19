@@ -326,7 +326,7 @@ def _generate_single_shot(content: str, output_format: str, llm, directives: str
     contract = output.get("knowledge_contract")
     if isinstance(contract, dict):
         restored = evidence_context.restore_single_contract(contract, content)
-        output["knowledge_contract"] = question_grounding.check_single(restored, content)
+        output["knowledge_contract"] = question_grounding.check_single(restored, content, llm=llm)
     if output_format == "mermaid":
         output["graph_markdown"] = ""
     elif output_format == "markdown":
@@ -524,7 +524,7 @@ def _generation_pipeline_fingerprint() -> str | None:
         from app.graph import mermaid_parser
         from app.prompts import relation_claims
         from app.memory import source_structure
-        from app.services import hierarchical_reduce, knowledge_contract, layered_extraction, token_budget
+        from app.services import hierarchical_reduce, knowledge_contract, layered_extraction, native_extraction, token_budget
         from app.services import chunking as chunking_service
         from app.services import longtext as longtext_service
         from app.services import relation_claim_pipeline as relation_service
@@ -558,6 +558,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             longtext_service._extract_chunk_payload,
             longtext_service._legacy_map,
             longtext_service._parse_map,
+            layered_extraction._paragraph_index,
             layered_extraction._passage,
             layered_extraction.prepare,
             layered_extraction._resolve,
@@ -584,6 +585,10 @@ def _generation_pipeline_fingerprint() -> str | None:
             evidence_selection.select,
             evidence_selection.materialize,
             question_grounding.repeated_topic,
+            native_extraction.enabled,
+            native_extraction.prepare,
+            native_extraction.resolve,
+            question_grounding.verify_answer,
             question_grounding.ground,
             question_grounding._topic,
             question_grounding._supported,
@@ -640,7 +645,10 @@ def _generation_pipeline_fingerprint() -> str | None:
             "schema_version": "graph-generation-pipeline/v1",
             "source_structure_revision": source_structure.STRUCTURE_REVISION,
             "knowledge_contract_version": KNOWLEDGE_CONTRACT_VERSION,
-            "layered_extraction": [layered_extraction.PROMPT, layered_extraction.REDUCE],
+            "layered_extraction": [layered_extraction.PROMPT, layered_extraction.REDUCE,
+                                   layered_extraction.NATIVE_REDUCE],
+            "native_extraction_models": sorted(config.NATIVE_EXTRACTION_MODELS),
+            "question_verification_models": sorted(config.QUESTION_VERIFICATION_MODELS),
             "selection": [evidence_selection._SELECT, evidence_selection._MAX_CHOICES,
                           evidence_selection._MAX_SELECTED],
             "evidence_context": {

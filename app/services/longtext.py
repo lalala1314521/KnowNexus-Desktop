@@ -11,7 +11,7 @@ from app.memory import repository
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.services.chunking import chunk_content, detect_chapters, select_chapters
 from app.services.llm import invoke_structured
-from app.services import evidence_selection, layered_extraction, question_grounding
+from app.services import evidence_selection, layered_extraction, native_extraction, question_grounding
 from app.services.evidence_context import claim_risk, restore_points
 from app.services.hierarchical_reduce import (
     candidates, distinct_evidence, order_retry, point_order,
@@ -130,12 +130,27 @@ def _extract_chunk_payload(content: str, llm=None) -> tuple[list[dict], list[dic
     plan = layered_extraction.prepare(body, budget) if body == content else None
     if plan:
         prompt, sentences, count = plan
-        data = invoke_structured(prompt, llm=llm, retries=1, array_key="quotes")
+        selection = None
+        if native_extraction.enabled(llm, config.NATIVE_EXTRACTION_MODELS):
+            selection = native_extraction.prepare(sentences, budget)
+        data = invoke_structured(selection.prompt if selection else prompt, llm=llm, retries=1, array_key="quotes")
         ensure_job_active()
         if not isinstance(data, dict):
             return [], [], "", []
+        reserve = min(4, 24 - count, budget.output // 160 - count)
+        if selection and any(k in data for k in selection.groups):
+            resolved = native_extraction.resolve(data, selection, sentences)
+            if resolved[0] and resolved[3]:
+                return resolved
+            # An invalid group response must not be read as an unscoped list.
+            # Try one verbatim pass before ordinary empty-result recovery.
+            data = invoke_structured(prompt, llm=llm, retries=1, array_key="quotes")
+            ensure_job_active()
+            recovered = layered_extraction.decode(data or {}, sentences, count, reserve=reserve)
+            for point in recovered[3]:
+                point["_verbatim_retry"] = True
+            return recovered
         if "quotes" in data:
-            reserve = min(4, 24 - count, budget.output // 160 - count)
             return layered_extraction.decode(data, sentences, count, reserve=reserve)
         # Some configured providers enforce the original schema.
     else:
@@ -484,7 +499,9 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     recovery = {"compacted": [], "selected_first": [], "attempted": [], "recovered": [], "points": 0}
     grounded = []
     # Track distinct final texts, not raw attempts from overlapping windows.
+    boundary_points = []
     proposed_texts = set()
+    native_texts = set()
     selected_texts = set()
     recovery["direct_windows"] = []
     recovery["gap_windows"] = []
@@ -500,6 +517,15 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         prefix = f"chunks[{index}]"
         body = chunk["text"]
         compacted = evidence_selection.compact_runs(body) != body
+        # Keep deterministic boundary repairs out of all prompts and relation checks.
+        repairs = [p for p in points if p.get("_restored_boundary")]
+        if repairs:
+            points = [p for p in points if not p.get("_restored_boundary")]
+            clean = [{"text": p["text"], "evidence": p["evidence"], "kind": "evidence",
+                      "importance_reason": p["importance_reason"]} for p in repairs]
+            resolved = _ground_chunk(clean, chunk, f"{prefix}.boundary_repair", evidence_issues)
+            boundary_points.extend(p for p in resolved if p["spans"])
+            recovery.setdefault("restored_boundaries", {})[str(index)] = len(repairs)
         prefetched = None
         # Only a non-truncated dense request with no usable result can fall
         # back to the richer schema. Reuse the ID pass, never repeat it.
@@ -517,11 +543,18 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 except OutputTruncated:
                     recovery["truncated"].append(index)
                 ensure_job_active()
-        retried = prefetched == []
+        verbatim_retry = sum(bool(p.pop("_verbatim_retry", False)) for p in points)
+        if verbatim_retry:
+            recovery["schema_retries"].append(index)
+            recovery.setdefault("verbatim_retries", []).append(index)
+        retried = prefetched == [] or bool(verbatim_retry)
         direct = sum(bool(point.pop("_direct_quote", False)) for point in points)
         extras = [p.pop("_extra_context") for p in points if "_extra_context" in p]
         if extras:
             recovery.setdefault("extra_quotes", {})[str(index)] = len(extras)
+        native = sum(bool(point.pop("_native_choice", False)) for point in points)
+        if native:
+            recovery.setdefault("native_windows", []).append(index)
         if direct:
             recovery["direct_windows"].append(index)
         selected_count = nodes[0].get("_selected_count", 0) if nodes else 0
@@ -530,6 +563,8 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             bound_nodes[0].pop("_selected_count", None)
         bound_points = _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues)
         texts = selected_texts if selected_count else proposed_texts
+        if native:
+            texts = native_texts
         if retried:
             texts = retry_texts
         texts.update(p["text"] for p in bound_points if p["spans"])
@@ -555,17 +590,17 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 s["start"] < base + end and base + start < s["end"] for start, end in extras
             )]
         gap = None
-        if direct >= 3 and bound_nodes:
+        if direct + native >= 3 and bound_nodes:
             gap = layered_extraction.coverage_gap(covered, chunk["char_start"], len(body))
             if gap:
                 recovery["gap_windows"].append(index)
         if selected_count:
             recovery["selected_first"].append(index)
             recovery["points"] += selected_count
-        elif retried or (llm is not None and compacted and evidence_selection.sparse_rows(body)):
+        elif prefetched == [] or (llm is not None and compacted and evidence_selection.sparse_rows(body)):
             # Selection was already attempted before the ordinary map.
             recovery["attempted"].append(index)
-        elif llm is not None and (compacted or gap or 0 < direct < 3 or (
+        elif llm is not None and (compacted or gap or 0 < direct + native < 3 or (
             (len(body) >= 600 or len(chunks) > 1) and (not covered or not bound_nodes)
         )):
             recovery["attempted"].append(index)
@@ -620,10 +655,11 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             key_points = _merge_key_points([key_points, supplements])
     recovery["supplemented"] = len(supplements)
     recovery["point_origins"] = {
+        "model_pointer": len((extracted_texts & native_texts) - proposed_texts),
         "model_statement": len(extracted_texts & proposed_texts),
-        "model_selection": len((extracted_texts & selected_texts) - proposed_texts),
-        "model_retry": len((extracted_texts & retry_texts) - proposed_texts - selected_texts),
-        "local_repair": len(extracted_texts - proposed_texts - selected_texts - retry_texts),
+        "model_selection": len((extracted_texts & selected_texts) - proposed_texts - native_texts),
+        "model_retry": len((extracted_texts & retry_texts) - proposed_texts - selected_texts - native_texts),
+        "local_repair": len(extracted_texts - proposed_texts - selected_texts - retry_texts - native_texts),
         "local_supplement": len(key_points) - len(extracted_texts),
     }
     ensure_job_active()
@@ -664,10 +700,15 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 truncated_reductions += 1
                 return None
 
-        layered = bool(recovery["direct_windows"])
+        layered = bool(recovery["direct_windows"] or recovery.get("native_windows"))
+        template = _REDUCE_PROMPT
+        if layered:
+            template = (layered_extraction.NATIVE_REDUCE
+                        if native_extraction.enabled(llm, config.NATIVE_EXTRACTION_MODELS)
+                        else layered_extraction.REDUCE)
         prompt, reduction, allowed = reduce_prompt(
             candidates(concepts, supported, key_points), chunks=len(chunks),
-            template=layered_extraction.REDUCE if layered else _REDUCE_PROMPT,
+            template=template,
             directives=directives, budget=budget, invoke=invoke, dense_ids=layered,
         )
         data = restore_order_ids(invoke(prompt, final=layered), reduction.get("point_aliases"))
@@ -702,6 +743,12 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                     )
                 reduction["ordering_retry"] = True
         plan = {"order": chosen_ids + extra_ids}
+        if boundary_points and not incomplete_chunks:
+            present = {p["text"] for p in key_points}
+            extra = [p for p in boundary_points if p["text"] not in present]
+            previous = len(key_points)
+            key_points = _merge_key_points([key_points, extra])
+            recovery["point_origins"]["boundary_repair"] = len(key_points) - previous
         markdown, displayed = render_outline(plan, allowed, key_points)
         chosen = len(chosen_ids)
         reduction.update(ordered_points=chosen, ordered_ids=chosen_ids,
@@ -718,7 +765,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         primary = {f"P{i}": p for i, p in enumerate(extracted_points)}
         keys = dict.fromkeys([*priority, *primary])
         spans = [s for key in keys if key in primary for s in primary[key]["spans"]]
-        main_question, origin = question_grounding.ground(main_question, title, content, spans)
+        main_question, origin = question_grounding.ground(main_question, title, content, spans, llm=llm)
         reduction["question_origin"] = origin
     # Keep IDs stable between Mermaid, node_payloads and the validated contract.
     # Only source-verified edges can reach the rendered graph.
