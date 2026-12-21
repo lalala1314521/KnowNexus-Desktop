@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { Minus, Square, X } from "lucide-react";
+import { cn } from "../../lib/cn";
 import {
   desktopBridge,
   isDetachedWindow,
@@ -9,10 +10,13 @@ import {
 import { useUiStore } from "../../stores/uiStore";
 
 /**
- * Seamless borderless desktop window controls floating directly over the canvas
- * (minimalist borderless desktop aesthetic — zero heavy browser titlebar).
- * Renders native-feeling macOS traffic lights on top-left and Windows 11 captions on top-right,
- * and maintains global CSS safe-area inset variables (`--win-controls-inset-left` / `-right`).
+ * Seamless borderless desktop window controls aligned to macOS Tahoe 26 & Windows 11:
+ * - Windows Tauri (!zenMode && !detached): centered inside the outermost 36px AppMenuBar strip
+ *   (`top-1 right-2.5`, 28px tall => 0px center offset) with `--win-controls-inset-right: 0px`,
+ *   completely eliminating the 132px ghost dead zone across every page header & floating pill.
+ * - Windows Tauri (zenMode || detached): floated at `top-2 right-2.5` with `--win-controls-inset-right: 112px`.
+ * - macOS Tauri (!zenMode && !detached): embedded in the floating sidebar top-left corner (`top-5 left-5`).
+ * - macOS Tauri (zenMode || detached): floated at `top-3.5 left-3.5` with `--win-controls-inset-left: 80px`.
  */
 export function FloatingWindowControls() {
   const inTauri = isTauriDesktop();
@@ -20,6 +24,8 @@ export function FloatingWindowControls() {
   const detached = isDetachedWindow();
   const closeAction = useUiStore((s) => s.closeAction);
   const zenMode = useUiStore((s) => s.zenMode);
+  const hideChrome = zenMode || detached;
+  const hasWindowsMenuStrip = inTauri && !isMac && !hideChrome;
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -28,17 +34,17 @@ export function FloatingWindowControls() {
       rootStyle.setProperty("--win-controls-inset-left", "0px");
       rootStyle.setProperty("--win-controls-inset-right", "0px");
     } else if (isMac) {
-      rootStyle.setProperty("--win-controls-inset-left", zenMode || detached ? "80px" : "0px");
+      rootStyle.setProperty("--win-controls-inset-left", hideChrome ? "80px" : "0px");
       rootStyle.setProperty("--win-controls-inset-right", "0px");
     } else {
       rootStyle.setProperty("--win-controls-inset-left", "0px");
-      rootStyle.setProperty("--win-controls-inset-right", "132px");
+      rootStyle.setProperty("--win-controls-inset-right", hideChrome ? "124px" : "0px");
     }
     return () => {
       rootStyle.setProperty("--win-controls-inset-left", "0px");
       rootStyle.setProperty("--win-controls-inset-right", "0px");
     };
-  }, [inTauri, isMac, zenMode, detached]);
+  }, [inTauri, isMac, hideChrome]);
 
   if (!inTauri) return null;
 
@@ -50,18 +56,23 @@ export function FloatingWindowControls() {
 
   return (
     <>
-      {/* Subtle invisible top-edge drag strip so frameless window can be dragged from anywhere at top */}
-      <div
-        data-tauri-drag-region=""
-        onDoubleClick={() => void desktopBridge.window.toggleMaximize()}
-        className="block fixed top-0 z-30 pointer-events-auto"
-        style={{ height: 6, left: isMac ? 80 : 0, right: isMac ? 0 : 120 }}
-      />
+      {/* Subtle top-edge drag strip when no outermost Windows AppMenuBar strip is mounted */}
+      {!hasWindowsMenuStrip ? (
+        <div
+          data-tauri-drag-region=""
+          onDoubleClick={() => void desktopBridge.window.toggleMaximize()}
+          className="block fixed top-0 z-30 pointer-events-auto"
+          style={{ height: 6, left: isMac ? 80 : 0, right: isMac ? 0 : 120 }}
+        />
+      ) : null}
 
       {isMac ? (
         <div
           aria-label="窗口控制"
-          className="flex items-center gap-2 fixed top-3 left-3.5 z-40 select-none"
+          className={cn(
+            "flex items-center gap-2 fixed z-40 select-none",
+            hideChrome ? "top-3.5 left-3.5" : "top-5 left-5",
+          )}
         >
           <button
             type="button"
@@ -91,7 +102,10 @@ export function FloatingWindowControls() {
       ) : (
         <div
           aria-label="窗口控制"
-          className="flex items-center gap-0.5 fixed top-2 right-2.5 z-40 select-none"
+          className={cn(
+            "flex items-center gap-0.5 fixed right-2.5 z-40 select-none",
+            hasWindowsMenuStrip ? "top-1" : "top-2",
+          )}
         >
           <button
             type="button"

@@ -5,7 +5,6 @@ import {
   Hash,
   Highlighter,
   Pin,
-  Plus,
   Search,
   X,
 } from "lucide-react";
@@ -13,9 +12,9 @@ import { Button } from "../../components/ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { CompactSelect } from "../../components/ui/Select";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
+import { formatHumanRelativeTime } from "../../components/tactile";
 import { cn } from "../../lib/cn";
 import { copyPlainText } from "../../lib/desktopBridge";
-import { formatShortDate } from "../../lib/format";
 import { useFlipList } from "../../lib/motion";
 import { formatObjectEmbed } from "../../lib/noteSyntax";
 import { normalizeTagPath, type TagTreeNode } from "../../lib/tagTree";
@@ -162,8 +161,11 @@ export type NoteListPaneProps = {
   searchQuery: string;
   onSearchQueryChange: (query: string) => void;
   mobileHidden: boolean;
+  hasActiveFilters?: boolean;
+  onResetFilters?: () => void;
+  onScrollTopChange?: (scrolled: boolean) => void;
   onSelectItem: (id: string) => void;
-  onCreateNote: () => void;
+  onCreateNote?: () => void;
   onOpenTagOrganizer: (itemId: string) => void;
   onAddTagToItem: (item: StudioNoteItem, tagPath: string) => void;
   onRemoveTagFromItem: (item: StudioNoteItem, tagPath: string) => void;
@@ -189,8 +191,10 @@ export const NoteListPane = memo(function NoteListPane({
   searchQuery,
   onSearchQueryChange,
   mobileHidden,
+  hasActiveFilters = false,
+  onResetFilters,
+  onScrollTopChange,
   onSelectItem,
-  onCreateNote,
   onOpenTagOrganizer,
   onAddTagToItem,
   onRemoveTagFromItem,
@@ -227,43 +231,36 @@ export const NoteListPane = memo(function NoteListPane({
     <section
       aria-label="笔记列表"
       className={cn(
-        "ns-list-pane flex-col shrink-0 h-full border-r border-[var(--border-default)] bg-[var(--bg-surface)]",
+        "ns-list-pane flex-col shrink-0 h-full border-r border-[var(--border-default)]",
         mobileHidden ? "hidden md:flex" : "flex",
       )}
     >
-      <div className="px-3 pt-2.5 pb-2 space-y-2 border-b border-[var(--border-default)] shrink-0">
+      <div className="ns-list-header px-3 pt-2.5 pb-2.5 space-y-2 shrink-0">
         <div className="flex items-center gap-1.5">
           <CompactSelect<SmartFilter>
             value={smartFilter}
             onValueChange={onSmartFilterChange}
             ariaLabel="按智能分组筛选笔记"
             options={smartFilterOptions}
-            className="h-7 flex-1 min-w-0 px-2.5 text-xs bg-[var(--bg-subtle)] border-transparent shadow-none"
+            className="h-7 flex-1 min-w-0 px-2.5 rounded-lg text-xs bg-[var(--bg-surface)] border-[var(--border-default)] shadow-none"
           />
 
           <Popover open={tagPopoverOpen} onOpenChange={setTagPopoverOpen}>
-            <SimpleTooltip
-              label={activeTagFilter ? `标签筛选：#${activeTagFilter}` : "按嵌套标签筛选"}
-            >
-              <PopoverTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="按嵌套标签筛选"
-                  className={cn(
-                    "v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors",
-                    activeTagFilter || tagPopoverOpen
-                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                      : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <Hash className="h-3.5 w-3.5" />
-                </button>
-              </PopoverTrigger>
-            </SimpleTooltip>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                title={activeTagFilter ? `标签筛选：#${activeTagFilter}` : "按嵌套标签筛选"}
+                aria-label="按嵌套标签筛选"
+                data-active={activeTagFilter || tagPopoverOpen ? "true" : undefined}
+                className="ns-list-icon-btn v2-pressable"
+              >
+                <Hash className="h-3.5 w-3.5" />
+              </button>
+            </PopoverTrigger>
             <PopoverContent
               align="start"
               sideOffset={6}
-              className="w-60 p-2.5 rounded-xl flex flex-col max-h-80"
+              className="w-60 p-2.5 rounded-2xl flex flex-col max-h-80"
             >
               <div className="flex items-center justify-between gap-2 px-1 pb-2 border-b border-[var(--border-default)] shrink-0">
                 <span className="text-xs font-semibold text-[var(--ink-primary)]">
@@ -314,12 +311,8 @@ export const NoteListPane = memo(function NoteListPane({
               type="button"
               onClick={() => setSearchOpen((v) => !v)}
               aria-label="搜索笔记"
-              className={cn(
-                "v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors",
-                searchOpen || searchQuery
-                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-              )}
+              data-active={searchOpen || Boolean(searchQuery) ? "true" : undefined}
+              className="ns-list-icon-btn v2-pressable"
             >
               <Search className="h-3.5 w-3.5" />
             </button>
@@ -355,7 +348,7 @@ export const NoteListPane = memo(function NoteListPane({
               <button
                 type="button"
                 onClick={() => onColorFilterChange("all")}
-                className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] ml-0.5"
+                className="text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] ml-0.5"
               >
                 全部
               </button>
@@ -363,7 +356,7 @@ export const NoteListPane = memo(function NoteListPane({
           </div>
 
           {activeTagFilter ? (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium max-w-36">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium max-w-36">
               <span className="truncate">#{activeTagFilter}</span>
               <button
                 type="button"
@@ -375,7 +368,7 @@ export const NoteListPane = memo(function NoteListPane({
               </button>
             </span>
           ) : (
-            <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+            <span className="text-xs text-[var(--ink-muted)] tabular-nums">
               {filteredItems.length} 条
             </span>
           )}
@@ -390,7 +383,7 @@ export const NoteListPane = memo(function NoteListPane({
               onChange={(e) => onSearchQueryChange(e.target.value)}
               placeholder="搜标题、摘录或 #标签…"
               aria-label="搜索笔记"
-              className="w-full h-8 pl-8 pr-7 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+              className="ns-list-search-input"
             />
             {searchQuery ? (
               <button
@@ -406,20 +399,31 @@ export const NoteListPane = memo(function NoteListPane({
         ) : null}
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-2.5 py-2 space-y-1">
+      <div
+        onScroll={(e) => onScrollTopChange?.(e.currentTarget.scrollTop > 4)}
+        className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-2.5 py-2.5 space-y-1"
+      >
         {filteredItems.length === 0 ? (
           <div className="py-12 px-4 text-center space-y-2.5">
             <p className="text-xs font-medium text-[var(--ink-secondary)]">
-              {allCount === 0 ? "还没有任何随记或划线批注" : "暂无匹配结果"}
+              {allCount === 0 ? "还没有任何随记或划线批注" : "当前筛选下暂无匹配笔记"}
             </p>
-            <Button size="sm" variant="secondary" onClick={onCreateNote}>
-              <Plus className="h-3.5 w-3.5" />
-              写第一篇随记
-            </Button>
+            {allCount > 0 && hasActiveFilters && onResetFilters ? (
+              <Button size="sm" variant="secondary" onClick={onResetFilters}>
+                清除筛选
+              </Button>
+            ) : (
+              <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
+                点击右上角「新建随记」开始记录灵感
+              </p>
+            )}
           </div>
         ) : (
           filteredItems.map((item) => {
             const active = activeItemId === item.id;
+            const swatch = (
+              HIGHLIGHT_COLORS.find((c) => c.id === item.color) ?? HIGHLIGHT_COLORS[0]
+            ).swatch;
             return (
               <div
                 key={item.id}
@@ -498,40 +502,52 @@ export const NoteListPane = memo(function NoteListPane({
                     item.title,
                   );
                 }}
-                className="ns-note-card p-3 pl-4 cursor-pointer select-none"
+                className="ns-note-card px-3.5 py-2.5 pl-4 cursor-pointer select-none"
               >
                 {active ? (
                   <span
                     aria-hidden="true"
-                    className="absolute left-0 top-2.5 bottom-2.5 rounded-r-full"
-                    style={{ width: 3, backgroundColor: "var(--coral)" }}
+                    className="ns-note-card-indicator"
                   />
                 ) : null}
 
-                <div className="flex items-start justify-between gap-1.5">
-                  <p className="text-[13px] font-semibold text-[var(--ink-primary)] truncate">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-sm font-semibold leading-snug text-[var(--ink-primary)] truncate">
                     {item.title}
                   </p>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {item.pinned ? <Pin className="h-3 w-3 text-[var(--coral)]" /> : null}
-                    {item.kind === "annotation" ? (
-                      <Highlighter className="h-3 w-3 text-[var(--ink-muted)]" />
-                    ) : null}
-                  </div>
+                  {item.pinned ? (
+                    <Pin className="h-3 w-3 mt-1 text-[var(--accent)] shrink-0" />
+                  ) : null}
                 </div>
                 <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
                   {item.snippet}
                 </p>
-                <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
-                  <span className="truncate">
-                    {item.kind === "annotation"
-                      ? item.sourceTitle
-                      : item.tags[0]
-                        ? `#${item.tags[0]}`
-                        : "随记"}
+                <div className="mt-2 flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
+                  <span
+                    className="ns-source-badge min-w-0"
+                    data-kind={item.kind}
+                  >
+                    {item.kind === "annotation" ? (
+                      <Highlighter
+                        className="h-2.5 w-2.5 shrink-0"
+                        style={{ color: swatch }}
+                      />
+                    ) : (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: swatch }}
+                      />
+                    )}
+                    <span className="truncate">
+                      {item.kind === "annotation"
+                        ? item.sourceTitle
+                        : item.tags[0]
+                          ? `#${item.tags[0]}`
+                          : "随记"}
+                    </span>
                   </span>
-                  <span className="tabular-nums shrink-0">
-                    {formatShortDate(item.updatedAt || item.createdAt)}
+                  <span className="tabular-nums shrink-0 leading-none">
+                    {formatHumanRelativeTime(item.updatedAt || item.createdAt)}
                   </span>
                 </div>
               </div>

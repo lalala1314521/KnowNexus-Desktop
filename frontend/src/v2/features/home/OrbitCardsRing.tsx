@@ -273,8 +273,8 @@ export function OrbitCardsRing({
         el.style.setProperty("--ox", `${x.toFixed(1)}px`);
         el.style.setProperty("--oy", `${y.toFixed(1)}px`);
         el.style.setProperty("--oscale", depthScale.toFixed(3));
-        el.style.opacity = depthOpacity.toFixed(3);
-        el.style.zIndex = String(zLayer);
+        el.style.setProperty("--oopacity", depthOpacity.toFixed(3));
+        el.style.setProperty("--oz", String(zLayer));
         el.dataset.center = nearCenterAxis ? "true" : "false";
       }
     };

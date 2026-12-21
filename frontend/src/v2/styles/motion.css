@@ -4,13 +4,13 @@
 @property --rm-t { syntax: "<time>"; inherits: false; initial-value: 0.01ms; }
 
 :root {
-  --motion-exit: 100ms;
-  --motion-fast: 140ms;
-  --motion-normal: 200ms;
-  --motion-slow: 240ms;
+  --motion-exit: 120ms;
+  --motion-fast: 160ms;
+  --motion-normal: 250ms;
+  --motion-slow: 320ms;
   --ease-out-crisp: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --ease-spring-gentle: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --ease-snappy: cubic-bezier(0.22, 1.24, 0.36, 1);
+  --ease-spring-gentle: cubic-bezier(0.22, 1.16, 0.36, 1);
   --ease-silk: cubic-bezier(0.22, 1, 0.36, 1);
   --m-on: 1;
   --sheet-o: 1;
@@ -38,72 +38,76 @@
 @keyframes v2-check-draw { 0% { stroke-dasharray: 24; stroke-dashoffset: 24; opacity: 0.4; } 100% { stroke-dasharray: 24; stroke-dashoffset: 0; opacity: 1; } }
 @keyframes v2-star-twinkle { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.76); } }
 
-/* Tactile press feedback */
-.v2-pressable {
-  --rm-t: 100ms;
-  transition-property: transform, opacity, background-color, border-color, color;
-  transition-duration: var(--motion-fast);
-  transition-timing-function: var(--ease-out-crisp);
-}
-.v2-pressable:active:not(:disabled):not([aria-disabled="true"]) {
-  transform: scale(calc(1 - 0.025 * var(--m-on)));
-}
+@layer components {
+  /* Tactile press feedback */
+  .v2-pressable {
+    --rm-t: 100ms;
+    transition-property: transform, opacity, background-color, border-color, color;
+    transition-duration: var(--motion-fast);
+    transition-timing-function: var(--ease-out-crisp);
+  }
+  .v2-pressable:active:not(:disabled):not([aria-disabled="true"]) {
+    transform: scale(calc(1 - 0.025 * var(--m-on)));
+  }
 
-/* Isolate motion variables per primitive so nested tabs/menus never inherit ancestor offsets */
-:is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content, .v2-tab-panel, .v2-context-menu, .v2-toast-enter, .v2-spotlight-enter, .v2-pop-in) {
-  --mx: 0px;
-  --my: 0px;
-  --md: 0px;
-  --ms: 0;
-  --mo: 0;
-  --mi: var(--motion-normal);
-  --me: var(--motion-exit);
-  --mi-e: var(--ease-out-crisp);
-  --me-e: ease-in;
+  /* Isolate motion variables per primitive so nested tabs/menus never inherit ancestor offsets */
+  :is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content, .v2-tab-panel, .v2-tab-panel-enter, .v2-context-menu, .v2-toast-enter, .v2-spotlight-enter, .v2-pop-in) {
+    --mx: 0px;
+    --my: 0px;
+    --md: 0px;
+    --ms: 0;
+    --mo: 0;
+    --mi: var(--motion-normal);
+    --me: var(--motion-exit);
+    --mi-e: var(--ease-out-crisp);
+    --me-e: ease-in;
+  }
+
+  /* Shared enter / exit animation bindings for overlays, popovers, tooltips, sheets, tabs & menus */
+  :is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content)[data-state*="open"],
+  .v2-tab-panel:is([data-state="active"], :not([data-state])),
+  .v2-tab-panel-enter,
+  .v2-context-menu,
+  .v2-toast-enter,
+  .v2-spotlight-enter,
+  .v2-pop-in {
+    --rm-a: 100ms;
+    animation: v2-in var(--mi) var(--mi-e) both;
+  }
+  :is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content)[data-state="closed"] {
+    --rm-a: 100ms;
+    animation: v2-out var(--me) var(--me-e) both;
+  }
+
+  /* Per-primitive motion parameters */
+  .v2-dialog-overlay { --mi: 200ms; --me: 130ms; }
+  .v2-dialog-content { --mi: 280ms; --me: 130ms; --my: 10px; --ms: 0.045; --mi-e: var(--ease-spring-gentle); }
+  .v2-popover-content { --mi: 250ms; --me: 130ms; --md: 8px; --my: -8px; --ms: 0.08; --mi-e: var(--ease-spring-gentle); }
+  .v2-tooltip-content { --mi: 150ms; --me: 90ms; --md: 4px; --my: -4px; --ms: 0.04; --mi-e: var(--ease-spring-gentle); }
+  .v2-popover-content,
+  .v2-tooltip-content { transform-origin: var(--radix-popper-transform-origin, center); }
+  .v2-sheet-overlay { --me: var(--motion-fast); }
+  .v2-sheet-content { --mi: 340ms; --me: 190ms; --mi-e: var(--ease-out-crisp); --me-e: var(--ease-out-crisp); --md: -100%; --mo: var(--sheet-o); --mx: 100%; }
+  .v2-tab-panel,
+  .v2-tab-panel-enter { --mi: 160ms; --my: 4px; }
+  .v2-context-menu { --mi: 220ms; --ms: 0.06; --mi-e: var(--ease-spring-gentle); transform-origin: var(--menu-origin, top left); }
+  .v2-toast-enter { --mi: 260ms; --my: 12px; --ms: 0.04; --mi-e: var(--ease-spring-gentle); }
+  .v2-spotlight-enter { --mi: 240ms; --my: -8px; --ms: 0.025; --mi-e: var(--ease-spring-gentle); }
+  .v2-pop-in { --mi: 260ms; --ms: 0.14; --mi-e: var(--ease-spring-gentle); }
+
+  /* Directional offsets scoped strictly to Popover / Tooltip / Sheet */
+  :is(.v2-popover-content, .v2-tooltip-content, .v2-sheet-content)[data-side="top"] { --mx: 0px; --my: var(--md, 0px); }
+  :is(.v2-popover-content, .v2-tooltip-content, .v2-sheet-content)[data-side="bottom"] { --mx: 0px; --my: calc(var(--md, 0px) * -1); }
+  :is(.v2-popover-content, .v2-tooltip-content, .v2-sheet-content)[data-side="left"] { --mx: var(--md, 0px); --my: 0px; }
+  :is(.v2-popover-content, .v2-tooltip-content, .v2-sheet-content)[data-side="right"] { --mx: calc(var(--md, 0px) * -1); --my: 0px; }
+
+  /* Countdown & preserved micro-interaction utilities */
+  .v2-toast-countdown { transform-origin: left; animation: v2-toast-countdown var(--toast-duration, 4200ms) linear forwards; }
+  .v2-ease-silk { transition-timing-function: var(--ease-silk); }
+  .v2-check-draw { stroke-dasharray: 24; stroke-dashoffset: 0; animation: v2-check-draw 380ms var(--ease-silk) both; }
+  .v2-star-twinkle { transform-origin: center; animation: v2-star-twinkle 2.6s ease-in-out infinite; }
+  .v2-star-twinkle-delay { transform-origin: center; animation: v2-star-twinkle 3.2s ease-in-out 0.9s infinite; }
 }
-
-/* Shared enter / exit animation bindings for overlays, popovers, tooltips, sheets, tabs & menus */
-:is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content)[data-state*="open"],
-.v2-tab-panel:is([data-state="active"], :not([data-state])),
-.v2-context-menu,
-.v2-toast-enter,
-.v2-spotlight-enter,
-.v2-pop-in {
-  --rm-a: 100ms;
-  animation: v2-in var(--mi) var(--mi-e) both;
-}
-:is(.v2-dialog-overlay, .v2-dialog-content, .v2-popover-content, .v2-tooltip-content, .v2-sheet-overlay, .v2-sheet-content)[data-state="closed"] {
-  --rm-a: 100ms;
-  animation: v2-out var(--me) var(--me-e) both;
-}
-
-/* Per-primitive motion parameters */
-.v2-dialog-overlay { --mi: 180ms; --me: 120ms; }
-.v2-dialog-content { --mi: 210ms; --me: 110ms; --my: 6px; --ms: 0.03; }
-.v2-popover-content { --mi: 180ms; --md: 5px; --my: -5px; --ms: 0.04; }
-.v2-tooltip-content { --mi: 130ms; --me: 80ms; --md: 3px; --my: -3px; }
-.v2-popover-content,
-.v2-tooltip-content { transform-origin: var(--radix-popper-transform-origin, center); }
-.v2-sheet-overlay { --me: var(--motion-fast); }
-.v2-sheet-content { --mi: var(--motion-slow); --me: 160ms; --me-e: var(--ease-snappy); --md: -100%; --mo: var(--sheet-o); --mx: 100%; }
-.v2-tab-panel { --mi: 120ms; }
-.v2-context-menu { --mi: 160ms; --ms: 0.04; transform-origin: var(--menu-origin, top left); }
-.v2-toast-enter { --my: 10px; --ms: 0.03; }
-.v2-spotlight-enter { --mi: 180ms; --my: -6px; --ms: 0.015; }
-.v2-pop-in { --ms: 0.12; --mi-e: var(--ease-spring-gentle); }
-
-/* Directional offsets for Popover / Tooltip / Sheet (placed after defaults so [data-side] wins) */
-[data-side="top"] { --mx: 0px; --my: var(--md, 0px); }
-[data-side="bottom"] { --mx: 0px; --my: calc(var(--md, 0px) * -1); }
-[data-side="left"] { --mx: var(--md, 0px); --my: 0px; }
-[data-side="right"] { --mx: calc(var(--md, 0px) * -1); --my: 0px; }
-
-/* Countdown & preserved micro-interaction utilities */
-.v2-toast-countdown { transform-origin: left; animation: v2-toast-countdown var(--toast-duration, 4200ms) linear forwards; }
-.v2-ease-silk { transition-timing-function: var(--ease-silk); }
-.v2-check-draw { stroke-dasharray: 24; stroke-dashoffset: 0; animation: v2-check-draw 380ms var(--ease-silk) both; }
-.v2-star-twinkle { transform-origin: center; animation: v2-star-twinkle 2.6s ease-in-out infinite; }
-.v2-star-twinkle-delay { transform-origin: center; animation: v2-star-twinkle 3.2s ease-in-out 0.9s infinite; }
 
 /* Reduced motion: remove translate/scale/spring, retain 100ms opacity transition */
 [data-reduced-motion="true"] { --m-on: 0; --sheet-o: 0; --ease-out-crisp: linear; --ease-snappy: linear; --ease-spring-gentle: linear; }

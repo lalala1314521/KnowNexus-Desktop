@@ -17,12 +17,13 @@ export const PopoverContent = forwardRef<
         ref={ref}
         align={align}
         sideOffset={sideOffset}
+        data-glass-container="true"
         style={{
           transformOrigin: "var(--radix-popover-content-transform-origin)",
           ...style,
         }}
         className={cn(
-          "v2-popover-content v2-glass-surface z-50 rounded-xl p-3 text-[var(--ink-primary)] focus:outline-none",
+          "v2-popover-content v2-glass-surface z-50 rounded-2xl p-3 text-[var(--ink-primary)] focus:outline-none",
           className,
         )}
         {...props}

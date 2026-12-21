@@ -24,8 +24,9 @@ import {
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import type { SearchGroup } from "../../../types";
+import type { SearchGroup, SearchItem } from "../../../types";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { FormatPaperIcon } from "../../components/tactile";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { CompactSelect, type SelectOption } from "../../components/ui/Select";
@@ -37,6 +38,7 @@ import {
   cleanPlainSummary,
   errorMessage,
   formatCompactSourcePath,
+  resolveSourceFormat,
 } from "../../lib/format";
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/search.css";
@@ -82,10 +84,7 @@ function SnippetLine({ segments }: { segments: SnippetSegment[] }) {
     <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
       {segments.map((segment, index) =>
         segment.highlighted ? (
-          <mark
-            key={index}
-            className="rounded bg-[var(--mark-bg)] px-0.5 text-[var(--ink-primary)]"
-          >
+          <mark key={index} className="v2-search-mark">
             {segment.text}
           </mark>
         ) : (
@@ -94,6 +93,42 @@ function SnippetLine({ segments }: { segments: SnippetSegment[] }) {
       )}
     </p>
   );
+}
+
+const KNOWN_SOURCE_FORMAT_TOKENS = new Set([
+  "PDF",
+  "MD",
+  "MARKDOWN",
+  "DOC",
+  "DOCX",
+  "WEB",
+  "URL",
+  "HTML",
+  "HTM",
+  "TXT",
+  "RST",
+  "CODE",
+  "PY",
+  "TS",
+  "TSX",
+  "JS",
+  "JSON",
+  "IPYNB",
+]);
+
+function inferSearchSourceFormat(item: SearchItem): string {
+  const sub = (item.subtitle || "").trim();
+  if (/^https?:\/\//i.test(sub)) return "WEB";
+  const upperSub = sub.toUpperCase();
+  if (KNOWN_SOURCE_FORMAT_TOKENS.has(upperSub)) return upperSub;
+  const resolved = resolveSourceFormat({
+    type: "",
+    source_name: sub,
+    title: item.title,
+  });
+  if (resolved && resolved !== "TXT") return resolved;
+  if (item.snippets.some((snippet) => typeof snippet.page === "number")) return "PDF";
+  return "TXT";
 }
 
 function SearchResultRow({
@@ -121,28 +156,25 @@ function SearchResultRow({
       ref={buttonRef}
       type="button"
       onClick={onOpen}
+      data-active={active ? "true" : "false"}
       aria-current={active ? "true" : undefined}
       title="Enter 打开 · Ctrl + Enter 在新窗口打开"
-      style={{ animationDelay: `${Math.min(Math.max(index, 0), 8) * 32}ms` }}
-      className={cn(
-        "v2-search-row-enter w-full text-left rounded-xl border px-3.5 py-3",
-        active
-          ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-          : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]",
-      )}
+      style={{ animationDelay: `${Math.min(Math.max(index, 0), 8) * 26}ms` }}
+      className="v2-search-row-enter"
     >
-      <div className="flex items-start gap-3">
-        <span
-          className={cn(
-            "mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg",
-            active
-              ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-              : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)]",
-          )}
-          aria-hidden="true"
-        >
-          <Icon className="h-3.5 w-3.5" />
-        </span>
+      <div className="flex items-start gap-3.5">
+        {entry.type === "source" ? (
+          <FormatPaperIcon format={inferSearchSourceFormat(item)} className="mt-0.5" />
+        ) : (
+          <span
+            data-kind={entry.type}
+            data-active={active ? "true" : "false"}
+            className="v2-search-entity-badge mt-0.5"
+            aria-hidden="true"
+          >
+            <Icon className="h-4 w-4" />
+          </span>
+        )}
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2 min-w-0">
             <span className="truncate text-sm font-semibold text-[var(--ink-primary)]">
@@ -176,7 +208,12 @@ function SearchResultRow({
             </p>
           ) : null}
         </span>
-        <span className="mt-0.5 shrink-0 text-xs text-[var(--ink-muted)]">
+        <span
+          className={cn(
+            "mt-0.5 shrink-0 text-xs transition-colors",
+            active ? "font-medium text-[var(--accent)]" : "text-[var(--ink-muted)]",
+          )}
+        >
           {active ? "Enter ↵" : SEARCH_TYPE_LABELS[entry.type]}
         </span>
       </div>
@@ -199,6 +236,7 @@ export default function SearchPage() {
   const [sortBy, setSortBy] = useState<"relevance" | "title" | "updated">("relevance");
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [recentSearches, setRecentSearches] = useState<string[]>(() => readRecentSearches());
+  const [scrolled, setScrolled] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -526,6 +564,7 @@ export default function SearchPage() {
       <DesktopPageHeader
         title="全文检索"
         backTo="/"
+        scrolled={scrolled}
         actions={
           <span className="hidden sm:inline text-xs text-[var(--ink-muted)]">
             Ctrl K 唤出命令面板
@@ -533,13 +572,20 @@ export default function SearchPage() {
         }
       />
 
-      <div className="flex-1 min-h-0 overflow-y-auto">
-        <div className="mx-auto w-full max-w-4xl px-5 py-6 sm:px-8 space-y-5">
-          <div className="space-y-3">
+      <div
+        className="flex-1 min-h-0 overflow-y-auto"
+        onScroll={(e) => {
+          const next = e.currentTarget.scrollTop > 8;
+          setScrolled((prev) => (prev === next ? prev : next));
+        }}
+      >
+        <div className="mx-auto w-full max-w-4xl px-5 py-6 sm:px-8 space-y-6">
+          <div className="space-y-3.5">
             <div
               role="search"
+              data-glass-container="true"
               aria-label="检索资料、随记、划线、白板与空间"
-              className="v2-glass-island flex h-12 items-center gap-2.5 rounded-full px-4"
+              className="v2-glass-bar v2-search-bar"
             >
               <Search className="h-4 w-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
               <input
@@ -560,61 +606,62 @@ export default function SearchPage() {
                   type="button"
                   onClick={clearQuery}
                   aria-label="清空搜索关键词"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               ) : (
-                <kbd className="hidden shrink-0 rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-xs text-[var(--ink-muted)] sm:inline-flex">
+                <kbd className="v2-search-kbd hidden shrink-0 sm:inline-flex">
                   ESC
                 </kbd>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="v2-search-controls">
+              <div className="v2-search-tabs-row">
                 <AnimatedTabs<SearchType | "all">
                   value={activeTypeTab}
                   onValueChange={selectTypeTab}
                   items={filterTabItems}
                   ariaLabel="按结果类型筛选"
-                  className="max-w-full overflow-x-auto"
                 />
                 {typeFilter.length > 1 ? (
                   <button
                     type="button"
                     onClick={() => selectTypeTab("all")}
-                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium tabular-nums"
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium tabular-nums"
                   >
                     <span>已筛选 {typeFilter.length} 类</span>
                     <X className="h-3 w-3" />
                   </button>
                 ) : null}
+              </div>
 
+              <div className="v2-search-filters-row">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <CompactSelect<string>
                     value={spaceId}
                     onValueChange={selectSpace}
                     options={spaceOptions}
                     ariaLabel="按专题空间筛选"
-                    className="h-8 w-auto min-w-28 max-w-44 px-2.5 text-xs"
+                    className="h-8 w-auto min-w-24 max-w-40 px-2.5 text-xs rounded-full bg-[var(--bg-subtle)] border-transparent hover:border-[var(--border-default)]"
                   />
                   <CompactSelect<SearchTimeRange>
                     value={timeRange}
                     onValueChange={selectTimeRange}
                     options={SEARCH_TIME_RANGE_OPTIONS}
                     ariaLabel="按时间范围筛选"
-                    className="h-8 w-auto min-w-24 px-2.5 text-xs"
+                    className="h-8 w-auto min-w-24 px-2.5 text-xs rounded-full bg-[var(--bg-subtle)] border-transparent hover:border-[var(--border-default)]"
                   />
                   <button
                     type="button"
                     onClick={toggleTitleOnly}
                     aria-pressed={titleOnly}
                     className={cn(
-                      "inline-flex h-8 items-center gap-1 rounded-full border px-3 text-xs font-medium transition-colors",
+                      "inline-flex h-8 items-center gap-1 rounded-full px-3 text-xs font-medium transition-colors",
                       titleOnly
-                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]",
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                     )}
                   >
                     <span>仅搜标题</span>
@@ -631,33 +678,33 @@ export default function SearchPage() {
                     </button>
                   ) : null}
                 </div>
-              </div>
 
-              {hasQuery ? (
-                <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)] text-xs">
-                  {(
-                    [
-                      { id: "relevance", label: "相关度" },
-                      { id: "title", label: "名称" },
-                      { id: "updated", label: "最近更新" },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setSortBy(opt.id)}
-                      className={cn(
-                        "h-6 px-2 rounded-md transition-colors",
-                        sortBy === opt.id
-                          ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
-                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
-                      )}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
+                {hasQuery ? (
+                  <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)] text-xs">
+                    {(
+                      [
+                        { id: "relevance", label: "相关度" },
+                        { id: "title", label: "名称" },
+                        { id: "updated", label: "最近更新" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSortBy(opt.id)}
+                        className={cn(
+                          "h-6 px-2.5 rounded-full transition-colors",
+                          sortBy === opt.id
+                            ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                            : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--ink-muted)]">
@@ -749,10 +796,13 @@ export default function SearchPage() {
           ) : null}
 
           {loadingFirstPage ? (
-            <div className="space-y-2.5" aria-hidden="true">
-              {[0, 1, 2, 3].map((index) => (
-                <div key={index} className="h-24 rounded-xl v2-skeleton" />
-              ))}
+            <div
+              role="status"
+              aria-live="polite"
+              className="v2-search-loading-panel"
+            >
+              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)] shrink-0" aria-hidden="true" />
+              <span className="text-xs text-[var(--ink-muted)]">正在全文检索知识库…</span>
             </div>
           ) : null}
 
@@ -816,7 +866,7 @@ export default function SearchPage() {
                 const groupCount = data?.counts[group.type] ?? group.items.length;
                 return (
                   <section key={group.type} aria-labelledby={`search-group-${group.type}`}>
-                    <div className="mb-2 flex items-center gap-2 px-1">
+                    <div className="mb-1.5 flex items-center gap-2 px-1">
                       <Icon className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
                       <h2
                         id={`search-group-${group.type}`}
@@ -824,11 +874,11 @@ export default function SearchPage() {
                       >
                         {SEARCH_TYPE_LABELS[group.type]}
                       </h2>
-                      <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-xs tabular-nums text-[var(--ink-muted)]">
+                      <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] tabular-nums text-[var(--ink-muted)]">
                         {groupCount}
                       </span>
                     </div>
-                    <div className="space-y-2">
+                    <div className="v2-search-group-list">
                       {group.items.map((item) => {
                         const entry: SearchResultEntry = { type: group.type, item };
                         const index = entryIndexByKey.get(searchEntryKey(entry)) ?? -1;

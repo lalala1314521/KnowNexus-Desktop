@@ -11,11 +11,13 @@ export const SelectTrigger = forwardRef<
   HTMLButtonElement,
   ComponentPropsWithoutRef<typeof RadixSelect.Trigger>
 >(function SelectTrigger({ className, children, ...props }, ref) {
+  const hasWidthClass = /\b(!?w-|min-w-)/.test(className ?? "");
   return (
     <RadixSelect.Trigger
       ref={ref}
       className={cn(
-        "v2-pressable inline-flex h-9 w-full items-center justify-between gap-2 px-3 rounded-lg bg-[var(--bg-surface)] text-[var(--ink-primary)] border border-[var(--border-default)] text-sm shadow-xs hover:border-[var(--border-strong)] disabled:opacity-50 disabled:pointer-events-none select-none",
+        "v2-pressable inline-flex h-9 items-center justify-between gap-2 px-3 rounded-xl bg-[var(--bg-surface)] text-[var(--ink-primary)] border border-[var(--border-default)] text-sm shadow-xs hover:border-[var(--border-strong)] disabled:opacity-50 disabled:pointer-events-none select-none",
+        !hasWidthClass && "w-full",
         className,
       )}
       {...props}
@@ -41,18 +43,19 @@ export const SelectContent = forwardRef<
         ref={ref}
         position={position}
         sideOffset={sideOffset}
+        data-glass-container="true"
         style={{
           transformOrigin: "var(--radix-select-content-transform-origin)",
           ...style,
         }}
         className={cn(
-          "v2-popover-content v2-glass-surface z-50 overflow-hidden rounded-xl text-[var(--ink-primary)] focus:outline-none",
+          "v2-popover-content v2-glass-surface z-50 overflow-hidden rounded-2xl text-[var(--ink-primary)] focus:outline-none",
           className,
         )}
         {...props}
       >
         <RadixSelect.Viewport
-          className="p-1 overflow-y-auto"
+          className="p-1.5 overflow-y-auto"
           style={
             position === "popper"
               ? {
@@ -77,7 +80,7 @@ export const SelectItem = forwardRef<
     <RadixSelect.Item
       ref={ref}
       className={cn(
-        "relative flex items-center gap-2 pl-7 pr-2 py-1.5 text-sm rounded-lg outline-none select-none cursor-pointer text-[var(--ink-primary)] transition-colors focus:bg-[var(--bg-hover)] data-[disabled]:opacity-40 data-[disabled]:pointer-events-none",
+        "relative flex items-center gap-2 pl-7 pr-2.5 py-1.5 text-sm rounded-lg outline-none select-none cursor-pointer text-[var(--ink-primary)] transition-colors focus:bg-[var(--bg-hover)] data-[disabled]:opacity-40 data-[disabled]:pointer-events-none",
         className,
       )}
       {...props}
@@ -99,7 +102,7 @@ export const SelectLabel = forwardRef<
   return (
     <RadixSelect.Label
       ref={ref}
-      className={cn("px-2 py-1 text-xs font-medium text-[var(--ink-muted)]", className)}
+      className={cn("px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)]", className)}
       {...props}
     />
   );

@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   FileText,
   Group,
@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
-import { cn } from "../../lib/cn";
+import { attachElasticGlass } from "../../components/tactile/optics";
 
 export type BoardToolDockProps = {
   drawingActive: boolean;
@@ -70,6 +70,17 @@ export const BoardToolDock = memo(function BoardToolDock({
   onExportPoster,
 }: BoardToolDockProps) {
   const [moreOpen, setMoreOpen] = useState(false);
+  const dockRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const dock = dockRef.current;
+    if (!dock) return;
+    const buttons = Array.from(dock.querySelectorAll<HTMLElement>(".v2-board-dock-btn"));
+    const cleanups = buttons.map((btn) => attachElasticGlass(btn, { strength: 2.8, maxScale: 1.07 }));
+    return () => {
+      for (const off of cleanups) off();
+    };
+  }, []);
 
   const runMoreAction = (fn: () => void) => {
     setMoreOpen(false);
@@ -77,7 +88,12 @@ export const BoardToolDock = memo(function BoardToolDock({
   };
 
   return (
-    <aside aria-label="线索白板工具坞" className="v2-glass-island v2-board-dock">
+    <aside
+      ref={dockRef}
+      aria-label="线索白板工具坞"
+      data-glass-container="true"
+      className="v2-glass-bar v2-board-dock absolute"
+    >
       {/* 1. Create sticky / free note card */}
       <SimpleTooltip label="新建随记卡片（双击空白或按 N）" side="right">
         <button
@@ -137,7 +153,7 @@ export const BoardToolDock = memo(function BoardToolDock({
         </button>
       </SimpleTooltip>
 
-      <span className="h-px w-5 bg-[var(--border-default)] mx-auto my-0.5" aria-hidden="true" />
+      <span className="v2-board-dock-sep" aria-hidden="true" />
 
       {/* 5. Compact stacked Undo / Redo pair */}
       <div className="v2-board-dock-pair" role="group" aria-label="撤销与重做">
@@ -153,7 +169,7 @@ export const BoardToolDock = memo(function BoardToolDock({
             <Undo2 className="h-3.5 w-3.5" />
           </button>
         </SimpleTooltip>
-        <span className="h-px w-4 bg-[var(--border-default)] mx-auto" aria-hidden="true" />
+        <span className="v2-board-dock-pair-sep" aria-hidden="true" />
         <SimpleTooltip label="重做 (Ctrl+Y / Ctrl+Shift+Z)" side="right">
           <button
             type="button"
@@ -168,35 +184,32 @@ export const BoardToolDock = memo(function BoardToolDock({
         </SimpleTooltip>
       </div>
 
-      <span className="h-px w-5 bg-[var(--border-default)] mx-auto my-0.5" aria-hidden="true" />
+      <span className="v2-board-dock-sep" aria-hidden="true" />
 
       {/* 6. More Tools progressive disclosure popover */}
       <Popover open={moreOpen} onOpenChange={setMoreOpen}>
-        <SimpleTooltip label="更多工具（分组、卡片栈、整理排版与导出）" side="right" disabled={moreOpen}>
-          <PopoverTrigger asChild>
-            <button
-              type="button"
-              title="更多工具"
-              aria-label="更多工具"
-              aria-expanded={moreOpen}
-              data-active={moreOpen}
-              className="v2-pressable v2-board-dock-btn"
-            >
-              <MoreHorizontal className="h-4 w-4" />
-            </button>
-          </PopoverTrigger>
-        </SimpleTooltip>
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            title="更多工具（分组、卡片栈、整理排版与导出）"
+            aria-label="更多工具（分组、卡片栈、整理排版与导出）"
+            aria-expanded={moreOpen}
+            data-active={moreOpen}
+            className="v2-pressable v2-board-dock-btn"
+          >
+            <MoreHorizontal className="h-4 w-4" />
+          </button>
+        </PopoverTrigger>
 
         <PopoverContent
           side="right"
           align="end"
-          sideOffset={10}
+          sideOffset={12}
           collisionPadding={12}
-          className="w-52 p-1.5 rounded-2xl space-y-1"
+          style={{ padding: 6 }}
+          className="v2-board-more-popover w-56 space-y-0.5"
         >
-          <p className="px-2 pt-1 pb-0.5 text-[10px] font-medium tracking-wide text-[var(--ink-muted)]">
-            结构元素
-          </p>
+          <p className="v2-board-more-heading">结构元素</p>
           {onRequestAddNode ? (
             <button
               type="button"
@@ -237,9 +250,7 @@ export const BoardToolDock = memo(function BoardToolDock({
 
           <div className="h-px bg-[var(--border-default)] my-1" role="separator" />
 
-          <p className="px-2 pt-0.5 pb-0.5 text-[10px] font-medium tracking-wide text-[var(--ink-muted)]">
-            排版与视图
-          </p>
+          <p className="v2-board-more-heading">排版与视图</p>
           <button
             type="button"
             onClick={() => runMoreAction(onRequestAutoLayout)}
@@ -268,13 +279,11 @@ export const BoardToolDock = memo(function BoardToolDock({
 
           <div className="h-px bg-[var(--border-default)] my-1" role="separator" />
 
-          <p className="px-2 pt-0.5 pb-0.5 text-[10px] font-medium tracking-wide text-[var(--ink-muted)]">
-            导出
-          </p>
+          <p className="v2-board-more-heading">导出</p>
           <button
             type="button"
             onClick={() => runMoreAction(onExportStructuredNote)}
-            className={cn("v2-board-more-item")}
+            className="v2-board-more-item"
           >
             <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--ink-secondary)]" />
             <span className="flex-1 text-left">导出为结构化笔记</span>
@@ -282,7 +291,7 @@ export const BoardToolDock = memo(function BoardToolDock({
           <button
             type="button"
             onClick={() => runMoreAction(onExportPoster)}
-            className={cn("v2-board-more-item")}
+            className="v2-board-more-item"
           >
             <ImageDown className="h-3.5 w-3.5 shrink-0 text-[var(--ink-secondary)]" />
             <span className="flex-1 text-left">导出水彩海报</span>

@@ -1,0 +1,1222 @@
+/* ==========================================================================
+   KnowNexus Tactile Optical Design System (Lazy Route-Scoped Stylesheet)
+   - Strictly scoped to `@layer components` with zero important overrides
+   - Consolidated GlassFolder + Customizer + Suction Drop, Paper Badges,
+     Ex-Libris Seal, Minimalist Table, LiquidGlassDock, Bookmark Strip,
+     FrostedPageSpine, CompareClasp, Citation Lens, Note Deck, Vernier Track.
+   ========================================================================== */
+
+@keyframes knFolderGulp {
+  0% { transform: scale(1); }
+  38% { transform: translateY(-7px) scale(1.08, 0.94); }
+  70% { transform: translateY(-2px) scale(0.97, 1.03); }
+  100% { transform: scale(1); }
+}
+
+@keyframes knSpringRingFill {
+  to { stroke-dashoffset: 0; }
+}
+
+@layer components {
+  /* ── 1. Frosted 3D Glass Folder (Consolidated — Single Source of Truth) ─── */
+  .kn-folder-shelf {
+    position: relative;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 20px 18px;
+    padding: 6px 2px 14px;
+  }
+
+  .kn-folder-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-width: 0;
+    padding: 8px 6px 6px;
+    border-radius: var(--r-panel);
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    user-select: none;
+    text-align: center;
+    --folder-size: 138px;
+    --folder-ease: cubic-bezier(0.21, 1.38, 0.34, 1);
+    --tilt-x: 0deg;
+    --tilt-y: 0deg;
+    --gx: 50%;
+    --gy: 0%;
+    --tone: #6b829b;
+    transition: background-color 180ms ease;
+  }
+
+  .kn-folder-card[data-size="sm"] {
+    --folder-size: 118px;
+  }
+
+  .kn-folder-card[data-size="lg"] {
+    --folder-size: 158px;
+  }
+
+  .kn-folder-card[data-variant="directory"] {
+    --tone: #687f98;
+  }
+
+  [data-theme="dark"] .kn-folder-card[data-variant="directory"] {
+    --tone: #7b96b4;
+  }
+
+  .kn-folder-card:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .kn-folder-card[data-drop-target="true"] {
+    background: var(--accent-soft);
+  }
+
+  .kn-folder-body {
+    width: var(--folder-size);
+    aspect-ratio: 1 / 0.77;
+    position: relative;
+    display: block;
+    isolation: isolate;
+    --t: var(--tone);
+    --pale: color-mix(in srgb, var(--t) 42%, #ffffff);
+    --deep: color-mix(in srgb, var(--t) 76%, #10243d);
+    transition: transform 0.44s var(--folder-ease);
+    transform: perspective(760px) rotateY(var(--tilt-y)) rotateX(var(--tilt-x));
+  }
+
+  [data-theme="dark"] .kn-folder-body {
+    --pale: color-mix(in srgb, var(--t) 55%, #dbe8f8);
+    --deep: color-mix(in srgb, var(--t) 70%, #091321);
+  }
+
+  .kn-folder-body::before {
+    content: "";
+    z-index: -1;
+    position: absolute;
+    left: 5%;
+    bottom: -5%;
+    height: 12%;
+    width: 90%;
+    background: color-mix(in srgb, var(--deep) 44%, transparent);
+    filter: blur(7px);
+    border-radius: 50%;
+    transition: opacity 0.35s ease, transform 0.44s var(--folder-ease);
+  }
+
+  [data-theme="dark"] .kn-folder-body::before {
+    background: rgba(0, 0, 0, 0.52);
+  }
+
+  .kn-folder-back {
+    position: absolute;
+    inset: 3% 3% 2%;
+    border-radius: 9% / 12%;
+    background: linear-gradient(180deg, #e2e4e9, #cfd2d9);
+    clip-path: polygon(
+      0 0,
+      34% 0,
+      37% 1%,
+      44% 10%,
+      47% 11%,
+      93% 11%,
+      96% 12%,
+      99% 15%,
+      100% 19%,
+      100% 100%,
+      0 100%
+    );
+  }
+
+  [data-theme="dark"] .kn-folder-back {
+    background: linear-gradient(180deg, #32353d, #24262c);
+  }
+
+  .kn-folder-back::after {
+    content: "";
+    position: absolute;
+    inset: 11% 0 0;
+    border-radius: 8% 9% 7% 7% / 12%;
+    background: linear-gradient(180deg, #d7dae0, #c9cdd5);
+  }
+
+  [data-theme="dark"] .kn-folder-back::after {
+    background: linear-gradient(180deg, #2b2e35, #1f2127);
+  }
+
+  /* Miniature paper sheets peeking from inside */
+  .kn-folder-paper {
+    position: absolute;
+    border-radius: 6px;
+    background: #ffffff;
+    color: #243244;
+    box-shadow:
+      0 0 1px rgba(20, 34, 54, 0.24),
+      0 3px 7px rgba(20, 34, 54, 0.18);
+    transition: transform 0.48s var(--folder-ease);
+    overflow: hidden;
+    text-align: left;
+    padding: 6px 7px;
+  }
+
+  [data-theme="dark"] .kn-folder-paper {
+    background: #232a36;
+    color: #dce4f0;
+    box-shadow:
+      0 0 1px rgba(255, 255, 255, 0.14),
+      0 4px 10px rgba(0, 0, 0, 0.45);
+  }
+
+  .kn-folder-paper.one {
+    width: 72%;
+    height: 70%;
+    top: 15%;
+    left: 8%;
+    transform: rotate(-5.5deg);
+    background: linear-gradient(125deg, #ffffff, #f2f6fb);
+  }
+
+  [data-theme="dark"] .kn-folder-paper.one {
+    background: linear-gradient(125deg, #272f3d, #1f2633);
+  }
+
+  .kn-folder-paper.two {
+    width: 66%;
+    height: 70%;
+    right: 7%;
+    top: 6%;
+    transform: rotate(6.5deg);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    border-top: 7px solid var(--tone);
+  }
+
+  .kn-folder-paper.three {
+    width: 60%;
+    height: 60%;
+    left: 19%;
+    top: 19%;
+    transform: rotate(1deg);
+    opacity: 0.84;
+  }
+
+  .kn-folder-paper-chip {
+    display: inline-flex;
+    align-items: center;
+    width: fit-content;
+    height: 13px;
+    padding: 0 4px;
+    border-radius: 3px;
+    font-size: 8px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    line-height: 1;
+  }
+
+  .kn-folder-paper-title {
+    font-size: 8.5px;
+    line-height: 1.25;
+    font-weight: 600;
+    color: inherit;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .kn-folder-paper-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-top: 2px;
+    opacity: 0.32;
+  }
+
+  .kn-folder-paper-lines span {
+    display: block;
+    height: 2.5px;
+    border-radius: 2px;
+    background: currentColor;
+  }
+
+  .kn-folder-paper-prog {
+    margin-top: auto;
+    height: 2.5px;
+    width: 100%;
+    border-radius: 2px;
+    background: rgba(120, 124, 134, 0.2);
+    overflow: hidden;
+  }
+
+  .kn-folder-paper-prog em {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--tone);
+  }
+
+  /* Translucent frosted glass flap */
+  .kn-folder-flap {
+    position: absolute;
+    inset: 29% 0 0;
+    border-radius: 10% 10% 11% 11% / 16% 16% 18% 18%;
+    transform-origin: 50% 100%;
+    transform: perspective(430px) rotateX(-10deg);
+    transition: transform 0.44s var(--folder-ease), box-shadow 0.25s ease;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background:
+      radial-gradient(ellipse 80% 70% at var(--gx) var(--gy), rgba(255, 255, 255, 0.92), transparent 72%),
+      linear-gradient(
+        180deg,
+        rgba(255, 255, 255, 0.64) 0%,
+        color-mix(in srgb, var(--t) 11%, rgba(246, 247, 250, 0.88)) 52%,
+        rgba(255, 255, 255, 0.94) 100%
+      );
+    backdrop-filter: blur(11px) saturate(135%);
+    -webkit-backdrop-filter: blur(11px) saturate(135%);
+    box-shadow:
+      inset 0 1.4px 1.2px rgba(255, 255, 255, 0.98),
+      inset 0 -2px 5px rgba(17, 20, 26, 0.06),
+      0 0 0 0.75px rgba(17, 20, 26, 0.06),
+      0 6px 16px -6px rgba(17, 20, 26, 0.12);
+  }
+
+  [data-theme="dark"] .kn-folder-flap {
+    background:
+      radial-gradient(ellipse 80% 70% at var(--gx) var(--gy), rgba(255, 255, 255, 0.15), transparent 72%),
+      linear-gradient(
+        180deg,
+        rgba(48, 51, 58, 0.6) 0%,
+        color-mix(in srgb, var(--t) 16%, rgba(32, 34, 40, 0.8)) 54%,
+        rgba(28, 30, 35, 0.92) 100%
+      );
+    box-shadow:
+      inset 0 1px 1px rgba(255, 255, 255, 0.24),
+      inset 0 -3px 6px rgba(0, 0, 0, 0.45),
+      0 0 0 0.75px rgba(255, 255, 255, 0.08),
+      0 8px 20px -6px rgba(0, 0, 0, 0.55);
+  }
+
+  .kn-folder-flap::before {
+    content: "";
+    position: absolute;
+    inset: 3px;
+    border-radius: inherit;
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.26), transparent 36%, transparent 72%, rgba(255, 255, 255, 0.14));
+    border-bottom: 1px solid rgba(255, 255, 255, 0.32);
+    pointer-events: none;
+  }
+
+  .kn-folder-glyph {
+    width: 22%;
+    height: auto;
+    color: color-mix(in srgb, var(--t) 72%, var(--ink-secondary));
+    opacity: 0.85;
+  }
+
+  [data-theme="dark"] .kn-folder-glyph {
+    color: rgba(255, 255, 255, 0.84);
+  }
+
+  .kn-folder-count-pill {
+    position: absolute;
+    right: 8px;
+    bottom: 7px;
+    height: 17px;
+    min-width: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-pill);
+    background: color-mix(in srgb, var(--t) 14%, transparent);
+    color: color-mix(in srgb, var(--t) 85%, var(--ink-primary));
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 17px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  [data-theme="dark"] .kn-folder-count-pill {
+    background: rgba(255, 255, 255, 0.14);
+    color: #f2f3f5;
+  }
+
+  .kn-folder-card:is(:hover, :focus-visible, [aria-expanded="true"], [data-drop-target="true"]) .kn-folder-body {
+    transform: perspective(760px) translateY(-5px) rotateY(var(--tilt-y)) rotateX(var(--tilt-x));
+  }
+
+  .kn-folder-card:is(:hover, :focus-visible, [aria-expanded="true"], [data-drop-target="true"]) .kn-folder-flap {
+    transform: perspective(420px) rotateX(-27deg) scaleX(1.015);
+  }
+
+  .kn-folder-card[data-drop-target="true"] .kn-folder-flap {
+    transform: perspective(420px) rotateX(-34deg) scaleX(1.03);
+    box-shadow:
+      inset 0 0 0 1.5px rgba(255, 255, 255, 0.95),
+      0 0 0 3px color-mix(in srgb, var(--t) 42%, transparent);
+  }
+
+  .kn-folder-card.is-spring-hover .kn-folder-flap {
+    transform: perspective(430px) rotateX(-35deg) scaleX(1.03);
+    box-shadow:
+      inset 0 0 0 1.8px var(--tone),
+      0 0 0 4px color-mix(in srgb, var(--tone) 28%, transparent);
+  }
+
+  .kn-folder-card.is-gulping .kn-folder-body {
+    animation: knFolderGulp 420ms var(--ease-snappy);
+  }
+
+  .kn-folder-card:is(:hover, :focus-visible, [aria-expanded="true"], [data-drop-target="true"]) .kn-folder-paper.one {
+    transform: translate(-3%, -15%) rotate(-11deg);
+  }
+
+  .kn-folder-card:is(:hover, :focus-visible, [aria-expanded="true"], [data-drop-target="true"]) .kn-folder-paper.two {
+    transform: translate(4%, -16%) rotate(11.5deg);
+  }
+
+  .kn-folder-card:is(:hover, :focus-visible, [aria-expanded="true"], [data-drop-target="true"], .is-spring-hover) .kn-folder-paper.three {
+    transform: translate(0, -22%) rotate(-2deg);
+  }
+
+  /* Finder 620ms spring-loaded auto-open radial ring (exact 620ms alignment) */
+  .kn-folder-spring-ring {
+    position: absolute;
+    width: 46px;
+    height: 46px;
+    transform: rotate(-90deg);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 4;
+  }
+
+  .kn-folder-spring-ring circle {
+    fill: none;
+    stroke: var(--tone);
+    stroke-width: 2.6;
+    stroke-linecap: round;
+    stroke-dasharray: 126;
+    stroke-dashoffset: 126;
+  }
+
+  .kn-folder-card.is-spring-hover .kn-folder-spring-ring {
+    opacity: 1;
+  }
+
+  .kn-folder-card.is-spring-hover .kn-folder-spring-ring circle {
+    animation: knSpringRingFill 620ms linear forwards;
+  }
+
+  .kn-folder-label {
+    margin-top: 12px;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--ink-primary);
+    max-width: 96%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition: color 150ms ease;
+  }
+
+  .kn-folder-card:hover .kn-folder-label {
+    color: var(--accent);
+  }
+
+  .kn-folder-meta {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+    max-width: 96%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .kn-folder-quick-actions {
+    position: absolute;
+    top: 4px;
+    right: 6px;
+    z-index: 6;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0;
+    transform: translateY(-2px);
+    transition: opacity 150ms ease, transform 150ms ease;
+  }
+
+  .kn-folder-card:is(:hover, :focus-within) .kn-folder-quick-actions {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  /* Folder Tahoe Customizer Popover & Suction Drop Ghost */
+  .kn-folder-customizer {
+    position: fixed;
+    z-index: 160;
+    padding: 14px;
+    border-radius: var(--r-shell);
+    min-width: 272px;
+  }
+
+  .kn-afc-header {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 12px;
+  }
+
+  .kn-afc-header strong {
+    font-size: 13px;
+    color: var(--ink-primary);
+  }
+
+  .kn-afc-header span {
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+
+  .kn-afc-section {
+    margin-bottom: 12px;
+  }
+
+  .kn-afc-section:last-child {
+    margin-bottom: 0;
+  }
+
+  .kn-afc-section label {
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    margin-bottom: 7px;
+  }
+
+  .kn-afc-colors {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 6px;
+  }
+
+  .kn-afc-swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: var(--r-pill);
+    border: 2px solid transparent;
+    padding: 2px;
+    cursor: pointer;
+    background: transparent;
+    transition: transform 220ms var(--ease-snappy);
+  }
+
+  .kn-afc-swatch span {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: var(--r-pill);
+  }
+
+  .kn-afc-swatch:hover {
+    transform: scale(1.16);
+  }
+
+  .kn-afc-swatch[aria-pressed="true"] {
+    border-color: var(--ink-primary);
+    transform: scale(1.12);
+  }
+
+  .kn-afc-symbols {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 6px;
+  }
+
+  .kn-afc-sym-btn {
+    height: 36px;
+    border-radius: var(--r-control);
+    border: 1px solid transparent;
+    background: var(--glass-track);
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    transition: transform 220ms var(--ease-snappy), border-color 160ms ease, color 160ms ease;
+  }
+
+  .kn-afc-sym-btn:hover {
+    color: var(--ink-primary);
+    transform: scale(1.06);
+  }
+
+  .kn-afc-sym-btn[aria-pressed="true"] {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .kn-af-suction-card {
+    position: fixed;
+    z-index: 999;
+    width: 96px;
+    padding: 6px 7px;
+    border-radius: var(--r-item);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    transition: transform 420ms cubic-bezier(0.32, 0, 0.18, 1), opacity 380ms ease;
+  }
+
+  .kn-af-suction-card span {
+    width: fit-content;
+    padding: 1px 4px;
+    border-radius: 3px;
+    font-size: 8px;
+    font-weight: 800;
+    color: #fff;
+  }
+
+  .kn-af-suction-card em {
+    font-style: normal;
+    font-size: 9px;
+    font-weight: 600;
+    color: var(--ink-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .kn-af-suction-card.is-sucking {
+    transform: translateY(72px) scale(0.38) rotate(8deg);
+    opacity: 0;
+  }
+
+  /* ── 2. Folded-Corner Paper Format Badge ────────────────────────────────── */
+  .kn-paper-badge {
+    position: relative;
+    width: 30px;
+    height: 36px;
+    border-radius: 5px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    display: inline-flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    padding-bottom: 4px;
+    flex-shrink: 0;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  [data-theme="dark"] .kn-paper-badge {
+    background: #202530;
+    border-color: rgba(255, 255, 255, 0.14);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+  }
+
+  .kn-paper-badge::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 9px;
+    height: 9px;
+    background: linear-gradient(225deg, var(--bg-subtle) 48%, var(--border-strong) 50%, var(--bg-surface) 54%);
+    border-bottom-left-radius: 2px;
+  }
+
+  .kn-paper-badge-strip {
+    width: 24px;
+    height: 12px;
+    border-radius: 2.5px;
+    font-size: 7.5px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    line-height: 12px;
+    text-align: center;
+    color: #ffffff;
+  }
+
+  .kn-paper-badge-lines {
+    position: absolute;
+    top: 7px;
+    left: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+    opacity: 0.24;
+  }
+
+  .kn-paper-badge-lines span {
+    display: block;
+    height: 1.5px;
+    border-radius: 1px;
+    background: var(--ink-secondary);
+  }
+
+  /* ── 3. Three-State Reading Status Pill ─────────────────────────────────── */
+  .kn-status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    line-height: 1;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .kn-status-badge[data-state="reading"] {
+    color: var(--ink-primary);
+  }
+
+  .kn-status-badge[data-state="done"] {
+    color: var(--ink-secondary);
+  }
+
+  /* ── 4. Translucent Wax-Glass Ex-Libris Seal ────────────────────────────── */
+  .kn-exlibris-seal {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    border-radius: var(--r-pill);
+    border: 1px solid rgba(196, 82, 54, 0.36);
+    background:
+      radial-gradient(circle at 30% 25%, rgba(255, 240, 228, 0.56), transparent 64%),
+      linear-gradient(145deg, rgba(212, 92, 62, 0.16), rgba(182, 62, 42, 0.24));
+    color: #b43e28;
+    box-shadow:
+      inset 0 1px 1px rgba(255, 255, 255, 0.65),
+      0 1px 3px rgba(170, 56, 36, 0.14);
+    transform: rotate(-3deg);
+    transition: transform 220ms cubic-bezier(0.22, 1.35, 0.36, 1), box-shadow 200ms ease;
+    cursor: pointer;
+  }
+
+  [data-theme="dark"] .kn-exlibris-seal {
+    border-color: rgba(242, 128, 96, 0.44);
+    background:
+      radial-gradient(circle at 30% 25%, rgba(255, 210, 190, 0.22), transparent 64%),
+      linear-gradient(145deg, rgba(226, 102, 72, 0.22), rgba(168, 56, 38, 0.32));
+    color: #f6a087;
+    box-shadow:
+      inset 0 1px 1px rgba(255, 255, 255, 0.18),
+      0 2px 6px rgba(0, 0, 0, 0.35);
+  }
+
+  .kn-exlibris-seal:hover {
+    transform: rotate(0deg) scale(1.06);
+    box-shadow:
+      inset 0 1px 1px rgba(255, 255, 255, 0.78),
+      0 3px 10px rgba(180, 62, 40, 0.22);
+  }
+
+  .kn-exlibris-seal[data-size="sm"] {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .kn-exlibris-seal[data-size="icon"] {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+  }
+
+  /* ── 5. Minimalist 4-Column Desktop Source Table ────────────────────────── */
+  .kn-minimal-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+  }
+
+  .kn-minimal-table-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 118px 118px 84px;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    background: var(--bg-subtle);
+    color: var(--ink-muted);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .kn-minimal-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 118px 118px 84px;
+    align-items: center;
+    gap: 12px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border-default);
+    transition: background-color 140ms ease;
+    cursor: pointer;
+  }
+
+  .kn-minimal-row:hover {
+    background: var(--bg-subtle);
+  }
+
+  .kn-minimal-row[data-selected="true"] {
+    background: var(--accent-soft);
+  }
+
+  .kn-minimal-row[data-peeked="true"]:not([data-selected="true"]) {
+    background: var(--bg-hover);
+  }
+
+  @media (max-width: 767px) {
+    .kn-minimal-table-head,
+    .kn-minimal-row {
+      grid-template-columns: minmax(0, 1fr) 76px;
+    }
+    .kn-minimal-col-hide-sm {
+      display: none;
+    }
+  }
+
+  /* ── 6. Single-Instance Optical Liquid Glass Floating Dock ──────────────── */
+  .kn-liquid-dock-shell {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    pointer-events: auto;
+    user-select: none;
+  }
+
+  .kn-liquid-pill {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 44px;
+    padding: 5px 8px;
+    border-radius: var(--r-pill);
+    color: var(--ink-primary);
+    background: var(--glass-bg);
+    backdrop-filter: blur(22px) saturate(155%);
+    -webkit-backdrop-filter: blur(22px) saturate(155%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight), var(--glass-shadow);
+    transition: transform 240ms var(--ease-snappy), box-shadow 220ms ease;
+  }
+
+  .kn-liquid-orb {
+    width: 44px;
+    height: 44px;
+    border-radius: var(--r-pill);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-primary);
+    background: var(--glass-bg);
+    backdrop-filter: blur(22px) saturate(155%);
+    -webkit-backdrop-filter: blur(22px) saturate(155%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight), var(--glass-shadow);
+    transition: transform 240ms var(--ease-snappy), background-color 150ms ease;
+    cursor: pointer;
+  }
+
+  /* Semantic modifier when optical SDF engine renders the refractive glass layer */
+  .kn-liquid-pill--optical,
+  .kn-liquid-orb--optical {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .kn-liquid-orb--bud {
+    width: auto;
+    padding: 0 14px;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+
+  .kn-liquid-orb:hover {
+    transform: translateY(-1px) scale(1.04);
+  }
+
+  .kn-liquid-orb:active {
+    transform: scale(0.96);
+  }
+
+  .kn-liquid-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 11px;
+    border-radius: var(--r-pill);
+    border: 0;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, transform 140ms ease;
+    white-space: nowrap;
+  }
+
+  .kn-liquid-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--ink-primary);
+  }
+
+  .kn-liquid-btn[data-active="true"] {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .kn-liquid-btn[data-primary="true"] {
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .kn-liquid-btn[data-primary="true"]:hover:not(:disabled) {
+    filter: brightness(1.06);
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+
+  .kn-liquid-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .kn-liquid-divider {
+    width: 1px;
+    height: 18px;
+    background: var(--border-strong);
+    margin: 0 2px;
+    flex-shrink: 0;
+  }
+
+  /* ── 7. Home Calm Paper Bookmark Resume Strip ───────────────────────────── */
+  .kn-bookmark-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    width: 100%;
+  }
+
+  .kn-bookmark-strip--single {
+    grid-template-columns: 1fr;
+    max-width: 28rem;
+    margin-inline: auto;
+  }
+
+  @media (max-width: 639px) {
+    .kn-bookmark-strip {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .kn-bookmark-card {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+    padding: 13px 15px 13px 14px;
+    border-radius: var(--r-panel);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 20px -14px rgba(15, 23, 42, 0.12);
+    text-align: left;
+    cursor: pointer;
+    overflow: hidden;
+    transition: transform 220ms var(--ease-spring-gentle), border-color 180ms ease, box-shadow 220ms ease;
+  }
+
+  [data-theme="dark"] .kn-bookmark-card {
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 10px 24px -12px rgba(0, 0, 0, 0.48);
+  }
+
+  .kn-bookmark-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--border-strong);
+    box-shadow: 0 10px 26px -12px rgba(15, 28, 48, 0.16);
+  }
+
+  [data-theme="dark"] .kn-bookmark-card:hover {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 14px 30px -12px rgba(0, 0, 0, 0.6);
+  }
+
+  .kn-bookmark-ribbon {
+    position: relative;
+    width: 22px;
+    min-height: 54px;
+    border-radius: 6px 6px 3px 3px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-default);
+    overflow: hidden;
+    flex-shrink: 0;
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 84%, 0 100%);
+    transition: transform 260ms var(--ease-snappy);
+  }
+
+  .kn-bookmark-card:hover .kn-bookmark-ribbon {
+    transform: translateY(-3px);
+  }
+
+  .kn-bookmark-ribbon-fill {
+    position: absolute;
+    inset: 0 0 auto 0;
+    background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 68%, #60a5fa));
+    transition: height 320ms ease;
+  }
+
+  .kn-note-slip-corner {
+    position: relative;
+    width: 24px;
+    height: 28px;
+    border-radius: 5px;
+    background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 16%, var(--bg-surface)), var(--accent-soft));
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+    flex-shrink: 0;
+    transition: transform 260ms var(--ease-snappy);
+  }
+
+  .kn-bookmark-card:hover .kn-note-slip-corner {
+    transform: rotate(-5deg) translateY(-2px);
+  }
+
+  /* ── 8. Reader Ultra-Slim Page Spine (Zero Double-Blur, 60fps rAF Ticks) ── */
+  .kn-page-spine {
+    position: absolute;
+    top: 56px;
+    bottom: 24px;
+    right: 68px;
+    width: 14px;
+    z-index: 26;
+    border-radius: var(--r-pill);
+    background: color-mix(in srgb, var(--bg-subtle) 82%, transparent);
+    border: 1px solid color-mix(in srgb, var(--border-default) 85%, transparent);
+    transition: width 180ms ease, background-color 180ms ease, opacity 180ms ease;
+  }
+
+  .v2-split-left .kn-page-spine {
+    right: 34px;
+  }
+
+  .kn-page-spine:hover {
+    width: 18px;
+    background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  }
+
+  .kn-page-spine-tick {
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    height: 5px;
+    border-radius: var(--r-pill);
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    transform: translateY(-50%);
+    will-change: transform;
+  }
+
+  .kn-page-spine-tick:hover {
+    filter: brightness(1.08);
+  }
+
+  .kn-page-spine-preview {
+    position: absolute;
+    right: 26px;
+    width: 240px;
+    padding: 10px 12px;
+    border-radius: var(--r-panel);
+    pointer-events: none;
+    transform: translateY(-50%);
+    z-index: 30;
+  }
+
+  /* ── 9. Dual-Document Compare Center Magnetic Clasp (Zero Glass-on-Glass) ─ */
+  .kn-compare-clasp-host {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 25;
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    pointer-events: none;
+  }
+
+  .kn-compare-clasp {
+    position: relative;
+    pointer-events: auto;
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 6px;
+    border-radius: var(--r-pill);
+    transition: transform 240ms var(--ease-snappy), box-shadow 220ms ease;
+  }
+
+  .kn-compare-clasp[data-ready="true"] {
+    box-shadow:
+      0 0 0 2.5px var(--accent-soft),
+      var(--glass-highlight),
+      var(--glass-island-shadow);
+  }
+
+  .kn-compare-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: var(--r-pill);
+    background: var(--border-strong);
+    cursor: pointer;
+    transition: background-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+  }
+
+  .kn-compare-dot:hover {
+    background: color-mix(in srgb, var(--accent) 60%, transparent);
+  }
+
+  .kn-compare-dot[data-lit="true"] {
+    background: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+    transform: scale(1.1);
+  }
+
+  /* ── 10. Optical Citation Micro-Lens ────────────────────────────────────── */
+  .kn-citation-lens {
+    position: relative;
+    border-radius: var(--r-panel);
+    background: var(--glass-island-bg);
+    backdrop-filter: blur(22px) saturate(150%);
+    -webkit-backdrop-filter: blur(22px) saturate(150%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight), var(--glass-island-shadow);
+    overflow: hidden;
+  }
+
+  /* ── 11. Frosted Note Index Deck (Notes Card Wall) ──────────────────────── */
+  .kn-note-deck {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    width: 100%;
+    padding: 28px 16px 15px;
+    border-radius: var(--r-panel);
+    border: 1px solid var(--border-default);
+    background: linear-gradient(165deg, var(--bg-surface), var(--bg-subtle));
+    box-shadow:
+      0 4px 0 -2px var(--bg-surface),
+      0 4px 0 -1px var(--border-default),
+      0 8px 0 -4px var(--bg-subtle),
+      0 8px 0 -3px var(--border-default),
+      0 10px 22px -12px rgba(15, 28, 48, 0.16);
+    text-align: left;
+    cursor: pointer;
+    transition: transform 240ms var(--ease-snappy), border-color 180ms ease, box-shadow 220ms ease;
+  }
+
+  .kn-note-deck:hover {
+    transform: translateY(-4px);
+    border-color: var(--border-strong);
+    box-shadow:
+      0 5px 0 -2px var(--bg-surface),
+      0 5px 0 -1px var(--border-strong),
+      0 10px 0 -4px var(--bg-subtle),
+      0 10px 0 -3px var(--border-default),
+      0 16px 28px -12px rgba(15, 28, 48, 0.22);
+  }
+
+  .kn-note-deck-tab {
+    position: absolute;
+    top: -1px;
+    left: 14px;
+    height: 22px;
+    max-width: 72%;
+    padding: 0 10px;
+    border-radius: 0 0 var(--r-item) var(--r-item);
+    background: color-mix(in srgb, var(--deck-tone, var(--accent)) 18%, var(--bg-surface));
+    border: 1px solid color-mix(in srgb, var(--deck-tone, var(--accent)) 32%, transparent);
+    border-top: 0;
+    color: var(--deck-tone, var(--accent));
+    font-size: 11px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  [data-theme="dark"] .kn-note-deck-tab {
+    background: color-mix(in srgb, var(--deck-tone, var(--accent)) 24%, #1a2130);
+    color: color-mix(in srgb, var(--deck-tone, var(--accent)) 72%, #f1f5f9);
+  }
+
+  /* ── 12. Constellation Optical Dial / Vernier Timeline ──────────────────── */
+  .kn-vernier-track {
+    position: relative;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    padding: 0 6px;
+    border-radius: 10px;
+    background:
+      repeating-linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--ink-muted) 28%, transparent) 0 1px,
+        transparent 1px 10px
+      );
+    background-size: 100% 8px;
+    background-position: center bottom 2px;
+    background-repeat: no-repeat;
+  }
+
+  /* ── Reduced-Motion Degradation ─────────────────────────────────────────── */
+  [data-reduced-motion="true"] .kn-folder-spring-ring {
+    display: none;
+  }
+
+  [data-reduced-motion="true"] .kn-folder-card:is(:hover, :focus-visible) .kn-folder-body,
+  [data-reduced-motion="true"] .kn-folder-card:is(:hover, :focus-visible) .kn-folder-flap,
+  [data-reduced-motion="true"] .kn-folder-card:is(:hover, :focus-visible) .kn-folder-paper,
+  [data-reduced-motion="true"] .kn-bookmark-card:hover,
+  [data-reduced-motion="true"] .kn-bookmark-card:hover .kn-bookmark-ribbon,
+  [data-reduced-motion="true"] .kn-bookmark-card:hover .kn-note-slip-corner,
+  [data-reduced-motion="true"] .kn-note-deck:hover,
+  [data-reduced-motion="true"] .kn-exlibris-seal:hover,
+  [data-reduced-motion="true"] .kn-liquid-orb:hover {
+    transform: none;
+  }
+}

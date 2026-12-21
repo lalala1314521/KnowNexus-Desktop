@@ -68,6 +68,7 @@ export default function TrashPage() {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [purgeTarget, setPurgeTarget] = useState<TrashItem | "all" | null>(null);
   const [filter, setFilter] = useState<TrashItemType | "all">("all");
+  const [scrolled, setScrolled] = useState(false);
 
   const items = useMemo(() => collectTrashItems(data?.pages ?? []), [data]);
   const total = data?.pages[0]?.total ?? 0;
@@ -125,11 +126,12 @@ export default function TrashPage() {
     : purgeTarget?.type === "graph" ? "白板及其节点和画布编排将一并清理，保留原资料。" : "";
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col">
+    <div className="flex-1 min-h-0 flex flex-col bg-[var(--bg-surface)]">
       <DesktopPageHeader
         title="回收站"
         subtitle={`保留期：${formatRetentionLabel(retentionDays)}`}
         backTo="/"
+        scrolled={scrolled}
         actions={
           <>
             <Button size="sm" variant="ghost" onClick={() => void refetch()} disabled={isFetching}>
@@ -153,7 +155,13 @@ export default function TrashPage() {
         }
       />
 
-      <div className="flex-1 overflow-y-auto px-5 py-6">
+      <div
+        className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-8 py-6"
+        onScroll={(e) => {
+          const next = e.currentTarget.scrollTop > 8;
+          setScrolled((prev) => (prev === next ? prev : next));
+        }}
+      >
         <div className="max-w-3xl mx-auto">
           <p className="mb-4 text-xs text-[var(--ink-muted)]">
             已归档的资料和白板长期保留，不进入回收站。回收站中的资料和白板恢复后回到未归档列表。
@@ -161,7 +169,7 @@ export default function TrashPage() {
           </p>
 
           {items.length > 0 ? (
-            <div className="mb-4 overflow-x-auto pb-0.5">
+            <div className="mb-4 flex flex-wrap items-center overflow-visible">
               <AnimatedTabs
                 value={filter}
                 onValueChange={setFilter}
@@ -205,68 +213,67 @@ export default function TrashPage() {
               }
             />
           ) : (
-            <ul className="v2-section-group divide-y divide-[var(--border-default)] overflow-hidden">
+            <ul className="v2-section-group px-1.5 py-1 divide-y divide-[var(--border-default)]">
               {visibleItems.map((item) => {
                 const meta = TYPE_META[item.type];
                 const Icon = meta.icon;
                 const restoreKey = `restore:${item.type}:${item.id}`;
                 const purgeKey = `purge:${item.type}:${item.id}`;
                 return (
-                  <li
-                    key={`${item.type}:${item.id}`}
-                    className="px-4 py-3.5 flex items-start gap-3 transition-colors hover:bg-[var(--bg-hover)]"
-                  >
-                    <span className="mt-0.5 h-8 w-8 rounded-xl bg-[var(--bg-surface)] text-[var(--ink-secondary)] inline-flex items-center justify-center shrink-0">
-                      <Icon className="h-4 w-4" />
-                    </span>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
-                          {item.title}
+                  <li key={`${item.type}:${item.id}`} className="py-1">
+                    <div className="px-3 py-2.5 rounded-xl flex items-start gap-3 transition-colors hover:bg-[var(--bg-hover)]">
+                      <span className="mt-0.5 h-8 w-8 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--ink-secondary)] inline-flex items-center justify-center shrink-0">
+                        <Icon className="h-4 w-4" />
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
+                            {item.title}
+                          </p>
+                          <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--ink-muted)] shrink-0">
+                            {meta.label}
+                          </span>
+                        </div>
+                        {item.preview ? (
+                          <p className="mt-0.5 text-xs text-[var(--ink-secondary)] truncate">
+                            {item.preview}
+                          </p>
+                        ) : null}
+                        <p className="mt-1 text-xs text-[var(--ink-muted)] tabular-nums">
+                          {item.subtitle ? `${item.subtitle} · ` : ""}
+                          删除于{" "}
+                          {formatDeletedAt(item.deleted_at)}
                         </p>
-                        <span className="text-xs px-1.5 py-0.5 rounded-full bg-[var(--bg-surface)] text-[var(--ink-muted)] shrink-0">
-                          {meta.label}
-                        </span>
                       </div>
-                      {item.preview ? (
-                        <p className="mt-0.5 text-xs text-[var(--ink-secondary)] truncate">
-                          {item.preview}
-                        </p>
-                      ) : null}
-                      <p className="mt-1 text-xs text-[var(--ink-muted)] tabular-nums">
-                        {item.subtitle ? `${item.subtitle} · ` : ""}
-                        删除于{" "}
-                        {formatDeletedAt(item.deleted_at)}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busyKey !== null}
-                        onClick={() => void handleRestore(item)}
-                      >
-                        {busyKey === restoreKey ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <RotateCcw className="h-3.5 w-3.5" />
-                        )}
-                        恢复
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="text-[var(--danger)]"
-                        disabled={busyKey !== null}
-                        onClick={() => setPurgeTarget(item)}
-                      >
-                        {busyKey === purgeKey ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <AlertCircle className="h-3.5 w-3.5" />
-                        )}
-                        彻底删除
-                      </Button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busyKey !== null}
+                          onClick={() => void handleRestore(item)}
+                        >
+                          {busyKey === restoreKey ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="h-3.5 w-3.5" />
+                          )}
+                          恢复
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-[var(--danger)]"
+                          disabled={busyKey !== null}
+                          onClick={() => setPurgeTarget(item)}
+                        >
+                          {busyKey === purgeKey ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <AlertCircle className="h-3.5 w-3.5" />
+                          )}
+                          彻底删除
+                        </Button>
+                      </div>
                     </div>
                   </li>
                 );

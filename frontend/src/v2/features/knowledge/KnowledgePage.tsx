@@ -9,7 +9,7 @@ import {
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -24,11 +24,13 @@ import {
   Clock,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   GitBranch,
   GitMerge,
   ListTree,
   Loader2,
+  MoreHorizontal,
   Network,
   PanelLeft,
   PanelLeftClose,
@@ -66,6 +68,8 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../../components/ui/DropdownMenu";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -303,6 +307,7 @@ function formatInspectorMarkdown(raw: string): string {
 }
 
 export default function KnowledgePage() {
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const qc = useQueryClient();
   const setImportOpen = useUiStore((s) => s.setImportOpen);
@@ -358,6 +363,7 @@ export default function KnowledgePage() {
   const [cardColor, setCardColor] = useState<string>(STAGE_COLORS[0]);
   const [expandedEvidenceIds, setExpandedEvidenceIds] = useState<Set<string>>(() => new Set());
   const [nodeTypeFilter, setNodeTypeFilter] = useState<NodeMineralKey | "all">("all");
+  const [outlineScrolled, setOutlineScrolled] = useState(false);
   const highlightBlockRef = useRef<HTMLDivElement | null>(null);
 
   const syncFocusParam = useCallback(
@@ -630,6 +636,7 @@ export default function KnowledgePage() {
     setSelectedEdgeId(null);
     setExpandedEvidenceIds(new Set());
     setNodeTypeFilter("all");
+    setOutlineScrolled(false);
     setParallelSourceId("");
     setParallelVersionId(undefined);
     setParallelLocator(null);
@@ -915,6 +922,7 @@ export default function KnowledgePage() {
         {/* Unified Desktop Page Header */}
         <DesktopPageHeader
           title={activeTitle}
+          scrolled={view === "outline" && outlineScrolled}
           subtitle={[
             detail?.graph.archived_at ? "已归档" : "",
             detail?.graph.excluded_from_galaxy ? "未纳入当前星图" : "",
@@ -922,26 +930,26 @@ export default function KnowledgePage() {
           ].filter(Boolean).join(" · ") || undefined}
           leading={
             <Popover open={switcherOpen} onOpenChange={setSwitcherOpen}>
-              <SimpleTooltip label="切换知识脉络" side="bottom" disabled={switcherOpen}>
-                <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label="切换知识脉络"
-                    className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
-                  >
-                    <GitBranch className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                    {graphs.length > 0 ? (
-                      <span className="tabular-nums">{graphs.length}</span>
-                    ) : null}
-                    <ChevronDown
-                      className={cn(
-                        "h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0 transition-transform duration-150",
-                        switcherOpen && "rotate-180",
-                      )}
-                    />
-                  </button>
-                </PopoverTrigger>
-              </SimpleTooltip>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  title="切换知识脉络"
+                  aria-label="切换知识脉络"
+                  aria-expanded={switcherOpen}
+                  className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+                >
+                  <GitBranch className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  {graphs.length > 0 ? (
+                    <span className="tabular-nums">{graphs.length}</span>
+                  ) : null}
+                  <ChevronDown
+                    className={cn(
+                      "h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0 transition-transform duration-150",
+                      switcherOpen && "rotate-180",
+                    )}
+                  />
+                </button>
+              </PopoverTrigger>
 
               <PopoverContent
                 side="bottom"
@@ -952,12 +960,12 @@ export default function KnowledgePage() {
                 className="w-80 sm:w-96 max-w-full overflow-hidden"
               >
                 {/* Popover Header */}
-                <div className="px-4 py-3 border-b border-[var(--border-default)] flex items-center justify-between gap-2 bg-[var(--bg-subtle)]">
+                <div className="px-4 py-3 border-b border-[var(--border-default)] flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
                       知识脉络书目
                     </span>
-                    <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-muted)] tabular-nums">
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--glass-nested-bg)] text-xs text-[var(--ink-muted)] tabular-nums">
                       {entries.length}{archivedOnly && archived.hasNextPage ? "+" : ""}
                     </span>
                   </div>
@@ -983,7 +991,7 @@ export default function KnowledgePage() {
                 </div>
 
                 {/* Search Filter */}
-                <div className="p-3 border-b border-[var(--border-default)] bg-[var(--bg-elevated)]">
+                <div className="p-3 border-b border-[var(--border-default)]">
                   <label className="relative block">
                     <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
@@ -991,7 +999,7 @@ export default function KnowledgePage() {
                       onChange={(e) => setCatalogQuery(e.target.value)}
                       placeholder={archivedOnly ? "筛选已载入的归档白板…" : "按标题、所属资料或简介筛选…"}
                       aria-label="筛选脉络"
-                      className="w-full h-9 pl-9 pr-8 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                      className="w-full h-9 pl-9 pr-8 rounded-full bg-[var(--glass-nested-bg)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
                     />
                     {catalogQuery ? (
                       <button
@@ -1007,7 +1015,7 @@ export default function KnowledgePage() {
                 </div>
 
                 {/* Book-list Entries */}
-                <div className="max-h-80 overflow-y-auto p-2 space-y-1 bg-[var(--bg-elevated)]">
+                <div className="max-h-80 overflow-y-auto p-2 space-y-1">
                   {catalog.isLoading ? (
                     <div className="py-8 flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -1158,114 +1166,126 @@ export default function KnowledgePage() {
                 </SimpleTooltip>
               ) : null}
 
-              <SimpleTooltip label="查看并裁定概念对齐建议" side="bottom">
-                <Button size="sm" variant="ghost" onClick={() => setAlignmentOpen(true)}>
-                  <GitMerge className="h-3.5 w-3.5" />
-                  <span className="hidden lg:inline">概念对齐</span>
-                  {pendingAlignmentCount > 0 ? (
-                    <span className="tabular-nums text-xs font-semibold px-1.5 py-0.5 rounded-full bg-[var(--warn-soft)] text-[var(--warn)] leading-none">
-                      {pendingAlignmentCount}
-                    </span>
-                  ) : null}
-                </Button>
-              </SimpleTooltip>
-
-              {sourceLink ? (
-                <Link
-                  to={sourceLink}
-                  className="v2-pressable hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  全文
-                </Link>
-              ) : null}
-
-              {activeGraphId ? (
-                <SimpleTooltip label="在独立桌面窗口中打开此白板" side="bottom">
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
                   <Button
                     size="icon"
                     variant="ghost"
-                    aria-label="拆出独立白板窗口"
-                    onClick={() => {
-                      const route = buildKnowledgeHref({
-                        graph: activeGraphId,
-                        focus: selectedNodeId ?? undefined,
-                        view,
-                      });
-                      void desktopBridge.window.openDetached(route, activeTitle).then((ok) => {
-                        pushToast(
-                          ok
-                            ? { kind: "info", title: `已在独立窗口打开「${activeTitle}」` }
-                            : { kind: "error", title: `无法拆出独立窗口「${activeTitle}」` },
-                        );
-                      });
-                    }}
+                    aria-label="更多白板操作与导出"
+                    title={
+                      pendingAlignmentCount > 0
+                        ? `更多白板操作（${pendingAlignmentCount} 条待裁定概念对齐）`
+                        : "更多白板操作与导出"
+                    }
+                    className="relative"
                   >
-                    <ExternalLink className="h-4 w-4" />
+                    <MoreHorizontal className="h-4 w-4" />
+                    {pendingAlignmentCount > 0 ? (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--warn)]"
+                      />
+                    ) : null}
                   </Button>
-                </SimpleTooltip>
-              ) : null}
-
-              {detail ? (
-                <SimpleTooltip label="将当前白板移入回收站（保留原资料）" side="bottom">
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label="将当前白板移入回收站"
-                    disabled={archiveBusy}
-                    onClick={() => setDeleteTarget({ id: detail.graph.id, title: activeTitle })}
-                    className="text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)]"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                </SimpleTooltip>
-              ) : null}
-
-              {detail ? (
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button size="icon" variant="ghost" aria-label="导出与选项" title="导出与选项">
-                      <Download className="h-4 w-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem
-                      onSelect={() =>
-                        downloadTextFile(
-                          `${detail.graph.title || "knowledge"}.md`,
-                          buildMarkdownExport(detail, allEdges),
-                        )
-                      }
-                    >
-                      导出 Markdown
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-56">
+                  <DropdownMenuLabel>视图与协作</DropdownMenuLabel>
+                  <DropdownMenuItem onSelect={() => setAlignmentOpen(true)}>
+                    <GitMerge className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                    <span className="flex-1">概念对齐建议</span>
+                    {pendingAlignmentCount > 0 ? (
+                      <span className="tabular-nums text-[11px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--warn-soft)] text-[var(--warn)] leading-none">
+                        {pendingAlignmentCount}
+                      </span>
+                    ) : null}
+                  </DropdownMenuItem>
+                  {sourceLink ? (
+                    <DropdownMenuItem onSelect={() => navigate(sourceLink)}>
+                      <FileText className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                      <span>打开关联全文</span>
                     </DropdownMenuItem>
-                    {detail.graph.mermaid_code ? (
+                  ) : null}
+                  {activeGraphId ? (
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        const route = buildKnowledgeHref({
+                          graph: activeGraphId,
+                          focus: selectedNodeId ?? undefined,
+                          view,
+                        });
+                        void desktopBridge.window.openDetached(route, activeTitle).then((ok) => {
+                          pushToast(
+                            ok
+                              ? { kind: "info", title: `已在独立窗口打开「${activeTitle}」` }
+                              : { kind: "error", title: `无法拆出独立窗口「${activeTitle}」` },
+                          );
+                        });
+                      }}
+                    >
+                      <ExternalLink className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                      <span>拆出独立白板窗口</span>
+                    </DropdownMenuItem>
+                  ) : null}
+
+                  {detail ? (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel>导出与显示</DropdownMenuLabel>
                       <DropdownMenuItem
                         onSelect={() =>
                           downloadTextFile(
-                            `${detail.graph.title || "knowledge"}.mmd`,
-                            detail.graph.mermaid_code!,
-                            "text/plain;charset=utf-8",
+                            `${detail.graph.title || "knowledge"}.md`,
+                            buildMarkdownExport(detail, allEdges),
                           )
                         }
                       >
-                        导出 Mermaid
+                        <Download className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                        <span>导出 Markdown</span>
                       </DropdownMenuItem>
-                    ) : null}
-                    {rejectedCount > 0 ? (
-                      <DropdownMenuItem onSelect={() => setShowRejected((v) => !v)}>
-                        {showRejected ? "隐藏已拒绝关系" : `显示已拒绝关系 (${rejectedCount})`}
+                      {detail.graph.mermaid_code ? (
+                        <DropdownMenuItem
+                          onSelect={() =>
+                            downloadTextFile(
+                              `${detail.graph.title || "knowledge"}.mmd`,
+                              detail.graph.mermaid_code!,
+                              "text/plain;charset=utf-8",
+                            )
+                          }
+                        >
+                          <Download className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                          <span>导出 Mermaid</span>
+                        </DropdownMenuItem>
+                      ) : null}
+                      {rejectedCount > 0 ? (
+                        <DropdownMenuItem onSelect={() => setShowRejected((v) => !v)}>
+                          <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                          <span>
+                            {showRejected ? "隐藏已拒绝关系" : `显示已拒绝关系 (${rejectedCount})`}
+                          </span>
+                        </DropdownMenuItem>
+                      ) : null}
+
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel>白板维护</DropdownMenuLabel>
+                      <DropdownMenuItem
+                        disabled={archiveBusy}
+                        onSelect={() => void changeArchive(detail.graph, Boolean(detail.graph.archived_at))}
+                      >
+                        <Archive className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                        <span>{detail.graph.archived_at ? "取消归档" : "归档白板（长期保留）"}</span>
                       </DropdownMenuItem>
-                    ) : null}
-                    <DropdownMenuItem
-                      disabled={archiveBusy}
-                      onSelect={() => void changeArchive(detail.graph, Boolean(detail.graph.archived_at))}
-                    >
-                      {detail.graph.archived_at ? "取消归档" : "归档白板（长期保留）"}
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              ) : null}
+                      <DropdownMenuItem
+                        danger
+                        disabled={archiveBusy}
+                        onSelect={() => setDeleteTarget({ id: detail.graph.id, title: activeTitle })}
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>将当前白板移入回收站…</span>
+                      </DropdownMenuItem>
+                    </>
+                  ) : null}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </>
           }
         />
@@ -1282,12 +1302,13 @@ export default function KnowledgePage() {
           <>
             <section
               aria-label="并行原文阅读区"
-              style={{ width: `${parallelReaderPct}%` }}
-              className="hidden lg:flex h-full min-w-[300px] max-w-[65%] flex-col bg-[var(--bg-surface)] shrink-0 overflow-hidden"
+              style={{ width: `${parallelReaderPct}%`, minWidth: 300, maxWidth: "65%" }}
+              className="hidden lg:flex h-full flex-col bg-[var(--bg-surface)] shrink-0 overflow-hidden"
             >
-              <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-app)] flex items-center justify-between gap-2 shrink-0">
+              {/* Minimalist seamlessly blended split-pane header (zero stacked bars / heavy double hairlines) */}
+              <div className="h-9 px-3.5 flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                  <BookOpen className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  <BookOpen className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" aria-hidden="true" />
                   {parallelSourceOptions.length > 1 ? (
                     <CompactSelect<string>
                       value={effectiveParallelSourceId}
@@ -1308,9 +1329,10 @@ export default function KnowledgePage() {
                 </div>
                 <button
                   type="button"
+                  title="关闭阅读分屏"
                   aria-label="关闭阅读分屏"
                   onClick={() => setParallelReaderOpen(false)}
-                  className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+                  className="v2-pressable h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors shrink-0"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1447,6 +1469,10 @@ export default function KnowledgePage() {
             <ErrorBoundary variant="panel" title="结构大纲渲染遇到异常" resetKey={activeGraphId}>
             <div
               className="h-full overflow-y-auto bg-[var(--bg-app)]"
+              onScroll={(ev) => {
+                const next = ev.currentTarget.scrollTop > 8;
+                setOutlineScrolled((prev) => (prev === next ? prev : next));
+              }}
               onClick={(ev) => {
                 if (!drawerOpen) return;
                 const el = ev.target as HTMLElement | null;
@@ -1836,6 +1862,7 @@ export default function KnowledgePage() {
             <div className="h-12 px-4 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
               {detail?.graph.source_id && (selectedNode || selectedEdge) ? (
                 <AnimatedTabs
+                  nested
                   value={drawerTab}
                   onValueChange={setDrawerTab}
                   ariaLabel="切换抽屉视图"
@@ -1873,7 +1900,7 @@ export default function KnowledgePage() {
               <>
                 {/* Active Clue Context Strip inside Source Highlight Drawer */}
                 {selectedNode ? (
-                  <div className="px-5 py-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)]/50 space-y-1 shrink-0">
+                  <div className="px-5 py-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] space-y-1 shrink-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
                         {selectedNode.label}
@@ -1940,13 +1967,16 @@ export default function KnowledgePage() {
                   )}
                 </div>
 
-                {/* Sleek Dark Floating Reader Bottom Capsule */}
+                {/* Tahoe Floating Reader Bottom Capsule */}
                 <div className="px-4 py-3 flex items-center justify-center shrink-0">
-                  <div className="v2-reader-dark-capsule">
+                  <div
+                    data-glass-container="true"
+                    className="v2-glass-bar v2-reader-dark-capsule"
+                  >
                     {clueDeepSourceLink ? (
                       <Link
                         to={clueDeepSourceLink}
-                        className="hover:text-amber-300 transition-colors"
+                        className="font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] transition-colors"
                       >
                         全屏精读
                       </Link>
@@ -1966,7 +1996,7 @@ export default function KnowledgePage() {
                               );
                             });
                           }}
-                          className="hover:text-sky-300 transition-colors"
+                          className="font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] transition-colors"
                         >
                           独立窗 ↗
                         </button>
@@ -1980,7 +2010,7 @@ export default function KnowledgePage() {
                         setSelectedEdgeId(null);
                         setSourceSplitOpen(false);
                       }}
-                      className="opacity-80 hover:opacity-100"
+                      className="text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
                     >
                       回到全屏线索网
                     </button>

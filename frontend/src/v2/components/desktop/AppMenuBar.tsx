@@ -260,11 +260,13 @@ function DesktopMenuBar() {
       ref={rootRef}
       data-tauri-drag-region=""
       aria-label="应用菜单"
-      style={{ paddingRight: "max(0.5rem, var(--win-controls-inset-right, 0px))" }}
-      className={cn(
-        "hidden md:flex relative z-40 h-8 shrink-0 items-center gap-0.5 px-2 border-b border-[var(--border-default)] select-none",
-        barActive ? "bg-[var(--bg-elevated)]" : "bg-[var(--bg-app)]",
-      )}
+      onDoubleClick={(event) => {
+        if (event.target === event.currentTarget) {
+          void desktopBridge.window.toggleMaximize();
+        }
+      }}
+      style={{ paddingRight: 116 }}
+      className="hidden md:flex relative z-40 h-9 shrink-0 items-center gap-0.5 px-3 bg-transparent select-none"
     >
       {menus.map((menu, index) => {
         const expanded = openGroup === menu.group;
@@ -319,6 +321,7 @@ function DesktopMenuBar() {
                 id={`app-menu-panel-${index}`}
                 role="menu"
                 aria-label={`${menu.group}菜单`}
+                data-glass-container="true"
                 data-state="open"
                 data-side="bottom"
                 style={{ transformOrigin: "top left" }}

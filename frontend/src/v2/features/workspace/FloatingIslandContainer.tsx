@@ -8,7 +8,6 @@ import {
 import { GripHorizontal, PanelRight, PictureInPicture2, X } from "lucide-react";
 import { Sheet, SheetContent, SheetTitle } from "../../components/ui/Sheet";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
-import { cn } from "../../lib/cn";
 import {
   ISLAND_Z_MAX,
   ISLAND_Z_MIN,
@@ -149,12 +148,12 @@ export function FloatingIslandContainer({
     return (
       <section
         aria-label={title}
-        className="flex flex-col h-full min-h-0 flex-1 min-w-0 bg-[var(--bg-surface)] border-l border-[var(--border-default)] overflow-hidden"
+        className="flex flex-col h-full min-h-0 flex-1 min-w-0 bg-[var(--bg-surface)] overflow-hidden"
       >
         <div
           data-tauri-drag-region=""
-          className="h-11 pl-3 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0"
           style={{ paddingRight: "max(0.75rem, var(--win-controls-inset-right, 0px))" }}
+          className="h-12 pl-3 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0"
         >
           <div className="flex items-center gap-1.5 min-w-0">
             {icon}
@@ -230,6 +229,7 @@ export function FloatingIslandContainer({
   return (
     <section
       aria-label={title}
+      data-glass-container="true"
       onPointerDown={() => bringToFront(id)}
       style={{
         left: `${clampedLeft}px`,
@@ -238,7 +238,7 @@ export function FloatingIslandContainer({
         height: `${island.height}px`,
         zIndex: Math.min(ISLAND_Z_MAX, Math.max(ISLAND_Z_MIN, island.zIndex)),
       }}
-      className={cn("v2-glass-surface v2-island-window v2-spotlight-enter")}
+      className="v2-island-window v2-spotlight-enter"
     >
       <div onPointerDown={startDrag} className="v2-island-header">
         <div className="flex items-center gap-2 min-w-0">

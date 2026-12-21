@@ -18,11 +18,9 @@ import {
   ArrowLeft,
   ArrowUpRight,
   BookOpen,
-  Columns2,
   Compass,
   Copy,
   ExternalLink,
-  Eye,
   FileText,
   FolderTree,
   Highlighter,
@@ -31,7 +29,6 @@ import {
   MoreHorizontal,
   Network,
   PenLine,
-  Pencil,
   Plus,
   Search,
   SlidersHorizontal,
@@ -47,6 +44,7 @@ import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { ErrorBoundary } from "../../components/desktop/ErrorBoundary";
 import { InPageFindBar } from "../../components/desktop/InPageFindBar";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
+import { formatHumanRelativeTime } from "../../components/tactile";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
@@ -56,7 +54,7 @@ import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
 import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
 import { registerPendingFlush } from "../../lib/flushRegistry";
-import { cleanDisplayTitle, cleanPlainSummary, formatShortDate } from "../../lib/format";
+import { cleanDisplayTitle, cleanPlainSummary } from "../../lib/format";
 import { applyDomFindMarks, clearDomFindMarks, findTextRanges } from "../../lib/inPageFind";
 import {
   applyTextareaEditPreservingUndo,
@@ -415,6 +413,9 @@ export default function NotesStudioPage() {
   const [presetsOpen, setPresetsOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoTab, setInfoTab] = useState<InfoPopoverTab>("overview");
+  const [wallScrolled, setWallScrolled] = useState(false);
+  const [listScrolled, setListScrolled] = useState(false);
+  const [editorScrolled, setEditorScrolled] = useState(false);
 
   // Buffered local draft state for standalone notes
   const [draftNoteId, setDraftNoteId] = useState<string | null>(null);
@@ -1923,9 +1924,29 @@ export default function NotesStudioPage() {
     [setActiveTagFilter],
   );
 
-  const handleCreateNoteFromList = useCallback(() => {
-    handleCreateNote(true);
-  }, [handleCreateNote]);
+  const hasActiveFilters =
+    smartFilter !== "all" ||
+    colorFilter !== "all" ||
+    Boolean(activeTagFilter) ||
+    Boolean(searchQuery.trim());
+
+  const handleResetFilters = useCallback(() => {
+    setSmartFilter("all");
+    setColorFilter("all");
+    setActiveTagFilter(null);
+    setSearchQuery("");
+  }, [setActiveTagFilter]);
+
+  const headerScrolled = viewMode === "wall" ? wallScrolled : listScrolled || editorScrolled;
+
+  useEffect(() => {
+    setEditorScrolled(false);
+  }, [activeItem?.id, editorMode, viewMode]);
+
+  useEffect(() => {
+    if (viewMode !== "wall") setWallScrolled(false);
+    if (viewMode !== "studio") setListScrolled(false);
+  }, [viewMode]);
 
   const handleTogglePinItem = useCallback(
     (item: StudioNoteItem) => {
@@ -2274,6 +2295,8 @@ export default function NotesStudioPage() {
       <div className="relative flex-1 h-full min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
         <DesktopPageHeader
           title="笔记库"
+          scrolled={headerScrolled}
+          className={viewMode === "studio" ? "border-b border-[var(--border-default)]" : undefined}
           subtitle={
             activeTagFilter
               ? viewMode === "wall"
@@ -2330,7 +2353,10 @@ export default function NotesStudioPage() {
         />
 
         {viewMode === "wall" ? (
-          <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-4 sm:px-6 py-4">
+          <div
+            onScroll={(e) => setWallScrolled(e.currentTarget.scrollTop > 4)}
+            className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll px-4 sm:px-6 py-4"
+          >
             <div className="max-w-6xl mx-auto space-y-3">
               {activeTagFilter ? (
                 <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[var(--accent-soft)] text-xs text-[var(--accent)]">
@@ -2387,8 +2413,10 @@ export default function NotesStudioPage() {
               searchQuery={searchQuery}
               onSearchQueryChange={setSearchQuery}
               mobileHidden={mobilePane === "editor"}
+              hasActiveFilters={hasActiveFilters}
+              onResetFilters={handleResetFilters}
+              onScrollTopChange={setListScrolled}
               onSelectItem={handleSelectItem}
-              onCreateNote={handleCreateNoteFromList}
               onOpenTagOrganizer={setTagOrganizerItemId}
               onAddTagToItem={addTagToItem}
               onRemoveTagFromItem={removeTagFromItem}
@@ -2428,7 +2456,7 @@ export default function NotesStudioPage() {
                 matchCount={activeFindCount}
                 activeIndex={findActiveIndex}
                 placeholder="在当前笔记中查找…"
-                className="top-12"
+                className="top-14"
                 onQueryChange={(next) => {
                   setFindQuery(next);
                   setFindActiveIndex(0);
@@ -2472,44 +2500,44 @@ export default function NotesStudioPage() {
                 <div className="flex-1 flex items-center justify-center p-8">
                   <EmptyState
                     icon={<StickyNote className="h-5 w-5 text-[var(--accent)]" />}
-                    title="静谧写作纸面"
-                    description="支持 #父标签/子标签# 自动归类、输入 [[ 实时双链资料与概念，以及笔记浮层概览、大纲与反链。"
+                    title={allItems.length === 0 ? "静谧写作纸面" : "暂无选中笔记"}
+                    description={
+                      allItems.length === 0
+                        ? "点击右上角「新建随记」开始记录；支持 #父标签/子标签# 自动归类、输入 [[ 实时双链资料与概念，以及 / 唤起快捷格式与模板。"
+                        : "可清除左侧筛选条件，或从笔记流中选择一篇继续写作。"
+                    }
                     action={
-                      <Button variant="primary" size="sm" onClick={() => handleCreateNote(true)}>
-                        <Plus className="h-4 w-4" />
-                        新建一篇笔记
-                      </Button>
+                      allItems.length > 0 && hasActiveFilters ? (
+                        <Button variant="secondary" size="sm" onClick={handleResetFilters}>
+                          清除筛选条件
+                        </Button>
+                      ) : undefined
                     }
                   />
                 </div>
               ) : (
                 <>
-                  {/* Compact Floating Pill in Top-Right (uses CSS var(--win-controls-inset-right)) */}
-                  <div className="ns-floating-pill absolute top-3 z-20 inline-flex items-center gap-0.5 px-1.5 h-8 rounded-full select-none">
+                  {/* Unified Tahoe Liquid Glass Floating Capsule anchored right: 20px */}
+                  <div
+                    data-glass-container="true"
+                    className="ns-floating-pill v2-glass-bar absolute top-3 z-20 inline-flex items-center gap-1 px-1.5 h-10 select-none"
+                  >
                     {activeItem.kind === "standalone" ? (
-                      <SimpleTooltip
-                        label={`切换视图（当前：${editorMode === "edit" ? "纯编辑" : editorMode === "split" ? "分栏" : "预览"}）`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setEditorMode((m) =>
-                              m === "edit" ? "split" : m === "split" ? "preview" : "edit",
-                            )
-                          }
-                          aria-label="切换编辑与预览视图"
-                          className="v2-pressable h-6 px-2 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 transition-colors"
-                        >
-                          {editorMode === "edit" ? (
-                            <Pencil className="h-3 w-3" />
-                          ) : editorMode === "split" ? (
-                            <Columns2 className="h-3 w-3" />
-                          ) : (
-                            <Eye className="h-3 w-3" />
-                          )}
-                          <span>Aa</span>
-                        </button>
-                      </SimpleTooltip>
+                      <>
+                        <AnimatedTabs<EditorViewMode>
+                          value={editorMode}
+                          onValueChange={setEditorMode}
+                          nested
+                          size="sm"
+                          ariaLabel="切换编辑与预览视图"
+                          items={[
+                            { value: "edit", label: "编辑", title: "纯编辑视图" },
+                            { value: "split", label: "分栏", title: "编辑 + 预览分栏" },
+                            { value: "preview", label: "预览", title: "纯阅读预览视图" },
+                          ]}
+                        />
+                        <span className="ns-pill-divider" aria-hidden="true" />
+                      </>
                     ) : null}
 
                     {saveState === "error" ? (
@@ -2519,11 +2547,13 @@ export default function NotesStudioPage() {
                         className="ns-save-pill ns-save-pill--error v2-pressable"
                         title="与本地服务同步失败，点击重试保存"
                       >
-                        保存失败 · 点击重试
+                        <span className="ns-save-dot ns-save-dot--error" aria-hidden="true" />
+                        <span>重试保存</span>
                       </button>
                     ) : saveState === "dirty" || saveState === "saving" ? (
                       <span aria-live="polite" className="ns-save-pill ns-save-pill--saving">
-                        正在保存…
+                        <span className="ns-save-dot ns-save-dot--saving" aria-hidden="true" />
+                        <span>保存中…</span>
                       </span>
                     ) : (
                       <span
@@ -2531,16 +2561,34 @@ export default function NotesStudioPage() {
                         className="ns-save-pill ns-save-pill--saved"
                         title={savedAt ? `最近落盘于 ${savedAt}` : "已安全落盘到本地数据库"}
                       >
-                        已落盘
+                        <span className="ns-save-dot ns-save-dot--saved" aria-hidden="true" />
+                        <span className="hidden sm:inline">已落盘</span>
                       </span>
                     )}
+
+                    <SimpleTooltip
+                      label={`共 ${metrics.words} 字 · 预计阅读 ${metrics.readingMinutes} 分钟 · 点击查看笔记概览`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInfoTab("overview");
+                          setInfoOpen((v) => !v);
+                        }}
+                        className="ns-wordcount-pill v2-pressable hidden md:inline-flex"
+                      >
+                        {metrics.words} 字
+                      </button>
+                    </SimpleTooltip>
+
+                    <span className="ns-pill-divider" aria-hidden="true" />
 
                     <SimpleTooltip label="在光标处插入 [[知识对象双链]]">
                       <button
                         type="button"
                         onClick={handleTriggerWikiButton}
                         aria-label="插入知识对象双链"
-                        className="v2-pressable h-6 px-2 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)] transition-colors"
+                        className="ns-pill-btn v2-pressable"
                       >
                         [[
                       </button>
@@ -2548,29 +2596,24 @@ export default function NotesStudioPage() {
 
                     {activeItem.kind === "standalone" ? (
                       <Popover open={presetsOpen} onOpenChange={setPresetsOpen}>
-                        <SimpleTooltip label="快捷格式、笔记模板与纸面排版预设">
-                          <PopoverTrigger asChild>
-                            <button
-                              type="button"
-                              aria-label="编辑预设与排版"
-                              className={cn(
-                                "v2-pressable h-6 px-2 rounded-full text-xs font-medium inline-flex items-center gap-1 transition-colors",
-                                presetsOpen
-                                  ? "bg-[var(--bg-elevated)] text-[var(--accent)] shadow-xs"
-                                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                              )}
-                            >
-                              <SlidersHorizontal className="h-3 w-3" />
-                              <span className="hidden sm:inline">预设</span>
-                            </button>
-                          </PopoverTrigger>
-                        </SimpleTooltip>
+                        <PopoverTrigger asChild>
+                          <button
+                            type="button"
+                            title="快捷格式、笔记模板与纸面排版预设"
+                            aria-label="编辑预设与排版"
+                            data-active={presetsOpen ? "true" : undefined}
+                            className="ns-pill-btn v2-pressable"
+                          >
+                            <SlidersHorizontal className="h-3.5 w-3.5" />
+                            <span className="hidden sm:inline">预设</span>
+                          </button>
+                        </PopoverTrigger>
 
                         <PopoverContent
                           align="end"
                           sideOffset={8}
                           aria-label="编辑预设与排版面板"
-                          className="w-80 max-w-[92vw] p-3.5 rounded-2xl space-y-3.5"
+                          className="ns-presets-popover p-3.5 rounded-2xl space-y-3.5"
                         >
                           {/* Quick Markdown Format Inserts */}
                           <div className="space-y-1.5">
@@ -2753,22 +2796,17 @@ export default function NotesStudioPage() {
                     ) : null}
 
                     <Popover open={infoOpen} onOpenChange={setInfoOpen}>
-                      <SimpleTooltip label="笔记信息（概览 / 大纲 / 反链）">
-                        <PopoverTrigger asChild>
-                          <button
-                            type="button"
-                            aria-label="切换信息浮层"
-                            className={cn(
-                              "v2-pressable h-6 w-6 rounded-full inline-flex items-center justify-center transition-colors",
-                              infoOpen
-                                ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-xs"
-                                : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                            )}
-                          >
-                            <Info className="h-3.5 w-3.5" />
-                          </button>
-                        </PopoverTrigger>
-                      </SimpleTooltip>
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          title="笔记信息（概览 / 大纲 / 反链）"
+                          aria-label="切换信息浮层"
+                          data-active={infoOpen ? "true" : undefined}
+                          className="ns-pill-icon-btn v2-pressable"
+                        >
+                          <Info className="h-3.5 w-3.5" />
+                        </button>
+                      </PopoverTrigger>
 
                       <PopoverContent
                         align="end"
@@ -2776,53 +2814,56 @@ export default function NotesStudioPage() {
                         aria-label="笔记浮层概览、大纲与反链"
                         className="ns-info-popover p-3.5 rounded-2xl flex flex-col"
                       >
-                        <AnimatedTabs<InfoPopoverTab>
-                          value={infoTab}
-                          onValueChange={setInfoTab}
-                          ariaLabel="笔记信息标签页"
-                          className="ns-info-tabs mb-3 shrink-0"
-                          items={[
-                            { value: "overview", label: "概览" },
-                            { value: "outline", label: "大纲" },
-                            {
-                              value: "links",
-                              label: "反链",
-                              badge:
-                                backlinksData.totalCount + itemRelations.length > 0 ? (
-                                  <span className="text-[10px] text-[var(--ink-muted)] tabular-nums">
-                                    {backlinksData.totalCount + itemRelations.length}
-                                  </span>
-                                ) : undefined,
-                            },
-                          ]}
-                        />
+                        <div className="flex justify-center mb-3 shrink-0">
+                          <AnimatedTabs<InfoPopoverTab>
+                            value={infoTab}
+                            onValueChange={setInfoTab}
+                            nested
+                            size="sm"
+                            ariaLabel="笔记信息标签页"
+                            items={[
+                              { value: "overview", label: "概览" },
+                              { value: "outline", label: "大纲" },
+                              {
+                                value: "links",
+                                label: "反链",
+                                badge:
+                                  backlinksData.totalCount + itemRelations.length > 0 ? (
+                                    <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                                      {backlinksData.totalCount + itemRelations.length}
+                                    </span>
+                                  ) : undefined,
+                              },
+                            ]}
+                          />
+                        </div>
 
                         <div className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll space-y-3.5">
                           {infoTab === "overview" ? (
                             <>
-                              <div className="grid grid-cols-2 gap-2">
-                                <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
+                              <div className="ns-metric-grid">
+                                <div className="ns-metric-cell">
                                   <p className="text-[11px] text-[var(--ink-muted)]">字数</p>
-                                  <p className="text-sm font-semibold tabular-nums mt-0.5">
+                                  <p className="text-sm font-semibold tabular-nums mt-0.5 text-[var(--ink-primary)]">
                                     {metrics.words}
                                   </p>
                                 </div>
-                                <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
+                                <div className="ns-metric-cell">
                                   <p className="text-[11px] text-[var(--ink-muted)]">预计阅读</p>
-                                  <p className="text-sm font-semibold tabular-nums mt-0.5">
+                                  <p className="text-sm font-semibold tabular-nums mt-0.5 text-[var(--ink-primary)]">
                                     {metrics.readingMinutes} 分钟
                                   </p>
                                 </div>
-                                <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)]">
+                                <div className="ns-metric-cell">
                                   <p className="text-[11px] text-[var(--ink-muted)]">段落数</p>
-                                  <p className="text-sm font-semibold tabular-nums mt-0.5">
+                                  <p className="text-sm font-semibold tabular-nums mt-0.5 text-[var(--ink-primary)]">
                                     {metrics.paragraphs}
                                   </p>
                                 </div>
                                 <button
                                   type="button"
                                   onClick={() => setInfoTab("links")}
-                                  className="p-2.5 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-left transition-colors"
+                                  className="ns-metric-cell ns-metric-cell--action text-left"
                                 >
                                   <p className="text-[11px] text-[var(--ink-muted)]">反向链接</p>
                                   <p className="text-sm font-semibold tabular-nums mt-0.5 text-[var(--accent)]">
@@ -2831,20 +2872,20 @@ export default function NotesStudioPage() {
                                 </button>
                               </div>
 
-                              <div className="p-2.5 rounded-xl bg-[var(--bg-subtle)] space-y-2 text-xs">
-                                <div className="flex items-center justify-between gap-2">
+                              <div className="ns-meta-card text-xs">
+                                <div className="flex items-center justify-between gap-2 py-1.5">
                                   <span className="text-[var(--ink-muted)]">条目类型</span>
                                   <span className="font-medium text-[var(--ink-primary)]">
                                     {activeItem.kind === "standalone" ? "随记" : "划线批注"}
                                   </span>
                                 </div>
-                                <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center justify-between gap-2 py-1.5 border-t border-[var(--border-default)]">
                                   <span className="text-[var(--ink-muted)]">最近更新</span>
                                   <span className="tabular-nums text-[var(--ink-secondary)]">
-                                    {formatShortDate(activeItem.updatedAt || activeItem.createdAt)}
+                                    {formatHumanRelativeTime(activeItem.updatedAt || activeItem.createdAt)}
                                   </span>
                                 </div>
-                                <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)]">
+                                <div className="flex items-center justify-between gap-2 pt-2 pb-0.5 border-t border-[var(--border-default)]">
                                   <span className="text-[var(--ink-muted)]">颜色</span>
                                   <div className="flex items-center gap-1.5">
                                     {HIGHLIGHT_COLORS.map((c) => (
@@ -3219,7 +3260,7 @@ export default function NotesStudioPage() {
                         type="button"
                         onClick={(e) => openNoteMoreMenu(e, activeItem)}
                         aria-label="更多操作"
-                        className="v2-pressable h-6 w-6 rounded-full text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center justify-center transition-colors"
+                        className="ns-pill-icon-btn v2-pressable"
                       >
                         <MoreHorizontal className="h-3.5 w-3.5" />
                       </button>
@@ -3238,7 +3279,7 @@ export default function NotesStudioPage() {
                   {editorMode !== "preview" ? (
                     <div
                       className={cn(
-                        "relative flex-1 min-w-0 flex flex-col px-5 md:px-10 pt-14 pb-10",
+                        "relative flex-1 min-w-0 flex flex-col px-5 md:px-10 pt-16 pb-10",
                         editorMode === "split"
                           ? "border-r border-[var(--border-default)]"
                           : "w-full",
@@ -3394,9 +3435,10 @@ export default function NotesStudioPage() {
                           }}
                           onKeyDown={handleEditorKeyDown}
                           onPaste={handleEditorPaste}
-                          onScroll={(e) =>
-                            syncSplitScroll("editor", e.currentTarget, previewScrollRef.current)
-                          }
+                          onScroll={(e) => {
+                            setEditorScrolled(e.currentTarget.scrollTop > 4);
+                            syncSplitScroll("editor", e.currentTarget, previewScrollRef.current);
+                          }}
                           onBlur={() => {
                             isComposingRef.current = false;
                             setWikiTrigger(null);
@@ -3422,12 +3464,13 @@ export default function NotesStudioPage() {
                   {editorMode !== "edit" ? (
                     <div
                       ref={previewScrollRef}
-                      onScroll={(e) =>
-                        syncSplitScroll("preview", e.currentTarget, bodyTextareaRef.current)
-                      }
+                      onScroll={(e) => {
+                        setEditorScrolled(e.currentTarget.scrollTop > 4);
+                        syncSplitScroll("preview", e.currentTarget, bodyTextareaRef.current);
+                      }}
                       data-width-scrollport={editorMode === "preview" ? "true" : undefined}
                       className={cn(
-                        "flex-1 min-w-0 overflow-y-auto ns-pane-scroll px-5 md:px-10 pt-14 pb-16",
+                        "flex-1 min-w-0 overflow-y-auto ns-pane-scroll px-5 md:px-10 pt-16 pb-16",
                         editorMode === "preview" && "w-full",
                         paperPrefs.font === "serif" && "reader-serif",
                       )}
@@ -3469,10 +3512,11 @@ export default function NotesStudioPage() {
               /* Editorial Annotation Inspector */
               <div
                 data-width-scrollport="true"
+                onScroll={(e) => setEditorScrolled(e.currentTarget.scrollTop > 4)}
                 className="flex-1 min-h-0 overflow-y-auto ns-pane-scroll"
               >
                 <div
-                  className="w-full mx-auto px-5 md:px-10 pt-14 pb-16 space-y-6"
+                  className="w-full mx-auto px-5 md:px-10 pt-16 pb-16 space-y-6"
                   style={{ maxWidth: "var(--kn-content-width, 680px)" }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">

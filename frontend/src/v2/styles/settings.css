@@ -1,46 +1,188 @@
-/* Lazy-loaded SettingsPage layout styles (bundled only with SettingsPage chunk) */
+/* Apple macOS Tahoe 26 System Settings Layout & Calm Paper Grouped Sections (code-split with SettingsPage) */
 
-.v2-settings-shell {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.v2-settings-nav {
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--border-default);
-  background-color: var(--bg-app);
-  padding: 10px;
-  overflow-x: auto;
-}
-
-.v2-settings-tablist {
-  display: flex;
-  flex-direction: row;
-  gap: 4px;
-}
-
-.v2-settings-shell .v2-section-group [role="tablist"] {
-  background-color: var(--bg-app);
-}
-
-@media (min-width: 768px) {
+@layer components {
   .v2-settings-shell {
-    flex-direction: row;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background-color: var(--bg-surface);
   }
 
   .v2-settings-nav {
-    width: 192px;
-    border-bottom: none;
-    border-right: 1px solid var(--border-default);
-    padding: 12px;
-    overflow-x: visible;
-    overflow-y: auto;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--border-default);
+    background-color: var(--bg-surface);
+    padding: 10px 16px;
+    overflow-x: auto;
   }
 
   .v2-settings-tablist {
-    flex-direction: column;
+    display: flex;
+    flex-direction: row;
+    gap: 4px;
+  }
+
+  .v2-settings-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: var(--r-control);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+    text-align: left;
+    transition:
+      background-color var(--motion-fast) var(--ease-out-crisp),
+      color var(--motion-fast) var(--ease-out-crisp);
+  }
+
+  .v2-settings-tab:hover {
+    background-color: var(--bg-hover);
+    color: var(--ink-primary);
+  }
+
+  .v2-settings-tab[aria-selected="true"] {
+    background-color: var(--accent-soft);
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+
+  .v2-settings-tab[aria-selected="true"] svg {
+    color: var(--accent);
+  }
+
+  /* macOS Tahoe System Settings Tier 1 Calm Paper Grouped Card (overflow-visible preserves optical lenses) */
+  .v2-settings-card {
+    background-color: var(--bg-subtle);
+    border-radius: var(--r-panel);
+    border: 1px solid var(--border-default);
+    overflow: visible;
+  }
+
+  .v2-settings-card > ul:first-child > li:first-child {
+    border-top-left-radius: calc(var(--r-panel) - 1px);
+    border-top-right-radius: calc(var(--r-panel) - 1px);
+  }
+
+  .v2-settings-card > ul:last-child > li:last-child {
+    border-bottom-left-radius: calc(var(--r-panel) - 1px);
+    border-bottom-right-radius: calc(var(--r-panel) - 1px);
+  }
+
+  /* High-contrast recessed trough for nested AnimatedTabs inside subtle settings groups */
+  .v2-settings-card .kn-seg-track[data-glass-nested="true"] {
+    background-color: var(--glass-track);
+    box-shadow: inset 0 0 0 1px var(--border-default);
+  }
+
+  [data-theme="dark"] .v2-settings-card .kn-seg-track[data-glass-nested="true"] {
+    background-color: rgba(10, 11, 14, 0.48);
+    box-shadow: inset 0 0 0 1px var(--border-default);
+  }
+
+  /* Inline preset switcher inside settings cards (matches nested segmented trough) */
+  .v2-settings-inline-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-pill);
+    background-color: var(--glass-track);
+    box-shadow: inset 0 0 0 1px var(--border-default);
+  }
+
+  [data-theme="dark"] .v2-settings-inline-pills {
+    background-color: rgba(10, 11, 14, 0.48);
+  }
+
+  .v2-settings-inline-pill {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--r-pill);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    transition:
+      background-color var(--motion-fast) ease,
+      color var(--motion-fast) ease,
+      box-shadow var(--motion-fast) ease;
+  }
+
+  .v2-settings-inline-pill:hover {
+    color: var(--ink-primary);
+  }
+
+  .v2-settings-inline-pill[data-active="true"] {
+    background-color: var(--bg-surface);
+    color: var(--ink-primary);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(17, 20, 26, 0.1);
+  }
+
+  [data-theme="dark"] .v2-settings-inline-pill[data-active="true"] {
+    background-color: rgba(255, 255, 255, 0.16);
+    color: #f6f7fa;
+    box-shadow:
+      inset 0 1px 0.8px rgba(255, 255, 255, 0.2),
+      0 2px 8px rgba(0, 0, 0, 0.42);
+  }
+
+  .v2-settings-kbd {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--r-item);
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    box-shadow: 0 1px 0 var(--border-default);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--ink-secondary);
+  }
+
+  [data-theme="dark"] .v2-settings-kbd {
+    background-color: var(--bg-elevated);
+  }
+
+  .v2-settings-guide-tile {
+    display: block;
+    padding: 14px;
+    border-radius: var(--r-control);
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    transition:
+      background-color var(--motion-fast) ease,
+      border-color var(--motion-fast) ease;
+  }
+
+  .v2-settings-guide-tile:hover {
+    border-color: var(--border-strong);
+  }
+
+  @media (min-width: 768px) {
+    .v2-settings-shell {
+      flex-direction: row;
+    }
+
+    .v2-settings-nav {
+      width: 212px;
+      border-bottom: none;
+      border-right: 1px solid var(--border-default);
+      padding: 18px 14px;
+      overflow-x: visible;
+      overflow-y: auto;
+    }
+
+    .v2-settings-tablist {
+      flex-direction: column;
+      gap: 4px;
+    }
   }
 }
