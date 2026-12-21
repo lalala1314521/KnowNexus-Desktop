@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
-from fastapi import APIRouter, File, Form, UploadFile
+from fastapi import APIRouter, File, Form, Query, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from app.config import config
@@ -902,13 +902,13 @@ async def parse_source(
 
 
 @router.get("/graphs")
-def list_graphs(q: str = "", include_archived: bool = False):
+def list_graphs(
+    q: str = "", include_archived: bool = False, archived_only: bool = False,
+    limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+):
     ensure_database()
-    rows = (
-        repository.search_graphs(q.strip(), limit=50, include_archived=include_archived)
-        if q.strip()
-        else repository.list_graphs(limit=50, include_archived=include_archived)
-    )
+    filters = dict(limit=limit, offset=offset, include_archived=include_archived, archived_only=archived_only)
+    rows = repository.search_graphs(q.strip(), **filters) if q.strip() else repository.list_graphs(**filters)
     return ok([_summarize_graph(row) for row in rows])
 
 
@@ -1115,8 +1115,10 @@ def get_outline(graph_id: str):
 
 @router.delete("/graphs/{graph_id}")
 def delete_graph(graph_id: str):
-    repository.delete_graph(graph_id)
-    return ok({"id": graph_id})
+    ensure_database()
+    if not repository.trash_graph(graph_id):
+        raise ApiError("白板不存在或已删除", status=404)
+    return ok({"id": graph_id, "deleted": True})
 
 
 @router.post("/graphs/{graph_id}/archive")
@@ -1145,16 +1147,19 @@ def update_graph(graph_id: str, payload: GraphUpdate):
 
 @router.post("/nodes")
 def create_node(payload: NodeCreate):
-    node_id = repository.add_node(
-        payload.graph_id,
-        payload.label,
-        parent_id=payload.parent_id,
-        note=payload.note,
-        node_type=payload.node_type,
-        related_nodes=payload.related_nodes,
-        order_index=payload.order_index,
-        created_by="user",
-    )
+    try:
+        node_id = repository.add_node(
+            payload.graph_id,
+            payload.label,
+            parent_id=payload.parent_id,
+            note=payload.note,
+            node_type=payload.node_type,
+            related_nodes=payload.related_nodes,
+            order_index=payload.order_index,
+            created_by="user",
+        )
+    except ValueError as exc:
+        raise ApiError(str(exc), status=404) from None
     return ok({"id": node_id})
 
 
@@ -1163,12 +1168,15 @@ def update_node(node_id: str, payload: NodeUpdate):
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
         raise ApiError("没有可更新的字段")
-    return ok({"ok": repository.update_node(node_id, **updates)})
+    if not repository.update_node(node_id, **updates):
+        raise ApiError("节点或所属白板不存在", status=404)
+    return ok({"ok": True})
 
 
 @router.delete("/nodes/{node_id}")
 def delete_node(node_id: str):
-    repository.delete_node(node_id)
+    if not repository.delete_node(node_id):
+        raise ApiError("条目或所属白板不存在", status=404)
     return ok({"id": node_id})
 
 
@@ -1193,18 +1201,22 @@ def list_links(graph_id: str = ""):
 
 @router.post("/links")
 def create_link(payload: GraphLinkCreate):
-    link_id = repository.create_link(
-        payload.from_graph_id,
-        payload.from_node_id,
-        payload.to_graph_id,
-        payload.to_node_id,
-        relation_type=payload.relation_type,
-        note=payload.note,
-    )
+    try:
+        link_id = repository.create_link(
+            payload.from_graph_id,
+            payload.from_node_id,
+            payload.to_graph_id,
+            payload.to_node_id,
+            relation_type=payload.relation_type,
+            note=payload.note,
+        )
+    except ValueError as exc:
+        raise ApiError(str(exc), status=404) from None
     return ok({"id": link_id})
 
 
 @router.delete("/links/{link_id}")
 def delete_link(link_id: str):
-    repository.delete_link(link_id)
+    if not repository.delete_link(link_id):
+        raise ApiError("条目或所属白板不存在", status=404)
     return ok({"id": link_id})

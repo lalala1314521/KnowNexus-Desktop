@@ -59,6 +59,12 @@ test("reader distinguishes persisted text, verified lexical fallback and semanti
   assert.equal(readerIndexState({ ...ready, status: "failed" }).label, "沿用同版索引");
   assert.equal(readerIndexState({ ...ready, active_matches_current: false }).label, "索引需重建");
   assert.equal(readerIndexState({ status: "pending" }).complete, false);
+  const lexical = { ...ready, semantic_available: false };
+  const changed = readerIndexState({ ...lexical, semantic_status: "needs_rebuild" });
+  assert.equal(changed.label, "语义索引需重建");
+  assert.match(changed.description, /全文检索仍可用/);
+  assert.equal(changed.complete, false);
+  assert.match(readerIndexState({ ...lexical, semantic_status: "pending" }).description, /尚待核验/);
 });
 import {
   cleanCitationPreview,

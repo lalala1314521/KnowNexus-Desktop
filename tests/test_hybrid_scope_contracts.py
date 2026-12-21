@@ -242,13 +242,16 @@ class HybridScopeContractTests(unittest.TestCase):
 
     @staticmethod
     def _fixture_model_record(session_nonce: str, model_name: str = "fixture-model") -> dict:
-        return {
+        # Mirror a successful model load for read-only index status checks.
+        record = {
             "model": _ConstantFixtureEncoder(),
             "provider": "sentence_transformers_local",
             "model_name": model_name,
             "verified_revision": None,
             "session_nonce": session_nonce,
         }
+        embeddings._model_cache[embeddings._model_key()] = record
+        return record
 
     @staticmethod
     def _fixture_space(identity: str) -> dict:
@@ -466,6 +469,9 @@ class HybridScopeContractTests(unittest.TestCase):
                 ["space-switch lexical marker"], semantic_only=True
             )["space"]["id"]
         self.assertNotEqual(space_a, expected_space_b)
+        changed_status = source_index.get_source_index_status(version_id)
+        self.assertEqual(changed_status["semantic_status"], "needs_rebuild")
+        self.assertFalse(changed_status["semantic_available"])
         self.assertEqual(before_rebuild["diagnostics"]["query_space_id"], expected_space_b)
         self.assertEqual(before_rebuild["diagnostics"]["semantic_versions"], 0)
         self.assertEqual(before_rebuild["diagnostics"]["retrieval_mode"], "lexical_only")

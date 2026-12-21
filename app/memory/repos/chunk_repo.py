@@ -121,7 +121,10 @@ def list_content_chunks(graph_id: str, limit: int = 1000) -> list[dict]:
         rows = conn.execute(
             """SELECT id, graph_id, chunk_index, text, char_start, char_end
                FROM content_chunks
-               WHERE graph_id = ?
+               WHERE graph_id = ? AND EXISTS (
+                   SELECT 1 FROM knowledge_graphs g LEFT JOIN source_documents d ON d.id = g.source_id
+                   WHERE g.id = content_chunks.graph_id AND g.deleted_at IS NULL AND d.deleted_at IS NULL
+               )
                ORDER BY chunk_index LIMIT ?""",
             (graph_id, limit),
         ).fetchall()
@@ -278,6 +281,9 @@ def search_content_chunks_detailed(
             version_expr="g.source_version_id", source_expr="g.source_id",
             default_latest=False,
         )
+        scope_clause += """ AND g.deleted_at IS NULL AND NOT EXISTS (
+            SELECT 1 FROM source_documents hidden WHERE hidden.id = g.source_id AND hidden.deleted_at IS NOT NULL
+        )"""
         base_sql = _legacy_search_sql(scope_clause)
         if source_scope_id is not None:
             scope_versions = int(conn.execute(

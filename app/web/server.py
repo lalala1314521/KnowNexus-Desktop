@@ -160,6 +160,14 @@ def create_app() -> FastAPI:
 
         apply_web_storage_overrides_if_present()
         init_db()
+        try:
+            from app.services.jobs import recover_interrupted_jobs
+
+            recovered = recover_interrupted_jobs()
+            if recovered:
+                logger.info("启动时已核对并结束 %d 个中断或超时的生成任务", recovered)
+        except Exception:
+            logger.exception("启动时核对生成任务失败，将在读取任务时再次核对")
         report = reconcile_source_objects()
         if report["recovered"]:
             logger.warning("启动时从已校验暂存文件恢复资料原件：%s 项", len(report["recovered"]))

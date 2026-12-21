@@ -66,7 +66,7 @@ def begin_vault_import(source_id: str, source_version_id: str) -> dict:
         ).fetchone()
         graph = conn.execute(
             """SELECT id FROM knowledge_graphs
-               WHERE source_id = ? AND source_version_id = ? AND source_type = 'vault'
+               WHERE source_id = ? AND source_version_id = ? AND source_type = 'vault' AND deleted_at IS NULL
                ORDER BY created_at, id LIMIT 1""",
             (source_id, source_version_id),
         ).fetchone()
@@ -78,7 +78,11 @@ def begin_vault_import(source_id: str, source_version_id: str) -> dict:
         if state and state["status"] in {"in_progress", "failed"}:
             # Only a graph linked from our unfinished run is ours to rebuild.
             # Graph creation and recording graph_id share one transaction below.
-            if state["graph_id"]:
+            if state["graph_id"] and conn.execute(
+                """SELECT 1 FROM knowledge_graphs WHERE id = ? AND source_id = ? AND source_version_id = ?
+                   AND source_type = 'vault' AND archived_at IS NULL AND deleted_at IS NULL""",
+                (state["graph_id"], source_id, source_version_id),
+            ).fetchone():
                 conn.execute(
                     "DELETE FROM source_version_chunks WHERE source_version_id = ? AND graph_id = ?",
                     (source_version_id, state["graph_id"]),
@@ -131,7 +135,8 @@ def create_vault_graph_for_import(*, source_id: str, source_version_id: str, tit
     try:
         conn.execute("BEGIN IMMEDIATE")
         state = conn.execute(
-            "SELECT status FROM vault_import_runs WHERE source_version_id = ? AND source_id = ?",
+            """SELECT r.status FROM vault_import_runs r JOIN source_documents d ON d.id = r.source_id
+               WHERE r.source_version_id = ? AND r.source_id = ? AND d.deleted_at IS NULL""",
             (source_version_id, source_id),
         ).fetchone()
         if not state or state["status"] != "in_progress":

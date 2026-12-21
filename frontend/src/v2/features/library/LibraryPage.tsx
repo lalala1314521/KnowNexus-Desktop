@@ -91,6 +91,7 @@ import { useUiStore, type SourceCoverOverride } from "../../stores/uiStore";
 import "../../styles/library.css";
 import { BookCoverCard, FormatGlyph, getBookCoverStyle } from "./BookCoverCard";
 import { SourceCustomizeDialog } from "./SourceCustomizeDialog";
+import { MoveToTrashDialog } from "../trash/MoveToTrashDialog";
 
 const LazyNotesWallView = lazy(() =>
   import("./NotesWallView").then((m) => ({ default: m.NotesWallView })),
@@ -308,6 +309,7 @@ export default function LibraryPage() {
   const toggleSourceInCollection = useUiStore((s) => s.toggleSourceInCollection);
   const batchUpdateCollectionSources = useUiStore((s) => s.batchUpdateCollectionSources);
   const [customizeSource, setCustomizeSource] = useState<SourceSummary | null>(null);
+  const [trashTarget, setTrashTarget] = useState<{ id: string; title: string } | null>(null);
   const [batchSpaceOpen, setBatchSpaceOpen] = useState(false);
   const [batchSpaceName, setBatchSpaceName] = useState("");
   const [batchArchiving, setBatchArchiving] = useState(false);
@@ -333,7 +335,7 @@ export default function LibraryPage() {
         pushToast({
           kind: "success",
           title: `已批量归档 ${archivedCount} 份资料`,
-          description: "可在「已归档」或回收站中随时恢复。",
+          description: "已归档资料长期保留，可在归档列表中恢复。",
         });
       } else {
         pushToast({ kind: "error", title: "批量归档失败，请重试" });
@@ -730,9 +732,14 @@ export default function LibraryPage() {
         { id: "sep-archive", separator: true },
         {
           id: "archive",
-          label: isArchived ? "恢复资料" : "归档资料",
-          danger: !isArchived,
+          label: isArchived ? "取消归档" : "归档资料",
           onSelect: () => void handleArchiveToggle(source),
+        },
+        {
+          id: "trash",
+          label: "移入回收站",
+          danger: true,
+          onSelect: () => setTrashTarget({ id: source.id, title }),
         },
       ],
       title,
@@ -776,18 +783,22 @@ export default function LibraryPage() {
     pushToast({ kind: "success", title: `已创建专题空间「${created.name}」` });
   };
 
+  const clearSourceSelection = (sourceId: string) => {
+    setSelectedIds((prev) => prev.filter((id) => id !== sourceId));
+    setPeekId((id) => id === sourceId ? null : id);
+  };
+
   const handleArchiveToggle = async (source: SourceSummary) => {
     const isArchived = Boolean(source.archived_at);
     try {
       if (isArchived) {
         await api.restoreSource(source.id);
-        pushToast({ kind: "success", title: `已恢复「${source.title}」` });
+        pushToast({ kind: "success", title: `已取消归档「${source.title}」` });
       } else {
         await api.archiveSource(source.id);
-        setSelectedIds((prev) => prev.filter((id) => id !== source.id));
-        if (peekId === source.id) setPeekId(null);
-        pushToast({ kind: "info", title: `已归档「${source.title}」` });
+        pushToast({ kind: "info", title: `已归档「${source.title}」`, description: "已归档资料长期保留，可在归档列表中恢复。" });
       }
+      clearSourceSelection(source.id);
       invalidateWorkspace();
     } catch (err) {
       pushToast({ kind: "error", title: "操作失败", description: errorMessage(err) });
@@ -924,9 +935,13 @@ export default function LibraryPage() {
             </>
           ) : null}
           <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={() => void handleArchiveToggle(source)} danger={!isArchived}>
+          <DropdownMenuItem onSelect={() => void handleArchiveToggle(source)}>
             {isArchived ? <ArchiveRestore className="h-3.5 w-3.5" /> : <Archive className="h-3.5 w-3.5" />}
-            {isArchived ? "恢复资料" : "归档资料"}
+            {isArchived ? "取消归档" : "归档资料"}
+          </DropdownMenuItem>
+          <DropdownMenuItem danger onSelect={() => setTrashTarget({ id: source.id, title })}>
+            <Trash2 className="h-3.5 w-3.5" />
+            移入回收站
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <div className="px-2.5 py-1.5 text-xs text-[var(--ink-muted)] tabular-nums flex items-center justify-between gap-3">
@@ -1541,7 +1556,7 @@ export default function LibraryPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={selectedIds.length === 0 || batchArchiving}
+                    disabled={archivedOnly || selectedIds.length === 0 || batchArchiving}
                     onClick={() => void handleBatchArchiveSelected()}
                   >
                     {batchArchiving ? (
@@ -2208,6 +2223,13 @@ export default function LibraryPage() {
             );
           })() : null}
         </Sheet>
+
+        <MoveToTrashDialog
+          type="source"
+          target={trashTarget}
+          onClose={() => setTrashTarget(null)}
+          onMoved={clearSourceSelection}
+        />
 
         <SourceCustomizeDialog
           source={customizeSource}

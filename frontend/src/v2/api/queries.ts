@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api";
 import type { ConceptAlignmentReviewState } from "../../types";
+import { nextTrashOffset } from "../lib/trashUtils";
 
 export const LIBRARY_PAGE_SIZE = 100;
 
@@ -22,6 +23,7 @@ export const queryKeys = {
   sourceIndex: (sourceId: string, versionId: string) => ["sourceIndex", sourceId, versionId] as const,
   relatedSources: (sourceId: string) => ["relatedSources", sourceId] as const,
   graphs: (includeArchived = false) => ["graphs", { includeArchived }] as const,
+  archivedGraphs: () => ["graphs", "archived"] as const,
   graph: (id: string) => ["graph", id] as const,
   conceptReviews: (graphId?: string, state?: ConceptAlignmentReviewState) =>
     ["conceptReviews", { graphId: graphId ?? "all", state: state ?? "all" }] as const,
@@ -125,6 +127,18 @@ export function useGraphsQuery(includeArchived = false) {
   });
 }
 
+export function useArchivedGraphsQuery(enabled: boolean) {
+  const limit = 50;
+  return useInfiniteQuery({
+    queryKey: queryKeys.archivedGraphs(),
+    enabled,
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) => api.archivedGraphs(pageParam, limit, signal),
+    getNextPageParam: (page, _pages, offset) => page.length === limit ? offset + page.length : undefined,
+    staleTime: 30_000,
+  });
+}
+
 export function useGraphDetailQuery(graphId: string | null) {
   return useQuery({
     queryKey: queryKeys.graph(graphId ?? ""),
@@ -205,9 +219,11 @@ export function useAskScopePreviewQuery() {
 }
 
 export function useTrashQuery() {
-  return useQuery({
+  return useInfiniteQuery({
     queryKey: queryKeys.trash(),
-    queryFn: () => api.trash(200),
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) => api.trash(200, pageParam, signal),
+    getNextPageParam: (page, _pages, offset) => nextTrashOffset(page, offset),
     staleTime: 10_000,
     retry: 1,
   });

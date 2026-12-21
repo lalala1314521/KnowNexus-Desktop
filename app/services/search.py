@@ -1267,7 +1267,7 @@ def _search_annotations(
         clauses = [
             "workspace_search_fts MATCH ?",
             "workspace_search_fts.entity_type = 'annotation'",
-            "a.deleted_at IS NULL",
+            "a.deleted_at IS NULL AND d.deleted_at IS NULL",
         ]
         params: list[Any] = [match_expr]
         if space_scope is not None:
@@ -1320,7 +1320,7 @@ def _search_annotations(
         if not short_query:
             degraded = True
         pattern = _like_pattern(query)
-        clauses = ["a.deleted_at IS NULL"]
+        clauses = ["a.deleted_at IS NULL AND d.deleted_at IS NULL"]
         params = []
         if title_only:
             clauses.append("a.quote LIKE ? ESCAPE '!'")

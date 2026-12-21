@@ -74,6 +74,11 @@ class SourceIndexHybridTests(unittest.TestCase):
         self.addCleanup(setattr, config, "DATABASE_PATH", original_path)
         config.DATABASE_PATH = str(Path(self.temp.name) / "isolated.db")
         init_db()
+        # _semantic_detail replaces the encoder, including its loaded-space cache.
+        self.enterContext(patch.object(
+            source_index, "embedding_space_status",
+            side_effect=lambda space_id, *_: "ready" if space_id == _space()["id"] else "needs_rebuild",
+        ))
 
     def _persist(self, name: str, content: str, detail=_unavailable_detail):
         with patch.object(source_index, "embed_texts_detailed", side_effect=detail):

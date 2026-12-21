@@ -185,7 +185,7 @@ def _validate_scope_on_connection(
     counts = conn.execute(
         """SELECT COUNT(*) AS version_count,
                   COUNT(DISTINCT member.source_id) AS source_count,
-                  SUM(CASE WHEN version.id IS NULL OR document.id IS NULL
+                  SUM(CASE WHEN version.id IS NULL OR document.id IS NULL OR document.deleted_at IS NOT NULL
                                  OR version.source_id != member.source_id
                                  OR version.version_number != member.version_number
                            THEN 1 ELSE 0 END) AS invalid_count,
@@ -260,7 +260,8 @@ def validate_source_version_ids(source_version_ids: list[str]) -> None:
             """SELECT requested.source_version_id
                FROM temp.requested_source_versions requested
                LEFT JOIN source_versions version ON version.id = requested.source_version_id
-               WHERE version.id IS NULL
+               LEFT JOIN source_documents document ON document.id = version.source_id
+               WHERE version.id IS NULL OR document.id IS NULL OR document.deleted_at IS NOT NULL
                LIMIT 1"""
         ).fetchone()
         if missing:
@@ -329,7 +330,8 @@ def scope_sql(
         count = conn.execute(
             """SELECT COUNT(*) AS found_count
                FROM temp.requested_source_versions requested
-               JOIN source_versions version ON version.id = requested.source_version_id"""
+               JOIN source_versions version ON version.id = requested.source_version_id
+               JOIN source_documents document ON document.id = version.source_id AND document.deleted_at IS NULL"""
         ).fetchone()["found_count"]
         if int(count) != len(validate_list):
             raise ScopeError(

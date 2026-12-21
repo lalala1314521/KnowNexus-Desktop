@@ -166,37 +166,252 @@ class TrashTestCase(unittest.TestCase):
         response = self.client.delete("/api/v1/trash/unknown/xyz")
         self.assertEqual(response.status_code, 400)
 
-    def test_archived_source_stays_out_of_trash_and_legacy_restore_still_works(self) -> None:
+    def test_archives_survive_startup_empty_and_explicit_trash_routes(self) -> None:
+        from app.web.routers.trash import run_startup_trash_purge
+
         graph_id = repository.create_graph(
-            title="待归档线索白板",
-            description="用于回收站验证",
-            source_id=self.source_id,
-            source_version_id=self.version_id,
+            title="待归档线索白板", source_id=self.source_id, source_version_id=self.version_id,
         )
         self.assertTrue(repository.archive_source(self.source_id))
         self.assertTrue(repository.archive_graph(graph_id))
-
-        items = self._trash_items()
-        types_by_id = {item["id"]: item["type"] for item in items}
-        self.assertNotIn(self.source_id, types_by_id)
-        self.assertEqual(self.client.delete(f"/api/v1/trash/source/{self.source_id}").status_code, 404)
-        self.assertEqual(types_by_id.get(graph_id), "graph")
-
-        self.assertEqual(
-            self.client.post(f"/api/v1/trash/source/{self.source_id}/restore").status_code, 200
-        )
-        self.assertEqual(
-            self.client.post(f"/api/v1/trash/graph/{graph_id}/restore").status_code, 200
-        )
-        # Re-restoring already active item returns 404.
-        self.assertEqual(
-            self.client.post(f"/api/v1/trash/graph/{graph_id}/restore").status_code, 404
-        )
-
-        # Re-archive and purge graph permanently.
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE knowledge_graphs SET archived_at='2000-01-01' WHERE id=?", (graph_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(self._trash_items(), [])
+        self.assertEqual(run_startup_trash_purge(), 0)
+        self.assertEqual(self.client.delete("/api/v1/trash?confirm=true").json()["data"]["purged"], 0)
+        self.assertEqual([g["id"] for g in self.client.get(
+            "/api/v1/graphs?archived_only=true"
+        ).json()["data"]], [graph_id])
+        for kind, key in (("source", self.source_id), ("graph", graph_id)):
+            trash = f"/api/v1/trash/{kind}/{key}"
+            resource = f"/api/v1/{kind}s/{key}"
+            self.assertEqual(self.client.delete(trash).status_code, 404)
+            self.assertEqual(self.client.post(trash + "/restore").status_code, 404)
+            self.assertEqual(self.client.post(resource + "/restore").status_code, 200)
+            self.assertEqual(self.client.delete(resource).status_code, 200)
+            self.assertEqual(self.client.delete(resource).status_code, 404)
+            self.assertEqual(self.client.get(resource).status_code, 404)
+            self.assertEqual(self.client.post(resource + "/restore").status_code, 404)
+            self.assertEqual(self.client.post(resource + "/archive").status_code, 404)
+            self.assertEqual([row["id"] for row in self._trash_items()], [key])
+            self.assertEqual(self.client.post(trash + "/restore").status_code, 200)
+            self.assertEqual(self.client.post(trash + "/restore").status_code, 404)
+            self.assertEqual(self.client.get(resource).status_code, 200)
         self.assertTrue(repository.archive_graph(graph_id))
+        self.assertEqual(self.client.delete(f"/api/v1/graphs/{graph_id}").status_code, 200)
         self.assertEqual(self.client.delete(f"/api/v1/trash/graph/{graph_id}").status_code, 200)
         self.assertIsNone(repository.get_graph(graph_id))
+
+    def test_stale_editor_cannot_change_nodes_links_or_layout_in_trash(self) -> None:
+        from app.memory.repos import workspace_repo
+
+        gid = repository.create_graph(title="旧窗口")
+        nid = repository.add_node(gid, "必须保留")
+        other = repository.create_graph(title="关联白板")
+        peer = repository.add_node(other, "关联节点")
+        link = repository.create_link(gid, nid, other, peer)
+        workspace_repo.upsert_board_overlay(gid, {"versionMarker": "kept"})
+        self.assertEqual(self.client.delete(f"/api/v1/graphs/{gid}").status_code, 200)
+        self.assertEqual(repository.list_links(other), [])
+        self.assertIsNone(workspace_repo.get_board_overlay(gid))
+        self.assertNotIn(gid, workspace_repo.list_board_overlays())
+        with self.assertRaises(ValueError):
+            workspace_repo.upsert_board_overlay(gid, {"versionMarker": "lost"})
+        self.assertEqual(self.client.post(
+            "/api/v1/nodes", json={"graph_id": gid, "label": "陈旧写入"}
+        ).status_code, 404)
+        self.assertEqual(self.client.patch(f"/api/v1/nodes/{nid}", json={"label": "陈旧写入"}).status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/v1/nodes/{nid}").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/v1/links/{link}").status_code, 404)
+        self.assertEqual(self.client.post(f"/api/v1/trash/graph/{gid}/restore").status_code, 200)
+        self.assertEqual([n["label"] for n in repository.get_nodes(gid)], ["必须保留"])
+        self.assertEqual(repository.list_links(other)[0]["id"], link)
+        self.assertEqual(workspace_repo.get_board_overlay(gid)["payload"]["versionMarker"], "kept")
+
+    def test_vault_mirror_and_late_chunk_writes_cannot_restore_purged_source(self) -> None:
+        from app.services.vault_import_state import begin_vault_import, create_vault_graph_for_import
+
+        begin_vault_import(self.source_id, self.version_id)
+        gid = create_vault_graph_for_import(
+            source_id=self.source_id, source_version_id=self.version_id, title="导入文件",
+            content="只属于资料的正文", source_name="vault.md",
+        )
+        edited = repository.create_graph(
+            title="已编辑", source_id=self.source_id, source_version_id=self.version_id,
+            source_type="vault", raw_content="只属于资料的正文", markdown_outline="自写大纲",
+        )
+        url = f"/api/v1/sources/{self.source_id}"
+        self.assertEqual(self.client.delete(url).status_code, 200)
+        self.assertFalse(repository.get_graph(gid)["markdown_outline"])
+        self.assertFalse(repository.search_graphs("只属于资料"))
+        self.assertEqual(self.client.delete(f"/api/v1/trash/source/{self.source_id}").status_code, 200)
+        self.assertFalse(repository.get_graph(gid)["markdown_outline"])
+        self.assertEqual(repository.get_graph(edited)["markdown_outline"], "自写大纲")
+        with self.assertRaises(ValueError):
+            repository.save_content_chunks(gid, [{"chunk_index": 0, "text": "只属于资料的正文"}])
+        with self.assertRaises(ValueError):
+            repository.create_graph(title="迟到的章节", parent_graph_id=gid, source_type="long_text", raw_content="正文")
+        self.assertEqual(repository.list_content_chunks(gid), [])
+        legacy = repository.create_graph(title="合法独立白板")
+        self.assertEqual(repository.save_content_chunks(legacy, [{"text": "历史记录"}]), 1)
+
+    def test_existing_archive_migrates_without_deletion_timestamp(self) -> None:
+        from app.memory.database import reset_init_cache
+        from app.web.routers.trash import run_startup_trash_purge
+
+        gid = repository.create_graph(title="历史归档")
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE knowledge_graphs SET archived_at='2000-01-01' WHERE id=?", (gid,))
+            conn.execute("DROP VIEW workspace_hidden_items")
+            conn.execute("ALTER TABLE knowledge_graphs DROP COLUMN deleted_at")
+            conn.commit()
+        finally:
+            conn.close()
+        for _ in range(2):
+            reset_init_cache(self._db_path)
+            init_db()
+            self.assertEqual(run_startup_trash_purge(), 0)
+            board = repository.get_graph(gid)
+            self.assertEqual(board["archived_at"], "2000-01-01")
+            self.assertIsNone(board["deleted_at"])
+
+    def test_failed_purge_keeps_original_and_restores_frozen_scope(self) -> None:
+        import sqlite3
+        from app.memory.repos import source_repo, source_scope_repo
+        from app.services.source_storage import object_path, persist_source
+        from app.services.source_index import ensure_source_index
+
+        saved = persist_source(
+            source_type="TXT", title="原件", source_name="原件.txt",
+            content="原件不可丢失", raw=b"temporary-test", original_filename="原件.txt",
+        )
+        sid, vid = saved["source"]["id"], saved["version"]["id"]
+        path = object_path(saved["version"]["object_key"])
+        gid = repository.create_graph(title="独立标题", source_id=sid, source_version_id=vid, raw_content="正文")
+        ensure_source_index(vid, force=True)
+        ensure_source_index(vid, force=True)
+        scope = source_scope_repo.create_all_latest_scope()
+        self.assertTrue(source_repo.trash_source(sid))
+        with self.assertRaises(source_scope_repo.ScopeError):
+            source_scope_repo.validate_source_version_ids([vid])
+        with self.assertRaises(source_scope_repo.ScopeError):
+            source_scope_repo.validate_source_scope(scope["id"])
+        conn = get_connection()
+        try:
+            conn.execute("""CREATE TRIGGER fail_purge BEFORE DELETE ON source_documents
+                            BEGIN SELECT RAISE(ABORT, 'rollback'); END""")
+            conn.commit()
+            with self.assertRaises(sqlite3.IntegrityError):
+                source_repo.purge_archived_source(sid)
+            self.assertEqual(path.read_bytes(), b"temporary-test")
+            self.assertFalse(repository.get_graph(gid)["raw_content"])
+            self.assertEqual(conn.execute(
+                "SELECT raw_content FROM knowledge_graphs WHERE id = ?", (gid,),
+            ).fetchone()[0], "正文")
+            self.assertTrue(source_repo.restore_archived_source(sid))
+            self.assertEqual(repository.get_graph(gid)["raw_content"], "正文")
+            source_scope_repo.validate_source_scope(scope["id"])
+            conn.execute("DROP TRIGGER fail_purge")
+            conn.commit()
+            self.assertTrue(source_repo.trash_source(sid))
+            self.assertEqual(self.client.delete("/api/v1/trash?confirm=true").json()["data"]["purged"], 1)
+            self.assertFalse(path.exists())
+            for table in ("source_index_chunks", "source_index_generations", "source_index_fts"):
+                self.assertFalse(conn.execute(
+                    f"SELECT 1 FROM {table} WHERE source_version_id = ?", (vid,),
+                ).fetchone())
+            self.assertIsNotNone(repository.get_source(self.source_id))
+        finally:
+            conn.close()
+
+    def test_archive_pagination_and_deletion_age_are_independent(self) -> None:
+        ids = [repository.create_graph(title=f"分页白板 {n}") for n in range(53)]
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE knowledge_graphs SET archived_at='2000-01-01'")
+            conn.commit()
+        finally:
+            conn.close()
+        for query in ("", "&q=分页"):
+            pages = [self.client.get(
+                f"/api/v1/graphs?archived_only=true&limit=50&offset={offset}{query}"
+            ).json()["data"] for offset in (0, 50)]
+            self.assertEqual([row["id"] for page in pages for row in page], sorted(ids, reverse=True))
+        for gid in ids[:2]:
+            self.assertEqual(self.client.delete(f"/api/v1/graphs/{gid}").status_code, 200)
+        self.assertEqual(self.client.post("/api/v1/trash/purge-expired?days=30").json()["data"]["purged"], 0)
+        page = self.client.get("/api/v1/trash?limit=1&offset=1").json()["data"]
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["items"], self._trash_items()[1:])
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE knowledge_graphs SET deleted_at='2000-01-01' WHERE id=?", (ids[0],))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(self.client.post("/api/v1/trash/purge-expired?days=30").json()["data"]["purged"], 1)
+        self.assertEqual(self.client.delete("/api/v1/trash?confirm=true").json()["data"]["purged"], 1)
+        self.assertEqual(len(repository.list_graphs(limit=100, include_archived=True)), 51)
+
+    def test_source_purge_detaches_board_keeps_notes_and_removes_annotation_residues(self) -> None:
+        note = self._create_note()
+        annotation = self._create_annotation()
+        gid = repository.create_graph(
+            title="独立白板", source_id=self.source_id, source_version_id=self.version_id,
+            raw_content="不可残留的全文", markdown_outline="用户保留的大纲",
+        )
+        conn = get_connection()
+        try:
+            conn.execute("INSERT INTO content_chunks(id,graph_id,chunk_index,text) VALUES ('chunk',?,0,'原文')", (gid,))
+            conn.execute("INSERT INTO spaces(id,name) VALUES ('s','专题')")
+            for kind, key in (("annotation", annotation), ("source", self.source_id), ("graph", gid)):
+                conn.execute("INSERT INTO space_items(space_id,item_type,item_id) VALUES ('s',?,?)", (kind, key))
+                conn.execute(
+                    "INSERT INTO note_links(id,from_type,from_id,to_type,to_id) VALUES (?, ?, ?, 'note', ?)",
+                    (kind, kind, key, note),
+                )
+            conn.commit()
+            url = f"/api/v1/sources/{self.source_id}"
+            self.assertEqual(self.client.delete(url).status_code, 200)
+            self.assertEqual(self.client.get(url + f"/versions/{self.version_id}/content").status_code, 404)
+            self.assertEqual(self.client.get("/api/v1/annotations").json()["data"]["annotations"], [])
+            self.assertFalse(repository.get_graph(gid)["raw_content"])
+            self.assertEqual(repository.search_graphs("不可残留的全文"), [])
+            self.assertEqual(repository.list_content_chunks(gid), [])
+            snapshot = self.client.get("/api/v1/workspace/snapshot").json()["data"]
+            self.assertEqual([link["from_id"] for link in snapshot["note_links"]], [gid])
+            from app.memory.repos import workspace_repo
+
+            workspace_repo.replace_space_items("s", [{"item_type": "graph", "item_id": gid}])
+            with self.assertRaises(ValueError):
+                repository.create_graph(title="迟到的生成", source_id=self.source_id, source_version_id=self.version_id)
+            self.assertEqual(self.client.post(f"/api/v1/trash/source/{self.source_id}/restore").status_code, 200)
+            self.assertEqual(self.client.get("/api/v1/annotations").json()["data"]["annotations"][0]["id"], annotation)
+            self.assertEqual(repository.get_graph(gid)["raw_content"], "不可残留的全文")
+            self.assertEqual(len(workspace_repo.list_spaces()[0]["items"]), 3)
+            self.assertEqual(len(repository.list_content_chunks(gid)), 1)
+            self.assertEqual(self.client.delete(url).status_code, 200)
+            self.assertEqual(self.client.delete(f"/api/v1/trash/source/{self.source_id}").status_code, 200)
+            graph = repository.get_graph(gid)
+            self.assertEqual(graph["markdown_outline"], "用户保留的大纲")
+            for field in ("source_id", "source_version_id", "raw_content"):
+                self.assertFalse(graph[field])
+            for table in ("content_chunks", "source_annotations", "source_versions", "source_documents"):
+                self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM standalone_notes").fetchone()[0], 1)
+            self.assertEqual([r[0] for r in conn.execute("SELECT item_id FROM space_items")], [gid])
+            self.assertEqual([r[0] for r in conn.execute("SELECT from_id FROM note_links")], [gid])
+            self.assertFalse(conn.execute(
+                "SELECT 1 FROM workspace_search_fts WHERE entity_type='annotation'"
+            ).fetchone())
+            self.assertFalse(conn.execute("PRAGMA foreign_key_check").fetchall())
+        finally:
+            conn.close()
 
     def test_archived_source_survives_expiry_empty_trash_and_same_name_import(self) -> None:
         from app.services.source_storage import object_path, persist_source

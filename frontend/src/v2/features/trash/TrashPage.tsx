@@ -13,28 +13,28 @@ import {
 } from "lucide-react";
 import { api } from "../../../api";
 import type { TrashItem, TrashItemType } from "../../../types";
-import { queryKeys, useTrashQuery } from "../../api/queries";
+import { useTrashQuery } from "../../api/queries";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { Button } from "../../components/ui/Button";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import {
+  collectTrashItems,
   countTrashByType,
   filterTrashByType,
   formatRetentionLabel,
   normalizeRetentionDays,
 } from "../../lib/trashUtils";
-import { refreshWorkspaceFromBackend } from "../../lib/workspaceHydrator";
-import { useAnnotationStore } from "../../stores/annotationStore";
+import { refreshAfterTrashChange } from "./trashRefresh";
 import { useUiStore } from "../../stores/uiStore";
 
 const TYPE_META: Record<TrashItemType, { label: string; icon: typeof StickyNote }> = {
   note: { label: "随记", icon: StickyNote },
   annotation: { label: "划线摘录", icon: Highlighter },
   space: { label: "专题空间", icon: Folder },
-  source: { label: "已归档资料", icon: BookOpen },
-  graph: { label: "已归档白板", icon: GitBranch },
+  source: { label: "资料", icon: BookOpen },
+  graph: { label: "白板", icon: GitBranch },
 };
 
 const FILTER_OPTIONS: Array<{ value: TrashItemType | "all"; label: string }> = [
@@ -61,40 +61,25 @@ function formatDeletedAt(value: string | null): string {
 
 export default function TrashPage() {
   const qc = useQueryClient();
-  const { data, isLoading, isError, error, refetch, isFetching } = useTrashQuery();
+  const {
+    data, isLoading, isError, error, refetch, isFetching, fetchNextPage, hasNextPage, isFetchNextPageError,
+  } = useTrashQuery();
   const pushToast = useUiStore((s) => s.pushToast);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [emptyOpen, setEmptyOpen] = useState(false);
+  const [purgeTarget, setPurgeTarget] = useState<TrashItem | "all" | null>(null);
   const [filter, setFilter] = useState<TrashItemType | "all">("all");
 
-  const items = data?.items ?? [];
-  const retentionDays = normalizeRetentionDays(data?.retention_days, 30);
+  const items = useMemo(() => collectTrashItems(data?.pages ?? []), [data]);
+  const total = data?.pages[0]?.total ?? 0;
+  const retentionDays = normalizeRetentionDays(data?.pages[0]?.retention_days, 30);
   const counts = useMemo(() => countTrashByType(items), [items]);
   const visibleItems = useMemo(() => filterTrashByType(items, filter), [items, filter]);
-
-  const refreshAfterChange = async (item?: TrashItem) => {
-    await qc.invalidateQueries({ queryKey: queryKeys.trash() });
-    if (!item || item.type === "source") {
-      await qc.invalidateQueries({ queryKey: ["sources"] });
-      await qc.invalidateQueries({ queryKey: ["libraryOverview"] });
-    }
-    if (!item || item.type === "graph") {
-      await qc.invalidateQueries({ queryKey: ["graphs"] });
-      await qc.invalidateQueries({ queryKey: ["libraryOverview"] });
-    }
-    if (item?.type === "annotation" && item.source_id && item.source_version_id) {
-      await useAnnotationStore
-        .getState()
-        .loadFromServer(item.source_id, item.source_version_id);
-    }
-    await refreshWorkspaceFromBackend("all");
-  };
 
   const handleRestore = async (item: TrashItem) => {
     setBusyKey(`restore:${item.type}:${item.id}`);
     try {
       await api.restoreTrashItem(item.type, item.id);
-      await refreshAfterChange(item);
+      await refreshAfterTrashChange(qc, item);
       pushToast({ kind: "success", title: `已恢复${TYPE_META[item.type].label}「${item.title}」` });
     } catch (err) {
       pushToast({
@@ -107,16 +92,25 @@ export default function TrashPage() {
     }
   };
 
-  const handlePurge = async (item: TrashItem) => {
-    setBusyKey(`purge:${item.type}:${item.id}`);
+  const handlePurge = async () => {
+    if (!purgeTarget || busyKey) return;
+    const empty = purgeTarget === "all";
+    setBusyKey(empty ? "empty" : `purge:${purgeTarget.type}:${purgeTarget.id}`);
     try {
-      await api.purgeTrashItem(item.type, item.id);
-      await refreshAfterChange(item);
-      pushToast({ kind: "info", title: "已彻底删除" });
+      if (empty) {
+        const result = await api.emptyTrash();
+        await refreshAfterTrashChange(qc);
+        pushToast({ kind: "info", title: `回收站已清空（${result.purged} 项）` });
+      } else {
+        await api.purgeTrashItem(purgeTarget.type, purgeTarget.id);
+        await refreshAfterTrashChange(qc, purgeTarget);
+        pushToast({ kind: "info", title: "已彻底删除" });
+      }
+      setPurgeTarget(null);
     } catch (err) {
       pushToast({
         kind: "error",
-        title: "彻底删除失败",
+        title: empty ? "清空失败" : "彻底删除失败",
         description: err instanceof Error ? err.message : "请稍后重试。",
       });
     } finally {
@@ -124,23 +118,11 @@ export default function TrashPage() {
     }
   };
 
-  const handleEmpty = async () => {
-    setBusyKey("empty");
-    try {
-      const result = await api.emptyTrash();
-      await refreshAfterChange();
-      setEmptyOpen(false);
-      pushToast({ kind: "info", title: `回收站已清空（${result.purged} 项）` });
-    } catch (err) {
-      pushToast({
-        kind: "error",
-        title: "清空失败",
-        description: err instanceof Error ? err.message : "请稍后重试。",
-      });
-    } finally {
-      setBusyKey(null);
-    }
-  };
+  const sourceWarning = "资料的非共享原件、正文副本、索引、批注及相关链接将一并清理。保留关联白板和随记，解除资料关联。";
+  const purgeWarning = purgeTarget === "all"
+    ? `将彻底删除回收站全部 ${total} 项，包括其他分类和未载入的内容。已归档的资料与白板不受影响。${sourceWarning}`
+    : purgeTarget?.type === "source" ? sourceWarning
+    : purgeTarget?.type === "graph" ? "白板及其节点和画布编排将一并清理，保留原资料。" : "";
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
@@ -161,8 +143,8 @@ export default function TrashPage() {
             <Button
               size="sm"
               variant="danger"
-              disabled={items.length === 0 || busyKey === "empty"}
-              onClick={() => setEmptyOpen(true)}
+              disabled={total === 0 || busyKey !== null || isFetching || isError}
+              onClick={() => setPurgeTarget("all")}
             >
               <Trash2 className="h-3.5 w-3.5" />
               清空回收站
@@ -174,7 +156,8 @@ export default function TrashPage() {
       <div className="flex-1 overflow-y-auto px-5 py-6">
         <div className="max-w-3xl mx-auto">
           <p className="mb-4 text-xs text-[var(--ink-muted)]">
-            删除的随记、划线、空间及已归档资料/白板会保留在此（当前保留期：{formatRetentionLabel(retentionDays)}）。
+            已归档的资料和白板长期保留，不进入回收站。回收站中的资料和白板恢复后回到未归档列表。
+            {hasNextPage ? `已载入 ${items.length} / ${total} 项，分类统计与筛选仅覆盖已载入的内容。` : null}
           </p>
 
           {items.length > 0 ? (
@@ -202,7 +185,7 @@ export default function TrashPage() {
               <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
               正在读取回收站…
             </div>
-          ) : isError ? (
+          ) : isError && !data ? (
             <EmptyState
               title="无法读取回收站"
               description={error instanceof Error ? error.message : "本地服务暂时不可用。"}
@@ -214,11 +197,11 @@ export default function TrashPage() {
             />
           ) : visibleItems.length === 0 ? (
             <EmptyState
-              title={items.length === 0 ? "回收站是空的" : "该分类下暂无条目"}
+              title={items.length === 0 ? "回收站是空的" : hasNextPage ? "已载入内容中暂无此类条目" : "该分类下暂无条目"}
               description={
                 items.length === 0
-                  ? `删除随记、划线、专题空间或归档资料/白板后，会先进入这里（当前保留期：${formatRetentionLabel(retentionDays)}）。`
-                  : "切换到其他分类可查看其余已删除或归档条目。"
+                  ? "移入回收站的随记、划线、专题空间、资料和白板会出现在这里。"
+                  : hasNextPage ? "可继续加载更多条目。" : "切换到其他分类可查看其余已删除条目。"
               }
             />
           ) : (
@@ -252,7 +235,7 @@ export default function TrashPage() {
                       ) : null}
                       <p className="mt-1 text-xs text-[var(--ink-muted)] tabular-nums">
                         {item.subtitle ? `${item.subtitle} · ` : ""}
-                        {item.type === "source" || item.type === "graph" ? "归档于" : "删除于"}{" "}
+                        删除于{" "}
                         {formatDeletedAt(item.deleted_at)}
                       </p>
                     </div>
@@ -275,7 +258,7 @@ export default function TrashPage() {
                         variant="ghost"
                         className="text-[var(--danger)]"
                         disabled={busyKey !== null}
-                        onClick={() => void handlePurge(item)}
+                        onClick={() => setPurgeTarget(item)}
                       >
                         {busyKey === purgeKey ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -290,21 +273,37 @@ export default function TrashPage() {
               })}
             </ul>
           )}
+          {hasNextPage ? (
+            <div className="flex justify-center pt-4">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={isFetching || busyKey !== null}
+                onClick={() => void fetchNextPage()}
+              >
+                {isFetchNextPageError ? "重试加载" : isFetching ? "正在加载…" : "加载更多"}
+              </Button>
+            </div>
+          ) : null}
         </div>
       </div>
 
-      <Dialog open={emptyOpen} onOpenChange={setEmptyOpen}>
+      <Dialog
+        open={purgeTarget !== null}
+        onOpenChange={(open) => { if (!open && !busyKey) setPurgeTarget(null); }}
+      >
         <DialogContent
-          title="清空回收站"
-          description={`将彻底删除 ${items.length} 项内容（含已归档资料与白板），此操作无法撤销。`}
+          title={purgeTarget === "all" ? "清空回收站？" : `彻底删除「${purgeTarget?.title ?? ""}」？`}
+          description={`${purgeWarning}此操作无法撤销。`}
+          showClose={!busyKey}
         >
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="ghost" onClick={() => setEmptyOpen(false)} disabled={busyKey === "empty"}>
+            <Button variant="ghost" onClick={() => setPurgeTarget(null)} disabled={busyKey !== null}>
               取消
             </Button>
-            <Button variant="danger" onClick={() => void handleEmpty()} disabled={busyKey === "empty"}>
-              {busyKey === "empty" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-              确认清空
+            <Button variant="danger" onClick={() => void handlePurge()} disabled={busyKey !== null}>
+              {busyKey ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+              {purgeTarget === "all" ? "确认清空" : "确认彻底删除"}
             </Button>
           </div>
         </DialogContent>

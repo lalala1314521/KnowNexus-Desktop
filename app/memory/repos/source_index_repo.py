@@ -791,10 +791,13 @@ def get_active_vector_snapshot_manifest(
     space_id = embedding_space.get("id")
     dimension = embedding_space.get("actual_dim")
     session_nonce = embedding_space.get("session_nonce")
+    revision = embedding_space.get("verified_revision")
+    identity = revision if revision is not None else session_nonce
     if (not isinstance(space_id, str) or not space_id
             or not isinstance(dimension, int) or isinstance(dimension, bool) or dimension <= 0
             or embedding_space.get("normalized") is not True
-            or not isinstance(session_nonce, str) or not session_nonce
+            or (revision is not None and session_nonce is not None)
+            or not isinstance(identity, str) or not identity.strip()
             or embedding_space.get("identity_fingerprint") != space_id
             or not embedding_space.get("preprocess_fingerprint")
             or not embedding_space.get("model")):
@@ -1213,6 +1216,7 @@ def get_index_snapshot(source_version_id: str) -> dict:
                       vg.state AS active_state, vg.lexical_generation_id AS active_lexical_generation_id,
                       vg.content_sha256 AS active_content_sha256,
                       vg.embedding_space_id AS active_embedding_space_id,
+                      es.model AS active_model, es.verified_revision AS active_revision,
                       vg.expected_chunk_count, vg.indexed_chunk_count
                FROM source_versions v
                LEFT JOIN source_index_states s ON s.source_version_id = v.id
@@ -1221,6 +1225,7 @@ def get_index_snapshot(source_version_id: str) -> dict:
                LEFT JOIN source_index_vector_states vs ON vs.source_version_id = v.id
                LEFT JOIN source_index_vector_generations vg
                  ON vg.id = vs.active_generation_id AND vg.source_version_id = v.id
+               LEFT JOIN embedding_spaces es ON es.id = vg.embedding_space_id
                WHERE v.id = ?""",
             (source_version_id,),
         ).fetchone()

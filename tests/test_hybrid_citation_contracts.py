@@ -159,6 +159,10 @@ class HybridCitationContracts(unittest.TestCase):
         self.assertTrue(source_index.sample_overview_chunks([version])[-1]["text"].endswith("LAST"))
 
     def test_source_index_semantic_only_hit_reaches_model_context_for_fixed_version(self):
+        self.enterContext(patch.object(
+            source_index, "embedding_space_status",
+            side_effect=lambda space_id, *_: "ready" if space_id == _space()["id"] else "needs_rebuild",
+        ))
         query = "semanticonlymarker77491"
         content = "A fictional membrane pathway changes under a measured pressure gradient."
         captured = {}

@@ -148,6 +148,19 @@ def create_graph(
             ).fetchone()
             if not unassociated:
                 raise RuntimeError("任务租约、提交阶段或取消状态已变化，已拒绝创建脉络")
+        if source_version_id:
+            owner = conn.execute(
+                """SELECT v.source_id FROM source_versions v
+                   JOIN source_documents d ON d.id = v.source_id
+                   WHERE v.id = ? AND d.deleted_at IS NULL""", (source_version_id,),
+            ).fetchone()
+            if not owner or (source_id and source_id != owner["source_id"]):
+                raise ValueError("资料已删除或版本不属于当前资料，无法保存白板")
+            source_id = owner["source_id"]
+        elif source_id and not conn.execute(
+            "SELECT 1 FROM source_documents WHERE id = ? AND deleted_at IS NULL", (source_id,),
+        ).fetchone():
+            raise ValueError("资料已删除，无法保存白板")
         conn.execute(
             """INSERT INTO knowledge_graphs (id, title, description, graph_type,
                mermaid_code, markdown_outline, raw_content, source_type, source_name,
@@ -197,21 +210,33 @@ def create_graph(
     return graph_id
 
 
+def _visible_graph(row) -> dict:
+    data = dict(row)
+    data.pop("source_detached_at", None)
+    if data.pop("source_deleted"):
+        if data["source_type"] == "vault" and data["markdown_outline"] == data["raw_content"]:
+            data["markdown_outline"] = ""
+        data["raw_content"] = ""
+    data["tags"] = json_list(data.get("tags"))
+    return data
+
+
 def get_graph(graph_id: str) -> dict | None:
     conn = get_connection()
     try:
         row = conn.execute(
-            """SELECT g.*, NOT EXISTS (SELECT 1 FROM galaxy_current_graphs cg WHERE cg.id = g.id)
+            """SELECT g.*, EXISTS (SELECT 1 FROM source_documents d
+                                  WHERE d.id = g.source_id AND d.deleted_at IS NOT NULL) AS source_deleted,
+                      NOT EXISTS (SELECT 1 FROM galaxy_current_graphs cg WHERE cg.id = g.id)
                       AS excluded_from_galaxy
-               FROM knowledge_graphs g WHERE g.id = ?""", (graph_id,)
+               FROM knowledge_graphs g WHERE g.id = ? AND g.deleted_at IS NULL""", (graph_id,)
         ).fetchone()
     finally:
         conn.close()
     if not row:
         return None
-    data = dict(row)
+    data = _visible_graph(row)
     data["excluded_from_galaxy"] = bool(data["excluded_from_galaxy"])
-    data["tags"] = json_list(data.get("tags"))
     return data
 
 
@@ -224,13 +249,13 @@ def find_graph_by_source_version(
         if source_type:
             row = conn.execute(
                 "SELECT * FROM knowledge_graphs WHERE source_id = ? AND source_version_id = ? "
-                "AND source_type = ? ORDER BY created_at, id LIMIT 1",
+                "AND deleted_at IS NULL AND source_type = ? ORDER BY created_at, id LIMIT 1",
                 (source_id, source_version_id, source_type),
             ).fetchone()
         else:
             row = conn.execute(
                 "SELECT * FROM knowledge_graphs WHERE source_id = ? AND source_version_id = ? "
-                "ORDER BY created_at, id LIMIT 1",
+                "AND deleted_at IS NULL ORDER BY created_at, id LIMIT 1",
                 (source_id, source_version_id),
             ).fetchone()
     finally:
@@ -257,11 +282,11 @@ def update_graph(graph_id: str, **kwargs) -> bool:
     conn = get_connection()
     try:
         conn.execute(
-            f"UPDATE knowledge_graphs SET {set_clause} WHERE id = ?",
+            f"UPDATE knowledge_graphs SET {set_clause} WHERE id = ? AND deleted_at IS NULL",
             (*updates.values(), graph_id),
         )
         row = conn.execute(
-            "SELECT title, archived_at FROM knowledge_graphs WHERE id = ?",
+            "SELECT title, archived_at FROM knowledge_graphs WHERE id = ? AND deleted_at IS NULL",
             (graph_id,),
         ).fetchone()
         if row is not None:
@@ -272,13 +297,14 @@ def update_graph(graph_id: str, **kwargs) -> bool:
         conn.commit()
     finally:
         conn.close()
-    return True
+    return row is not None
 
 
 def search_graphs(
     query: str = "", limit: int = 20, include_archived: bool = False,
     source_version_ids: list[str] | None = None,
     source_scope_id: str | None = None,
+    *, archived_only: bool = False, offset: int = 0,
 ) -> list[dict]:
     if source_version_ids is not None and source_scope_id is not None:
         raise ValueError("explicit source versions and a frozen scope token are mutually exclusive")
@@ -291,9 +317,19 @@ def search_graphs(
         clauses: list[str] = []
         params: list[object] = []
         if query:
-            clauses.append("(title LIKE ? OR description LIKE ? OR tags LIKE ? OR markdown_outline LIKE ? OR mermaid_code LIKE ? OR raw_content LIKE ?)")
+            clauses.append("""(title LIKE ? OR description LIKE ? OR tags LIKE ? OR mermaid_code LIKE ?
+                            OR (markdown_outline LIKE ? AND NOT (
+                                source_type IS 'vault' AND markdown_outline IS raw_content AND EXISTS (
+                                    SELECT 1 FROM source_documents d WHERE d.id = g.source_id AND d.deleted_at IS NOT NULL
+                                )
+                            )) OR (raw_content LIKE ? AND NOT EXISTS (
+                                SELECT 1 FROM source_documents d WHERE d.id = g.source_id AND d.deleted_at IS NOT NULL
+                            )))""")
             params.extend([f"%{query}%"] * 6)
-        if not include_archived:
+        clauses.append("g.deleted_at IS NULL")
+        if archived_only:
+            clauses.append("g.archived_at IS NOT NULL")
+        elif not include_archived:
             clauses.append("g.archived_at IS NULL")
         scope_predicate, scope_params = scope_sql(
             conn,
@@ -306,19 +342,16 @@ def search_graphs(
         clauses.append(scope_predicate)
         params.extend(scope_params)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
+        order = "g.archived_at" if archived_only else "g.updated_at"
         rows = conn.execute(
-            f"SELECT g.* FROM knowledge_graphs g{where} ORDER BY g.updated_at DESC LIMIT ?",
-            params,
+            f"""SELECT g.*, EXISTS (SELECT 1 FROM source_documents d
+                                    WHERE d.id = g.source_id AND d.deleted_at IS NOT NULL) AS source_deleted
+                FROM knowledge_graphs g{where} ORDER BY {order} DESC, g.id DESC LIMIT ? OFFSET ?""",
+            (*params, limit, offset),
         ).fetchall()
     finally:
         conn.close()
-    results = []
-    for r in rows:
-        data = dict(r)
-        data["tags"] = json_list(data.get("tags"))
-        results.append(data)
-    return results
+    return [_visible_graph(row) for row in rows]
 
 
 def iter_link_mentions(graph_id: str):
@@ -340,17 +373,25 @@ def iter_link_mentions(graph_id: str):
         conn.close()
 
 
-def list_graphs(limit: int = 50, include_archived: bool = False) -> list[dict]:
+def list_graphs(
+    limit: int = 50, include_archived: bool = False, *, archived_only: bool = False, offset: int = 0,
+) -> list[dict]:
+    where = "deleted_at IS NULL"
+    if archived_only:
+        where += " AND archived_at IS NOT NULL"
+    elif not include_archived:
+        where += " AND archived_at IS NULL"
+    order = "archived_at" if archived_only else "updated_at"
     conn = get_connection()
     try:
         rows = conn.execute(
-            """SELECT id, title, description, graph_type, source_type,
+            f"""SELECT id, title, description, graph_type, source_type,
                source_name, source_id, source_version_id, tags, archived_at,
                created_at, updated_at,
                NOT EXISTS (SELECT 1 FROM galaxy_current_graphs cg WHERE cg.id = knowledge_graphs.id)
                    AS excluded_from_galaxy
-               FROM knowledge_graphs""" + ("" if include_archived else " WHERE archived_at IS NULL") + " ORDER BY updated_at DESC LIMIT ?",
-            (limit,),
+               FROM knowledge_graphs WHERE {where} ORDER BY {order} DESC, id DESC LIMIT ? OFFSET ?""",
+            (limit, offset),
         ).fetchall()
     finally:
         conn.close()
@@ -363,81 +404,51 @@ def list_graphs(limit: int = 50, include_archived: bool = False) -> list[dict]:
     return results
 
 
-def archive_graph(graph_id: str) -> bool:
-    """Hide a graph from ordinary lists while retaining every linked record."""
-    from datetime import datetime
-
-    archived_at = datetime.now().isoformat()
+def _change_graph_state(graph_id: str, *, trash: bool, restore: bool) -> bool:
+    # Keep archived_at set in trash so older readers also hide the board.
+    if restore:
+        state = "archived_at = NULL, deleted_at = NULL"
+        guard = "deleted_at IS NOT NULL" if trash else "deleted_at IS NULL AND archived_at IS NOT NULL"
+    else:
+        state = "archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP)"
+        if trash:
+            state += ", deleted_at = CURRENT_TIMESTAMP"
+        guard = "deleted_at IS NULL"
     conn = get_connection()
     try:
-        cursor = conn.execute(
-            "UPDATE knowledge_graphs SET archived_at = ?, updated_at = ? WHERE id = ?",
-            (archived_at, archived_at, graph_id),
-        )
-        if cursor.rowcount > 0:
-            delete_workspace_fts(conn, "graph", graph_id)
+        row = conn.execute(
+            f"UPDATE knowledge_graphs SET {state}, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE id = ? AND {guard} RETURNING title", (graph_id,),
+        ).fetchone()
+        if row:
+            if restore:
+                upsert_workspace_fts(conn, "graph", graph_id, row["title"], "")
+            else:
+                delete_workspace_fts(conn, "graph", graph_id)
         conn.commit()
-        return cursor.rowcount > 0
+        return row is not None
     finally:
         conn.close()
+
+
+def archive_graph(graph_id: str) -> bool:
+    return _change_graph_state(graph_id, trash=False, restore=False)
 
 
 def restore_graph(graph_id: str) -> bool:
-    """Make an archived graph visible again without changing its content."""
-    conn = get_connection()
-    try:
-        cursor = conn.execute(
-            "UPDATE knowledge_graphs SET archived_at = NULL, updated_at = updated_at WHERE id = ?",
-            (graph_id,),
-        )
-        if cursor.rowcount > 0:
-            restored = conn.execute(
-                "SELECT title FROM knowledge_graphs WHERE id = ? AND archived_at IS NULL",
-                (graph_id,),
-            ).fetchone()
-            if restored is not None:
-                upsert_workspace_fts(conn, "graph", graph_id, restored["title"], "")
-        conn.commit()
-        return cursor.rowcount > 0
-    finally:
-        conn.close()
+    return _change_graph_state(graph_id, trash=False, restore=True)
 
 
-def list_archived_graphs(*, limit: int = 200) -> list[dict]:
-    conn = get_connection()
-    try:
-        rows = conn.execute(
-            """SELECT id, title, description, source_name, archived_at, updated_at
-               FROM knowledge_graphs
-               WHERE archived_at IS NOT NULL
-               ORDER BY archived_at DESC, id DESC
-               LIMIT ?""",
-            (int(limit),),
-        ).fetchall()
-        return [dict(row) for row in rows]
-    finally:
-        conn.close()
+# Backwards-compatible repository name for the archive (never the trash).
+restore_archived_graph = restore_graph
 
 
-def restore_archived_graph(graph_id: str) -> bool:
-    """Restore only if currently archived (used by /trash restore)."""
-    conn = get_connection()
-    try:
-        cursor = conn.execute(
-            "UPDATE knowledge_graphs SET archived_at = NULL WHERE id = ? AND archived_at IS NOT NULL",
-            (graph_id,),
-        )
-        if cursor.rowcount > 0:
-            restored = conn.execute(
-                "SELECT title FROM knowledge_graphs WHERE id = ? AND archived_at IS NULL",
-                (graph_id,),
-            ).fetchone()
-            if restored is not None:
-                upsert_workspace_fts(conn, "graph", graph_id, restored["title"], "")
-        conn.commit()
-        return cursor.rowcount > 0
-    finally:
-        conn.close()
+def trash_graph(graph_id: str) -> bool:
+    return _change_graph_state(graph_id, trash=True, restore=False)
+
+
+def restore_deleted_graph(graph_id: str) -> bool:
+    return _change_graph_state(graph_id, trash=True, restore=True)
 
 
 def _cleanup_orphaned_concepts_for_graph(conn, graph_id: str, affected_concept_ids: list[str]) -> None:
@@ -465,89 +476,45 @@ def _collect_graph_concept_ids(conn, graph_id: str) -> list[str]:
     return [str(r["concept_id"]) for r in rows if r["concept_id"]]
 
 
-def purge_archived_graph(graph_id: str) -> bool:
-    """Permanently delete an archived knowledge graph and its board overlay."""
-    conn = get_connection()
-    try:
-        row = conn.execute(
-            "SELECT id FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
-            (graph_id,),
-        ).fetchone()
-        if not row:
-            return False
-        affected_concepts = _collect_graph_concept_ids(conn, graph_id)
-        conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (graph_id,))
-        conn.execute(
-            "DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?",
-            (graph_id,),
-        )
-        conn.execute(
-            "DELETE FROM note_links WHERE (from_type = 'graph' AND from_id = ?) OR (to_type = 'graph' AND to_id = ?)",
-            (graph_id, graph_id),
-        )
-        cursor = conn.execute(
-            "DELETE FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
-            (graph_id,),
-        )
-        delete_workspace_fts(conn, "graph", graph_id)
-        _cleanup_orphaned_concepts_for_graph(conn, graph_id, affected_concepts)
-        conn.commit()
-        return cursor.rowcount > 0
-    finally:
-        conn.close()
+def _delete_graph_rows(conn, graph_id: str) -> int:
+    affected_concepts = _collect_graph_concept_ids(conn, graph_id)
+    conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (graph_id,))
+    conn.execute("DELETE FROM source_version_chunks WHERE graph_id = ?", (graph_id,))
+    conn.execute("DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?", (graph_id,))
+    conn.execute(
+        """DELETE FROM note_links WHERE (from_type = 'graph' AND from_id = ?)
+           OR (to_type = 'graph' AND to_id = ?)""", (graph_id, graph_id),
+    )
+    count = conn.execute("DELETE FROM knowledge_graphs WHERE id = ?", (graph_id,)).rowcount
+    delete_workspace_fts(conn, "graph", graph_id)
+    _cleanup_orphaned_concepts_for_graph(conn, graph_id, affected_concepts)
+    return count
 
 
-def purge_expired_archived_graphs(cutoff_iso: str) -> int:
+def purge_deleted_graphs(*, graph_id: str | None = None, before: str | None = None) -> int:
     conn = get_connection()
     try:
-        rows = conn.execute(
-            """SELECT id FROM knowledge_graphs
-               WHERE archived_at IS NOT NULL
-                 AND REPLACE(SUBSTR(archived_at, 1, 19), 'T', ' ') < ?""",
-            (cutoff_iso,),
+        conn.execute("BEGIN IMMEDIATE")
+        ids = conn.execute(
+            """SELECT id FROM knowledge_graphs WHERE deleted_at IS NOT NULL
+               AND (? IS NULL OR id = ?) AND (? IS NULL OR datetime(deleted_at) < datetime(?))""",
+            (graph_id, graph_id, before, before),
         ).fetchall()
-        ids = [str(row["id"]) for row in rows]
-        for gid in ids:
-            affected_concepts = _collect_graph_concept_ids(conn, gid)
-            conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (gid,))
-            conn.execute(
-                "DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?",
-                (gid,),
-            )
-            conn.execute(
-                "DELETE FROM note_links WHERE (from_type = 'graph' AND from_id = ?) OR (to_type = 'graph' AND to_id = ?)",
-                (gid, gid),
-            )
-            conn.execute(
-                "DELETE FROM knowledge_graphs WHERE id = ? AND archived_at IS NOT NULL",
-                (gid,),
-            )
-            delete_workspace_fts(conn, "graph", gid)
-            _cleanup_orphaned_concepts_for_graph(conn, gid, affected_concepts)
+        count = sum(_delete_graph_rows(conn, row["id"]) for row in ids)
         conn.commit()
-        return len(ids)
+        return count
     finally:
         conn.close()
 
 
 def delete_graph(graph_id: str) -> bool:
+    """Internal hard delete for rollback/maintenance. Public actions must use trash_graph."""
     conn = get_connection()
     try:
-        affected_concepts = _collect_graph_concept_ids(conn, graph_id)
-        conn.execute("DELETE FROM board_overlays WHERE graph_id = ?", (graph_id,))
-        conn.execute(
-            "DELETE FROM space_items WHERE item_type = 'graph' AND item_id = ?",
-            (graph_id,),
-        )
-        conn.execute(
-            "DELETE FROM note_links WHERE (from_type = 'graph' AND from_id = ?) OR (to_type = 'graph' AND to_id = ?)",
-            (graph_id, graph_id),
-        )
-        cursor = conn.execute("DELETE FROM knowledge_graphs WHERE id = ?", (graph_id,))
-        delete_workspace_fts(conn, "graph", graph_id)
-        _cleanup_orphaned_concepts_for_graph(conn, graph_id, affected_concepts)
+        conn.execute("BEGIN IMMEDIATE")
+        count = _delete_graph_rows(conn, graph_id)
         conn.commit()
-        return cursor.rowcount > 0
+        return bool(count)
     finally:
         conn.close()
 
@@ -569,7 +536,7 @@ def add_node(
         conn.execute("BEGIN IMMEDIATE")
         from app.memory.repos.generation_write_guard import assert_generation_core_write
 
-        assert_generation_core_write(conn, graph_id=graph_id)
+        assert_generation_core_write(conn, graph_id=graph_id, user_edit=created_by == "user")
         conn.execute(
             """INSERT INTO graph_nodes (id, graph_id, parent_id, label, note,
                node_type, relation_type, relation_status, evidence, related_nodes, order_index, created_by)
@@ -650,14 +617,15 @@ def update_node(node_id: str, **kwargs) -> bool:
     set_clause = ", ".join(f"{k} = ?" for k in updates)
     conn = get_connection()
     try:
-        conn.execute(
-            f"UPDATE graph_nodes SET {set_clause} WHERE id = ?",
-            (*updates.values(), node_id),
-        )
+        changed = conn.execute(
+            f"""UPDATE graph_nodes SET {set_clause} WHERE id = ? AND EXISTS (
+                    SELECT 1 FROM knowledge_graphs g WHERE g.id = graph_nodes.graph_id AND g.deleted_at IS NULL
+                )""", (*updates.values(), node_id),
+        ).rowcount
         conn.commit()
+        return bool(changed)
     finally:
         conn.close()
-    return True
 
 
 def add_graph_relation(
@@ -871,7 +839,9 @@ def update_graph_relation(relation_id: str, **kwargs) -> bool:
     conn = get_connection()
     try:
         cursor = conn.execute(
-            f"UPDATE graph_relations SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            f"""UPDATE graph_relations SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+                AND EXISTS (SELECT 1 FROM knowledge_graphs g
+                            WHERE g.id = graph_relations.graph_id AND g.deleted_at IS NULL)""",
             (*updates.values(), relation_id),
         )
         conn.commit()
@@ -930,11 +900,15 @@ def get_graph_content_contract(graph_id: str) -> dict | None:
 def delete_node(node_id: str) -> bool:
     conn = get_connection()
     try:
-        conn.execute("DELETE FROM graph_nodes WHERE id = ?", (node_id,))
+        changed = conn.execute(
+            """DELETE FROM graph_nodes WHERE id = ? AND EXISTS (
+                   SELECT 1 FROM knowledge_graphs g WHERE g.id = graph_nodes.graph_id AND g.deleted_at IS NULL
+               )""", (node_id,),
+        ).rowcount
         conn.commit()
+        return bool(changed)
     finally:
         conn.close()
-    return True
 
 
 def search_nodes(
@@ -967,7 +941,7 @@ def search_nodes(
                       g.source_id AS source_id, g.source_version_id AS source_version_id
                FROM graph_nodes n
                JOIN knowledge_graphs g ON g.id = n.graph_id
-               WHERE (n.label LIKE ? OR n.note LIKE ?) AND """ + scope_predicate + """
+               WHERE g.deleted_at IS NULL AND (n.label LIKE ? OR n.note LIKE ?) AND """ + scope_predicate + """
                ORDER BY n.created_at DESC LIMIT ?""",
             params,
         ).fetchall()
@@ -992,6 +966,12 @@ def create_link(
     link_id = uuid.uuid4().hex[:12]
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "SELECT 1 FROM knowledge_graphs WHERE id IN (?, ?) AND deleted_at IS NOT NULL",
+            (from_graph_id, to_graph_id),
+        ).fetchone():
+            raise ValueError("关联白板已删除")
         conn.execute(
             """INSERT INTO graph_links
                (id, from_graph_id, from_node_id, to_graph_id, to_node_id,
@@ -1072,30 +1052,32 @@ def ensure_generated_graph_link(
         return {"link_id": link_id, "created": True}
 
 
+_VISIBLE_LINK = """NOT EXISTS (
+    SELECT 1 FROM knowledge_graphs g
+    WHERE g.id IN (graph_links.from_graph_id, graph_links.to_graph_id) AND g.deleted_at IS NOT NULL
+)"""
+
+
 def list_links(graph_id: str | None = None) -> list[dict]:
     conn = get_connection()
     try:
-        if graph_id:
-            rows = conn.execute(
-                """SELECT * FROM graph_links
-                   WHERE from_graph_id = ? OR to_graph_id = ?
-                   ORDER BY created_at DESC""",
-                (graph_id, graph_id),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM graph_links ORDER BY created_at DESC"
-            ).fetchall()
+        scope = "AND (from_graph_id = ? OR to_graph_id = ?)" if graph_id else ""
+        rows = conn.execute(
+            f"SELECT * FROM graph_links WHERE {_VISIBLE_LINK} {scope} ORDER BY created_at DESC",
+            (graph_id, graph_id) if graph_id else (),
+        ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()
-    return [dict(r) for r in rows]
 
 
 def delete_link(link_id: str) -> bool:
     conn = get_connection()
     try:
-        conn.execute("DELETE FROM graph_links WHERE id = ?", (link_id,))
+        changed = conn.execute(
+            f"DELETE FROM graph_links WHERE id = ? AND {_VISIBLE_LINK}", (link_id,),
+        ).rowcount
         conn.commit()
+        return bool(changed)
     finally:
         conn.close()
-    return True

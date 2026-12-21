@@ -155,12 +155,7 @@ def list_spaces() -> list[dict[str, Any]]:
         item_rows = conn.execute(
             """SELECT space_id, item_type, item_id, added_at
                FROM space_items
-               WHERE NOT (item_type = 'note' AND item_id IN (
-                         SELECT id FROM standalone_notes WHERE deleted_at IS NOT NULL
-                     ))
-                 AND NOT (item_type = 'annotation' AND item_id IN (
-                         SELECT id FROM source_annotations WHERE deleted_at IS NOT NULL
-                     ))
+               WHERE (item_type, item_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
                ORDER BY added_at ASC"""
         ).fetchall()
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -251,7 +246,9 @@ def update_space(
                 "added_at": r["added_at"],
             }
             for r in conn.execute(
-                "SELECT item_type, item_id, added_at FROM space_items WHERE space_id = ? ORDER BY added_at ASC",
+                """SELECT item_type, item_id, added_at FROM space_items WHERE space_id = ?
+                   AND (item_type, item_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
+                   ORDER BY added_at ASC""",
                 (space_id,),
             ).fetchall()
         ]
@@ -388,18 +385,19 @@ def purge_space(space_id: str) -> bool:
         conn.close()
 
 
-def purge_expired_spaces(cutoff_iso: str) -> int:
+def purge_expired_spaces(cutoff_iso: str | None) -> int:
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        # An explicit empty-trash request has no age cutoff.
+        condition = "deleted_at IS NOT NULL AND (? IS NULL OR datetime(deleted_at) < datetime(?))"
         rows = conn.execute(
-            "SELECT id FROM spaces WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            (cutoff_iso,),
+            f"SELECT id FROM spaces WHERE {condition}", (cutoff_iso, cutoff_iso),
         ).fetchall()
         for row in rows:
             delete_workspace_fts(conn, "space", str(row["id"]))
         cursor = conn.execute(
-            "DELETE FROM spaces WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            (cutoff_iso,),
+            f"DELETE FROM spaces WHERE {condition}", (cutoff_iso, cutoff_iso),
         )
         conn.commit()
         return int(cursor.rowcount)
@@ -417,7 +415,11 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
         if not row:
             return None
         now = _now()
-        conn.execute("DELETE FROM space_items WHERE space_id = ?", (space_id,))
+        # The visible snapshot omits trashed members. Preserve them across unrelated edits.
+        conn.execute(
+            """DELETE FROM space_items WHERE space_id = ?
+               AND (item_type, item_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)""", (space_id,),
+        )
         seen: set[tuple[str, str]] = set()
         for item in items:
             itype = str(item.get("item_type") or "").strip()
@@ -428,7 +430,7 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
                 continue
             seen.add((itype, iid))
             conn.execute(
-                "INSERT INTO space_items (space_id, item_type, item_id, added_at) VALUES (?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO space_items (space_id, item_type, item_id, added_at) VALUES (?, ?, ?, ?)",
                 (space_id, itype, iid, now),
             )
         conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
@@ -444,7 +446,9 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
                 "added_at": r["added_at"],
             }
             for r in conn.execute(
-                "SELECT item_type, item_id, added_at FROM space_items WHERE space_id = ? ORDER BY added_at ASC",
+                """SELECT item_type, item_id, added_at FROM space_items WHERE space_id = ?
+                   AND (item_type, item_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
+                   ORDER BY added_at ASC""",
                 (space_id,),
             ).fetchall()
         ]
@@ -684,12 +688,14 @@ def purge_standalone_note(note_id: str) -> bool:
         conn.close()
 
 
-def purge_expired_standalone_notes(cutoff_iso: str) -> int:
+def purge_expired_standalone_notes(cutoff_iso: str | None) -> int:
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        # An explicit empty-trash request has no age cutoff.
+        condition = "deleted_at IS NOT NULL AND (? IS NULL OR datetime(deleted_at) < datetime(?))"
         rows = conn.execute(
-            "SELECT id FROM standalone_notes WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            (cutoff_iso,),
+            f"SELECT id FROM standalone_notes WHERE {condition}", (cutoff_iso, cutoff_iso),
         ).fetchall()
         for row in rows:
             conn.execute(
@@ -704,8 +710,7 @@ def purge_expired_standalone_notes(cutoff_iso: str) -> int:
             )
             delete_workspace_fts(conn, "note", str(row["id"]))
         cursor = conn.execute(
-            "DELETE FROM standalone_notes WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            (cutoff_iso,),
+            f"DELETE FROM standalone_notes WHERE {condition}", (cutoff_iso, cutoff_iso),
         )
         conn.commit()
         return int(cursor.rowcount)
@@ -718,6 +723,43 @@ def purge_expired_standalone_notes(cutoff_iso: str) -> int:
 # ---------------------------------------------------------------------------
 
 
+def trash_page(limit: int, offset: int) -> tuple[list[dict], int]:
+    """Page all five types in a single snapshot, fetching full details only for this page."""
+    identities = """
+        SELECT 'note' AS kind, id, deleted_at FROM standalone_notes WHERE deleted_at IS NOT NULL
+        UNION ALL SELECT 'annotation', id, deleted_at FROM source_annotations WHERE deleted_at IS NOT NULL
+        UNION ALL SELECT 'space', id, deleted_at FROM spaces WHERE deleted_at IS NOT NULL
+        UNION ALL SELECT 'source', id, deleted_at FROM source_documents WHERE deleted_at IS NOT NULL
+        UNION ALL SELECT 'graph', id, deleted_at FROM knowledge_graphs WHERE deleted_at IS NOT NULL
+    """
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN")
+        total = conn.execute(f"SELECT COUNT(*) FROM ({identities})").fetchone()[0]
+        rows = conn.execute(
+            f"""WITH page AS (
+                    SELECT * FROM ({identities})
+                    ORDER BY replace(deleted_at,'T',' ') DESC, id DESC, kind LIMIT ? OFFSET ?
+                )
+                SELECT p.*, COALESCE(n.title, g.title, s.title) AS title, n.content,
+                       COALESCE(g.description, sp.description) AS description, sp.name,
+                       COALESCE(g.source_name, s.source_name) AS source_name, s.source_type,
+                       a.quote, a.note, a.source_id, a.source_version_id, d.title AS source_title
+                FROM page p
+                LEFT JOIN standalone_notes n ON p.kind='note' AND n.id=p.id
+                LEFT JOIN spaces sp ON p.kind='space' AND sp.id=p.id
+                LEFT JOIN source_documents s ON p.kind='source' AND s.id=p.id
+                LEFT JOIN knowledge_graphs g ON p.kind='graph' AND g.id=p.id
+                LEFT JOIN source_annotations a ON p.kind='annotation' AND a.id=p.id
+                LEFT JOIN source_documents d ON d.id=a.source_id
+                ORDER BY replace(p.deleted_at,'T',' ') DESC, p.id DESC, p.kind""",
+            (limit, offset),
+        ).fetchall()
+        return [dict(row) for row in rows], total
+    finally:
+        conn.close()
+
+
 def list_annotation_extensions() -> dict[str, dict[str, Any]]:
     conn = get_connection()
     try:
@@ -725,7 +767,8 @@ def list_annotation_extensions() -> dict[str, dict[str, Any]]:
             """SELECT ae.annotation_id, ae.style, ae.tags_json, ae.pinned, ae.updated_at
                FROM annotation_extensions ae
                JOIN source_annotations a ON a.id = ae.annotation_id
-               WHERE a.deleted_at IS NULL"""
+               JOIN source_documents d ON d.id = a.source_id
+               WHERE a.deleted_at IS NULL AND d.deleted_at IS NULL"""
         ).fetchall()
         return {
             row["annotation_id"]: {
@@ -827,18 +870,8 @@ def list_note_links(
     conn = get_connection()
     try:
         active_filter = """
-            NOT (from_type = 'note' AND from_id IN (
-                SELECT id FROM standalone_notes WHERE deleted_at IS NOT NULL
-            ))
-            AND NOT (to_type = 'note' AND to_id IN (
-                SELECT id FROM standalone_notes WHERE deleted_at IS NOT NULL
-            ))
-            AND NOT (from_type = 'annotation' AND from_id IN (
-                SELECT id FROM source_annotations WHERE deleted_at IS NOT NULL
-            ))
-            AND NOT (to_type = 'annotation' AND to_id IN (
-                SELECT id FROM source_annotations WHERE deleted_at IS NOT NULL
-            ))
+            (from_type, from_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
+            AND (to_type, to_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
         """
         if entity_type and entity_id:
             rows = conn.execute(
@@ -937,7 +970,9 @@ def list_board_overlays() -> dict[str, dict[str, Any]]:
     conn = get_connection()
     try:
         rows = conn.execute(
-            "SELECT graph_id, payload_json, version, updated_at FROM board_overlays"
+            """SELECT graph_id, payload_json, version, updated_at FROM board_overlays
+               WHERE NOT EXISTS (SELECT 1 FROM knowledge_graphs g
+                                 WHERE g.id = board_overlays.graph_id AND g.deleted_at IS NOT NULL)"""
         ).fetchall()
         return {row["graph_id"]: _board_row_to_dict(row) for row in rows}
     finally:
@@ -948,7 +983,9 @@ def get_board_overlay(graph_id: str) -> dict[str, Any] | None:
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT graph_id, payload_json, version, updated_at FROM board_overlays WHERE graph_id = ?",
+            """SELECT graph_id, payload_json, version, updated_at FROM board_overlays WHERE graph_id = ?
+               AND NOT EXISTS (SELECT 1 FROM knowledge_graphs g
+                               WHERE g.id = board_overlays.graph_id AND g.deleted_at IS NOT NULL)""",
             (graph_id,),
         ).fetchone()
         return _board_row_to_dict(row) if row else None
@@ -970,6 +1007,10 @@ def upsert_board_overlay(
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "SELECT 1 FROM knowledge_graphs WHERE id = ? AND deleted_at IS NOT NULL", (clean_gid,),
+        ).fetchone():
+            raise ValueError("白板已移入回收站")
         row = conn.execute(
             "SELECT version FROM board_overlays WHERE graph_id = ?",
             (clean_gid,),

@@ -8,10 +8,13 @@ import {
   useState,
   type FormEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { Link, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  Archive,
+  ArchiveRestore,
   Bookmark,
   BookOpen,
   Check,
@@ -40,13 +43,15 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../../../api";
-import type { GraphDetail, GraphNode } from "../../../types";
+import type { Graph, GraphDetail, GraphNode } from "../../../types";
 import { cleanKnowledgeNodePreview } from "../../lib/boardOverlayUtils";
 import {
   queryKeys,
+  useArchivedGraphsQuery,
   useConceptAlignmentReviewsQuery,
   useGraphDetailQuery,
   useGraphsQuery,
+  useInvalidateWorkspace,
   useSourceContentQuery,
   useSourceDetailQuery,
   useSourcesQuery,
@@ -86,8 +91,10 @@ import {
   type KnowledgeViewMode,
 } from "../../lib/navigation";
 import { locateClueParagraph } from "../../lib/tagTree";
+import { resolveActiveGraphId } from "../../lib/trashUtils";
 import { STAGE_COLORS, useBoardStore, type BoardSourceAnchor } from "../../stores/boardStore";
 import { useUiStore } from "../../stores/uiStore";
+import { MoveToTrashDialog } from "../trash/MoveToTrashDialog";
 import type { DocumentLocator } from "../workspace/DocumentPane";
 import { ConceptAlignmentDrawer } from "./ConceptAlignmentDrawer";
 import type { NormalizedEdge, PendingBoardExcerpt } from "./RelationGraphCanvas";
@@ -306,16 +313,16 @@ export default function KnowledgePage() {
   const selectedGraphId = params.get("graph");
   const view: KnowledgeViewMode = readKnowledgeViewParam(params);
 
-  const {
-    data: graphs = [],
-    isLoading: catalogLoading,
-    isFetching: catalogFetching,
-    isError: catalogError,
-    error: catalogErr,
-    refetch: refetchCatalog,
-  } = useGraphsQuery(false);
+  const current = useGraphsQuery(false);
+  const graphs = current.data ?? [];
+  const invalidateWorkspace = useInvalidateWorkspace();
 
-  const activeGraphId = selectedGraphId || graphs[0]?.id || null;
+  const [leavingGraphId, setLeavingGraphId] = useState<string | null>(null);
+  const activeGraphId = resolveActiveGraphId(selectedGraphId, graphs, leavingGraphId);
+  useEffect(() => {
+    if (leavingGraphId && selectedGraphId !== leavingGraphId) setLeavingGraphId(null);
+  }, [selectedGraphId, leavingGraphId]);
+
   const {
     data: detail,
     isLoading: detailLoading,
@@ -329,6 +336,14 @@ export default function KnowledgePage() {
   const focusParam = readKnowledgeFocusParam(params);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [catalogQuery, setCatalogQuery] = useState("");
+  const [archivedOnly, setArchivedOnly] = useState(false);
+  const archived = useArchivedGraphsQuery(switcherOpen && archivedOnly);
+  const catalog = archivedOnly ? archived : current;
+  const entries = useMemo(() => {
+    if (!archivedOnly) return current.data ?? [];
+    const all = archived.data?.pages.flat() ?? [];
+    return [...new Map(all.map((g) => [g.id, g])).values()];
+  }, [archivedOnly, current.data, archived.data]);
   const [showRejected, setShowRejected] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(focusParam);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -433,47 +448,47 @@ export default function KnowledgePage() {
   const pendingAlignmentCount = pendingAlignments?.items?.length ?? 0;
 
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
-  const [deletingGraph, setDeletingGraph] = useState(false);
+  const [archiveBusy, setArchiveBusy] = useState(false);
 
-  const handleConfirmDeleteGraph = async () => {
-    if (!deleteTarget || deletingGraph) return;
-    setDeletingGraph(true);
-    const { id: targetId, title: targetTitle } = deleteTarget;
+  const leaveGraph = (id: string) => {
+    // 避免删除最后一块白板后，在列表重新加载前又将其作为默认白板打开。
+    qc.setQueryData<Graph[]>(queryKeys.graphs(), (rows) => rows?.filter((g) => g.id !== id));
+    if (activeGraphId !== id) return;
+    // HashRouter 异步提交新地址。先让旧深链的详情订阅退出，再清理查询缓存。
+    if (selectedGraphId === id) flushSync(() => setLeavingGraphId(id));
+    setParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete("focus");
+      next.delete("node");
+      next.delete("graph");
+      return next;
+    }, { replace: true });
+  };
+
+  const changeArchive = async (graph: Graph, restore: boolean) => {
+    if (archiveBusy) return;
+    setArchiveBusy(true);
+    const title = cleanDisplayTitle(graph.title, "未命名白板");
     try {
-      await api.deleteGraph(targetId);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: queryKeys.graphs() }),
-        qc.invalidateQueries({ queryKey: ["galaxy"] }),
-        qc.invalidateQueries({ queryKey: queryKeys.libraryOverview() }),
-      ]);
-      if (activeGraphId === targetId) {
-        const nextGraph = graphs.find((g) => g.id !== targetId);
-        setParams(
-          (prev) => {
-            const next = new URLSearchParams(prev);
-            next.delete("focus");
-            next.delete("node");
-            if (nextGraph) next.set("graph", nextGraph.id);
-            else next.delete("graph");
-            return next;
-          },
-          { replace: true },
-        );
+      if (restore) {
+        await api.restoreGraph(graph.id);
+        pushToast({ kind: "success", title: `已取消归档白板「${title}」` });
+      } else {
+        await api.archiveGraph(graph.id);
+        leaveGraph(graph.id);
+        pushToast({
+          kind: "info",
+          title: `已归档白板「${title}」`,
+          description: "可在脉络书目的「已归档」中查看和恢复，长期保留。",
+          timeoutMs: 8000,
+          action: { label: "撤销", onClick: () => changeArchive(graph, true) },
+        });
       }
-      setDeleteTarget(null);
-      pushToast({
-        kind: "success",
-        title: `已删除白板「${targetTitle}」`,
-        description: "白板节点已清理，资料库原件保持完好。",
-      });
+      invalidateWorkspace();
     } catch (err) {
-      pushToast({
-        kind: "error",
-        title: "删除白板失败",
-        description: errorMessage(err),
-      });
+      pushToast({ kind: "error", title: restore ? "取消归档失败" : "归档失败", description: errorMessage(err) });
     } finally {
-      setDeletingGraph(false);
+      setArchiveBusy(false);
     }
   };
 
@@ -622,13 +637,13 @@ export default function KnowledgePage() {
 
   const filteredGraphs = useMemo(() => {
     const needle = catalogQuery.trim().toLowerCase();
-    if (!needle) return graphs;
-    return graphs.filter((g) =>
+    if (!needle) return entries;
+    return entries.filter((g) =>
       [g.title, g.source_name, g.description]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(needle)),
     );
-  }, [graphs, catalogQuery]);
+  }, [entries, catalogQuery]);
 
   const allEdges = useMemo(() => normalizeEdges(detail), [detail]);
   const visibleEdges = useMemo(
@@ -901,6 +916,7 @@ export default function KnowledgePage() {
         <DesktopPageHeader
           title={activeTitle}
           subtitle={[
+            detail?.graph.archived_at ? "已归档" : "",
             detail?.graph.excluded_from_galaxy ? "未纳入当前星图" : "",
             pendingCount > 0 ? `${pendingCount} 条待审关系` : "",
           ].filter(Boolean).join(" · ") || undefined}
@@ -942,17 +958,26 @@ export default function KnowledgePage() {
                       知识脉络书目
                     </span>
                     <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-muted)] tabular-nums">
-                      {graphs.length}
+                      {entries.length}{archivedOnly && archived.hasNextPage ? "+" : ""}
                     </span>
                   </div>
+                  <Button
+                    size="sm"
+                    variant={archivedOnly ? "secondary" : "ghost"}
+                    aria-pressed={archivedOnly}
+                    onClick={() => { setArchivedOnly(!archivedOnly); setCatalogQuery(""); }}
+                  >
+                    <Archive className="h-3.5 w-3.5" />
+                    {archivedOnly ? "返回未归档" : "已归档"}
+                  </Button>
                   <SimpleTooltip label="刷新脉络书目" side="bottom">
                     <Button
                       size="icon"
                       variant="ghost"
                       aria-label="刷新脉络书目"
-                      onClick={() => void refetchCatalog()}
+                      onClick={() => void catalog.refetch()}
                     >
-                      <RefreshCw className={cn("h-3.5 w-3.5", catalogFetching && "animate-spin")} />
+                      <RefreshCw className={cn("h-3.5 w-3.5", catalog.isFetching && "animate-spin")} />
                     </Button>
                   </SimpleTooltip>
                 </div>
@@ -964,7 +989,7 @@ export default function KnowledgePage() {
                     <input
                       value={catalogQuery}
                       onChange={(e) => setCatalogQuery(e.target.value)}
-                      placeholder="按标题、所属资料或简介筛选…"
+                      placeholder={archivedOnly ? "筛选已载入的归档白板…" : "按标题、所属资料或简介筛选…"}
                       aria-label="筛选脉络"
                       className="w-full h-9 pl-9 pr-8 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
                     />
@@ -983,16 +1008,16 @@ export default function KnowledgePage() {
 
                 {/* Book-list Entries */}
                 <div className="max-h-80 overflow-y-auto p-2 space-y-1 bg-[var(--bg-elevated)]">
-                  {catalogLoading ? (
+                  {catalog.isLoading ? (
                     <div className="py-8 flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
                       <Loader2 className="h-4 w-4 animate-spin" />
                       正在读取脉络书目…
                     </div>
-                  ) : catalogError ? (
-                    <p className="p-3 text-xs text-[var(--danger)]">{errorMessage(catalogErr)}</p>
+                  ) : catalog.isError && !catalog.data ? (
+                    <p className="p-3 text-xs text-[var(--danger)]">{errorMessage(catalog.error)}</p>
                   ) : filteredGraphs.length === 0 ? (
                     <p className="py-8 text-center text-xs text-[var(--ink-muted)]">
-                      {catalogQuery.trim() ? "没有找到匹配的脉络" : "暂无知识脉络"}
+                      {catalogQuery.trim() ? "没有找到匹配的脉络" : archivedOnly ? "暂无已归档白板" : "暂无知识脉络"}
                     </p>
                   ) : (
                     filteredGraphs.map((g) => {
@@ -1035,10 +1060,22 @@ export default function KnowledgePage() {
                               <Check className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" />
                             ) : null}
                           </button>
-                          <SimpleTooltip label="删除此白板" side="right">
+                          <SimpleTooltip label={archivedOnly ? "取消归档" : "归档白板（长期保留）"} side="right">
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              disabled={archiveBusy}
+                              aria-label={`${archivedOnly ? "取消归档" : "归档白板"} ${cleanTitle}`}
+                              onClick={() => void changeArchive(g, archivedOnly)}
+                            >
+                              {archivedOnly ? <ArchiveRestore className="h-3.5 w-3.5" /> : <Archive className="h-3.5 w-3.5" />}
+                            </Button>
+                          </SimpleTooltip>
+                          <SimpleTooltip label="移入回收站" side="right">
                             <button
                               type="button"
-                              aria-label={`删除白板 ${cleanTitle}`}
+                              disabled={archiveBusy}
+                              aria-label={`将白板 ${cleanTitle} 移入回收站`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSwitcherOpen(false);
@@ -1053,6 +1090,16 @@ export default function KnowledgePage() {
                       );
                     })
                   )}
+                  {archivedOnly && archived.hasNextPage ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={archived.isFetching}
+                      onClick={() => void archived.fetchNextPage()}
+                    >
+                      {archived.isFetchNextPageError ? "重试加载" : archived.isFetchingNextPage ? "正在加载…" : "加载更多归档白板"}
+                    </Button>
+                  ) : null}
                 </div>
               </PopoverContent>
             </Popover>
@@ -1160,11 +1207,12 @@ export default function KnowledgePage() {
               ) : null}
 
               {detail ? (
-                <SimpleTooltip label="删除当前白板（保留原资料）" side="bottom">
+                <SimpleTooltip label="将当前白板移入回收站（保留原资料）" side="bottom">
                   <Button
                     size="icon"
                     variant="ghost"
-                    aria-label="删除当前白板"
+                    aria-label="将当前白板移入回收站"
+                    disabled={archiveBusy}
                     onClick={() => setDeleteTarget({ id: detail.graph.id, title: activeTitle })}
                     className="text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)]"
                   >
@@ -1210,50 +1258,10 @@ export default function KnowledgePage() {
                       </DropdownMenuItem>
                     ) : null}
                     <DropdownMenuItem
-                      className="text-[var(--danger)] focus:text-[var(--danger)]"
-                      onSelect={() => {
-                        const targetId = detail.graph.id;
-                        const targetTitle = activeTitle;
-                        void api
-                          .archiveGraph(targetId)
-                          .then(async () => {
-                            await qc.invalidateQueries({ queryKey: queryKeys.graphs() });
-                            const nextGraph = graphs.find((g) => g.id !== targetId);
-                            setParams(
-                              (prev) => {
-                                const next = new URLSearchParams(prev);
-                                next.delete("focus");
-                                next.delete("node");
-                                if (nextGraph) next.set("graph", nextGraph.id);
-                                else next.delete("graph");
-                                return next;
-                              },
-                              { replace: true },
-                            );
-                            pushToast({
-                              kind: "info",
-                              title: `已移除白板「${targetTitle}」（原资料已保留）`,
-                              timeoutMs: 8000,
-                              action: {
-                                label: "撤销",
-                                onClick: async () => {
-                                  await api.restoreGraph(targetId);
-                                  await qc.invalidateQueries({ queryKey: queryKeys.graphs() });
-                                  pushToast({ kind: "success", title: "已恢复该白板" });
-                                },
-                              },
-                            });
-                          })
-                          .catch((err) => {
-                            pushToast({
-                              kind: "error",
-                              title: "移除白板失败",
-                              description: errorMessage(err),
-                            });
-                          });
-                      }}
+                      disabled={archiveBusy}
+                      onSelect={() => void changeArchive(detail.graph, Boolean(detail.graph.archived_at))}
                     >
-                      移除此白板（保留原资料）
+                      {detail.graph.archived_at ? "取消归档" : "归档白板（长期保留）"}
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -1352,17 +1360,24 @@ export default function KnowledgePage() {
         ) : null}
 
         <div className="flex-1 min-w-0 h-full overflow-hidden">
-          {!activeGraphId && !catalogLoading ? (
+          {!activeGraphId && !current.isLoading ? (
             <div className="h-full flex items-center justify-center bg-[var(--bg-app)]">
               <EmptyState
                 icon={<GitBranch className="h-5 w-5" />}
-                title="还没有知识白板"
+                title="暂无未归档白板"
                 description="导入一份资料并开启「自动生成知识脉络」，即可在空间白板中拖拽卡片、拉线串联逻辑并对照原文。"
                 action={
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
                       <Plus className="h-3.5 w-3.5" />
                       导入资料生成白板
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => { setArchivedOnly(true); setCatalogQuery(""); setSwitcherOpen(true); }}
+                    >
+                      查看已归档白板
                     </Button>
                     <Link
                       to="/sources"
@@ -2269,40 +2284,12 @@ export default function KnowledgePage() {
         </DialogContent>
       </Dialog>
 
-      {/* Confirm Permanent Delete Whiteboard Dialog */}
-      <Dialog
-        open={Boolean(deleteTarget)}
-        onOpenChange={(next) => {
-          if (!deletingGraph && !next) setDeleteTarget(null);
-        }}
-      >
-        <DialogContent
-          title={`删除白板「${deleteTarget?.title ?? ""}」？`}
-          description="将永久删除该白板及其节点与画布编排，并自动清理概念星图中不再被引用的孤立概念；资料库中的原始文档保持完整不受影响。"
-          className="max-w-md"
-        >
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={deletingGraph}
-              onClick={() => setDeleteTarget(null)}
-            >
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={deletingGraph}
-              onClick={() => void handleConfirmDeleteGraph()}
-              className="bg-[var(--danger)] hover:bg-[var(--danger)]/90 text-white"
-            >
-              {deletingGraph ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-              {deletingGraph ? "正在删除…" : "确认删除"}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <MoveToTrashDialog
+        type="graph"
+        target={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onMoved={leaveGraph}
+      />
       </div>
     </TooltipProvider>
   );

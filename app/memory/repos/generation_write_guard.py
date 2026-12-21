@@ -19,6 +19,7 @@ def assert_generation_core_write(
     graph_id: str | None = None,
     parent_graph_id: str | None = None,
     job: dict[str, Any] | None = None,
+    *, user_edit: bool = False,
 ) -> None:
     """Fence one core write using the transaction that will perform it.
 
@@ -28,6 +29,17 @@ def assert_generation_core_write(
     """
     if not conn.in_transaction:
         raise ValueError("generation core writes require an active caller transaction")
+
+    # A purge may have committed while a worker was preparing chapter text or vectors.
+    # Distinguish a detached source replica from a legitimate standalone legacy board.
+    board = parent_graph_id or graph_id
+    if board and conn.execute(
+        """SELECT 1 FROM knowledge_graphs g LEFT JOIN source_documents d ON d.id = g.source_id
+           WHERE g.id = ? AND (g.deleted_at IS NOT NULL OR
+                 (? = 0 AND (g.source_detached_at IS NOT NULL OR d.deleted_at IS NOT NULL)))""",
+        (board, int(user_edit)),
+    ).fetchone():
+        raise ValueError("白板或来源资料已删除，拒绝写入")
 
     target = _active_job(job)
     if not isinstance(target, dict) or target.get("_persisted") is not True:

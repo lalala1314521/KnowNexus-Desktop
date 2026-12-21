@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from typing import Callable
 
 from app.config import config
+from app.memory.generation_runtime import new_runtime_id
 from app.memory.repos import generation_job_repo
 
 logger = logging.getLogger(__name__)
@@ -26,7 +27,7 @@ _QUEUE: queue.Queue[tuple[str, str, int, str]] = queue.Queue(maxsize=MAX_PENDING
 _jobs: dict[str, dict] = {}
 _lock = threading.Lock()
 _current_job: ContextVar[dict | None] = ContextVar("generation_job", default=None)
-_runtime_id = uuid.uuid4().hex
+_runtime_id = new_runtime_id()
 _runner_factories: dict[tuple[str, int], Callable[[dict], Callable[[dict | None], dict]]] = {}
 _resume_factories: dict[
     tuple[str, int],
@@ -544,6 +545,11 @@ def _public_persisted_snapshot(record: dict | None) -> dict | None:
     ):
         result.pop(private, None)
     return result
+
+
+def recover_interrupted_jobs() -> int:
+    """Reconcile durable metadata only. Retry and post-save resume remain explicit."""
+    return generation_job_repo.recover_interrupted_jobs(runtime_id=_runtime_id)
 
 
 def get_job(job_id: str) -> dict | None:

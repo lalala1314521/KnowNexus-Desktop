@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 
 from app.config import config
+from app.memory.embedding_revision import load_local_encoder
 
 _model_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
 _failed_model_cache: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
@@ -90,7 +91,7 @@ def _load_model_record() -> tuple[dict | None, str | None]:
         try:
             from sentence_transformers import SentenceTransformer
 
-            model = SentenceTransformer(config.EMBEDDING_MODEL, local_files_only=True)
+            model, revision = load_local_encoder(SentenceTransformer, key[1])
         except Exception as exc:
             error = f"local embedding model unavailable: {type(exc).__name__}: {exc}"
             _failed_model_cache[key] = (now + _FAILURE_TTL_SECONDS, error)
@@ -99,14 +100,12 @@ def _load_model_record() -> tuple[dict | None, str | None]:
                 _failed_model_cache.popitem(last=False)
             return None, error
 
-        # The configured model name does not pin a verified local revision.
-        # A per-load nonce prevents unrelated loads/processes from sharing vectors.
         record = {
             "model": model,
             "provider": _EMBEDDING_BACKEND,
             "model_name": key[1],
-            "verified_revision": None,
-            "session_nonce": uuid.uuid4().hex,
+            "verified_revision": revision,
+            "session_nonce": None if revision else uuid.uuid4().hex,
         }
         _model_cache[key] = record
         _model_cache.move_to_end(key)
@@ -114,6 +113,32 @@ def _load_model_record() -> tuple[dict | None, str | None]:
             _model_cache.popitem(last=False)
         _failed_model_cache.pop(key, None)
         return record, None
+
+
+def embedding_space_status(space_id: str, model: str, revision: str | None) -> str:
+    """Compare an active index to a successfully encoded space without loading a model."""
+    key = _model_key()
+    if key[0].lower() == "ngram":
+        return "unavailable"
+    if key[1] != model:
+        return "needs_rebuild"
+    # A status request should not queue behind a large model loading from disk.
+    if not _model_lock.acquire(blocking=False):
+        return "pending"
+    try:
+        record = _model_cache.get(key)
+        failure = _failed_model_cache.get(key)
+        if failure and failure[0] > time.monotonic():
+            return "unavailable"
+        if record is None:
+            return "pending" if revision else "needs_rebuild"
+        if record["verified_revision"] != revision:
+            return "needs_rebuild"
+        if "space_id" not in record:
+            return "pending"
+        return "ready" if record["space_id"] == space_id else "needs_rebuild"
+    finally:
+        _model_lock.release()
 
 
 def _load_model():
@@ -636,6 +661,7 @@ def embed_texts_detailed(
                     vector, space = cached
                     if (len(vector) == declared_dimension
                             and space.get("actual_dim") == declared_dimension):
+                        record["space_id"] = space["id"]
                         return {
                             "vectors": [vector],
                             "space": space,
@@ -710,6 +736,7 @@ def embed_texts_detailed(
         )
 
     space = _space_identity(record, dimension, policy)
+    record["space_id"] = space["id"]
     if (query_cache_key is not None and len(vectors) == 1
             and query_cache_key[3] == space["actual_dim"]
             and len(vectors[0]) == space["actual_dim"]):

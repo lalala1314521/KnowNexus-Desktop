@@ -412,9 +412,11 @@ export const api = {
       body: JSON.stringify({ latitude: place.latitude, longitude: place.longitude, timezone: place.timezone || "auto" }),
     }),
   graphs: (includeArchived = false, signal?: AbortSignal) => request<Graph[]>(`/graphs${includeArchived ? "?include_archived=true" : ""}`, { signal }),
+  archivedGraphs: (offset: number, limit: number, signal?: AbortSignal) =>
+    request<Graph[]>(`/graphs?archived_only=true&offset=${offset}&limit=${limit}`, { signal }),
   archiveGraph: (id: string) => request<{ id: string; archived: boolean }>(`/graphs/${encodeURIComponent(id)}/archive`, { method: "POST" }),
   restoreGraph: (id: string) => request<{ id: string; archived: boolean }>(`/graphs/${encodeURIComponent(id)}/restore`, { method: "POST" }),
-  deleteGraph: (id: string) => request<{ id: string }>(`/graphs/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteGraph: (id: string) => request<{ id: string; deleted: true }>(`/graphs/${encodeURIComponent(id)}`, { method: "DELETE" }),
   memories: (limit = 50) => request<MemorySnapshot[]>(`/memories?limit=${Math.max(1, Math.min(limit, 100))}`),
   graph: (id: string) => request<GraphDetail>(`/graphs/${encodeURIComponent(id)}`),
   concept: (id: string, signal?: AbortSignal) => request<ConceptDetail>(`/concepts/${encodeURIComponent(id)}`, { signal }),
@@ -460,6 +462,7 @@ export const api = {
   libraryOverview: (signal?: AbortSignal) => request<LibraryOverview>("/library/overview", { signal }),
   archiveSource: (id: string) => request<{ id: string; archived: boolean }>(`/sources/${encodeURIComponent(id)}/archive`, { method: "POST" }),
   restoreSource: (id: string) => request<{ id: string; archived: boolean }>(`/sources/${encodeURIComponent(id)}/restore`, { method: "POST" }),
+  deleteSource: (id: string) => request<{ id: string; deleted: true }>(`/sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
   importVault: (path: string, limit?: number, options?: { generateGraphs?: boolean }) =>
     request<{ imported: number; duplicate_skipped: number; files_found: number; errors: string[] }>("/sources/import-vault", {
       method: "POST",
@@ -665,8 +668,8 @@ export const api = {
     request<{ source_id: string; version_id: string; path: string; filename: string }>(
       `/system/source-object-path?source_id=${encodeURIComponent(sourceId)}${versionId ? `&version_id=${encodeURIComponent(versionId)}` : ""}`,
     ),
-  trash: (limit = 100) =>
-    request<TrashList>(`/trash?limit=${Math.max(1, Math.min(limit, 200))}`),
+  trash: (limit = 100, offset = 0, signal?: AbortSignal) =>
+    request<TrashList>(`/trash?limit=${Math.max(1, Math.min(limit, 200))}&offset=${Math.max(0, offset)}`, { signal }),
   trashSettings: () => request<TrashSettings>("/trash/settings"),
   updateTrashSettings: (retentionDays: number) =>
     request<TrashSettings>("/trash/settings", {

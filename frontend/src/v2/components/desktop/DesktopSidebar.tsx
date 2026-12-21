@@ -402,7 +402,7 @@ export function DesktopSidebar() {
     pushToast({
       kind: "info",
       title: `已删除空间「${name}」`,
-      description: "空间内资料不会被删除，30 天内可在回收站恢复。",
+      description: "空间内资料不会被删除，可在回收站清理前恢复空间。",
       timeoutMs: 8000,
       action: {
         label: "撤销",

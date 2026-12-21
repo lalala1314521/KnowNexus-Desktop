@@ -1,4 +1,4 @@
-"""/api/v1 回收站路由：软删除与归档条目的查看、恢复、彻底删除、保留期与过期清理。"""
+"""/api/v1 回收站路由：软删除条目的查看、恢复、彻底删除、保留期与过期清理。"""
 
 from __future__ import annotations
 
@@ -84,8 +84,8 @@ def _graph_item(row: dict) -> dict:
         "id": row["id"],
         "title": row.get("title") or "未命名线索白板",
         "preview": _preview(row.get("description") or row.get("source_name") or ""),
-        "subtitle": "已归档白板",
-        "deleted_at": row.get("archived_at"),
+        "subtitle": "已删除白板",
+        "deleted_at": row.get("deleted_at"),
     }
 
 
@@ -97,7 +97,7 @@ def run_purge_expired(days: int) -> dict:
     purged += annotation_repo.purge_expired_source_annotations(cutoff)
     purged += workspace_repo.purge_expired_spaces(cutoff)
     purged += source_repo.purge_expired_archived_sources(cutoff)
-    purged += graph_repo.purge_expired_archived_graphs(cutoff)
+    purged += graph_repo.purge_deleted_graphs(before=cutoff)
     return {"purged": purged, "days": days, "cutoff": cutoff, "now": _utc_stamp()}
 
 
@@ -118,23 +118,16 @@ def run_startup_trash_purge() -> int:
 
 
 @router.get("/trash")
-def list_trash(limit: int = Query(100, ge=1, le=200)):
+def list_trash(limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
     init_db()
-    items = []
-    items.extend(_note_item(row) for row in workspace_repo.list_deleted_standalone_notes(limit=limit))
-    items.extend(
-        _annotation_item(row) for row in annotation_repo.list_deleted_source_annotations(limit=limit)
-    )
-    items.extend(_space_item(row) for row in workspace_repo.list_deleted_spaces(limit=limit))
-    items.extend(_source_item(row) for row in source_repo.list_deleted_sources(limit=limit))
-    items.extend(_graph_item(row) for row in graph_repo.list_archived_graphs(limit=limit))
-    items.sort(
-        key=lambda item: (str(item.get("deleted_at") or "").replace("T", " "), item["id"]),
-        reverse=True,
-    )
+    rows, total = workspace_repo.trash_page(limit, offset)
+    render = {
+        "note": _note_item, "space": _space_item, "source": _source_item,
+        "graph": _graph_item, "annotation": _annotation_item,
+    }
     return ok({
-        "items": items[:limit],
-        "total": len(items),
+        "items": [render[row["kind"]](row) for row in rows],
+        "total": total,
         "retention_days": workspace_repo.get_trash_retention_days(),
     })
 
@@ -172,7 +165,7 @@ def restore_trash_item(item_type: str, item_id: str):
             "annotation": annotation_repo.restore_source_annotation,
             "space": workspace_repo.restore_space,
             "source": source_repo.restore_archived_source,
-            "graph": graph_repo.restore_archived_graph,
+            "graph": graph_repo.restore_deleted_graph,
         }[item_type](item_id)
     except workspace_repo.SpaceNameConflictError as exc:
         raise ApiError(str(exc), status=409) from None
@@ -191,7 +184,7 @@ def purge_trash_item(item_type: str, item_id: str):
         "annotation": annotation_repo.purge_source_annotation,
         "space": workspace_repo.purge_space,
         "source": source_repo.purge_archived_source,
-        "graph": graph_repo.purge_archived_graph,
+        "graph": lambda key: graph_repo.purge_deleted_graphs(graph_id=key),
     }[item_type](item_id)
     if not purged:
         raise ApiError("条目不存在或未被删除", status=404)
@@ -203,17 +196,11 @@ def empty_trash(confirm: bool = False):
     init_db()
     if not confirm:
         raise ApiError("清空回收站需要 confirm=true", status=400)
-    purged = 0
-    for row in workspace_repo.list_deleted_standalone_notes(limit=10000):
-        purged += int(workspace_repo.purge_standalone_note(row["id"]))
-    for row in annotation_repo.list_deleted_source_annotations(limit=10000):
-        purged += int(annotation_repo.purge_source_annotation(row["id"]))
-    for row in workspace_repo.list_deleted_spaces(limit=10000):
-        purged += int(workspace_repo.purge_space(row["id"]))
-    for row in source_repo.list_deleted_sources(limit=10000):
-        purged += int(source_repo.purge_archived_source(row["id"]))
-    for row in graph_repo.list_archived_graphs(limit=10000):
-        purged += int(graph_repo.purge_archived_graph(row["id"]))
+    purged = workspace_repo.purge_expired_standalone_notes(None)
+    purged += annotation_repo.purge_expired_source_annotations(None)
+    purged += workspace_repo.purge_expired_spaces(None)
+    purged += source_repo.purge_deleted_sources()
+    purged += graph_repo.purge_deleted_graphs()
     return ok({"purged": purged})
 
 

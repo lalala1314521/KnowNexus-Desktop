@@ -1293,7 +1293,12 @@ def save_generated_graph(
     ):
         scope = chapter_payloads[0].get("title") or "所选章节"
         title = f"{source_name[:40]} · {scope}"[:80] if source_name else scope[:80]
-    begin_generation_commit()
+    # Existing versions are read-only here. A missing or deleted reference is
+    # a preflight failure, not an uncertain commit. For unbound input the
+    # source itself is a durable write and still requires the commit fence.
+    bound_source = bool(source_id or source_version_id)
+    if not bound_source:
+        begin_generation_commit()
     try:
         source_id, source_version_id = ensure_generation_source(
             content=content, title=title, source_name=source_name,
@@ -1359,6 +1364,8 @@ def save_generated_graph(
     raw_payloads = break_hierarchy_cycles(raw_payloads)
     if not any(str(node.get("label") or "").strip() for node in raw_payloads):
         return {"current_graph_id": "", "long_text_chapter_graph_ids": [], "error": "没有可保存的有效节点"}
+    if bound_source:
+        begin_generation_commit()
     graph_id = repo_create_graph(
         title=title,
         description=f"由 Agent 自动生成的脉络图 - {input_type}",
