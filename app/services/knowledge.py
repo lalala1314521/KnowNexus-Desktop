@@ -25,9 +25,8 @@ from app.memory.repos.source_scope_repo import (
 )
 from app.services import question_evidence, source_index
 from app.services.evidence_context import Sentences
-from app.services.token_budget import check_messages, model_budget
+from app.services.token_budget import BudgetExceeded, check_messages, is_truncated, model_budget, stop_reason
 from app.services.llm import (
-    estimate_tokens,
     get_llm,
     invoke_cancellable,
     invoke_safe,
@@ -76,6 +75,7 @@ def _normalize_thread_id(thread_id: str | None) -> str | None:
 
 def _conversation_context_with_count(
     thread_id: str | None, *, max_bytes: int | None = None, meta: dict | None = None,
+    fits: Callable[[str], bool] | None = None,
 ) -> tuple[str, int]:
     key = _normalize_thread_id(thread_id)
     if not key:
@@ -121,7 +121,7 @@ def _conversation_context_with_count(
         candidate = section + ("\n\n" + history if history else "")
         if len(candidate) > _ASK_HISTORY_CHARS or (
             max_bytes is not None and len(candidate.encode("utf8")) > max_bytes
-        ):
+        ) or (fits is not None and not fits(candidate)):
             break
         history = candidate
         count += 1
@@ -325,6 +325,8 @@ def _evidence_window(body: str, budget: int, query: str) -> tuple[int, str]:
         return 0, body if budget > 0 else ""
     match = None
     terms = sorted(_query_signals(query), key=lambda term: (-len(term), term))
+    if query.strip():
+        terms.insert(0, query.strip())
     for term in terms[:32]:
         if len(term) <= budget:
             match = re.search(re.escape(term), body, re.IGNORECASE)
@@ -332,13 +334,15 @@ def _evidence_window(body: str, budget: int, query: str) -> tuple[int, str]:
                 break
     sentences = Sentences.split(body)
     if not sentences.starts:
-        return 0, body[:budget]
+        return 0, ""
     start, end = match.span() if match else (sentences.starts[0], sentences.starts[0] + 1)
     i = sentences.containing(start, end)
     if i is None or sentences.ends[i] - sentences.starts[i] > budget:
         padding = min(budget // 3, budget - (end - start))
-        offset = max(0, min(len(body) - budget, start - padding))
-        return offset, body[offset:offset + budget]
+        offset = max(0, min(len(body) - budget, start - padding)) if match else 0
+        excerpt = body[offset:offset + budget]
+        # A clipped label or isolated punctuation/emoji is not a textual citation.
+        return (offset, excerpt) if any(c.isalnum() for c in excerpt) else (0, "")
 
     # Keep the antecedent of a dependent sentence first, then its limitations.
     left = right = i
@@ -349,7 +353,51 @@ def _evidence_window(body: str, budget: int, query: str) -> tuple[int, str]:
     while left and sentences.ends[right] - sentences.starts[left - 1] <= budget:
         left -= 1
     offset = sentences.starts[left]
-    return offset, body[offset:sentences.ends[right]]
+    excerpt = body[offset:sentences.ends[right]]
+    return (offset, excerpt) if any(c.isalnum() for c in excerpt) else (0, "")
+
+
+def _fit_excerpt(body: str, query: str, fits: Callable[[str], bool]) -> tuple[int, str]:
+    """Return a verified contiguous slice. Count the surrounding prompt at each step."""
+    if fits(body):
+        return 0, body
+    left, right = 0, len(body)
+    best = (0, "")
+    while right - left > 1:
+        mid = (left + right) // 2
+        offset, excerpt = _evidence_window(body, mid, query)
+        if not excerpt or fits(excerpt):
+            left = mid
+            if excerpt:
+                best = offset, excerpt
+        else:
+            right = mid
+    return best
+
+
+def _fit_source(source: dict, query: str, fits: Callable[[str], bool]) -> dict | None:
+    excerpt = source.get("context_excerpt") or ""
+    if not excerpt.strip():
+        return None
+    if fits(excerpt):
+        return source
+    # Non-contiguous summaries and annotations are indivisible. Never invent
+    # a locator by truncating an approximate source to a prefix.
+    loc = source.get("locator") or {}
+    header, sep, body = excerpt.partition("\n")
+    start = loc.get("char_start")
+    if not (sep and loc.get("kind") == "source_version_chunk" and loc.get("locator_status") == "exact"
+            and isinstance(start, int) and loc.get("char_end") == start + len(body)):
+        return None
+    offset, part = _fit_excerpt(body, query, lambda s: fits(header + sep + s))
+    if not part.strip():
+        return None
+    start += offset
+    item = {**source, "locator": {**loc, "char_start": start, "char_end": start + len(part)},
+            "context_excerpt": header + sep + part, "snippet": part[:240]}
+    if "text" in item:
+        item["text"] = part[:200]
+    return item
 
 
 def _uncovered_spans(start: int, end: int, covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -995,7 +1043,7 @@ def _web_retrieval(query: str, fetch_top: int = 1) -> tuple[list[str], list[dict
             parts.append(part)
             source["context_excerpt"] = part
             source["snippet"] = snippet
-        sources.append(source)
+            sources.append(source)
 
     # 尽力抓取前几条页面正文补充细节；附加在摘要之后，避免正文截断时把所有摘要挤出预算。
     fetched = 0
@@ -1017,22 +1065,18 @@ def _web_retrieval(query: str, fetch_top: int = 1) -> tuple[list[str], list[dict
         title = page.get("title") or r.get("title", "")
         part = f"[网页正文 · {title}]({url})\n{text}"
         parts.append(part)
-        source = next((item for item in sources if item.get("url") == url), None)
-        if source is not None:
-            if not source.get("context_excerpt"):
-                source["context_excerpt"] = part
-                source["snippet"] = text[:240]
-        else:
-            sources.append({
-                "type": "web",
-                "title": title,
-                "url": url,
-                "locator": {"kind": "web", "url": url},
-                "context_excerpt": part,
-                "snippet": text[:240],
-            })
+        # Summary and body can have intervening hits. Each citation must
+        # point to one contiguous piece of the delivered prompt.
+        sources.append({
+            "type": "web",
+            "title": title,
+            "url": url,
+            "locator": {"kind": "web", "url": url},
+            "context_excerpt": part,
+            "snippet": text[:240],
+        })
         fetched += 1
-    return parts, [source for source in sources if source.get("context_excerpt")]
+    return parts, sources
 
 
 _EFFORT_LABELS = {
@@ -1098,17 +1142,18 @@ def _active_model_descriptor() -> tuple[str, str]:
         return "local", "offline-fallback"
 
 
-def _focused_evidence(passage: dict, question: str, budget: int) -> tuple[str, list[dict]]:
+def _focused_evidence(passage: dict, question: str, budget: int, *,
+                      fits: Callable[[str], bool] | None = None) -> tuple[str, list[dict]]:
     """Rank bounded slices within a verified reader range, never the whole document."""
     from app.services.chunking import chunk_content
 
     text = passage["text"]
     header = "[聚焦原文]\n"
-    if len(text) + len(header) <= budget:
+    if len(text) + len(header) <= budget and (fits is None or fits(header + text)):
         windows = [{"char_start": 0, "text": text}]
     else:
         windows = chunk_content(text, max_chars=1200, overlap_ratio=0)
-        if _is_overview_question(question):
+        if len(windows) > 1 and _is_overview_question(question):
             windows = [windows[0], windows[-1], *windows[1:-1]]
         else:
             windows.sort(key=lambda w: _query_signal_coverage(question, w["text"]), reverse=True)
@@ -1121,6 +1166,10 @@ def _focused_evidence(passage: dict, question: str, budget: int) -> tuple[str, l
         if remaining <= 0:
             break
         offset, excerpt = _evidence_window(body, remaining, question)
+        if fits is not None:
+            prefix = "".join(item["context_excerpt"] + "\n\n" for item in sources) + header
+            extra, excerpt = _fit_excerpt(excerpt, question, lambda part: fits(prefix + part))
+            offset += extra
         if not excerpt.strip():
             continue
         start = passage["char_start"] + window["char_start"] + offset
@@ -1218,26 +1267,35 @@ def answer_question(
     if passage is not None:
         history_key = None
     active_provider, active_model = _active_model_descriptor()
-    budget = model_budget(provider=active_provider, model=active_model)
+    budget = model_budget(provider=active_provider, model=active_model, reasoning_effort=effective_effort)
 
-    def available_chars(history: str) -> int:
-        fixed = budget.cost(_ASK_SYSTEM, _ask_user_message(question, "", history))
-        # Include section headings and leave room for any Unicode code point.
-        return max(0, (budget.input_limit - fixed) // 4 - 64)
+    def prompt_cost(context: str, history: str) -> int:
+        return budget.cost(_ASK_SYSTEM, _ask_user_message(question, context, history))
 
-    # Reserve at least two thirds of the remaining input for new evidence.
-    # A configured retrieval ceiling is not a minimum that history must leave free.
-    history_budget = (available_chars("") * 4) // (3 if use_database or web_fallback or force_web_search else 1)
+    # The question is mandatory. Take complete recent turns, reserving at
+    # least two thirds of the remaining input for evidence when retrieving.
+    base_cost = prompt_cost("", "")
+    share = 3 if use_database or web_fallback or force_web_search else 1
+    history_limit = base_cost + max(0, budget.input_limit - base_cost) // share
+
+    def history_fits(text: str) -> bool:
+        return prompt_cost("", text) <= history_limit
+
     history_meta = {}
     conversation, history_turns = _conversation_context_with_count(
-        history_key, max_bytes=history_budget, meta=history_meta,
+        history_key, fits=history_fits, meta=history_meta,
     )
     history_omitted = bool(history_meta.get("omitted"))
-    if len(conversation.encode("utf8")) > history_budget:
+    if conversation and not history_fits(conversation):
         history_omitted = True
         conversation, history_turns = "", 0
-    answer_limit = min(_ASK_ANSWER_CONTEXT_CHARS, available_chars(conversation))
+    answer_limit = _ASK_ANSWER_CONTEXT_CHARS
     context_budget_limit = min(context_budget_limit, answer_limit)
+    available = max(0, budget.input_limit - prompt_cost("", conversation))
+
+    def context_fits(text: str, reserve: int = 0) -> bool:
+        return len(text) <= answer_limit and prompt_cost(text, conversation) + reserve <= budget.input_limit
+
     sources: list[dict] = []
     parts: list[str] = []
     kb_context = ""
@@ -1262,6 +1320,35 @@ def answer_question(
                             "indexed_versions": 0, "semantic_versions": 0},
         "legacy_candidate_counts": {},
     }
+    if base_cost > budget.input_limit:
+        # A question that cannot fit should neither trigger a search nor
+        # create a misleading "no evidence" turn in the conversation.
+        answer = (f"问题与固定提示超出模型输入预算（估算 {base_cost}，可用 {budget.input_limit} Token）。"
+                  "本轮未检索或调用模型，请缩短问题或调整模型窗口。")
+        usage = {
+            "model": active_model, "provider": active_provider, "reasoning_effort": effective_effort or "medium",
+            "context_window": budget.window, "token_budget": {**budget.report(), "history_omitted": history_omitted},
+            "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0,
+            "usage_ratio": 0.0, "estimated": False, "evidence_gate": "input_budget",
+            "breakdown": {"system_tokens": budget.text_cost(_ASK_SYSTEM), "question_tokens": budget.text_cost(question),
+                          "history_tokens": 0, "history_turns": 0, "evidence_tokens": 0, "retrieved_sources": 0,
+                          "context_chars": 0},
+        }
+        checkpoint()
+        if on_context is not None:
+            on_context(dict(usage))
+        if on_token is not None:
+            on_token(answer)
+        retrieval_diagnostics.update(retrieval_mode="not_queried", lexical_backend="not_queried",
+                                     degraded_reasons=["input_budget"])
+        return {
+            "question": question, "answer": answer, "finish_reason": None, "partial": False,
+            "reasoning": "", "reasoning_effort": effective_effort or "medium", "context_usage": usage,
+            "sources": [], "has_sources": False, "web_fallback_used": False, "coverage": 0,
+            "thread_id": thread_key, "turn_count": history_turns, "retrieval_queries": [],
+            "source_version_ids": source_version_ids, "source_scope_id": source_scope_id,
+            "retrieval_diagnostics": retrieval_diagnostics,
+        }
     planned_queries = (
         retrieval_queries(question)[:max_subqueries] if use_database and passage is None else [question]
     )
@@ -1297,7 +1384,10 @@ def answer_question(
 
     kb_started = time.perf_counter()
     if passage is not None:
-        kb_context, sources = _focused_evidence(passage, question, context_budget_limit)
+        kb_context, sources = _focused_evidence(
+            passage, question, context_budget_limit,
+            fits=lambda text: context_fits("## 聚焦范围内的部分原文\n" + text),
+        )
         retrieval_diagnostics.update({
             "lexical_backend": "focused_passage", "scope_versions": 1,
             "candidate_counts": {"delivered": len(sources)},
@@ -1306,7 +1396,8 @@ def answer_question(
         if sampled:
             retrieval_diagnostics["degraded_reasons"].append("focus_sampled")
         scope_label = "聚焦范围内的部分原文" if sampled else "聚焦原文"
-        parts.append(f"## {scope_label}\n{kb_context}")
+        if kb_context:
+            parts.append(f"## {scope_label}\n{kb_context}")
     elif use_database:
         context_blocks: list[str] = []
         seen_evidence: set[tuple] = set()
@@ -1386,10 +1477,15 @@ def answer_question(
                     + int(count_value or 0)
                 )
             query_contexts: list[str] = []
-            for source in kb_sources:
-                excerpt = str(source.get("context_excerpt") or "")
-                if not excerpt.strip():
+            # Reserve a share for later subjects in tokens as well as characters.
+            reserve = min(pending_reserve, available * (len(queries) - index - 1) // len(queries))
+            before = "## 已收录知识\n" + "\n\n".join(context_blocks) + separator + section_heading
+            for hit in kb_sources:
+                prefix = before + "".join(item + "\n\n" for item in query_contexts)
+                source = _fit_source(hit, query, lambda item: context_fits(prefix + item, reserve))
+                if source is None:
                     continue
+                excerpt = source["context_excerpt"]
                 locator = source.get("locator") or {}
                 version_id = str(source.get("source_version_id") or "")
                 delivered_body = excerpt.partition("\n")[2] or excerpt
@@ -1463,7 +1559,7 @@ def answer_question(
                 "queries": planned_queries[:3],
                 "mode": retrieval_diagnostics.get("retrieval_mode"),
             },
-            "tokens": estimate_tokens(kb_context) if kb_context else 0,
+            "tokens": budget.text_cost(kb_context) if kb_context else 0,
         })
         if ann_sources:
             ann_items = _dedupe_labels([_format_source_trace_label(s) for s in ann_sources], limit=5)
@@ -1520,13 +1616,13 @@ def answer_question(
             used_chars = 0
             for part in web_parts:
                 cost = len(part) + int(bool(packed_parts))
-                if used_chars + cost <= remaining_chars:
+                candidate = web_section + "\n".join([*packed_parts, part])
+                if used_chars + cost <= remaining_chars and context_fits("\n\n".join([*parts, candidate])):
                     packed_parts.append(part)
                     used_chars += cost
             delivered_web_context = "\n".join(packed_parts)
             delivered_web_sources = [
-                source for source in web_sources
-                if source.get("context_excerpt") and source["context_excerpt"] in delivered_web_context
+                source for source in web_sources if source.get("context_excerpt") in packed_parts
             ]
             if delivered_web_context.strip() and delivered_web_sources:
                 web_used = True
@@ -1544,7 +1640,7 @@ def answer_question(
                 "items": web_items,
                 "hits": len(delivered_web_sources),
                 "duration_ms": web_duration_ms,
-                "tokens": estimate_tokens(delivered_web_context),
+                "tokens": budget.text_cost(delivered_web_context),
             })
             if web_used:
                 logger.info("知识问答联网检索完成（force=%s），覆盖率 %d chars", force_web_search, coverage)
@@ -1564,11 +1660,11 @@ def answer_question(
     gate = (question_evidence.assess(question, sources)
             if use_database or web_fallback or force_web_search else question_evidence.EvidenceCheck())
     context_window = budget.window
-    system_tokens = estimate_tokens(_ASK_SYSTEM)
-    history_tokens = estimate_tokens(conversation) if conversation else 0
-    evidence_tokens = estimate_tokens(context) if context else 0
-    question_tokens = estimate_tokens(question)
-    est_prompt_tokens = system_tokens + history_tokens + evidence_tokens + question_tokens
+    system_tokens = budget.text_cost(_ASK_SYSTEM)
+    history_tokens = budget.text_cost(conversation)
+    evidence_tokens = budget.text_cost(context)
+    question_tokens = budget.text_cost(question)
+    est_prompt_tokens = prompt_cost(context, conversation)
 
     context_usage: dict = {
         "model": active_model,
@@ -1626,6 +1722,7 @@ def answer_question(
         ask_options["on_reasoning"] = on_reasoning
     llm_started = time.perf_counter()
     answer = gate.answer if gate.decision else ask_llm(question, context, **ask_options)
+    model_answer = answer
     decision = gate.decision
     checkpoint()
     if guarded and not decision and not llm_meta.get("llm_error"):
@@ -1639,8 +1736,13 @@ def answer_question(
                   "text": "回答中有未经本轮资料支持的表述，已停止推断", "tokens": 0})
         elif gate.field and on_reasoning is not None and llm_meta.get("reasoning"):
             on_reasoning(llm_meta["reasoning"])
-    if on_token is not None and (guarded or decision):
-        on_token(answer)
+    partial = is_truncated(llm_meta.get("finish_reason"))
+    notice = "\n\n> 已达到模型输出上限，回答可能不完整。请缩小问题范围后重试。" if partial else ""
+    if on_token is not None:
+        if guarded or decision:
+            on_token(answer + notice)
+        elif notice:
+            on_token(notice)
     llm_duration_ms = max(1, int((time.perf_counter() - llm_started) * 1000))
     # Do not write cancelled or timed-out turns into conversation memory after
     # an in-flight model request returns.
@@ -1648,19 +1750,13 @@ def answer_question(
 
     reasoning_text = str(llm_meta.get("reasoning") or "").strip()
     usage_info = llm_meta.get("usage") if isinstance(llm_meta.get("usage"), dict) else {}
-    final_prompt_tokens = int(usage_info.get("prompt_tokens") or est_prompt_tokens)
-    final_reasoning_tokens = int(
-        usage_info.get("reasoning_tokens")
-        or (estimate_tokens(reasoning_text) if reasoning_text else 0)
-    )
-    final_completion_tokens = int(
-        usage_info.get("completion_tokens")
-        or (estimate_tokens(answer) + final_reasoning_tokens)
-    )
-    final_total_tokens = int(
-        usage_info.get("total_tokens")
-        or (final_prompt_tokens + final_completion_tokens)
-    )
+    final_prompt_tokens = usage_info.get("prompt_tokens", est_prompt_tokens)
+    final_reasoning_tokens = usage_info.get("reasoning_tokens", budget.text_cost(reasoning_text))
+    final_completion_tokens = usage_info.get("completion_tokens", budget.text_cost(model_answer) + final_reasoning_tokens)
+    complete_usage = "prompt_tokens" in usage_info and "completion_tokens" in usage_info
+    final_total_tokens = final_prompt_tokens + final_completion_tokens
+    if complete_usage:
+        final_total_tokens = usage_info.get("total_tokens", final_total_tokens)
     context_usage = {
         "model": str(llm_meta.get("model") or active_model),
         "provider": str(llm_meta.get("provider") or active_provider),
@@ -1672,7 +1768,7 @@ def answer_question(
         "reasoning_tokens": final_reasoning_tokens,
         "total_tokens": final_total_tokens,
         "usage_ratio": round(min(1.0, final_total_tokens / max(1, context_window)), 4),
-        "estimated": bool(usage_info.get("estimated", True)),
+        "estimated": not complete_usage or bool(usage_info.get("estimated")),
         "breakdown": {
             "system_tokens": system_tokens,
             "history_tokens": history_tokens,
@@ -1685,9 +1781,9 @@ def answer_question(
     }
     if decision:
         context_usage["evidence_gate"] = decision
-        if gate.decision:
-            context_usage.update(prompt_tokens=0, completion_tokens=0, total_tokens=0,
-                                 usage_ratio=0.0, estimated=False)
+    if gate.decision or llm_meta.get("not_sent"):
+        context_usage.update(prompt_tokens=0, completion_tokens=0, total_tokens=0, reasoning_tokens=0,
+                             usage_ratio=0.0, estimated=False)
     if on_context is not None:
         on_context(dict(context_usage))
 
@@ -1711,6 +1807,8 @@ def answer_question(
         })
 
     llm_error_reason = str(llm_meta.get("llm_error") or "").strip()
+    if partial:
+        answer += notice
     if llm_error_reason:
         emit({
             "type": "tool",
@@ -1721,8 +1819,7 @@ def answer_question(
             "tokens": 0,
         })
         turn_count = history_turns
-    elif llm_meta.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"}:
-        answer += "\n\n> 已达到模型输出上限，回答可能不完整。请缩小问题范围后重试。"
+    elif partial:
         turn_count = history_turns
     else:
         turn_count = _remember_ask_turn(history_key, question, answer)
@@ -1731,7 +1828,7 @@ def answer_question(
         "question": question,
         "answer": answer,
         "finish_reason": llm_meta.get("finish_reason"),
-        "partial": llm_meta.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"},
+        "partial": partial,
         "reasoning": reasoning_text,
         "reasoning_effort": effective_effort or "medium",
         "context_usage": context_usage,
@@ -1750,6 +1847,8 @@ def answer_question(
 
 def _summarize_llm_error(exc: Exception) -> str:
     """将常见模型接口异常归纳为清晰、脱敏的用户可读诊断。"""
+    if isinstance(exc, BudgetExceeded):
+        return str(exc)
     status = getattr(exc, "status_code", None)
     raw = " ".join(str(exc or "").split())
     lower = raw.lower()
@@ -1833,39 +1932,28 @@ def _chunk_reasoning(chunk) -> str:
 
 
 def _extract_usage_dict(message) -> dict[str, int] | None:
-    if message is None:
-        return None
-    usage = getattr(message, "usage_metadata", None)
-    if isinstance(usage, dict):
-        in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-        out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-        total_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
-        out_details = usage.get("output_token_details") if isinstance(usage.get("output_token_details"), dict) else {}
-        reason_tok = int(out_details.get("reasoning") or usage.get("reasoning_tokens") or 0)
-        if in_tok or out_tok or total_tok:
-            return {
-                "prompt_tokens": in_tok,
-                "completion_tokens": out_tok,
-                "reasoning_tokens": reason_tok,
-                "total_tokens": total_tok,
-            }
+    """Preserve explicit zeros. A missing field may arrive in a later stream event."""
     meta = getattr(message, "response_metadata", None)
-    if isinstance(meta, dict):
-        raw_usage = meta.get("token_usage") or meta.get("usage")
-        if isinstance(raw_usage, dict):
-            in_tok = int(raw_usage.get("prompt_tokens") or raw_usage.get("input_tokens") or 0)
-            out_tok = int(raw_usage.get("completion_tokens") or raw_usage.get("output_tokens") or 0)
-            total_tok = int(raw_usage.get("total_tokens") or (in_tok + out_tok))
-            details = raw_usage.get("completion_tokens_details") if isinstance(raw_usage.get("completion_tokens_details"), dict) else {}
-            reason_tok = int(details.get("reasoning_tokens") or raw_usage.get("reasoning_tokens") or 0)
-            if in_tok or out_tok or total_tok:
-                return {
-                    "prompt_tokens": in_tok,
-                    "completion_tokens": out_tok,
-                    "reasoning_tokens": reason_tok,
-                    "total_tokens": total_tok,
-                }
-    return None
+    meta = meta if isinstance(meta, dict) else {}
+    counts = {}
+    aliases = {
+        "prompt_tokens": ("input_tokens", "prompt_tokens"),
+        "completion_tokens": ("output_tokens", "completion_tokens"),
+        "total_tokens": ("total_tokens",),
+        "reasoning_tokens": ("reasoning", "reasoning_tokens"),
+    }
+    for usage in (getattr(message, "usage_metadata", None), meta.get("token_usage"), meta.get("usage")):
+        if not isinstance(usage, dict):
+            continue
+        for source in (usage, usage.get("output_token_details"), usage.get("completion_tokens_details")):
+            if not isinstance(source, dict):
+                continue
+            for field, names in aliases.items():
+                for name in names:
+                    value = source.get(name)
+                    if type(value) is int and value >= 0:
+                        counts.setdefault(field, value)
+    return counts or None
 
 
 class ThinkTagStreamParser:
@@ -1958,23 +2046,24 @@ def ask_llm(
 
     from app.services.model_profiles import model_available
     if not model_available():
+        if meta_out is not None:
+            meta_out["not_sent"] = True
         return local_answer(question, context)
     user = _ask_user_message(question, context, conversation_context)
     messages = [SystemMessage(content=_ASK_SYSTEM), HumanMessage(content=user)]
 
     def record_stop(message) -> None:
-        metadata = getattr(message, "response_metadata", None) or {}
-        reason = metadata.get("finish_reason") or metadata.get("stop_reason")
-        if meta_out is not None and reason:
-            meta_out["finish_reason"] = str(reason).lower()
+        reason = stop_reason(message)
+        if meta_out is not None and reason and not is_truncated(meta_out.get("finish_reason")):
+            meta_out["finish_reason"] = reason
 
     def _run_with_llm(llm) -> tuple[str, str, dict[str, int] | None]:
-        check_messages(llm, messages)
         answer_parts: list[str] = []
         reason_parts: list[str] = []
         usage_acc: dict[str, int] | None = None
 
         if (on_token is not None or on_reasoning is not None) and hasattr(llm, "stream"):
+            check_messages(llm, messages)
             parser = ThinkTagStreamParser()
             try:
                 with llm_concurrency(check_active=check_active):
@@ -2000,7 +2089,10 @@ def ask_llm(
                                     on_token(ans_delta)
                         chunk_usage = _extract_usage_dict(chunk)
                         if chunk_usage:
-                            usage_acc = chunk_usage
+                            if usage_acc and ("prompt_tokens" in chunk_usage or "completion_tokens" in chunk_usage):
+                                # A later cumulative component invalidates an earlier total.
+                                usage_acc.pop("total_tokens", None)
+                            usage_acc = {**(usage_acc or {}), **chunk_usage}
                     ans_tail, tag_reason_tail = parser.flush()
                     if tag_reason_tail:
                         reason_parts.append(tag_reason_tail)
@@ -2010,7 +2102,7 @@ def ask_llm(
                         answer_parts.append(ans_tail)
                         if on_token is not None:
                             on_token(ans_tail)
-                if answer_parts or reason_parts:
+                if answer_parts or reason_parts or (meta_out and is_truncated(meta_out.get("finish_reason"))):
                     return "".join(answer_parts).lstrip("\n"), "".join(reason_parts).strip(), usage_acc
             except Exception as stream_exc:
                 if check_active is not None:
@@ -2038,6 +2130,8 @@ def ask_llm(
         combined_reason = "\n".join(p for p in (native_reason.strip(), tag_reason) if p).strip()
         if combined_reason and on_reasoning is not None:
             on_reasoning(combined_reason)
+        if on_token is not None and clean_answer:
+            on_token(clean_answer)
         return clean_answer, combined_reason, _extract_usage_dict(response)
 
     try:
@@ -2056,7 +2150,7 @@ def ask_llm(
                 answer, reasoning_text, usage = _run_with_llm(llm)
             else:
                 raise
-        if not answer.strip():
+        if not answer.strip() and not (meta_out and is_truncated(meta_out.get("finish_reason"))):
             raise ValueError("模型未返回可用的回答正文")
         if meta_out is not None:
             meta_out["provider"] = provider
@@ -2064,12 +2158,16 @@ def ask_llm(
             meta_out["reasoning"] = reasoning_text
             meta_out["reasoning_effort"] = reasoning_effort
             if usage:
-                meta_out["usage"] = {**usage, "estimated": False}
+                meta_out["usage"] = {**usage, "estimated": not {"prompt_tokens", "completion_tokens"} <= usage.keys()}
         return answer
     except Exception as exc:
         if check_active is not None:
             check_active()
-        logger.exception("知识问答 LLM 调用失败: %s", exc)
+        if isinstance(exc, BudgetExceeded):
+            if meta_out is not None:
+                meta_out["not_sent"] = True
+        else:
+            logger.exception("知识问答 LLM 调用失败: %s", exc)
         err_reason = _summarize_llm_error(exc)
         if meta_out is not None:
             meta_out["llm_error"] = err_reason

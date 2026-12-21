@@ -106,6 +106,13 @@ def _extract_chunk(content: str, llm=None) -> tuple[list[dict], list[dict]]:
     return concepts, relations
 
 
+def _verbatim_plan(body, budget, *, multi_window, object_mode=False):
+    return layered_extraction.prepare(
+        body, budget, multi_window=multi_window, object_mode=object_mode,
+        allow_short=not budget.fits(_map_prompt("", budget)),
+    )
+
+
 def _extract_chunk_payload(
     content: str, llm=None, *, multi_window: bool = False,
 ) -> tuple[list[dict], list[dict], str, list[dict]]:
@@ -131,7 +138,7 @@ def _extract_chunk_payload(
     budget = model_budget(llm)
     grouped = native_extraction.enabled(llm, config.NATIVE_EXTRACTION_MODELS)
     use_object = not grouped and native_extraction.enabled(llm, config.OBJECT_EXTRACTION_MODELS)
-    plan = layered_extraction.prepare(
+    plan = _verbatim_plan(
         body, budget, multi_window=multi_window, object_mode=use_object,
     ) if body == content else None
     if plan:
@@ -143,7 +150,7 @@ def _extract_chunk_payload(
         ensure_job_active()
         if not isinstance(data, dict):
             return [], [], "", []
-        reserve = min(4, 24 - count, budget.output // 160 - count)
+        reserve = min(4, 24 - count, budget.output // layered_extraction.TOKENS_PER_QUOTE - count)
         if selection and any(k in data for k in selection.groups):
             resolved = native_extraction.resolve(data, selection, sentences)
             if resolved[0] and resolved[3]:
@@ -165,20 +172,19 @@ def _extract_chunk_payload(
     return _parse_map(data)
 
 
+def _map_prompt(body, budget):
+    # The quota is part of admission even for short tails. Reserve space for
+    # complete evidence, relation endpoints and closing the JSON structure.
+    count = min(12, max(1, budget.output // 600))
+    point_limit = min(24, max(1, budget.output // layered_extraction.TOKENS_PER_QUOTE))
+    return _MAP_PROMPT.format(content=body) + (
+        f"\n本段只输出一个完整的 JSON 对象，重点最多 {point_limit} 条、概念最多 {count} 个、关系最多 {count} 条。"
+        "只保留有原文依据的项目，不必凑数。优先保留条件、结果、反例和实质性关系，保证 JSON 完整闭合。"
+    )
+
+
 def _legacy_map(body, content, budget, llm):
-    prompt = _MAP_PROMPT.format(content=body)
-    if len(body) >= 1200 and body == content and budget.output <= 4096:
-        # Verbatim evidence, concepts and edges all compete for the same
-        # output budget. Constrain repetition, never truncate input or JSON.
-        count = min(6, max(1, budget.output // 600))
-        limit = (
-            f"\n本段只输出一个完整的 JSON 对象，重点最多 {count} 条、概念最多 {count} 个、关系最多 {count} 条。"
-            "重点分别取自前、中、后不同位置。重点正文和说明简短，概念只摘录定位短语，避免重复长引文。"
-            "优先保留条件、结果、反例和实质性关系，保证 JSON 完整闭合。"
-        )
-        if budget.fits(prompt + limit):
-            prompt += limit
-    return invoke_structured(prompt, llm=llm, retries=1)
+    return invoke_structured(_map_prompt(body, budget), llm=llm, retries=1)
 
 
 def _parse_map(data):
@@ -474,15 +480,34 @@ def _fallback_mermaid(concepts: list[dict], relations: list[dict]) -> tuple[str,
 
 
 def extraction_chunks(content: str, llm=None) -> list[dict]:
-    chunks = chunk_content(content)
     if llm is None:
-        return chunks
+        return chunk_content(content)
     budget = model_budget(llm)
-    template = _MAP_PROMPT.format(content="")
-    if all(budget.fits(template + c["text"]) for c in chunks):
-        return chunks
-    size = budget.window_size(template, content, config.SINGLE_LLM_CHUNK_LIMIT)
-    return chunk_content(content, max_chars=size)
+    conservative = budget.conservative()
+
+    def render(body: str) -> str:
+        # Use the same template eligibility as the actual extraction, even
+        # when the final window is too short to meet normal density criteria.
+        if evidence_selection.compact_runs(body) == body:
+            plan = _verbatim_plan(body, budget, multi_window=len(body) < len(content))
+            if plan:
+                return plan[0]
+        return _map_prompt(body, budget)
+
+    def fit(text: str) -> int:
+        size = budget.window_size(render, text, config.SINGLE_LLM_CHUNK_LIMIT,
+                                  branch_start=layered_extraction.MIN_DENSE_CHARS)
+        # Preserve already admissible plans. For newly admitted text, keep
+        # a larger input window from collapsing several extraction passes
+        # into a single response with the same fixed number of output slots.
+        body = text[:size]
+        if not conservative.fits(_map_prompt(body, budget)) and evidence_selection.compact_runs(body) == body:
+            size = layered_extraction.output_window(body, budget)
+            if size < len(body):
+                size = budget.window_size(render, body, size, branch_start=layered_extraction.MIN_DENSE_CHARS)
+        return size
+
+    return chunk_content(content, fit=fit)
 
 
 def _supported_relations(relations):
@@ -536,12 +561,12 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         # Only a non-truncated dense request with no usable result can fall
         # back to the richer schema. Reuse the ID pass, never repeat it.
         if (llm is not None and payload is not None and not nodes and not points and not compacted
-                and layered_extraction.prepare(body, budget, multi_window=len(chunks) > 1)):
+                and _verbatim_plan(body, budget, multi_window=len(chunks) > 1)):
             prefetched = evidence_selection.select(
                 body, llm, invoke_structured, [],
                 fences=evidence_selection.local_fences(fences, chunk["char_start"], chunk["char_end"]),
             )
-            if not prefetched:
+            if not prefetched and budget.fits(_map_prompt(body, budget)):
                 recovery["schema_retries"].append(index)
                 ensure_job_active()
                 try:

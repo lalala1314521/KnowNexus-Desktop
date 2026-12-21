@@ -143,7 +143,7 @@ def _usage_values(response: Any) -> dict[str, int | None]:
     usage_metadata = _response_member(response, "usage_metadata")
     response_metadata = _response_member(response, "response_metadata")
     token_usage = _response_member(response_metadata, "token_usage")
-    sources = (usage_metadata, token_usage)
+    sources = (usage_metadata, token_usage, _response_member(response_metadata, "usage"))
     aliases = {
         "input_tokens": ("input_tokens", "prompt_tokens"),
         "output_tokens": ("output_tokens", "completion_tokens"),

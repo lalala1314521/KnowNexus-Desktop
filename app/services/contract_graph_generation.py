@@ -8,6 +8,7 @@ from typing import Any
 from app.prompts.knowledge_contract_graph import CONTRACT_GRAPH_PROMPT
 from app.services.knowledge_contract import validate_knowledge_contract
 from app.services.llm import invoke_safe
+from app.services.token_budget import message_text
 from app.services.mermaid import validate_mermaid
 
 
@@ -53,7 +54,7 @@ def generate_contract_graph(content: str, llm: Any) -> dict[str, Any]:
     if not content.strip():
         return {"error": "没有可解析的内容"}
     response = invoke_safe(llm, [HumanMessage(content=CONTRACT_GRAPH_PROMPT.format(source=content))], context="contract_graph")
-    raw = response.content if isinstance(response.content, str) else str(response.content)
+    raw = message_text(response)
     try:
         parsed = _parse_object(raw)
     except (ValueError, json.JSONDecodeError) as exc:

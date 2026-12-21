@@ -42,7 +42,7 @@ from app.services.longtext import (
     map_reduce,
     prepare_book_payload,
 )
-from app.services.token_budget import BudgetExceeded, model_budget
+from app.services.token_budget import BudgetExceeded, message_text, model_budget
 from app.services.mermaid import repair_instruction, validate_mermaid
 from app.services.knowledge_contract import (
     KNOWLEDGE_CONTRACT_VERSION,
@@ -274,7 +274,7 @@ def _invoke_text(llm, prompt: str) -> str:
         return ""
     try:
         response = invoke_safe(llm, [HumanMessage(content=prompt)], context="graph_gen")
-        return response.content if hasattr(response, "content") else str(response)
+        return message_text(response)
     except (BudgetExceeded, JobCancelled, JobTimeout):
         raise
     except Exception as exc:
@@ -526,6 +526,7 @@ def _generation_pipeline_fingerprint() -> str | None:
         from app.memory import source_structure
         from app.services import hierarchical_reduce, knowledge_contract, layered_extraction, native_extraction, token_budget
         from app.services import chunking as chunking_service
+        from app.services import llm as llm_service
         from app.services import longtext as longtext_service
         from app.services import relation_claim_pipeline as relation_service
 
@@ -546,8 +547,15 @@ def _generation_pipeline_fingerprint() -> str | None:
             hierarchical_reduce.render_outline,
             hierarchical_reduce.supplement_outline,
             token_budget.model_budget,
+            token_budget.TokenBudget.conservative,
             token_budget.TokenBudget.cost,
             token_budget.TokenBudget.window_size,
+            token_budget.TokenBudget.text_cost,
+            token_budget.message_text,
+            llm_service._parse_structured,
+            llm_service._valid_selection,
+            longtext_service._map_prompt,
+            longtext_service._verbatim_plan,
             _enrich_node_payloads,
             _generate_source_bound_relation_candidates,
             _merge_pending_relation_candidates,
@@ -561,6 +569,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             layered_extraction._paragraph_index,
             layered_extraction._passage,
             layered_extraction.prepare,
+            layered_extraction.output_window,
             layered_extraction._resolve,
             layered_extraction.decode,
             layered_extraction.coverage_gap,
@@ -675,6 +684,9 @@ def _generation_pipeline_fingerprint() -> str | None:
                 "max_content_length": config.MAX_CONTENT_LENGTH,
                 "single_llm_chunk_limit": config.SINGLE_LLM_CHUNK_LIMIT,
                 "long_text_threshold": config.LONG_TEXT_THRESHOLD,
+                "dense_min_chars": layered_extraction.MIN_DENSE_CHARS,
+                "tokens_per_quote": layered_extraction.TOKENS_PER_QUOTE,
+                "max_quote_chars": layered_extraction.MAX_QUOTE_CHARS,
                 "book_text_threshold": config.BOOK_TEXT_THRESHOLD,
                 "chunk_overlap_ratio": config.CHUNK_OVERLAP_RATIO,
                 "relation_max_window_chars": relation_service.MAX_WINDOW_CHARS,
@@ -967,11 +979,14 @@ def _generate_graph_fields_impl(
     # Explicit selections always use chapter processing, even for short documents.
     tier = "L" if selected_chapters else classify_content(content)
     budget = model_budget(current)
-    if tier == "S" and current is not None and (
-        len(content) > config.MAX_CONTENT_LENGTH
-        or not budget.fits(_single_prompt(content, "；".join(directives)))
-    ):
-        tier = "M"
+    if tier == "S" and current is not None:
+        # S emits Markdown, Mermaid and structured evidence in one response.
+        # A tighter *input* count alone cannot buy more output space. Keep
+        # previously split requests on M and check the active counter too.
+        prompt = _single_prompt(content, "；".join(directives))
+        if (len(content) > config.MAX_CONTENT_LENGTH
+                or not budget.conservative().fits(prompt) or not budget.fits(prompt)):
+            tier = "M"
     from app.services.jobs import report_job_progress
 
     extra_body = getattr(current, "extra_body", None) if current is not None else None

@@ -116,6 +116,7 @@ def documents(folder: Path, group="initial"):
 
 def trace_one(sample, port, prior=None):
     """Offline public fixtures only. Preserve raw proposals for stage attribution."""
+    from threading import Lock
     from unittest.mock import patch
     from benchmark_local_generation import LocalModel
     from langchain_core.messages import AIMessage
@@ -133,7 +134,15 @@ def trace_one(sample, port, prior=None):
             raise ValueError("different replay model")
     matched = 0
 
+    # Serialize prefix checks and reply capture together with the corresponding
+    # call. LocalModel.invoke already serializes inference under its own lock.
+    trace_lock = Lock()
+
     def observe(model, messages):
+        with trace_lock:
+            return capture(model, messages)
+
+    def capture(model, messages):
         nonlocal matched
         # Reuse only the unbroken prefix from this document and model. In
         # particular never substitute a baseline reduction after a changed map.

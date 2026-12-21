@@ -62,11 +62,17 @@ def _source_windows(source: str, llm=None) -> list[tuple[int, int, str]]:
     """Split source into exact, overlapping windows with absolute offsets."""
     from app.memory.source_structure import window_ranges
 
-    template = RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", "")
-    size = model_budget(llm).window_size(template, source, MAX_WINDOW_CHARS)
+    budget = model_budget(llm)
+
+    def fit(text: str) -> int:
+        return budget.window_size(
+            lambda body: RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", body),
+            text, MAX_WINDOW_CHARS,
+        )
+
     return [
         (start, end, source[start:end])
-        for start, end in window_ranges(source, size, min(WINDOW_OVERLAP_CHARS, size // 4))
+        for start, end in window_ranges(source, MAX_WINDOW_CHARS, WINDOW_OVERLAP_CHARS, fit=fit)
     ]
 
 

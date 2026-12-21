@@ -184,7 +184,7 @@ def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, in
     # its evidence alone is too large for the overview.
     current = []
     for row in rows:
-        if len(row.line().encode()) + 1 <= room:
+        if budget.text_cost(row.line() + "\n") <= room and budget.fits(render([row])):
             current.append(row)
         else:
             stats["oversize_rows"] += 1
@@ -199,7 +199,7 @@ def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, in
         group = []
         used = 0
         for row in current:
-            cost = len(row.line().encode()) + 1
+            cost = budget.text_cost(row.line() + "\n")
             if group and (used + cost > room or len(group) >= limit):
                 groups.append(group)
                 group, used = [], 0
@@ -207,14 +207,21 @@ def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, in
             used += cost
         groups.append(group)
         next_rows = []
-        for group in groups:
+        pending = list(reversed(groups))
+        while pending:
+            group = pending.pop()
             ensure_job_active()
             if len(group) == 1:
                 next_rows.extend(group)
                 continue
             keep = min(12, max(1, len(group) // 2))
             prompt = SELECT.format(limit=keep) + suffix + "\n" + "\n".join(r.line() for r in group)
-            budget.require(prompt)
+            if not budget.fits(prompt):
+                # The assembled message may tokenize differently at row
+                # boundaries. Bisect whole rows, preserving their source order.
+                mid = len(group) // 2
+                pending.extend((group[mid:], group[:mid]))
+                continue
             stats["groups"] += 1
             answer = invoke(prompt)
             keys = answer.get("keep") if isinstance(answer, dict) else None
@@ -241,6 +248,10 @@ def reduce_prompt(rows, *, chunks, template, directives, budget: TokenBudget, in
         if len(next_rows) >= len(current):
             # Even pairs no longer fit. Select alternating whole rows, never
             # retry an identical request or split a quote in the middle.
+            if len(current) == 1:
+                stats["oversize_rows"] += 1
+                current = []
+                break
             stats["fallback_groups"] += 1
             next_rows = current[::2]
             if len(next_rows) > 1:

@@ -83,6 +83,8 @@ class Config:
     # 0 uses model defaults. Explicit limits also apply to compatible endpoints.
     LLM_CONTEXT_WINDOW: int = int(os.getenv("LLM_CONTEXT_WINDOW", "0"))
     LLM_OUTPUT_TOKENS: int = int(os.getenv("LLM_OUTPUT_TOKENS", "0"))
+    LLM_TOKENIZER_MODEL: str = os.getenv("LLM_TOKENIZER_MODEL", "").strip()
+    LLM_TOKENIZER_PATH: str = os.getenv("LLM_TOKENIZER_PATH", "").strip()
     # Exact served model IDs. Unassessed deployments keep the previous protocol.
     NATIVE_EXTRACTION_MODELS = frozenset(filter(None, map(
         str.strip, os.getenv("NATIVE_EXTRACTION_MODELS", "").split(",")
