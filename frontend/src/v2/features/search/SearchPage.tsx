@@ -11,6 +11,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowRight,
+  ChevronDown,
   FileText,
   FolderOpen,
   GitBranch,
@@ -43,9 +44,11 @@ import {
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/search.css";
 import {
+  SEARCH_PAGE_SIZE,
   SEARCH_TIME_RANGE_OPTIONS,
   SEARCH_TYPE_LABELS,
   SEARCH_TYPE_ORDER,
+  computeRemainingSearchCount,
   flattenSearchGroups,
   highlightCleanSnippet,
   parseSearchSpaceParam,
@@ -56,14 +59,14 @@ import {
   readRecentSearches,
   searchEntryKey,
   searchItemHref,
-  useSearchQuery,
+  useInfiniteSearchQuery,
   type SearchResultEntry,
   type SearchTimeRange,
   type SearchType,
   type SnippetSegment,
 } from "./useSearchQuery";
 
-const PAGE_LIMIT = 20;
+const PAGE_LIMIT = SEARCH_PAGE_SIZE;
 
 const TYPE_ICONS: Record<SearchType, LucideIcon> = {
   source: FileText,
@@ -81,7 +84,7 @@ const FILTER_OPTIONS: ReadonlyArray<{ value: SearchType | "all"; label: string }
 function SnippetLine({ segments }: { segments: SnippetSegment[] }) {
   if (segments.length === 0) return null;
   return (
-    <p className="mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
+    <p className="v2-search-snippet mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
       {segments.map((segment, index) =>
         segment.highlighted ? (
           <mark key={index} className="v2-search-mark">
@@ -183,7 +186,7 @@ function SearchResultRow({
             {compactSub ? (
               <span
                 title={item.subtitle || compactSub}
-                className="shrink-0 max-w-48 truncate px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--ink-muted)]"
+                className="shrink-0 max-w-48 lg:max-w-72 truncate px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--ink-muted)]"
               >
                 {compactSub}
               </span>
@@ -242,16 +245,26 @@ export default function SearchPage() {
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastUrlQueryRef = useRef(queryParam);
 
-  const { data, error, isError, isFetching, isPending, refetch, debouncedQuery } = useSearchQuery(
-    queryParam,
-    typeFilter,
-    {
-      limit: PAGE_LIMIT,
-      spaceId,
-      timeRange,
-      titleOnly,
-    },
-  );
+  const {
+    data,
+    error,
+    isError,
+    isFetching,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    isPending,
+    isPlaceholderData,
+    hasNextPage,
+    fetchNextPage,
+    pagesCount,
+    refetch,
+    debouncedQuery,
+  } = useInfiniteSearchQuery(queryParam, typeFilter, {
+    limit: PAGE_LIMIT,
+    spaceId,
+    timeRange,
+    titleOnly,
+  });
 
   const sortedGroups: SearchGroup[] = useMemo(() => {
     const raw = (data?.groups ?? []).filter((group) => group.items.length > 0);
@@ -270,6 +283,11 @@ export default function SearchPage() {
   const hasQuery = queryParam.trim().length > 0;
   const entries = useMemo(() => flattenSearchGroups(sortedGroups), [sortedGroups]);
   const resultSignature = useMemo(() => entries.map(searchEntryKey).join("|"), [entries]);
+  const filterResetKey = useMemo(
+    () => `${debouncedQuery}|${typeFilter.join(",")}|${spaceId}|${timeRange}|${titleOnly ? "1" : "0"}|${sortBy}`,
+    [debouncedQuery, typeFilter, spaceId, timeRange, titleOnly, sortBy],
+  );
+  const lastFilterResetKeyRef = useRef(filterResetKey);
 
   const updateParams = useCallback(
     (mutate: (next: URLSearchParams) => void) => {
@@ -292,17 +310,24 @@ export default function SearchPage() {
     setInputValue(queryParam);
   }, [queryParam]);
 
-  // New result sets start at the top so Enter always opens a visible hit.
+  // Reset keyboard selection to the top on new queries/filters, but preserve
+  // the user's current position when appending additional pages.
   useEffect(() => {
-    setSelectedIndex(entries.length > 0 ? 0 : null);
-    // The signature changes exactly when the ordered result identities change.
+    const filtersChanged = lastFilterResetKeyRef.current !== filterResetKey;
+    lastFilterResetKeyRef.current = filterResetKey;
+    setSelectedIndex((current) => {
+      if (entries.length === 0) return null;
+      if (filtersChanged || current == null || current >= entries.length) return 0;
+      return current;
+    });
+    // The signature changes whenever ordered result identities or filters change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resultSignature]);
+  }, [resultSignature, filterResetKey]);
 
   useEffect(() => {
     if (selectedIndex == null) return;
     itemRefs.current[selectedIndex]?.scrollIntoView({ block: "nearest" });
-  }, [selectedIndex, resultSignature]);
+  }, [selectedIndex]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -539,17 +564,19 @@ export default function SearchPage() {
   const loadingFirstPage = hasQuery && isPending && !data;
   const showNoMatches = hasQuery && !loadingFirstPage && !isError && data !== undefined && entries.length === 0;
   const showErrorPanel = hasQuery && isError && !data;
+  const remainingCount = data ? computeRemainingSearchCount(data.total, entries.length) : 0;
+  const canLoadMore = Boolean(hasQuery && data && hasNextPage && remainingCount > 0 && !isPlaceholderData);
   const statusText = useMemo(() => {
     if (!hasQuery) return "输入关键词，检索资料正文、随记、划线摘录、线索白板与空间。";
     if (showErrorPanel) return "检索服务暂不可用";
-    if (loadingFirstPage || isFetching) return "正在检索…";
+    if (loadingFirstPage || (isFetching && !isFetchingNextPage)) return "正在检索…";
     if (data) {
       const shown = entries.length;
-      const suffix = shown < data.total ? `，已显示前 ${shown} 条` : "";
+      const suffix = remainingCount > 0 ? `，已显示前 ${shown} 条` : "";
       return `共 ${data.total} 条命中，用时 ${data.took_ms} 毫秒${suffix}`;
     }
     return "准备检索…";
-  }, [data, entries.length, hasQuery, isFetching, loadingFirstPage, showErrorPanel]);
+  }, [data, entries.length, hasQuery, isFetching, isFetchingNextPage, loadingFirstPage, remainingCount, showErrorPanel]);
 
   const entryIndexByKey = useMemo(() => {
     const index = new Map<string, number>();
@@ -579,7 +606,7 @@ export default function SearchPage() {
           setScrolled((prev) => (prev === next ? prev : next));
         }}
       >
-        <div className="mx-auto w-full max-w-4xl px-5 py-6 sm:px-8 space-y-6">
+        <div className="mx-auto w-full max-w-5xl 2xl:max-w-6xl px-5 py-6 sm:px-8 lg:px-10 space-y-6">
           <div className="space-y-3.5">
             <div
               role="search"
@@ -715,7 +742,7 @@ export default function SearchPage() {
                 aria-atomic="true"
                 className="inline-flex items-center gap-1.5 tabular-nums"
               >
-                {isFetching && hasQuery ? (
+                {isFetching && !isFetchingNextPage && hasQuery ? (
                   <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" aria-hidden="true" />
                 ) : null}
                 {statusText}
@@ -744,7 +771,7 @@ export default function SearchPage() {
               </div>
             ) : null}
 
-            {isError && data ? (
+            {isError && !isFetchNextPageError && data ? (
               <div
                 role="alert"
                 className="flex items-start gap-2 rounded-xl bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-secondary)]"
@@ -875,7 +902,9 @@ export default function SearchPage() {
                         {SEARCH_TYPE_LABELS[group.type]}
                       </h2>
                       <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] tabular-nums text-[var(--ink-muted)]">
-                        {groupCount}
+                        {group.items.length < groupCount
+                          ? `${group.items.length} / ${groupCount}`
+                          : groupCount}
                       </span>
                     </div>
                     <div className="v2-search-group-list">
@@ -900,6 +929,41 @@ export default function SearchPage() {
                   </section>
                 );
               })}
+
+              {canLoadMore || isFetchingNextPage || isFetchNextPageError ? (
+                <div className="v2-search-load-more-wrap">
+                  <button
+                    type="button"
+                    onClick={() => void fetchNextPage()}
+                    disabled={isFetchingNextPage || isPlaceholderData}
+                    aria-busy={isFetchingNextPage}
+                    className="v2-search-load-more-btn tabular-nums"
+                  >
+                    {isFetchingNextPage ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" aria-hidden="true" />
+                        <span>正在加载更多…</span>
+                      </>
+                    ) : isFetchNextPageError ? (
+                      <>
+                        <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
+                        <span>加载失败，重试（剩余 {remainingCount} 条）</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
+                        <span>加载更多（剩余 {remainingCount} 条）</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : pagesCount > 1 && data && remainingCount === 0 ? (
+                <div className="v2-search-load-more-wrap">
+                  <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                    已显示全部 {data.total} 条命中
+                  </span>
+                </div>
+              ) : null}
             </div>
           ) : null}
 

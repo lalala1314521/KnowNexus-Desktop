@@ -74,6 +74,56 @@ _H1_HEADING = re.compile(r"^\s*#\s+(.+?)\s*$")
 _BARE_SLUG_RE = re.compile(r"^[a-z0-9_.-]{1,36}$", re.IGNORECASE)
 _SCAN_BATCH_SIZE = 64
 
+# 摘要清洗正则（与前端 cleanPlainSummary 保持双保险对齐）
+_SNIPPET_MD_IMAGE_FULL = re.compile(r"!\[[^\]]*\]\((?:[^()\s]|\([^)]*\))*\)")
+_SNIPPET_MD_IMAGE_TRUNC = re.compile(r"!\[[^\]]*\]\([^\s)]*")
+_SNIPPET_MD_IMAGE_TAIL = re.compile(r"!\[[^\]]*$")
+_SNIPPET_MD_EMPTY_LINK_FULL = re.compile(r"\[(?:[#¶§🔗\s]*)\]\((?:[^()\s]|\([^)]*\))*\)")
+_SNIPPET_MD_EMPTY_LINK_TRUNC = re.compile(r"\[(?:[#¶§🔗\s]*)\]\([^\s)]*")
+_SNIPPET_MD_LINK_FULL = re.compile(r"\[([^\]]+)\]\((?:[^()\s]|\([^)]*\))*\)")
+_SNIPPET_MD_LINK_TRUNC = re.compile(r"\[([^\]]+)\]\([^\s)]*")
+_SNIPPET_MD_LINK_HEAD_TRUNC = re.compile(r"\]\((?:https?://|/|#|%[0-9A-Fa-f]{2})[^\s)]*\)?")
+_SNIPPET_LEAD_PERCENT_FRAGMENT = re.compile(
+    r"^\s*[0-9A-Za-z._~:/?#\[\]@!$&'*+,;=-]*(?:%[0-9A-Fa-f]{2}){2,}[0-9A-Za-z._~:/?#\[\]@!$&'*+,;=%-]*\)?\s*"
+)
+_SNIPPET_INLINE_PERCENT_FRAGMENT = re.compile(
+    r"(?:[0-9A-Za-z._~:/?#\[\]@!$&'*+,;=-]*%[0-9A-Fa-f]{2}){2,}[0-9A-Za-z._~:/?#\[\]@!$&'*+,;=%-]*\)?"
+)
+_SNIPPET_LEAD_URL_FRAGMENT = re.compile(
+    r"^\s*(?:https?://|//|www\.|(?:[a-zA-Z0-9-]+\.)+(?:com|cn|org|net|io|dev|edu|gov|cc|me|app)/)[A-Za-z0-9._~:/?#\[\]@!$&'*+,;=%-]*\)?\s*",
+    re.IGNORECASE,
+)
+_SNIPPET_LEAD_ASSET_FRAGMENT = re.compile(
+    r"^\s*[A-Za-z0-9_./-]+\.(?:png|jpe?g|gif|webp|svg|bmp|ico|html?|pdf)(?:[?#][^\s)]*)?\)\s*",
+    re.IGNORECASE,
+)
+_SNIPPET_BARE_URL = re.compile(r"https?://[^\s)\]]+\)?", re.IGNORECASE)
+_SNIPPET_CALLOUT = re.compile(
+    r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]", re.IGNORECASE
+)
+_SNIPPET_TASK_CHECKBOX = re.compile(r"(^|\s)[-*+]\s+\[[ xX]\]\s+")
+_SNIPPET_EMBED_LABELED = re.compile(r"\[\[(?:source|concept|note):[^\]|]+\\?\|([^\]]+)\]\]", re.IGNORECASE)
+_SNIPPET_EMBED_BARE = re.compile(r"\[\[(?:source|concept|note):([^\]]+)\]\]", re.IGNORECASE)
+_SNIPPET_WIKILINK_LABELED = re.compile(r"\[\[[^\]|]+\\?\|([^\]]+)\]\]")
+_SNIPPET_WIKILINK_BARE = re.compile(r"\[\[([^\]]+)\]\]")
+_SNIPPET_CODE_FENCE = re.compile(r"```[a-zA-Z0-9_+-]*")
+_SNIPPET_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+_SNIPPET_HTML_TAIL = re.compile(r"</?[a-zA-Z][^>]*$")
+_SNIPPET_TABLE_SEP = re.compile(r"\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?")
+_SNIPPET_HEADING_PREFIX = re.compile(r"(^|\s)#{1,6}\s+")
+_SNIPPET_HEADING_ORPHAN = re.compile(r"(^|\s)#{1,6}(?=\s|$|[，。！？；：、,.!?;:])")
+_SNIPPET_HEADING_MULTI_TAIL = re.compile(r"#{2,6}(?=\s|$|[，。！？；：、,.!?;:])")
+_SNIPPET_RST_UNDERLINE = re.compile(r"[*=~^#-]{4,}")
+_SNIPPET_BLOCKQUOTE = re.compile(r"(^|\s)>\s*")
+_SNIPPET_PIPE_OR_GT = re.compile(r"[|>]")
+_SNIPPET_EMPHASIS_DOUBLE = re.compile(r"(?<!\\)(?:\*\*|__|~~|`)")
+_SNIPPET_EMPHASIS_STAR = re.compile(r"(?<!\\)\*")
+_SNIPPET_EMPHASIS_UNDER = re.compile(r"(?<![A-Za-z0-9\\])_+|(?<!\\)_+(?![A-Za-z0-9])")
+_SNIPPET_MD_ESCAPE = re.compile(r"\\([_*~`\[\]()#+\-.!|])")
+_SNIPPET_SENTENCE_CHUNK = re.compile(r"[^。！？!?;；\n]+[。！？!?;；\n]*")
+_SNIPPET_NORM_STRIP = re.compile(r"[^\w\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+_SNIPPET_WS_DIRTY = re.compile(r"[\r\n\t]| {2,}")
+
 
 class SearchQueryError(ValueError):
     """检索参数不合法；路由层转换为 400 错误包。"""
@@ -1717,6 +1767,126 @@ def _find_occurrences(text: str, normalized_query: str, limit: int) -> list[list
     return occurrences
 
 
+def _deduplicate_adjacent_sentences(text: str) -> str:
+    """去除摘要中连续重复的整句或空白隔开的重复标题短语，纯无重复文本保持原样。"""
+    if not text:
+        return ""
+    chunks = _SNIPPET_SENTENCE_CHUNK.findall(text)
+    if not chunks:
+        return text
+
+    deduped_chunks: list[str] = []
+    prev_core = ""
+    changed = False
+    for chunk in chunks:
+        core = _SNIPPET_NORM_STRIP.sub("", chunk).casefold()
+        if len(core) >= 4 and core == prev_core:
+            changed = True
+            continue
+        deduped_chunks.append(chunk)
+        if core:
+            prev_core = core
+
+    final_chunks: list[str] = []
+    for chunk in deduped_chunks:
+        tokens = chunk.split()
+        if len(tokens) < 2:
+            final_chunks.append(chunk)
+            continue
+        out_tokens: list[str] = []
+        chunk_changed = False
+        idx = 0
+        total_tokens = len(tokens)
+        while idx < total_tokens:
+            max_span = min((total_tokens - idx) // 2, 8)
+            matched_span = 0
+            for span in range(max_span, 0, -1):
+                left = tokens[idx:idx + span]
+                right = tokens[idx + span:idx + 2 * span]
+                left_norm = _SNIPPET_NORM_STRIP.sub("", "".join(left)).casefold()
+                if len(left_norm) < 6:
+                    continue
+                right_norm = _SNIPPET_NORM_STRIP.sub("", "".join(right)).casefold()
+                if left_norm == right_norm:
+                    # 若后半段携带句末标点而前半段没有，优先保留更完整的后半段。
+                    if right[-1][-1:] in "。！？!?;；，," and left[-1][-1:] not in "。！？!?;；，,":
+                        out_tokens.extend(right)
+                    else:
+                        out_tokens.extend(left)
+                    idx += 2 * span
+                    matched_span = span
+                    chunk_changed = True
+                    break
+            if matched_span == 0:
+                out_tokens.append(tokens[idx])
+                idx += 1
+        if chunk_changed:
+            changed = True
+            leading = " " if chunk[:1].isspace() else ""
+            trailing = " " if chunk[-1:].isspace() else ""
+            final_chunks.append(f"{leading}{' '.join(out_tokens)}{trailing}")
+        else:
+            final_chunks.append(chunk)
+
+    if not changed:
+        return text
+    return "".join(final_chunks)
+
+
+def _clean_snippet_text(raw: str) -> str:
+    """清洗搜索摘要中的残缺 Markdown、截断 URL 编码碎片、孤立 ###、callout 与相邻重复句。
+
+    对于本身干净且不含控制空白的纯文本，保持逐字不变以兼容既有精确偏移定位契约。
+    """
+    if not raw:
+        return ""
+    text = raw
+    # 1. 完整与截断的 Markdown 图片 / 空链接 / 普通链接 / 开头截断链接尾
+    text = _SNIPPET_MD_IMAGE_FULL.sub(" ", text)
+    text = _SNIPPET_MD_IMAGE_TRUNC.sub(" ", text)
+    text = _SNIPPET_MD_IMAGE_TAIL.sub("", text)
+    text = _SNIPPET_MD_EMPTY_LINK_FULL.sub(" ", text)
+    text = _SNIPPET_MD_EMPTY_LINK_TRUNC.sub(" ", text)
+    text = _SNIPPET_MD_LINK_FULL.sub(r"\1", text)
+    text = _SNIPPET_MD_LINK_TRUNC.sub(r"\1", text)
+    text = _SNIPPET_MD_LINK_HEAD_TRUNC.sub(" ", text)
+    # 2. 开头/文中截断 URL 编码碎片与裸 URL（如 BB%8B%E7%BB%8D%E4%B8%80%E4%B8%8B) 、cdn....png)）
+    text = _SNIPPET_LEAD_PERCENT_FRAGMENT.sub("", text)
+    text = _SNIPPET_LEAD_URL_FRAGMENT.sub("", text)
+    text = _SNIPPET_LEAD_ASSET_FRAGMENT.sub("", text)
+    text = _SNIPPET_BARE_URL.sub(" ", text)
+    text = _SNIPPET_INLINE_PERCENT_FRAGMENT.sub(" ", text)
+    # 3. GitHub callout 标记、任务复选框与 wikilink 嵌入
+    text = _SNIPPET_CALLOUT.sub(" ", text)
+    text = _SNIPPET_TASK_CHECKBOX.sub(r"\1", text)
+    text = _SNIPPET_EMBED_LABELED.sub(r"\1", text)
+    text = _SNIPPET_EMBED_BARE.sub(r"\1", text)
+    text = _SNIPPET_WIKILINK_LABELED.sub(r"\1", text)
+    text = _SNIPPET_WIKILINK_BARE.sub(r"\1", text)
+    # 4. 代码围栏、HTML 标签、表格分隔行、标题 # 符号（含行尾孤立 ###，保护 C#/F#）
+    text = _SNIPPET_CODE_FENCE.sub(" ", text)
+    text = _SNIPPET_HTML_TAG.sub(" ", text)
+    text = _SNIPPET_HTML_TAIL.sub("", text)
+    text = _SNIPPET_TABLE_SEP.sub(" ", text)
+    text = _SNIPPET_HEADING_PREFIX.sub(r"\1", text)
+    text = _SNIPPET_HEADING_ORPHAN.sub(r"\1", text)
+    text = _SNIPPET_HEADING_MULTI_TAIL.sub("", text)
+    text = _SNIPPET_RST_UNDERLINE.sub(" ", text)
+    # 5. 引用符、表格竖线、行内强调（保留反斜杠转义后还原如 get\_tuple -> get_tuple）
+    text = _SNIPPET_BLOCKQUOTE.sub(r"\1", text)
+    text = _SNIPPET_PIPE_OR_GT.sub(" ", text)
+    text = _SNIPPET_EMPHASIS_DOUBLE.sub("", text)
+    text = _SNIPPET_EMPHASIS_STAR.sub("", text)
+    text = _SNIPPET_EMPHASIS_UNDER.sub("", text)
+    text = _SNIPPET_MD_ESCAPE.sub(r"\1", text)
+    # 6. 去除相邻重复句
+    text = _deduplicate_adjacent_sentences(text)
+
+    if text == raw and not _SNIPPET_WS_DIRTY.search(text):
+        return raw
+    return " ".join(text.split()).strip()
+
+
 def _snippet_windows(
     text: str,
     normalized_query: str,
@@ -1740,10 +1910,30 @@ def _snippet_windows(
             for used_start, used_end in used_windows
         ):
             continue
-        snippet_text = text[window_start:window_end]
+        raw_window = text[window_start:window_end]
+        cleaned_window = _clean_snippet_text(raw_window)
+        # 若窗口前段含长 URL/图片碎片被清洗掉导致内容偏短，适度向后补足上下文。
+        if (
+            cleaned_window != raw_window
+            and len(cleaned_window) < SNIPPET_CONTEXT_CHARS
+            and window_end < len(text)
+        ):
+            extra_end = min(len(text), window_end + SNIPPET_CONTEXT_CHARS)
+            expanded_clean = _clean_snippet_text(text[window_start:extra_end])
+            if len(expanded_clean) > len(cleaned_window):
+                window_end = extra_end
+                raw_window = text[window_start:window_end]
+                cleaned_window = expanded_clean
+
+        snippet_text = cleaned_window
         ranges = _find_occurrences(snippet_text, normalized_query, MAX_RANGES_PER_SNIPPET)
         if not ranges:
-            continue
+            # 极端情况（如检索词本身位于被剥离的 URL 中），回退原窗口以防漏召回。
+            fallback_ranges = _find_occurrences(raw_window, normalized_query, MAX_RANGES_PER_SNIPPET)
+            if not fallback_ranges:
+                continue
+            snippet_text = raw_window
+            ranges = fallback_ranges
         snippet: dict = {"text": snippet_text, "ranges": ranges}
         if source_meta:
             for key in ("source_id", "version_id", "chunk_id"):
@@ -1781,7 +1971,8 @@ def _like_pattern(value: str) -> str:
 
 
 def _preview(text: str, limit: int = 80) -> str:
-    return " ".join((text or "").split())[:limit]
+    cleaned = _clean_snippet_text(text or "")
+    return " ".join(cleaned.split())[:limit]
 
 
 def _timestamp(value: Any) -> float:

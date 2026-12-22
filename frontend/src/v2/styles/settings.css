@@ -166,6 +166,11 @@
     border-color: var(--border-strong);
   }
 
+  .v2-settings-content {
+    width: 100%;
+    max-width: 56rem;
+  }
+
   @media (min-width: 768px) {
     .v2-settings-shell {
       flex-direction: row;
@@ -183,6 +188,22 @@
     .v2-settings-tablist {
       flex-direction: column;
       gap: 4px;
+    }
+  }
+
+  @media (min-width: 1536px) {
+    .v2-settings-nav {
+      width: 232px;
+    }
+
+    .v2-settings-content {
+      max-width: 64rem;
+    }
+  }
+
+  @media (min-width: 2048px) {
+    .v2-settings-content {
+      max-width: 68rem;
     }
   }
 }

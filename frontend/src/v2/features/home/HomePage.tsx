@@ -39,6 +39,7 @@ import { Button } from "../../components/ui/Button";
 import { LibraryEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
+import { isMacPlatform } from "../../lib/desktopBridge";
 import {
   cleanDisplayTitle,
   cleanPlainSummary,
@@ -79,6 +80,7 @@ function extractReadingScrollMeta(raw: ScrollRecordInput): {
 
 export default function HomePage() {
   const navigate = useNavigate();
+  const isMac = isMacPlatform();
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const readingProgress = useUiStore((s) => s.readingProgressBySource);
   const readingScroll = useUiStore((s) => s.readingScrollBySource);
@@ -522,7 +524,7 @@ export default function HomePage() {
                     </button>
                   ) : (
                     <kbd className="v2-home-search-kbd hidden sm:inline-flex shrink-0">
-                      ⌘K
+                      {isMac ? "⌘K" : "Ctrl+K"}
                     </kbd>
                   )}
                   <SimpleTooltip label="向伴读提问">

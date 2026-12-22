@@ -46,7 +46,7 @@ import type {
   SystemRuntimeInfo,
 } from "../../../types";
 import { queryKeys, useModelsQuery } from "../../api/queries";
-import { COMMAND_GROUPS, commandsInGroup } from "../../app/commands";
+import { COMMAND_GROUPS, commandsInGroup, formatShortcutKeys } from "../../app/commands";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import {
   getOpticalTuning,
@@ -68,6 +68,7 @@ import {
   copyPlainText,
   desktopBridge,
   desktopRuntimeLabel,
+  isMacPlatform,
   isTauriDesktop,
   openExternalUrl,
   type AppPreferences,
@@ -98,6 +99,52 @@ const SETTINGS_TABS: Array<{ id: SettingsTabId; label: string; icon: typeof KeyR
   { id: "keyboard", label: "键盘", icon: Keyboard },
   { id: "about", label: "关于", icon: Info },
 ];
+
+const QUICK_CAPTURE_SHORTCUT_PRESETS: ReadonlyArray<{
+  id: string;
+  macLabel: string;
+  winLabel: string;
+}> = [
+  { id: "CmdOrCtrl+Shift+N", macLabel: "⌘⇧N", winLabel: "Ctrl+Shift+N" },
+  { id: "Alt+Space", macLabel: "⌥Space", winLabel: "Alt+Space" },
+  { id: "CmdOrCtrl+Alt+N", macLabel: "⌘⌥N", winLabel: "Ctrl+Alt+N" },
+];
+
+function formatAcceleratorLabel(accelerator: string, isMac: boolean): string {
+  const trimmed = accelerator.trim();
+  if (!trimmed) return "—";
+  const preset = QUICK_CAPTURE_SHORTCUT_PRESETS.find(
+    (item) => item.id.toLowerCase() === trimmed.toLowerCase(),
+  );
+  if (preset) return isMac ? preset.macLabel : preset.winLabel;
+
+  const tokens = trimmed
+    .split("+")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (
+        lower === "cmdorctrl" ||
+        lower === "cmdorcontrol" ||
+        lower === "commandorcontrol"
+      ) {
+        return isMac ? "⌘" : "Ctrl";
+      }
+      if (lower === "cmd" || lower === "command" || lower === "meta" || lower === "super") {
+        return isMac ? "⌘" : "Ctrl";
+      }
+      if (lower === "ctrl" || lower === "control") return isMac ? "⌃" : "Ctrl";
+      if (lower === "alt" || lower === "option") return isMac ? "⌥" : "Alt";
+      if (lower === "shift") return isMac ? "⇧" : "Shift";
+      if (lower === "escape") return "Esc";
+      if (lower === "space") return "Space";
+      return part.length === 1 ? part.toUpperCase() : part;
+    });
+
+  if (tokens.length === 0) return trimmed;
+  return isMac ? tokens.join("") : tokens.join("+");
+}
 
 function resolveSettingsTab(rawTab: string | null, hash: string): SettingsTabId {
   if (rawTab === "models" || rawTab === "appearance" || rawTab === "data" || rawTab === "keyboard" || rawTab === "about") {
@@ -172,6 +219,7 @@ function formatBackupTime(value?: string | null): string {
 
 export default function SettingsPage() {
   const qc = useQueryClient();
+  const isMac = isMacPlatform();
   const location = useLocation();
   const [params, setParams] = useSearchParams();
   const activeTab = resolveSettingsTab(params.get("tab"), location.hash);
@@ -1090,7 +1138,7 @@ export default function SettingsPage() {
           }}
           className="v2-tab-panel flex-1 overflow-y-auto px-5 sm:px-8 py-6 sm:py-7"
         >
-          <div className="max-w-4xl mx-auto space-y-6">
+          <div className="v2-settings-content mx-auto space-y-6">
             {/* Unknown Mutation Warning */}
             {unknownWarning ? (
               <div
@@ -1396,7 +1444,7 @@ export default function SettingsPage() {
                       <div>
                         <p className="text-sm font-medium text-[var(--ink-primary)]">关闭窗口时</p>
                         <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-                          退出会同时停止本地服务；驻留托盘可继续使用 Ctrl+Shift+N 快速捕获。
+                          退出会同时停止本地服务；驻留托盘可继续使用 {formatAcceleratorLabel("CmdOrCtrl+Shift+N", isMac)} 快速捕获。
                         </p>
                       </div>
                       <AnimatedTabs
@@ -1985,13 +2033,8 @@ export default function SettingsPage() {
                     </div>
                     {isTauriDesktop() ? (
                       <div className="v2-settings-inline-pills">
-                        {(
-                          [
-                            { id: "CmdOrCtrl+Shift+N", label: "Ctrl+Shift+N" },
-                            { id: "Alt+Space", label: "Alt+Space" },
-                            { id: "CmdOrCtrl+Alt+N", label: "Ctrl+Alt+N" },
-                          ] as const
-                        ).map((preset) => {
+                        {QUICK_CAPTURE_SHORTCUT_PRESETS.map((preset) => {
+                          const displayLabel = isMac ? preset.macLabel : preset.winLabel;
                           const active = shortcutStatuses.some(
                             (s) => s.id === "global.quickCapture" && s.accelerator === preset.id,
                           );
@@ -2006,10 +2049,10 @@ export default function SettingsPage() {
                                   setShortcutStatuses([status]);
                                   pushToast(
                                     status.registered
-                                      ? { kind: "success", title: `已将全局灵感胶囊快捷键设为 ${preset.label}` }
+                                      ? { kind: "success", title: `已将全局灵感胶囊快捷键设为 ${displayLabel}` }
                                       : {
                                           kind: "error",
-                                          title: `${preset.label} 注册失败`,
+                                          title: `${displayLabel} 注册失败`,
                                           description: status.error ?? "可能已被其他程序占用",
                                         },
                                   );
@@ -2023,7 +2066,7 @@ export default function SettingsPage() {
                               }}
                               className="v2-settings-inline-pill"
                             >
-                              {preset.label}
+                              {displayLabel}
                             </button>
                           );
                         })}
@@ -2034,7 +2077,7 @@ export default function SettingsPage() {
                     <p className="px-5 py-4 text-xs text-[var(--ink-muted)]">
                       {isTauriDesktop()
                         ? "未检测到已声明的系统级全局快捷键。"
-                        : "浏览器模式不注册系统级全局快捷键（桌面端支持 Ctrl+Shift+N 或 Alt+Space 随时唤起全局灵感胶囊）。"}
+                        : `浏览器模式不注册系统级全局快捷键（桌面端支持 ${formatAcceleratorLabel("CmdOrCtrl+Shift+N", isMac)} 或 ${formatAcceleratorLabel("Alt+Space", isMac)} 随时唤起全局灵感胶囊）。`}
                     </p>
                   ) : (
                     <ul className="divide-y divide-[var(--border-default)]">
@@ -2051,7 +2094,7 @@ export default function SettingsPage() {
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <kbd className="v2-settings-kbd">
-                              {item.accelerator}
+                              {formatAcceleratorLabel(item.accelerator, isMac)}
                             </kbd>
                             <Badge variant={item.registered ? "success" : "danger"}>
                               {item.registered ? "已注册" : "被系统占用"}
@@ -2070,19 +2113,30 @@ export default function SettingsPage() {
                       <h3 className="px-1 text-xs font-semibold text-[var(--ink-muted)] tracking-wide">{group}</h3>
                       <div className="v2-settings-card overflow-visible">
                         <ul className="divide-y divide-[var(--border-default)]">
-                          {items.map((cmd) => (
-                            <li
-                              key={cmd.id}
-                              className="px-5 py-2.5 flex items-center justify-between gap-3 text-xs"
-                            >
-                              <span className="text-[var(--ink-primary)]">{cmd.label}</span>
-                              {cmd.shortcut ? (
-                                <kbd className="v2-settings-kbd tabular-nums">{cmd.shortcut}</kbd>
-                              ) : (
-                                <span className="text-[var(--ink-muted)]">—</span>
-                              )}
-                            </li>
-                          ))}
+                          {items.map((cmd) => {
+                            const keys = formatShortcutKeys(cmd, isMac);
+                            const displayShortcut =
+                              keys.length === 0
+                                ? null
+                                : cmd.chord
+                                  ? keys.join(" ")
+                                  : isMac
+                                    ? keys.join("")
+                                    : keys.join("+");
+                            return (
+                              <li
+                                key={cmd.id}
+                                className="px-5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                              >
+                                <span className="text-[var(--ink-primary)]">{cmd.label}</span>
+                                {displayShortcut ? (
+                                  <kbd className="v2-settings-kbd tabular-nums">{displayShortcut}</kbd>
+                                ) : (
+                                  <span className="text-[var(--ink-muted)]">—</span>
+                                )}
+                              </li>
+                            );
+                          })}
                         </ul>
                       </div>
                     </div>

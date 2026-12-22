@@ -87,7 +87,7 @@ import {
   nodeTypeLabel,
   relationTypeLabel,
 } from "../../lib/format";
-import { scrollIntoViewSafe } from "../../lib/motion";
+import { prefersReducedMotion } from "../../lib/motion";
 import {
   buildKnowledgeHref,
   readKnowledgeFocusParam,
@@ -306,6 +306,45 @@ function formatInspectorMarkdown(raw: string): string {
   return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+type HighlightScrollState = "locating" | "verified" | "offscreen" | "none";
+
+function isHighlightVisibleInDrawer(container: HTMLElement, el: HTMLElement): boolean {
+  const containerRect = container.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  if (containerRect.height <= 0 || elRect.height <= 0) return false;
+  const visibleTop = Math.max(elRect.top, containerRect.top);
+  const visibleBottom = Math.min(elRect.bottom, containerRect.bottom);
+  const visibleHeight = visibleBottom - visibleTop;
+  const minRequired = Math.min(elRect.height * 0.45, 48);
+  return (
+    visibleHeight >= minRequired &&
+    elRect.top < containerRect.bottom - 16 &&
+    elRect.bottom > containerRect.top + 16
+  );
+}
+
+function scrollDrawerToHighlight(
+  container: HTMLElement,
+  el: HTMLElement,
+  behavior: ScrollBehavior,
+): void {
+  const containerRect = container.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  if (containerRect.height <= 0) return;
+  const offset =
+    elRect.height < containerRect.height
+      ? (containerRect.height - elRect.height) * 0.35
+      : 24;
+  const rawTarget = container.scrollTop + (elRect.top - containerRect.top) - offset;
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  const clampedTarget = Math.min(maxScroll, Math.max(0, rawTarget));
+  if (typeof container.scrollTo === "function") {
+    container.scrollTo({ top: clampedTarget, behavior });
+  } else {
+    container.scrollTop = clampedTarget;
+  }
+}
+
 export default function KnowledgePage() {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -365,6 +404,10 @@ export default function KnowledgePage() {
   const [nodeTypeFilter, setNodeTypeFilter] = useState<NodeMineralKey | "all">("all");
   const [outlineScrolled, setOutlineScrolled] = useState(false);
   const highlightBlockRef = useRef<HTMLDivElement | null>(null);
+  const sourceDrawerScrollRef = useRef<HTMLDivElement | null>(null);
+  const sourceDrawerContentRef = useRef<HTMLDivElement | null>(null);
+  const [highlightScrollState, setHighlightScrollState] = useState<HighlightScrollState>("none");
+  const [highlightJumpNonce, setHighlightJumpNonce] = useState(0);
 
   const syncFocusParam = useCallback(
     (nextNodeId: string | null) => {
@@ -839,14 +882,190 @@ export default function KnowledgePage() {
     }
   }, [selectedNodeId, selectedEdgeId, detail?.graph.source_id]);
 
-  // Smoothly scroll to the pulsing highlighted paragraph whenever clue selection or content resolves.
+  const handleJumpToHighlight = useCallback(() => {
+    const container = sourceDrawerScrollRef.current;
+    const el = highlightBlockRef.current;
+    if (!container || !el) {
+      setHighlightScrollState("offscreen");
+      return;
+    }
+    const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
+    scrollDrawerToHighlight(container, el, behavior);
+    if (isHighlightVisibleInDrawer(container, el)) {
+      setHighlightScrollState("verified");
+    } else {
+      setHighlightScrollState("locating");
+    }
+    setHighlightJumpNonce((n) => n + 1);
+  }, []);
+
+  // Reliably scroll the source drawer container to the highlighted passage and verify viewport visibility.
   useEffect(() => {
-    if (drawerTab !== "source" || !locatedPassage) return;
-    const timer = window.setTimeout(() => {
-      scrollIntoViewSafe(highlightBlockRef.current, { block: "center" });
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, [drawerTab, locatedPassage, selectedNodeId, selectedEdgeId]);
+    if (!drawerOpen || drawerTab !== "source" || !detail?.graph.source_id || splitSourceLoading || !locatedPassage) {
+      setHighlightScrollState("none");
+      return;
+    }
+    const container = sourceDrawerScrollRef.current;
+    if (!container) {
+      setHighlightScrollState("offscreen");
+      return;
+    }
+
+    let cancelled = false;
+    let userInteracted = false;
+    let pendingRaf: number | null = null;
+    const timers: number[] = [];
+
+    const clearScheduledAutoScroll = () => {
+      for (const id of timers) window.clearTimeout(id);
+      timers.length = 0;
+      if (pendingRaf !== null) {
+        window.cancelAnimationFrame(pendingRaf);
+        pendingRaf = null;
+      }
+    };
+
+    const verifyOnly = () => {
+      if (cancelled) return;
+      const el = highlightBlockRef.current;
+      if (!el) {
+        setHighlightScrollState("offscreen");
+        return;
+      }
+      setHighlightScrollState(isHighlightVisibleInDrawer(container, el) ? "verified" : "offscreen");
+    };
+
+    const alignAndVerify = (finalCheck: boolean) => {
+      if (cancelled) return;
+      const el = highlightBlockRef.current;
+      if (!el) {
+        setHighlightScrollState(finalCheck ? "offscreen" : "locating");
+        return;
+      }
+      if (!userInteracted && !isHighlightVisibleInDrawer(container, el)) {
+        scrollDrawerToHighlight(container, el, "auto");
+      }
+      if (isHighlightVisibleInDrawer(container, el)) {
+        setHighlightScrollState("verified");
+      } else {
+        setHighlightScrollState(finalCheck || userInteracted ? "offscreen" : "locating");
+      }
+    };
+
+    const scheduleCoalescedAlign = () => {
+      if (cancelled || userInteracted) return;
+      if (pendingRaf !== null) return;
+      pendingRaf = window.requestAnimationFrame(() => {
+        pendingRaf = null;
+        alignAndVerify(false);
+      });
+    };
+
+    const handleUserTakeover = () => {
+      if (userInteracted) return;
+      userInteracted = true;
+      clearScheduledAutoScroll();
+      verifyOnly();
+    };
+
+    const handleUserKeyDown = (ev: KeyboardEvent) => {
+      if (
+        ev.key === "ArrowUp" ||
+        ev.key === "ArrowDown" ||
+        ev.key === "PageUp" ||
+        ev.key === "PageDown" ||
+        ev.key === "Home" ||
+        ev.key === "End" ||
+        ev.key === " "
+      ) {
+        handleUserTakeover();
+      }
+    };
+
+    const handleScroll = () => {
+      if (cancelled) return;
+      const el = highlightBlockRef.current;
+      if (!el) return;
+      const visible = isHighlightVisibleInDrawer(container, el);
+      if (visible) {
+        setHighlightScrollState("verified");
+      } else if (userInteracted) {
+        setHighlightScrollState("offscreen");
+      }
+    };
+
+    const handleMediaSettle = (ev: Event) => {
+      if (cancelled || userInteracted) return;
+      const target = ev.target;
+      if (target instanceof HTMLImageElement) {
+        scheduleCoalescedAlign();
+      }
+    };
+
+    setHighlightScrollState("locating");
+
+    pendingRaf = window.requestAnimationFrame(() => {
+      pendingRaf = null;
+      alignAndVerify(false);
+    });
+
+    const retryDelays = [80, 240, 520, 950] as const;
+    retryDelays.forEach((delay, idx) => {
+      const isFinal = idx === retryDelays.length - 1;
+      timers.push(
+        window.setTimeout(() => {
+          alignAndVerify(isFinal);
+        }, delay),
+      );
+    });
+
+    container.addEventListener("wheel", handleUserTakeover, { passive: true });
+    container.addEventListener("touchstart", handleUserTakeover, { passive: true });
+    container.addEventListener("touchmove", handleUserTakeover, { passive: true });
+    container.addEventListener("pointerdown", handleUserTakeover, { passive: true });
+    container.addEventListener("keydown", handleUserKeyDown);
+    container.addEventListener("scroll", handleScroll, { passive: true });
+    container.addEventListener("load", handleMediaSettle, true);
+    container.addEventListener("error", handleMediaSettle, true);
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        if (!userInteracted) {
+          scheduleCoalescedAlign();
+        } else {
+          verifyOnly();
+        }
+      });
+      resizeObserver.observe(container);
+      if (sourceDrawerContentRef.current) {
+        resizeObserver.observe(sourceDrawerContentRef.current);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      clearScheduledAutoScroll();
+      resizeObserver?.disconnect();
+      container.removeEventListener("wheel", handleUserTakeover);
+      container.removeEventListener("touchstart", handleUserTakeover);
+      container.removeEventListener("touchmove", handleUserTakeover);
+      container.removeEventListener("pointerdown", handleUserTakeover);
+      container.removeEventListener("keydown", handleUserKeyDown);
+      container.removeEventListener("scroll", handleScroll);
+      container.removeEventListener("load", handleMediaSettle, true);
+      container.removeEventListener("error", handleMediaSettle, true);
+    };
+  }, [
+    drawerOpen,
+    drawerTab,
+    detail?.graph.source_id,
+    splitSourceLoading,
+    locatedPassage,
+    selectedNodeId,
+    selectedEdgeId,
+    highlightJumpNonce,
+  ]);
 
   // Sync left parallel DocumentPane directly to the selected knowledge card / edge passage!
   const lastSyncedParallelClueRef = useRef("");
@@ -1899,17 +2118,42 @@ export default function KnowledgePage() {
             {drawerTab === "source" && detail?.graph.source_id ? (
               <>
                 {/* Active Clue Context Strip inside Source Highlight Drawer */}
-                {selectedNode ? (
+                {selectedNode || selectedEdge ? (
                   <div className="px-5 py-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] space-y-1 shrink-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
-                        {selectedNode.label}
+                        {selectedNode
+                          ? selectedNode.label
+                          : selectedEdge
+                            ? `${nodeById.get(selectedEdge.from)?.label ?? selectedEdge.from} → ${nodeById.get(selectedEdge.to)?.label ?? selectedEdge.to}`
+                            : ""}
                       </span>
-                      <span className="text-xs text-[var(--ink-muted)] shrink-0">
-                        {locatedPassage ? "已高亮定位原文" : "全文对照"}
-                      </span>
+                      {!locatedPassage ? (
+                        <span
+                          data-highlight-scroll-state={highlightScrollState}
+                          className="text-xs text-[var(--ink-muted)] shrink-0"
+                        >
+                          全文对照
+                        </span>
+                      ) : highlightScrollState === "verified" ? (
+                        <span
+                          data-highlight-scroll-state="verified"
+                          className="text-xs font-medium text-[var(--ok)] shrink-0"
+                        >
+                          已高亮定位原文
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          data-highlight-scroll-state={highlightScrollState}
+                          onClick={handleJumpToHighlight}
+                          className="v2-pressable text-xs font-medium text-[var(--accent)] hover:underline shrink-0"
+                        >
+                          跳到高亮段落
+                        </button>
+                      )}
                     </div>
-                    {cleanKnowledgeNodePreview(selectedNode.note) ? (
+                    {selectedNode && cleanKnowledgeNodePreview(selectedNode.note) ? (
                       <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
                         {cleanKnowledgeNodePreview(selectedNode.note)}
                       </p>
@@ -1918,7 +2162,7 @@ export default function KnowledgePage() {
                 ) : null}
 
                 {/* Borderless Paper Reading Body with Pulsing Clue Highlight */}
-                <div className="flex-1 overflow-y-auto px-6 py-5">
+                <div ref={sourceDrawerScrollRef} className="flex-1 overflow-y-auto px-6 py-5">
                   {splitSourceLoading ? (
                     <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -1926,7 +2170,7 @@ export default function KnowledgePage() {
                     </div>
                   ) : splitSourceContent?.version?.parsed_content ? (
                     locatedPassage ? (
-                      <div className="space-y-1">
+                      <div ref={sourceDrawerContentRef} className="space-y-1">
                         {locatedPassage.before ? (
                           <MarkdownView
                             content={locatedPassage.before}

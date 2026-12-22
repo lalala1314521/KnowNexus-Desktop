@@ -139,24 +139,96 @@ function truncateGalaxyLabel(raw: string, maxChars = 18): string {
   return `${clean.slice(0, maxChars - 1)}…`;
 }
 
+function resolveLabelGridCellSize(nodeCount: number): number {
+  if (nodeCount > 200) return 196;
+  if (nodeCount > 80) return 168;
+  return 136;
+}
+
+interface ZoomLabelProfileInput {
+  nodeCount: number;
+  cameraRatio: number;
+  rankedScores: readonly number[];
+  connectedNodeCount: number;
+  minConnectedScore: number;
+  minScore: number;
+  maxScore: number;
+  nodeSizeMin: number;
+  nodeSizeMax: number;
+  scaleSize: (graphSize: number, cameraRatio: number) => number;
+}
+
 function resolveZoomLabelProfile(
-  nodeCount: number,
-  cameraRatio: number,
+  input: ZoomLabelProfileInput,
 ): { tier: number; labelDensity: number; labelRenderedSizeThreshold: number } {
+  const {
+    nodeCount,
+    cameraRatio,
+    rankedScores,
+    connectedNodeCount,
+    minConnectedScore,
+    minScore,
+    maxScore,
+    nodeSizeMin,
+    nodeSizeMax,
+    scaleSize,
+  } = input;
+
   if (nodeCount <= 36) {
-    return { tier: 0, labelDensity: 1.4, labelRenderedSizeThreshold: 3 };
+    return { tier: 0, labelDensity: 1.0, labelRenderedSizeThreshold: 0 };
   }
-  if (cameraRatio >= 0.85) {
+
+  const scoreSpan = Math.max(1e-6, maxScore - minScore);
+  const scoreToPx = (targetScore: number, refRatio: number): number => {
+    const norm = Math.min(1, Math.max(0, (targetScore - minScore) / scoreSpan));
+    const graphSize = nodeSizeMin + norm * (nodeSizeMax - nodeSizeMin);
+    return Math.max(0, Math.round((scaleSize(graphSize, refRatio) - 0.05) * 10) / 10);
+  };
+  const rankCutoffScore = (hubBudget: number, floorToConnected: boolean): number => {
+    const idx = Math.min(rankedScores.length - 1, Math.max(0, hubBudget - 1));
+    const rawCutoff = rankedScores[idx] ?? minScore;
+    if (floorToConnected && connectedNodeCount >= 8) {
+      return Math.max(rawCutoff, minConnectedScore);
+    }
+    return rawCutoff;
+  };
+
+  if (cameraRatio >= 0.88) {
+    const hubBudget = nodeCount > 240 ? 18 : nodeCount > 100 ? 24 : 28;
     return {
       tier: 1,
-      labelDensity: 0.24,
-      labelRenderedSizeThreshold: nodeCount > 100 ? 9 : 6,
+      labelDensity: 0.08,
+      labelRenderedSizeThreshold: scoreToPx(rankCutoffScore(hubBudget, true), 0.88),
     };
   }
-  if (cameraRatio >= 0.48) {
-    return { tier: 2, labelDensity: 0.78, labelRenderedSizeThreshold: 5.5 };
+  if (cameraRatio >= 0.66) {
+    const hubBudget = nodeCount > 240 ? 34 : nodeCount > 100 ? 44 : 52;
+    return {
+      tier: 2,
+      labelDensity: 0.14,
+      labelRenderedSizeThreshold: scoreToPx(rankCutoffScore(hubBudget, true), 0.66),
+    };
   }
-  return { tier: 3, labelDensity: 2.0, labelRenderedSizeThreshold: 2.5 };
+  if (cameraRatio >= 0.42) {
+    const hubBudget = nodeCount > 240 ? 96 : 110;
+    return {
+      tier: 3,
+      labelDensity: 0.24,
+      labelRenderedSizeThreshold: scoreToPx(rankCutoffScore(hubBudget, true), 0.42),
+    };
+  }
+  if (cameraRatio >= 0.24) {
+    const cutoff =
+      connectedNodeCount >= 8
+        ? minScore + (minConnectedScore - minScore) * 0.35
+        : minScore;
+    return {
+      tier: 4,
+      labelDensity: 0.48,
+      labelRenderedSizeThreshold: scoreToPx(cutoff, 0.24),
+    };
+  }
+  return { tier: 5, labelDensity: 1.2, labelRenderedSizeThreshold: 0 };
 }
 
 type NodeStatus = "normal" | "active";
@@ -168,8 +240,7 @@ const INSIGHT_TIER_LABELS: Record<ConceptInsightTier, string> = {
   collected: "已收录",
 };
 
-function resolveDefaultInsightTier(mentions: number, degree: number): ConceptInsightTier {
-  if (mentions >= 2 || degree >= 3) return "hub";
+function resolveDefaultInsightTier(): ConceptInsightTier {
   return "collected";
 }
 
@@ -305,7 +376,17 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
 
     // Build Graphology graph + consolidated communities + component-aware layout.
     // Depends ONLY on [data] so toggling dark/light theme never re-runs layout or destroys WebGL.
-    const { graph, rawCommunities, minScore, maxScore, initialSpan, layoutGroups } = useMemo(() => {
+    const {
+      graph,
+      rawCommunities,
+      minScore,
+      maxScore,
+      rankedScores,
+      connectedNodeCount,
+      minConnectedScore,
+      initialSpan,
+      layoutGroups,
+    } = useMemo(() => {
       const g = new Graph<NodeAttrs, EdgeAttrs>({ type: "directed", multi: false });
       const concepts = data.concepts;
       const links = data.links;
@@ -319,12 +400,13 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       const initialDark = darkRef.current;
       const initialPalette = initialDark ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE;
       const initialSurface = initialDark ? "#1b1d23" : "#ffffff";
+      const labelMaxChars = concepts.length > 120 ? 14 : 18;
 
       concepts.forEach((c, idx) => {
         const mentions = c.mention_count ?? 1;
         const sourceTag =
           c.source_graph_title || (c.domain_id ? domainNameMap.get(c.domain_id) : undefined) || "";
-        const initialTier = resolveDefaultInsightTier(mentions, 0);
+        const initialTier = resolveDefaultInsightTier();
         const border = insightBorderSpec(initialTier, initialDark);
 
         g.addNode(c.id, {
@@ -332,7 +414,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           y: 0,
           score: 1,
           rank: idx,
-          label: truncateGalaxyLabel(c.canonical_label, 18),
+          label: truncateGalaxyLabel(c.canonical_label, labelMaxChars),
           fullLabel: c.canonical_label,
           sourceTag,
           metaText: buildConceptMetaText(sourceTag, initialTier, mentions, 0),
@@ -402,13 +484,15 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       // Compute importance score (prioritize connected hubs over isolated dust for crisp visual hierarchy)
       let sMin = Infinity;
       let sMax = -Infinity;
+      let connCount = 0;
+      let sMinConnected = Infinity;
       g.forEachNode((id, attrs) => {
         const deg = g.degree(id);
         const sc =
           (deg > 0 ? 3.5 : 0) +
           deg * 1.65 +
           Math.log1p(Math.max(0, attrs.mentions)) * 1.4;
-        const tier = resolveDefaultInsightTier(attrs.mentions, deg);
+        const tier = resolveDefaultInsightTier();
         const border = insightBorderSpec(tier, initialDark);
         g.setNodeAttribute(id, "degree", deg);
         g.setNodeAttribute(id, "score", sc);
@@ -423,9 +507,14 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         );
         if (sc < sMin) sMin = sc;
         if (sc > sMax) sMax = sc;
+        if (deg > 0) {
+          connCount += 1;
+          if (sc < sMinConnected) sMinConnected = sc;
+        }
       });
       if (!Number.isFinite(sMin)) sMin = 0;
       if (!Number.isFinite(sMax) || sMax <= sMin) sMax = sMin + 1;
+      if (!Number.isFinite(sMinConnected)) sMinConnected = sMin;
 
       // Rank nodes by structural centrality so progressive zoom LOD reveals connected hubs first.
       const rankedNodeIds = g.nodes().sort((a, b) => {
@@ -439,8 +528,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         if (nb.mentions !== na.mentions) return nb.mentions - na.mentions;
         return a.localeCompare(b);
       });
+      const sortedScores: number[] = new Array(rankedNodeIds.length);
       rankedNodeIds.forEach((id, rank) => {
         g.setNodeAttribute(id, "rank", rank);
+        sortedScores[rank] = g.getNodeAttribute(id, "score");
       });
 
       const span = g.order < 400 ? assignComponentAwareGalaxyLayout(g, consolidated.nodeCommunityId) : 0;
@@ -450,6 +541,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         rawCommunities: consolidated.communities,
         minScore: sMin,
         maxScore: sMax,
+        rankedScores: sortedScores,
+        connectedNodeCount: connCount,
+        minConnectedScore: sMinConnected,
         initialSpan: span,
         layoutGroups: consolidated.nodeCommunityId,
       };
@@ -741,9 +835,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             itemSizesReference: "positions",
             renderLabels: true,
             renderEdgeLabels: graph.size <= 60,
-            labelDensity: resolveZoomLabelProfile(graph.order, 1).labelDensity,
-            labelGridCellSize: 112,
-            labelRenderedSizeThreshold: resolveZoomLabelProfile(graph.order, 1).labelRenderedSizeThreshold,
+            labelDensity: graph.order <= 36 ? 1.0 : 0.08,
+            labelGridCellSize: resolveLabelGridCellSize(graph.order),
+            labelRenderedSizeThreshold: graph.order <= 36 ? 0 : 12,
             stagePadding: 68,
             minCameraRatio: 0.05,
             maxCameraRatio: 4.5,
@@ -767,67 +861,205 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       sigmaRef.current = instance;
       overlayRef.current = overlay;
 
-      // Sync progressive zoom-tier label density & rendered size threshold on camera updates.
-      // Because all nodes stay indexed in Sigma's labelGrid from startup, zooming in naturally
-      // reveals surrounding labels without hover and without expensive re-indexation.
-      let lastZoomTier = resolveZoomLabelProfile(graph.order, instance.getCamera().getState().ratio).tier;
-      const syncZoomLabelProfile = () => {
+      // Sync progressive zoom-tier label density & viewport-calibrated rendered size threshold.
+      // At default overview (75%-100%), only core high-degree hubs display labels with wide
+      // grid cell spacing; zooming in smoothly relaxes thresholds so nearby labels emerge naturally.
+      let lastZoomTier = -1;
+      let lastAppliedDensity = -1;
+      let lastAppliedThreshold = -1;
+      const syncZoomLabelProfile = (force = false) => {
         const ratio = instance.getCamera().getState().ratio;
-        const next = resolveZoomLabelProfile(graph.order, ratio);
-        if (next.tier !== lastZoomTier) {
-          lastZoomTier = next.tier;
-          instance.setSettings({
-            labelDensity: next.labelDensity,
-            labelRenderedSizeThreshold: next.labelRenderedSizeThreshold,
+        const next = resolveZoomLabelProfile({
+          nodeCount: graph.order,
+          cameraRatio: ratio,
+          rankedScores,
+          connectedNodeCount,
+          minConnectedScore,
+          minScore,
+          maxScore,
+          nodeSizeMin,
+          nodeSizeMax,
+          scaleSize: (size, r) => instance.scaleSize(size, r),
+        });
+        if (!force && next.tier === lastZoomTier) return;
+        lastZoomTier = next.tier;
+        if (
+          Math.abs(next.labelDensity - lastAppliedDensity) < 1e-4 &&
+          Math.abs(next.labelRenderedSizeThreshold - lastAppliedThreshold) < 0.05
+        ) {
+          return;
+        }
+        lastAppliedDensity = next.labelDensity;
+        lastAppliedThreshold = next.labelRenderedSizeThreshold;
+        instance.setSettings({
+          labelDensity: next.labelDensity,
+          labelRenderedSizeThreshold: next.labelRenderedSizeThreshold,
+        });
+      };
+
+      // Precompute static cluster anchors once in graph space to keep afterRender allocation-free.
+      interface ClusterAnchor {
+        medianX: number;
+        topY: number;
+        count: number;
+      }
+      const computeClusterAnchors = (
+        visibleFilter: Set<string> | null,
+      ): Map<string, ClusterAnchor> => {
+        const xsByCluster = new Map<string, number[]>();
+        const ysByCluster = new Map<string, number[]>();
+        graph.forEachNode((id, attrs) => {
+          if (visibleFilter && !visibleFilter.has(id)) return;
+          let xs = xsByCluster.get(attrs.communityId);
+          let ys = ysByCluster.get(attrs.communityId);
+          if (!xs || !ys) {
+            xs = [];
+            ys = [];
+            xsByCluster.set(attrs.communityId, xs);
+            ysByCluster.set(attrs.communityId, ys);
+          }
+          xs.push(attrs.x);
+          ys.push(attrs.y);
+        });
+        const anchors = new Map<string, ClusterAnchor>();
+        xsByCluster.forEach((xs, cid) => {
+          const ys = ysByCluster.get(cid);
+          if (!ys || xs.length < 4) return;
+          xs.sort((a, b) => a - b);
+          ys.sort((a, b) => a - b);
+          anchors.set(cid, {
+            medianX: xs[Math.floor(xs.length / 2)],
+            topY: ys[Math.min(ys.length - 1, Math.floor(ys.length * 0.88))],
+            count: xs.length,
           });
+        });
+        return anchors;
+      };
+
+      const staticClusterAnchors = computeClusterAnchors(null);
+      let cachedFilterRef: Set<string> | null = null;
+      let activeClusterAnchors = staticClusterAnchors;
+
+      interface CachedWatermark {
+        el: HTMLElement;
+        cid: string;
+        halfW: number;
+        h: number;
+        lastOpacity: string;
+        lastTransform: string;
+      }
+      let cachedWatermarks: CachedWatermark[] = [];
+      let watermarkMetricsDirty = true;
+      let lastCamX = Number.NaN;
+      let lastCamY = Number.NaN;
+      let lastCamRatio = Number.NaN;
+      let lastCamAngle = Number.NaN;
+      let lastSyncedFilter: Set<string> | null | undefined = undefined;
+      const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+
+      const refreshWatermarkCache = (host: HTMLDivElement) => {
+        const nodes = host.querySelectorAll<HTMLElement>("[data-cluster-wm]");
+        const nextList: CachedWatermark[] = [];
+        // Read all DOM dimensions in a single read pass before any style writes.
+        nodes.forEach((el) => {
+          nextList.push({
+            el,
+            cid: el.dataset.clusterWm || "",
+            halfW: Math.max(48, Math.ceil((el.offsetWidth || 100) / 2) + 8),
+            h: Math.max(24, (el.offsetHeight || 22) + 8),
+            lastOpacity: el.style.opacity,
+            lastTransform: el.style.transform,
+          });
+        });
+        cachedWatermarks = nextList;
+        watermarkMetricsDirty = false;
+      };
+
+      // Sync lightweight cluster watermark labels on camera changes (0 React re-renders, 0 per-frame layout reads)
+      const syncClusterWatermarks = (force = false) => {
+        const host = clusterOverlayRef.current;
+        if (!host) return;
+        const cam = instance.getCamera().getState();
+        const visibleFilter = timelapseVisibleIdsRef.current;
+
+        if (watermarkMetricsDirty || host.childElementCount !== cachedWatermarks.length) {
+          refreshWatermarkCache(host);
+          force = true;
+        }
+        if (
+          !force &&
+          cam.x === lastCamX &&
+          cam.y === lastCamY &&
+          cam.ratio === lastCamRatio &&
+          cam.angle === lastCamAngle &&
+          visibleFilter === lastSyncedFilter
+        ) {
+          return;
+        }
+        lastCamX = cam.x;
+        lastCamY = cam.y;
+        lastCamRatio = cam.ratio;
+        lastCamAngle = cam.angle;
+        lastSyncedFilter = visibleFilter;
+
+        if (visibleFilter !== cachedFilterRef) {
+          cachedFilterRef = visibleFilter;
+          activeClusterAnchors = visibleFilter
+            ? computeClusterAnchors(visibleFilter)
+            : staticClusterAnchors;
+        }
+
+        placedBoxes.length = 0;
+        const targetOpacity = cam.ratio < 0.6 ? "0.48" : "0.84";
+        for (let i = 0; i < cachedWatermarks.length; i += 1) {
+          const item = cachedWatermarks[i];
+          const anchor = activeClusterAnchors.get(item.cid);
+          if (!anchor || anchor.count < 4 || cam.ratio < 0.42) {
+            if (item.lastOpacity !== "0") {
+              item.el.style.opacity = "0";
+              item.lastOpacity = "0";
+            }
+            continue;
+          }
+          const vp = instance.graphToViewport({ x: anchor.medianX, y: anchor.topY });
+          const cx = Math.round(vp.x);
+          const cy = Math.round(vp.y - 26);
+          const x1 = cx - item.halfW;
+          const y1 = cy - item.h;
+          const x2 = cx + item.halfW;
+          const y2 = cy;
+          let overlaps = false;
+          for (let j = 0; j < placedBoxes.length; j += 1) {
+            const b = placedBoxes[j];
+            if (!(x2 < b.x1 || x1 > b.x2 || y2 < b.y1 || y1 > b.y2)) {
+              overlaps = true;
+              break;
+            }
+          }
+          if (overlaps) {
+            if (item.lastOpacity !== "0") {
+              item.el.style.opacity = "0";
+              item.lastOpacity = "0";
+            }
+            continue;
+          }
+          placedBoxes.push({ x1, y1, x2, y2 });
+          const nextTransform = `translate3d(${cx}px, ${cy}px, 0) translate(-50%, -100%)`;
+          if (item.lastTransform !== nextTransform) {
+            item.el.style.transform = nextTransform;
+            item.lastTransform = nextTransform;
+          }
+          if (item.lastOpacity !== targetOpacity) {
+            item.el.style.opacity = targetOpacity;
+            item.lastOpacity = targetOpacity;
+          }
         }
       };
 
-      // Sync lightweight cluster watermark labels on every frame (0 React re-renders!)
-      const syncClusterWatermarks = () => {
-        const host = clusterOverlayRef.current;
-        if (!host) return;
-        const ratio = instance.getCamera().getState().ratio;
-        const visibleFilter = timelapseVisibleIdsRef.current;
-        const nodesByCluster = new Map<string, Array<{ x: number; y: number }>>();
-        graph.forEachNode((id, attrs) => {
-          if (visibleFilter && !visibleFilter.has(id)) return;
-          const disp = instance.getNodeDisplayData(id);
-          if (!disp) return;
-          const list = nodesByCluster.get(attrs.communityId) ?? [];
-          list.push({ x: disp.x, y: disp.y });
-          nodesByCluster.set(attrs.communityId, list);
-        });
-        const labels = host.querySelectorAll<HTMLElement>("[data-cluster-wm]");
-        const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
-        labels.forEach((el) => {
-          const cid = el.dataset.clusterWm || "";
-          const pts = nodesByCluster.get(cid);
-          if (!pts || pts.length < 4 || ratio < 0.42) {
-            el.style.opacity = "0";
-            return;
-          }
-          const xs = pts.map((p) => p.x).sort((a, b) => a - b);
-          const ys = pts.map((p) => p.y).sort((a, b) => a - b);
-          const medianX = xs[Math.floor(xs.length / 2)];
-          const topY = ys[Math.min(ys.length - 1, Math.floor(ys.length * 0.88))];
-          const vp = instance.graphToViewport({ x: medianX, y: topY });
-          const cx = Math.round(vp.x);
-          const cy = Math.round(vp.y - 26);
-          const halfW = Math.max(48, Math.ceil((el.offsetWidth || 100) / 2) + 8);
-          const h = Math.max(24, (el.offsetHeight || 22) + 8);
-          const box = { x1: cx - halfW, y1: cy - h, x2: cx + halfW, y2: cy };
-          const overlaps = placedBoxes.some(
-            (b) => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2),
-          );
-          if (overlaps) {
-            el.style.opacity = "0";
-            return;
-          }
-          placedBoxes.push(box);
-          el.style.transform = `translate3d(${cx}px, ${cy}px, 0) translate(-50%, -100%)`;
-          el.style.opacity = ratio < 0.6 ? "0.48" : "0.84";
-        });
+      const handleResize = () => {
+        watermarkMetricsDirty = true;
+        syncZoomLabelProfile(true);
+        syncClusterWatermarks(true);
       };
 
       const handleClickNode = ({ node }: { node: string }) => {
@@ -854,14 +1086,22 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         setWebglError("浏览器 WebGL 上下文已暂停");
       };
 
+      const handleCameraUpdated = () => {
+        syncZoomLabelProfile(false);
+      };
+      const handleAfterRender = () => {
+        syncClusterWatermarks(false);
+      };
+
       instance.on("clickNode", handleClickNode);
       instance.on("clickStage", handleClickStage);
       instance.on("enterNode", handleEnterNode);
       instance.on("leaveNode", handleLeaveNode);
-      instance.on("afterRender", syncClusterWatermarks);
-      instance.getCamera().on("updated", syncZoomLabelProfile);
-      syncZoomLabelProfile();
-      syncClusterWatermarks();
+      instance.on("afterRender", handleAfterRender);
+      instance.on("resize", handleResize);
+      instance.getCamera().on("updated", handleCameraUpdated);
+      syncZoomLabelProfile(true);
+      syncClusterWatermarks(true);
 
       const canvases = container.querySelectorAll("canvas");
       canvases.forEach((c) => c.addEventListener("webglcontextlost", handleContextLost));
@@ -872,13 +1112,21 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         sigmaRef.current = null;
         overlayRef.current = null;
       };
-    }, [graph, minScore, maxScore, graphSpan, conceptMap]);
+    }, [
+      graph,
+      minScore,
+      maxScore,
+      rankedScores,
+      connectedNodeCount,
+      minConnectedScore,
+      graphSpan,
+      conceptMap,
+    ]);
 
     // Hot-swap theme colors & knowledge-graph insight rings without destroying WebGL or re-running ForceAtlas2
     useEffect(() => {
       graph.forEachNode((id, attrs) => {
-        const nextTier =
-          insightTierById?.[id] ?? resolveDefaultInsightTier(attrs.mentions, attrs.degree);
+        const nextTier = insightTierById?.[id] ?? resolveDefaultInsightTier();
         const border = insightBorderSpec(nextTier, dark);
         const nextColor = palette[attrs.modularityClass % 6];
         const nextMeta = buildConceptMetaText(attrs.sourceTag, nextTier, attrs.mentions, attrs.degree);

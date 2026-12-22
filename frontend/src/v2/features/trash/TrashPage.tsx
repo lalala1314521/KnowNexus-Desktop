@@ -162,7 +162,7 @@ export default function TrashPage() {
           setScrolled((prev) => (prev === next ? prev : next));
         }}
       >
-        <div className="max-w-3xl mx-auto">
+        <div className="max-w-5xl mx-auto">
           <p className="mb-4 text-xs text-[var(--ink-muted)]">
             已归档的资料和白板长期保留，不进入回收站。回收站中的资料和白板恢复后回到未归档列表。
             {hasNextPage ? `已载入 ${items.length} / ${total} 项，分类统计与筛选仅覆盖已载入的内容。` : null}
@@ -245,10 +245,11 @@ export default function TrashPage() {
                           {formatDeletedAt(item.deleted_at)}
                         </p>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex items-center gap-2 self-center shrink-0">
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="secondary"
+                          className="bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
                           disabled={busyKey !== null}
                           onClick={() => void handleRestore(item)}
                         >
@@ -262,7 +263,7 @@ export default function TrashPage() {
                         <Button
                           size="sm"
                           variant="ghost"
-                          className="text-[var(--danger)]"
+                          className="text-[var(--danger)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)]"
                           disabled={busyKey !== null}
                           onClick={() => setPurgeTarget(item)}
                         >

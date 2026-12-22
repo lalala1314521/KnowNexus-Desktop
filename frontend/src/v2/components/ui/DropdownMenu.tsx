@@ -2,7 +2,12 @@ import * as RadixDropdown from "@radix-ui/react-dropdown-menu";
 import type { ComponentPropsWithoutRef } from "react";
 import { cn } from "../../lib/cn";
 
-export const DropdownMenu = RadixDropdown.Root;
+export function DropdownMenu({
+  modal = false,
+  ...props
+}: ComponentPropsWithoutRef<typeof RadixDropdown.Root>) {
+  return <RadixDropdown.Root modal={modal} {...props} />;
+}
 export const DropdownMenuTrigger = RadixDropdown.Trigger;
 export const DropdownMenuSub = RadixDropdown.Sub;
 

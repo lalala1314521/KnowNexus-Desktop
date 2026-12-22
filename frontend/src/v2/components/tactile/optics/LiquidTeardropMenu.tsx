@@ -73,7 +73,8 @@ type TeardropControls = {
   repaint: () => void;
   syncLayout: () => void;
   syncSubGeometry: () => void;
-  closeSub: (instant: boolean) => void;
+  focusActiveSub: () => void;
+  closeSub: (instant: boolean, restoreParentFocus?: boolean) => void;
   selectSubOption: (itemId: string, value: string) => void;
 };
 
@@ -193,8 +194,47 @@ export function LiquidTeardropMenu({
     let isOpen = false;
     const pA = axis(0);
     let rafId = 0;
+    let focusRaf = 0;
+    let subFocusRaf = 0;
     let lastTime = 0;
     let disposed = false;
+
+    const getMainMenuItems = (): HTMLButtonElement[] =>
+      Array.from(
+        surfaceEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+      );
+
+    const getSubMenuItems = (): HTMLButtonElement[] =>
+      Array.from(
+        subFloatEl.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)'),
+      );
+
+    const focusMainItemAt = (index: number) => {
+      const list = getMainMenuItems();
+      if (list.length === 0) {
+        surfaceEl.focus({ preventScroll: true });
+        return;
+      }
+      const safeIdx = ((index % list.length) + list.length) % list.length;
+      list[safeIdx]?.focus({ preventScroll: true });
+    };
+
+    const focusSubItemAt = (index: number) => {
+      const list = getSubMenuItems();
+      if (list.length === 0) {
+        subFloatEl.focus({ preventScroll: true });
+        return;
+      }
+      const safeIdx = ((index % list.length) + list.length) % list.length;
+      list[safeIdx]?.focus({ preventScroll: true });
+    };
+
+    const focusMainItemById = (itemId: string) => {
+      const list = getMainMenuItems();
+      const target = list.find((btn) => btn.dataset.tdItem === itemId);
+      if (target) target.focus({ preventScroll: true });
+      else focusMainItemAt(0);
+    };
 
     let activeSub: {
       itemId: string;
@@ -294,18 +334,32 @@ export function LiquidTeardropMenu({
       }
     };
 
-    const closeNestedSub = (instant = false) => {
+    const closeNestedSub = (instant = false, restoreParentFocus = false) => {
       window.clearTimeout(subAutoCloseTimer);
       subAutoCloseTimer = 0;
+      window.cancelAnimationFrame(subFocusRaf);
+      subFocusRaf = 0;
       if (!activeSub) return;
+      const parentItemId = activeSub.itemId;
+      const shouldRestoreParent =
+        restoreParentFocus ||
+        (isOpen &&
+          document.activeElement !== null &&
+          subFloatEl.contains(document.activeElement));
       if (instant || prefersReducedMotionNow()) {
         hardHideSub();
+        if (shouldRestoreParent && isOpen) {
+          focusMainItemById(parentItemId);
+        }
         return;
       }
       subGoal = 0;
       if (!subRaf) {
         subLast = 0;
         subRaf = window.requestAnimationFrame(stepSub);
+      }
+      if (shouldRestoreParent && isOpen) {
+        focusMainItemById(parentItemId);
       }
     };
 
@@ -377,7 +431,7 @@ export function LiquidTeardropMenu({
       const ty = curCy + g.stageH * 0.5 - curH * 0.5 - g.menuTop;
 
       surfaceEl.style.opacity = contentAlpha.toFixed(3);
-      surfaceEl.style.visibility = cp > 0.01 ? "visible" : "hidden";
+      surfaceEl.style.visibility = isOpen || cp > 0.01 ? "visible" : "hidden";
       surfaceEl.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
       if (defocusPx > 0.25) {
         surfaceEl.style.filter = `blur(${defocusPx.toFixed(2)}px)`;
@@ -414,17 +468,41 @@ export function LiquidTeardropMenu({
       }
     };
 
-    const setOpen = (next: boolean) => {
+    const setOpen = (
+      next: boolean,
+      options?: { restoreFocus?: boolean; focusIndex?: number },
+    ) => {
       if (next === isOpen) return;
       isOpen = next;
+      window.cancelAnimationFrame(focusRaf);
+      focusRaf = 0;
       if (next) {
         notifyGroupOpen(groupKey, instanceId);
+        surfaceEl.style.visibility = "visible";
       } else if (activeSub) {
-        closeNestedSub(false);
+        closeNestedSub(false, false);
       }
       stage.dataset.open = String(isOpen);
       triggerBtn.setAttribute("aria-expanded", String(isOpen));
       surfaceEl.setAttribute("aria-hidden", String(!isOpen));
+
+      if (next) {
+        const targetIndex = options?.focusIndex ?? 0;
+        focusRaf = window.requestAnimationFrame(() => {
+          focusRaf = 0;
+          if (!disposed && isOpen && !activeSub) {
+            focusMainItemAt(targetIndex);
+          }
+        });
+      } else {
+        const shouldRestore =
+          options?.restoreFocus ??
+          (document.activeElement !== null && stage.contains(document.activeElement));
+        if (shouldRestore) {
+          triggerBtn.focus({ preventScroll: true });
+        }
+      }
+
       if (prefersReducedMotionNow()) {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
@@ -442,6 +520,10 @@ export function LiquidTeardropMenu({
     const forceClose = () => {
       if (!isOpen && !activeSub) return;
       isOpen = false;
+      window.cancelAnimationFrame(focusRaf);
+      focusRaf = 0;
+      window.cancelAnimationFrame(subFocusRaf);
+      subFocusRaf = 0;
       hardHideSub();
       window.cancelAnimationFrame(rafId);
       rafId = 0;
@@ -499,15 +581,27 @@ export function LiquidTeardropMenu({
       syncSubGeometry: () => {
         if (!disposed && activeSub) applySubGeometry();
       },
-      closeSub: (instant: boolean) => {
-        closeNestedSub(instant);
+      focusActiveSub: () => {
+        window.cancelAnimationFrame(subFocusRaf);
+        subFocusRaf = window.requestAnimationFrame(() => {
+          subFocusRaf = 0;
+          if (disposed || !isOpen || !activeSub) return;
+          const subItems = getSubMenuItems();
+          const selectedIdx = subItems.findIndex(
+            (btn) => btn.getAttribute("aria-checked") === "true",
+          );
+          focusSubItemAt(selectedIdx >= 0 ? selectedIdx : 0);
+        });
+      },
+      closeSub: (instant: boolean, restoreParentFocus = false) => {
+        closeNestedSub(instant, restoreParentFocus);
       },
       selectSubOption: (itemId: string, value: string) => {
         const targetItem = itemsRef.current.find((it) => !it.divider && it.id === itemId);
         if (!targetItem || targetItem.divider) return;
         targetItem.onSubSelect?.(value);
         window.clearTimeout(subAutoCloseTimer);
-        subAutoCloseTimer = window.setTimeout(() => closeNestedSub(false), 160);
+        subAutoCloseTimer = window.setTimeout(() => closeNestedSub(false, true), 160);
       },
     };
 
@@ -534,14 +628,71 @@ export function LiquidTeardropMenu({
 
     const onPointerDownOutside = (e: PointerEvent) => {
       if ((isOpen || activeSub) && !stage.contains(e.target as Node)) {
-        setOpen(false);
+        setOpen(false, { restoreFocus: false });
+      }
+    };
+
+    const onTriggerKeyDown = (e: KeyboardEvent) => {
+      if (isOpen) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setOpen(true, { focusIndex: e.key === "ArrowUp" ? -1 : 0 });
       }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (isOpen || activeSub) {
-        setOpen(false);
+      if (!isOpen && !activeSub) return;
+
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false, { restoreFocus: true });
+        return;
+      }
+
+      if (activeSub) {
+        const subItems = getSubMenuItems();
+        const curIdx = subItems.indexOf(document.activeElement as HTMLButtonElement);
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          focusSubItemAt(curIdx >= 0 ? curIdx + 1 : 0);
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          focusSubItemAt(curIdx >= 0 ? curIdx - 1 : subItems.length - 1);
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          focusSubItemAt(0);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          focusSubItemAt(subItems.length - 1);
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          closeNestedSub(false, true);
+        }
+        return;
+      }
+
+      const mainItems = getMainMenuItems();
+      const curIdx = mainItems.indexOf(document.activeElement as HTMLButtonElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        focusMainItemAt(curIdx >= 0 ? curIdx + 1 : 0);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        focusMainItemAt(curIdx >= 0 ? curIdx - 1 : mainItems.length - 1);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        focusMainItemAt(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        focusMainItemAt(mainItems.length - 1);
+      } else if (e.key === "ArrowRight" && curIdx >= 0) {
+        const currentBtn = mainItems[curIdx];
+        const itemId = currentBtn?.dataset.tdItem ?? "";
+        const item = itemsRef.current.find((it) => !it.divider && it.id === itemId);
+        if (item && !item.divider && item.children?.length) {
+          e.preventDefault();
+          openSubForItem(itemId, currentBtn);
+        }
       }
     };
 
@@ -554,6 +705,7 @@ export function LiquidTeardropMenu({
     bucket.set(instanceId, forceClose);
 
     triggerBtn.addEventListener("click", onTriggerClick);
+    triggerBtn.addEventListener("keydown", onTriggerKeyDown);
     surfaceEl.addEventListener("click", onSurfaceClick);
     window.addEventListener("pointerdown", onPointerDownOutside);
     window.addEventListener("keydown", onKeyDown);
@@ -573,9 +725,12 @@ export function LiquidTeardropMenu({
       controlsRef.current = null;
       window.cancelAnimationFrame(initRaf);
       window.cancelAnimationFrame(rafId);
+      window.cancelAnimationFrame(focusRaf);
+      window.cancelAnimationFrame(subFocusRaf);
       window.cancelAnimationFrame(subRaf);
       window.clearTimeout(subAutoCloseTimer);
       triggerBtn.removeEventListener("click", onTriggerClick);
+      triggerBtn.removeEventListener("keydown", onTriggerKeyDown);
       surfaceEl.removeEventListener("click", onSurfaceClick);
       window.removeEventListener("pointerdown", onPointerDownOutside);
       window.removeEventListener("keydown", onKeyDown);
@@ -603,6 +758,7 @@ export function LiquidTeardropMenu({
     }
     if (activeSubItem) {
       controlsRef.current?.syncSubGeometry();
+      controlsRef.current?.focusActiveSub();
     }
   }, [activeSubId, activeSubItem]);
 
@@ -632,6 +788,7 @@ export function LiquidTeardropMenu({
           type="button"
           aria-label={ariaLabel}
           title={ariaLabel}
+          aria-haspopup="menu"
           aria-expanded="false"
           style={{ left: btnX - BTN_R, top: PAD }}
           className={cn("kn-drop-trigger", triggerClassName)}
@@ -642,7 +799,9 @@ export function LiquidTeardropMenu({
         <div
           ref={surfaceRef}
           role="menu"
+          aria-label={ariaLabel}
           aria-hidden="true"
+          tabIndex={-1}
           data-glass-container="true"
           className="kn-drop-surface"
           style={{
@@ -666,6 +825,8 @@ export function LiquidTeardropMenu({
                 key={item.id}
                 type="button"
                 role="menuitem"
+                aria-haspopup={hasSub ? "menu" : undefined}
+                aria-expanded={hasSub ? activeSubId === item.id : undefined}
                 data-td-item={item.id}
                 data-danger={item.danger ? "true" : undefined}
                 className="kn-drop-row"
@@ -685,6 +846,9 @@ export function LiquidTeardropMenu({
 
         <div
           ref={subFloatRef}
+          role="menu"
+          aria-label={activeSubItem?.label}
+          tabIndex={-1}
           className="kn-sub-float"
           data-glass-container="true"
           aria-hidden={!activeSubItem}
@@ -696,7 +860,7 @@ export function LiquidTeardropMenu({
                 className="kn-sub-head"
                 onClick={(e) => {
                   e.stopPropagation();
-                  controlsRef.current?.closeSub(false);
+                  controlsRef.current?.closeSub(false, true);
                 }}
               >
                 {activeSubItem.icon ? (
@@ -713,8 +877,9 @@ export function LiquidTeardropMenu({
                   <button
                     key={ch.value}
                     type="button"
+                    role="menuitemradio"
+                    aria-checked={Boolean(ch.selected)}
                     className="kn-sub-opt"
-                    aria-pressed={Boolean(ch.selected)}
                     onClick={(e) => {
                       e.stopPropagation();
                       controlsRef.current?.selectSubOption(activeSubItem.id, ch.value);

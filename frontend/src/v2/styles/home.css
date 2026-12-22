@@ -62,16 +62,6 @@
     overflow: hidden;
   }
 
-  .v2-orbit-layer-xl {
-    display: none;
-  }
-
-  @media (min-width: 1280px) {
-    .v2-orbit-layer-xl {
-      display: block;
-    }
-  }
-
   .v2-orbit-track-svg {
     position: absolute;
     inset: 0;
@@ -80,7 +70,7 @@
     pointer-events: none;
   }
 
-  /* Orbital card anchor driven by 60fps elliptical ring phase + mouse parallax */
+  /* Orbital card anchor driven by 60fps bilateral wing drift + restrained mouse parallax */
   .v2-orbit-anchor {
     position: absolute;
     left: 0;
@@ -90,8 +80,8 @@
     z-index: var(--oz, 1);
     will-change: transform, opacity;
     transform: translate3d(
-        calc(var(--ox, 50%) + var(--px, 0) * var(--depth, 16px) - 50%),
-        calc(var(--oy, 50%) + var(--py, 0) * var(--depth, 16px) - 50%),
+        calc(var(--ox, 50%) + var(--px, 0) * var(--depth, 8px) - 50%),
+        calc(var(--oy, 50%) + var(--py, 0) * var(--depth, 8px) - 50%),
         0
       )
       scale(var(--oscale, 1));
@@ -110,11 +100,11 @@
     pointer-events: none;
   }
 
-  /* Source Stationery Orbit Card with content-driven S / M / L proportions */
+  /* Source Stationery Orbit Card with density-aware S / M / L proportions */
   .v2-orbit-book {
     pointer-events: auto;
-    width: clamp(154px, 11.4vw, 174px);
-    height: clamp(168px, 12.6vw, 190px);
+    width: 164px;
+    height: 172px;
     border-radius: var(--r-panel);
     text-align: left;
     display: flex;
@@ -125,7 +115,7 @@
     box-shadow:
       0 8px 24px -6px rgba(17, 20, 26, 0.08),
       0 2px 6px rgba(17, 20, 26, 0.035);
-    transform: rotate(var(--rot, -3.5deg));
+    transform: rotate(var(--rot, -3deg));
     transition:
       transform 300ms var(--ease-silk),
       box-shadow 300ms var(--ease-silk),
@@ -133,18 +123,40 @@
   }
 
   .v2-orbit-book[data-size="lg"] {
-    width: clamp(180px, 13.4vw, 206px);
-    height: clamp(198px, 14.8vw, 226px);
+    width: 184px;
+    height: 192px;
   }
 
   .v2-orbit-book[data-size="sm"] {
-    width: clamp(138px, 10.2vw, 156px);
-    height: clamp(140px, 10.5vw, 158px);
+    width: 146px;
+    height: 148px;
+  }
+
+  /* Medium Hero (1180..1679px): 6 balanced bilateral cards */
+  .v2-orbit-layer[data-density="medium"] .v2-orbit-book {
+    width: 142px;
+    height: 134px;
+  }
+
+  .v2-orbit-layer[data-density="medium"] .v2-orbit-book[data-size="lg"] {
+    width: 150px;
+    height: 140px;
+  }
+
+  .v2-orbit-layer[data-density="medium"] .v2-orbit-book[data-size="sm"] {
+    width: 134px;
+    height: 126px;
+  }
+
+  /* Compact Hero (920..1179px, e.g. 1360x860 with sidebar): 4 restrained corner cards */
+  .v2-orbit-layer[data-density="compact"] .v2-orbit-book {
+    width: 138px;
+    height: 134px;
   }
 
   .v2-orbit-book-wash {
     position: relative;
-    height: 54px;
+    height: 50px;
     width: 100%;
     flex-shrink: 0;
     overflow: hidden;
@@ -152,26 +164,36 @@
   }
 
   .v2-orbit-book[data-size="lg"] .v2-orbit-book-wash {
-    height: 66px;
+    height: 58px;
   }
 
-  .v2-orbit-book[data-size="sm"] .v2-orbit-book-wash {
-    height: 44px;
+  .v2-orbit-book[data-size="sm"] .v2-orbit-book-wash,
+  .v2-orbit-layer[data-density="medium"] .v2-orbit-book-wash {
+    height: 42px;
+  }
+
+  .v2-orbit-layer[data-density="compact"] .v2-orbit-book-wash {
+    height: 38px;
   }
 
   .v2-orbit-book-body {
     flex: 1;
     min-height: 0;
-    padding: 12px 14px 13px;
+    padding: 10px 12px 11px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    gap: 6px;
+    gap: 5px;
     background-color: var(--bg-surface);
   }
 
+  .v2-orbit-layer[data-density="compact"] .v2-orbit-book-body {
+    padding: 8px 10px 9px;
+    gap: 4px;
+  }
+
   .v2-orbit-title {
-    font-size: 15px;
+    font-size: 14.5px;
     font-weight: 650;
     line-height: 1.28;
     letter-spacing: -0.015em;
@@ -184,17 +206,22 @@
   }
 
   .v2-orbit-book[data-size="lg"] .v2-orbit-title {
-    font-size: 17px;
+    font-size: 16px;
     line-height: 1.25;
   }
 
-  .v2-orbit-book[data-size="sm"] .v2-orbit-title {
-    font-size: 14px;
+  .v2-orbit-book[data-size="sm"] .v2-orbit-title,
+  .v2-orbit-layer[data-density="medium"] .v2-orbit-title {
+    font-size: 13.5px;
+  }
+
+  .v2-orbit-layer[data-density="compact"] .v2-orbit-title {
+    font-size: 13px;
   }
 
   .v2-orbit-excerpt {
     font-size: 11.5px;
-    line-height: 1.45;
+    line-height: 1.42;
     color: var(--ink-muted);
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -206,11 +233,17 @@
     -webkit-line-clamp: 3;
   }
 
+  .v2-orbit-layer[data-density="medium"] .v2-orbit-book[data-size="lg"] .v2-orbit-excerpt,
+  .v2-orbit-layer[data-density="compact"] .v2-orbit-excerpt {
+    font-size: 11px;
+    -webkit-line-clamp: 2;
+  }
+
   /* Note / Highlight Orbit Card */
   .v2-orbit-note {
     pointer-events: auto;
-    width: clamp(166px, 12.6vw, 196px);
-    padding: 14px 16px;
+    width: 176px;
+    padding: 13px 15px;
     border-radius: var(--r-panel);
     text-align: left;
     background-color: var(--bg-surface);
@@ -219,7 +252,7 @@
     box-shadow:
       0 8px 24px -6px rgba(17, 20, 26, 0.075),
       0 1px 4px rgba(17, 20, 26, 0.03);
-    transform: rotate(var(--rot, 3.5deg));
+    transform: rotate(var(--rot, 3deg));
     transition:
       transform 300ms var(--ease-silk),
       box-shadow 300ms var(--ease-silk),
@@ -227,20 +260,40 @@
   }
 
   .v2-orbit-note[data-size="md"] {
-    width: clamp(188px, 14vw, 218px);
-    padding: 16px 18px;
+    width: 194px;
+    padding: 14px 16px;
+  }
+
+  .v2-orbit-layer[data-density="medium"] .v2-orbit-note {
+    width: 154px;
+    padding: 11px 13px;
+  }
+
+  .v2-orbit-layer[data-density="medium"] .v2-orbit-note[data-size="md"] {
+    width: 162px;
+    padding: 12px 14px;
+  }
+
+  .v2-orbit-layer[data-density="compact"] .v2-orbit-note {
+    width: 144px;
+    padding: 10px 12px;
   }
 
   .v2-orbit-note-title {
     font-size: 13.5px;
     font-weight: 600;
-    line-height: 1.5;
+    line-height: 1.48;
     color: var(--ink-secondary);
     display: -webkit-box;
     -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
     transition: color 200ms ease;
+  }
+
+  .v2-orbit-layer[data-density="compact"] .v2-orbit-note-title {
+    font-size: 12.5px;
+    -webkit-line-clamp: 2;
   }
 
   .v2-orbit-meta {

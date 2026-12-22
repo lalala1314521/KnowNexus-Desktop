@@ -1,6 +1,6 @@
 [project]
 name = "learning-context-agent"
-version = "0.5.0"
+version = "0.6.0"
 license = "Apache-2.0"
 authors = [{ name = "lalala1314521" }]
 requires-python = ">=3.13"

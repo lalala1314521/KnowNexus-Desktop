@@ -44,8 +44,15 @@ import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Pop
 import { CompactSelect } from "../../components/ui/Select";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
+import { cleanKnowledgeNodePreview } from "../../lib/boardOverlayUtils";
 import { cn } from "../../lib/cn";
-import { errorMessage, extractSourceDisplayMeta, formatShortDate, relationTypeLabel } from "../../lib/format";
+import {
+  cleanPlainSummary,
+  errorMessage,
+  extractSourceDisplayMeta,
+  formatShortDate,
+  relationTypeLabel,
+} from "../../lib/format";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import { extractObjectEmbeds } from "../../lib/noteSyntax";
 import { useBoardStore } from "../../stores/boardStore";
@@ -58,6 +65,56 @@ import {
   type ConceptInsightTier,
   type GalaxyCanvasHandle,
 } from "./GalaxySigmaCanvas";
+
+type ConceptWithOptionalSources = Concept & {
+  source_count?: number | null;
+  sources?: ReadonlyArray<unknown> | null;
+  source_ids?: ReadonlyArray<string> | null;
+};
+
+function resolveConceptSourceCount(concept: Concept): number | null {
+  const extended = concept as ConceptWithOptionalSources;
+  if (typeof extended.source_count === "number" && Number.isFinite(extended.source_count)) {
+    return extended.source_count;
+  }
+  if (Array.isArray(extended.source_ids)) {
+    return new Set(extended.source_ids.filter(Boolean)).size;
+  }
+  if (Array.isArray(extended.sources)) {
+    return extended.sources.length;
+  }
+  return null;
+}
+
+function cleanConceptCopy(raw?: string | null): string {
+  if (!raw) return "";
+  const cleaned = cleanKnowledgeNodePreview(cleanPlainSummary(raw));
+  if (!cleaned) return "";
+  return cleaned
+    .replace(/(?:关系)?命题\s*claim-[\w-]+[^。；;]*[。；;\s]*/giu, "")
+    .replace(/\bclaim-\d+\b/giu, "")
+    .replace(/^[\s;；，,。:：·-]+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function buildConceptFallbackSubtitle(input: {
+  communityLabel?: string | null;
+  canonicalLabel: string;
+  degree: number;
+  sourceCount: number | null;
+}): string {
+  const parts: string[] = [];
+  const label = (input.communityLabel || "").trim();
+  if (label && label.toLowerCase() !== input.canonicalLabel.trim().toLowerCase()) {
+    parts.push(label);
+  }
+  if (input.sourceCount != null && input.sourceCount >= 2) {
+    parts.push(`跨 ${input.sourceCount} 篇资料`);
+  }
+  parts.push(input.degree > 0 ? `关联 ${input.degree} 个概念` : "待建立概念关联");
+  return parts.join(" · ");
+}
 
 interface ConceptInsightPresentation {
   tier: ConceptInsightTier;
@@ -81,7 +138,8 @@ function describeConceptInsight(input: {
 }): ConceptInsightPresentation {
   const { mentionCount, sourceCount, degree, noteCiteCount, inCuratedBoard } = input;
   const isSettled = noteCiteCount > 0 || inCuratedBoard;
-  const isCrossSourceHub = (sourceCount ?? mentionCount) >= 2 || degree >= 3;
+  const isConfirmedCrossSource = sourceCount !== null && sourceCount >= 2;
+  const isHighDegree = degree >= 3;
 
   if (isSettled) {
     const hintText =
@@ -104,18 +162,36 @@ function describeConceptInsight(input: {
     };
   }
 
-  if (isCrossSourceHub) {
+  if (isConfirmedCrossSource) {
     return {
       tier: "hub",
-      badgeLabel: "跨资料枢纽·待整理",
-      shortLabel: "待整理",
-      badgeVariant: "warning",
+      badgeLabel: "跨资料枢纽",
+      shortLabel: "跨资料",
+      badgeVariant: "warm",
       mentionCount,
       sourceCount,
       degree,
       noteCiteCount,
       inCuratedBoard,
-      hintText: "跨多处脉络高频出现，建议通过随记双链或线索白板系统沉淀。",
+      hintText: `已在 ${sourceCount} 篇资料中交汇出现，建议通过随记双链或线索白板系统沉淀。`,
+    };
+  }
+
+  if (isHighDegree) {
+    return {
+      tier: "collected",
+      badgeLabel: "高频关联概念",
+      shortLabel: "高频关联",
+      badgeVariant: "neutral",
+      mentionCount,
+      sourceCount,
+      degree,
+      noteCiteCount,
+      inCuratedBoard,
+      hintText:
+        sourceCount === 1
+          ? "在当前资料中与多个概念高频关联，可结合随记双链或白板进一步梳理。"
+          : "在星图中与多个概念高频关联，可点击查看具体出处或结合伴读梳理脉络。",
     };
   }
 
@@ -254,7 +330,7 @@ export default function GalaxyPage() {
     for (const c of concepts) {
       const info = describeConceptInsight({
         mentionCount: c.mention_count ?? 1,
-        sourceCount: null,
+        sourceCount: resolveConceptSourceCount(c),
         degree: degreeByConceptId.get(c.id) ?? 0,
         noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
         inCuratedBoard:
@@ -373,7 +449,7 @@ export default function GalaxyPage() {
     const distinctSources =
       mentions.length > 0
         ? new Set(mentions.map((m) => m.source_id || m.graph_id)).size
-        : null;
+        : resolveConceptSourceCount(selectedConcept);
     const inCuratedBoard =
       boardCitedConceptIds.has(selectedConcept.id) ||
       Boolean(selectedConcept.source_graph_id && curatedGraphIds.has(selectedConcept.source_graph_id)) ||
@@ -411,7 +487,7 @@ export default function GalaxyPage() {
       if (!needle) return true;
       return (
         c.canonical_label.toLowerCase().includes(needle) ||
-        (c.summary || c.description || "").toLowerCase().includes(needle)
+        cleanConceptCopy(c.summary || c.description).toLowerCase().includes(needle)
       );
     });
   }, [concepts, conceptCommunityMap, connectedConceptIds, domainFilter, effectiveHideIsolated, query]);
@@ -798,128 +874,166 @@ export default function GalaxyPage() {
               </div>
             ) : viewMode === "list" ? (
               <div
-                className="h-full overflow-y-auto py-6 px-4 sm:px-8 max-w-4xl mx-auto space-y-3"
+                className="h-full overflow-y-auto"
                 onScroll={(ev) => {
                   const next = ev.currentTarget.scrollTop > 8;
                   setListScrolled((prev) => (prev === next ? prev : next));
                 }}
               >
-            <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
-              <label className="relative flex-1 min-w-44">
-                <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="筛选列表中的概念或摘要…"
-                  aria-label="筛选星图概念列表"
-                  className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-                {query ? (
-                  <button
-                    type="button"
-                    aria-label="清空搜索"
-                    onClick={() => setQuery("")}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                ) : null}
-              </label>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {communities.length > 0 ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setDomainFilter("all")}
-                      className={cn(
-                        "px-2.5 py-1 rounded-full text-xs border transition-colors",
-                        domainFilter === "all"
-                          ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-surface)] font-medium"
-                          : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                      )}
-                    >
-                      全部 {concepts.length}
-                    </button>
-                    {communities.slice(0, 6).map((comm) => {
-                      const active = domainFilter === comm.id;
-                      return (
+                <div className="max-w-6xl mx-auto py-6 px-4 sm:px-8 space-y-4">
+                  <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
+                    <label className="relative flex-1 min-w-44">
+                      <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder="筛选列表中的概念或摘要…"
+                        aria-label="筛选星图概念列表"
+                        className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                      {query ? (
                         <button
-                          key={comm.id}
                           type="button"
-                          onClick={() => setDomainFilter(active ? "all" : comm.id)}
-                          className={cn(
-                            "inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs border transition-colors max-w-36",
-                            active
-                              ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
-                              : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                          )}
+                          aria-label="清空搜索"
+                          onClick={() => setQuery("")}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                         >
-                          <i
-                            className="h-2 w-2 rounded-full shrink-0"
-                            style={{ backgroundColor: comm.color }}
-                          />
-                          <span className="truncate">{comm.label}</span>
+                          <X className="h-3 w-3" />
                         </button>
-                      );
-                    })}
-                  </>
-                ) : null}
-                <span className="text-xs text-[var(--ink-muted)] tabular-nums pl-1">
-                  共 {filteredConcepts.length} 项
-                </span>
-              </div>
-            </div>
+                      ) : null}
+                    </label>
 
-            <div className="v2-paper-card rounded-2xl divide-y divide-[var(--border-default)] overflow-hidden">
-              {filteredConcepts.length === 0 ? (
-                <div className="px-5 py-10 text-center text-xs text-[var(--ink-muted)]">
-                  没有匹配当前筛选条件的概念，可清空搜索或切回「全部」。
-                </div>
-              ) : (
-                filteredConcepts.map((c) => {
-                  const active = c.id === selectedId;
-                  const insight = describeConceptInsight({
-                    mentionCount: c.mention_count ?? 1,
-                    sourceCount: null,
-                    degree: degreeByConceptId.get(c.id) ?? 0,
-                    noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
-                    inCuratedBoard:
-                      boardCitedConceptIds.has(c.id) ||
-                      Boolean(c.source_graph_id && curatedGraphIds.has(c.source_graph_id)),
-                  });
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => selectConcept(c)}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {communities.length > 0 ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setDomainFilter("all")}
+                            className={cn(
+                              "px-2.5 py-1 rounded-full text-xs border transition-colors",
+                              domainFilter === "all"
+                                ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-surface)] font-medium"
+                                : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                            )}
+                          >
+                            全部 {concepts.length}
+                          </button>
+                          {communities.slice(0, 6).map((comm) => {
+                            const active = domainFilter === comm.id;
+                            return (
+                              <button
+                                key={comm.id}
+                                type="button"
+                                onClick={() => setDomainFilter(active ? "all" : comm.id)}
+                                className={cn(
+                                  "inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs border transition-colors max-w-36",
+                                  active
+                                    ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
+                                    : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                                )}
+                              >
+                                <i
+                                  className="h-2 w-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: comm.color }}
+                                />
+                                <span className="truncate">{comm.label}</span>
+                              </button>
+                            );
+                          })}
+                        </>
+                      ) : null}
+                      <span className="text-xs text-[var(--ink-muted)] tabular-nums pl-1">
+                        共 {filteredConcepts.length} 项
+                      </span>
+                    </div>
+                  </div>
+
+                  {filteredConcepts.length === 0 ? (
+                    <div className="v2-paper-card rounded-2xl px-5 py-10 text-center text-xs text-[var(--ink-muted)]">
+                      没有匹配当前筛选条件的概念，可清空搜索或切回「全部」。
+                    </div>
+                  ) : (
+                    <div
                       className={cn(
-                        "w-full text-left px-5 py-3 flex items-center justify-between gap-3 transition-colors",
-                        active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-subtle)]",
+                        "grid grid-cols-1 gap-2.5",
+                        selectedConcept ? "2xl:grid-cols-2" : "lg:grid-cols-2",
                       )}
                     >
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
-                          {c.canonical_label}
-                        </p>
-                        {c.summary || c.description ? (
-                          <p className="mt-0.5 text-xs text-[var(--ink-secondary)] line-clamp-1">
-                            {c.summary || c.description}
-                          </p>
-                        ) : null}
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <Badge variant={insight.badgeVariant}>{insight.badgeLabel}</Badge>
-                        <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-                          {insight.degree} 连线 · {insight.mentionCount} 次出现
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
+                      {filteredConcepts.map((c) => {
+                        const active = c.id === selectedId;
+                        const degree = degreeByConceptId.get(c.id) ?? 0;
+                        const sourceCount = resolveConceptSourceCount(c);
+                        const community = conceptCommunityMap[c.id];
+                        const communityLabel =
+                          community?.label ||
+                          c.source_graph_title ||
+                          (c.domain_id ? domainNameById.get(c.domain_id) : undefined) ||
+                          null;
+                        const insight = describeConceptInsight({
+                          mentionCount: c.mention_count ?? 1,
+                          sourceCount,
+                          degree,
+                          noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
+                          inCuratedBoard:
+                            boardCitedConceptIds.has(c.id) ||
+                            Boolean(c.source_graph_id && curatedGraphIds.has(c.source_graph_id)),
+                        });
+                        const cleanedSummary = cleanConceptCopy(c.summary || c.description);
+                        const subtitle =
+                          cleanedSummary ||
+                          buildConceptFallbackSubtitle({
+                            communityLabel,
+                            canonicalLabel: c.canonical_label,
+                            degree,
+                            sourceCount,
+                          });
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => selectConcept(c)}
+                            className={cn(
+                              "v2-paper-card w-full text-left rounded-xl px-4 py-3.5 flex flex-col justify-between gap-2 transition-colors border",
+                              active
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                : "border-[var(--border-default)] hover:bg-[var(--bg-subtle)]",
+                            )}
+                          >
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="min-w-0 flex items-center gap-2">
+                                {community ? (
+                                  <i
+                                    aria-hidden="true"
+                                    className="h-2 w-2 rotate-45 shrink-0"
+                                    style={{ backgroundColor: community.color }}
+                                  />
+                                ) : null}
+                                <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
+                                  {c.canonical_label}
+                                </p>
+                              </div>
+                              <Badge variant={insight.badgeVariant} className="shrink-0">
+                                {insight.badgeLabel}
+                              </Badge>
+                            </div>
+                            <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
+                              {subtitle}
+                            </p>
+                            <div className="flex items-center justify-between gap-2 pt-0.5 text-xs text-[var(--ink-muted)]">
+                              <span className="truncate">
+                                {cleanedSummary && communityLabel ? communityLabel : "\u00A0"}
+                              </span>
+                              <span className="tabular-nums shrink-0">
+                                {insight.degree} 连线 · {insight.mentionCount} 次出现
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
         ) : (
           <GalaxySigmaCanvas
             ref={canvasRef}
@@ -1618,11 +1732,16 @@ export default function GalaxyPage() {
                   </div>
                 ) : null}
 
-                {selectedConcept.summary || selectedConcept.description ? (
-                  <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-                    {selectedConcept.summary || selectedConcept.description}
-                  </p>
-                ) : null}
+                {(() => {
+                  const cleanedDetailSummary = cleanConceptCopy(
+                    selectedConcept.summary || selectedConcept.description,
+                  );
+                  return cleanedDetailSummary ? (
+                    <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
+                      {cleanedDetailSummary}
+                    </p>
+                  ) : null;
+                })()}
 
                 {detailLoading ? (
                   <div className="py-4 flex items-center gap-2 text-xs text-[var(--ink-muted)]">
@@ -1647,11 +1766,14 @@ export default function GalaxyPage() {
                                   <span className="truncate">{m.graph_title}</span>
                                   <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
                                 </div>
-                                {m.note ? (
-                                  <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2">
-                                    {m.note}
-                                  </p>
-                                ) : null}
+                                {(() => {
+                                  const cleanedMentionNote = cleanConceptCopy(m.note);
+                                  return cleanedMentionNote ? (
+                                    <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2">
+                                      {cleanedMentionNote}
+                                    </p>
+                                  ) : null;
+                                })()}
                               </Link>
                             </li>
                           ))}

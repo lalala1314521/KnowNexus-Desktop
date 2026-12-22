@@ -356,7 +356,7 @@ export function DesktopSidebar() {
           {collapsed ? (
             <button
               type="button"
-              title="展开侧边栏 (Ctrl+\)"
+              title={isMac ? "展开侧边栏 (⌘\\)" : "展开侧边栏 (Ctrl+\\)"}
               aria-label="展开侧边栏"
               onClick={toggleSidebar}
               className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors shrink-0"
@@ -367,7 +367,7 @@ export function DesktopSidebar() {
           <button
             type="button"
             onClick={() => setCommandOpen(true)}
-            title="全局搜索与命令 (Ctrl+K)"
+            title={isMac ? "全局搜索与命令 (⌘K)" : "全局搜索与命令 (Ctrl+K)"}
             aria-label="全局搜索"
             className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors shrink-0"
           >
@@ -376,7 +376,7 @@ export function DesktopSidebar() {
           {!collapsed ? (
             <button
               type="button"
-              title="收起侧边栏 (Ctrl+\)"
+              title={isMac ? "收起侧边栏 (⌘\\)" : "收起侧边栏 (Ctrl+\\)"}
               aria-label="收起侧边栏"
               onClick={toggleSidebar}
               className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors shrink-0"

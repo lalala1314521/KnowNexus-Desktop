@@ -212,4 +212,54 @@
   .v2-search-entity-badge[data-active="true"] {
     border-color: color-mix(in srgb, var(--badge-tone, var(--accent)) 45%, transparent);
   }
+
+  /* Comfortable editorial measure for snippet prose on ultra-wide (2560px+) canvases */
+  .v2-search-snippet {
+    max-width: 78ch;
+  }
+
+  /* Quiet Apple Tahoe pill trigger for incremental pagination */
+  .v2-search-load-more-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.5rem;
+    padding-top: 0.25rem;
+  }
+
+  .v2-search-load-more-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    height: 36px;
+    padding: 0 18px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border-default);
+    background-color: var(--bg-subtle);
+    color: var(--ink-primary);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color var(--motion-fast) ease,
+      border-color var(--motion-fast) ease,
+      color var(--motion-fast) ease,
+      box-shadow var(--motion-fast) ease;
+  }
+
+  .v2-search-load-more-btn:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: color-mix(in srgb, var(--accent) 34%, var(--border-default));
+  }
+
+  .v2-search-load-more-btn:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 44%, transparent);
+  }
+
+  .v2-search-load-more-btn:disabled {
+    opacity: 0.62;
+    cursor: not-allowed;
+  }
 }

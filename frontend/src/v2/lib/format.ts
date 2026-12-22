@@ -124,15 +124,88 @@ export function extractSourceLocation(sourceName?: string | null): {
   return { fileName, folderName };
 }
 
+const DEDUP_SENTENCE_CHUNK_RE = /[^。！？!?;；\n]+[。！？!?;；\n]*/g;
+const DEDUP_NORM_STRIP_RE = /[^\p{L}\p{N}_]+/gu;
+const SENTENCE_END_PUNCT_SET = new Set(["。", "！", "？", "!", "?", ";", "；", "，", ","]);
+
+function normalizeSentenceCore(raw: string): string {
+  return raw.replace(DEDUP_NORM_STRIP_RE, "").toLowerCase();
+}
+
+/**
+ * Remove immediately adjacent duplicate sentences or space-separated repeated
+ * heading phrases that often leak from scraped Markdown documents.
+ */
+function deduplicateAdjacentSentences(input: string): string {
+  if (!input) return "";
+  const chunks = input.match(DEDUP_SENTENCE_CHUNK_RE);
+  if (!chunks || chunks.length === 0) return input;
+
+  const dedupedChunks: string[] = [];
+  let prevCore = "";
+  for (const chunk of chunks) {
+    const core = normalizeSentenceCore(chunk);
+    if (core.length >= 4 && core === prevCore) {
+      continue;
+    }
+    dedupedChunks.push(chunk);
+    if (core) prevCore = core;
+  }
+
+  const finalChunks = dedupedChunks.map((chunk) => {
+    const tokens = chunk.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length < 2) return chunk;
+    const out: string[] = [];
+    let changed = false;
+    let i = 0;
+    while (i < tokens.length) {
+      const maxSpan = Math.min(Math.floor((tokens.length - i) / 2), 8);
+      let matched = 0;
+      for (let span = maxSpan; span >= 1; span -= 1) {
+        const left = tokens.slice(i, i + span);
+        const right = tokens.slice(i + span, i + 2 * span);
+        const leftNorm = normalizeSentenceCore(left.join(""));
+        if (leftNorm.length < 6) continue;
+        const rightNorm = normalizeSentenceCore(right.join(""));
+        if (leftNorm === rightNorm) {
+          const rightLastChar = right[right.length - 1]?.slice(-1) ?? "";
+          const leftLastChar = left[left.length - 1]?.slice(-1) ?? "";
+          if (SENTENCE_END_PUNCT_SET.has(rightLastChar) && !SENTENCE_END_PUNCT_SET.has(leftLastChar)) {
+            out.push(...right);
+          } else {
+            out.push(...left);
+          }
+          i += 2 * span;
+          matched = span;
+          changed = true;
+          break;
+        }
+      }
+      if (matched === 0) {
+        out.push(tokens[i]);
+        i += 1;
+      }
+    }
+    if (!changed) return chunk;
+    const lead = /^\s/.test(chunk) ? " " : "";
+    const trail = /\s$/.test(chunk) ? " " : "";
+    return `${lead}${out.join(" ")}${trail}`;
+  });
+
+  return finalChunks.join("");
+}
+
 /**
  * Strip Markdown images (including truncated URLs), scraped anchor links,
- * regular Markdown links, `[[kind:id|label]]` embeds, HTML tags, fenced code
- * markers, heading prefixes, quote/table pipes, and inline emphasis syntax so
- * cards, excerpts, and previews always read as clean plain prose.
+ * regular Markdown links, truncated percent-encoded URL fragments, GitHub
+ * callout markers, `[[kind:id|label]]` embeds, HTML tags, fenced code markers,
+ * leading/trailing heading hashes, backslash escapes, inline emphasis syntax,
+ * and adjacent duplicate sentences so cards, excerpts, and search snippets
+ * always read as clean plain prose.
  */
 export function cleanPlainSummary(raw?: string | null, maxLen?: number): string {
   if (!raw) return "";
-  const cleaned = raw
+  const stripped = raw
     // Complete and truncated Markdown images: ![alt](url) or ![alt](https://cdn...
     .replace(/!\[[^\]]*\]\((?:[^()\s]|\([^)]*\))*\)/g, " ")
     .replace(/!\[[^\]]*\]\([^\s)]*/g, " ")
@@ -140,9 +213,20 @@ export function cleanPlainSummary(raw?: string | null, maxLen?: number): string 
     // Complete and truncated scraped empty / anchor links: [#](url), [](url)
     .replace(/\[(?:[#¶§🔗\s]*)\]\((?:[^()\s]|\([^)]*\))*\)/g, " ")
     .replace(/\[(?:[#¶§🔗\s]*)\]\([^\s)]*/g, " ")
-    // Unwrap regular Markdown links (complete or truncated): [label](url) -> label
+    // Unwrap regular Markdown links (complete, tail-truncated, or head-truncated)
     .replace(/\[([^\]]+)\]\((?:[^()\s]|\([^)]*\))*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^\s)]*/g, "$1")
+    .replace(/\]\((?:https?:\/\/|\/|#|%[0-9A-Fa-f]{2})[^\s)]*\)?/g, " ")
+    // Strip leading window-truncated percent-encoded URL fragments & closing parens (e.g. BB%8B%E7%BB%8D...)
+    .replace(/^\s*[0-9A-Za-z._~:/?#[\]@!$&'*+,;=-]*(?:%[0-9A-Fa-f]{2}){2,}[0-9A-Za-z._~:/?#[\]@!$&'*+,;=%-]*\)?\s*/g, "")
+    // Strip leading window-truncated URLs / CDN asset paths (e.g. cdn.example.com/pic/a.png))
+    .replace(/^\s*(?:https?:\/\/|\/\/|www\.|(?:[a-zA-Z0-9-]+\.)+(?:com|cn|org|net|io|dev|edu|gov|cc|me|app)\/)[A-Za-z0-9._~:/?#[\]@!$&'*+,;=%-]*\)?\s*/gi, "")
+    .replace(/^\s*[A-Za-z0-9_./-]+\.(?:png|jpe?g|gif|webp|svg|bmp|ico|html?|pdf)(?:[?#][^\s)]*)?\)\s*/gi, "")
+    // Strip bare inline URLs and inline multi-byte percent-encoded fragments
+    .replace(/https?:\/\/[^\s)\]]+\)?/gi, " ")
+    .replace(/(?:[0-9A-Za-z._~:/?#[\]@!$&'*+,;=-]*%[0-9A-Fa-f]{2}){2,}[0-9A-Za-z._~:/?#[\]@!$&'*+,;=%-]*\)?/g, " ")
+    // Strip GitHub callout markers: [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION]
+    .replace(/\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/gi, " ")
     // Strip Markdown task checkboxes (- [x] / - [ ])
     .replace(/(^|\s)[-*+]\s+\[[ xX]\]\s+/g, "$1")
     // Unwrap object embeds & wikilinks: [[source|concept|note:id|label]] -> label
@@ -155,17 +239,23 @@ export function cleanPlainSummary(raw?: string | null, maxLen?: number): string 
     // Strip HTML tags (complete and truncated trailing tag)
     .replace(/<\/?[a-zA-Z][^>]*>/g, " ")
     .replace(/<\/?[a-zA-Z][^>]*$/g, "")
-    // Strip Markdown table separator rows & pipes
+    // Strip Markdown table separator rows
     .replace(/\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?/g, " ")
-    // Strip heading prefixes and RST underline runs
+    // Strip heading prefixes and trailing/orphan heading hashes (preserving C# / F#)
     .replace(/(^|\s)#{1,6}\s+/g, "$1")
+    .replace(/(^|\s)#{1,6}(?=\s|$|[，。！？；：、,.!?;:])/g, "$1")
+    .replace(/#{2,6}(?=\s|$|[，。！？；：、,.!?;:])/g, "")
     .replace(/[*=~^#-]{4,}/g, " ")
     // Strip blockquote prefixes, table pipes, and inline emphasis / code syntax
     .replace(/(^|\s)>\s*/g, "$1")
     .replace(/[|>]/g, " ")
-    .replace(/\*\*|__|~~|`/g, "")
-    .replace(/\*/g, "")
-    .replace(/(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])/g, "")
+    .replace(/(?<!\\)(?:\*\*|__|~~|`)/g, "")
+    .replace(/(?<!\\)\*/g, "")
+    .replace(/(?<![A-Za-z0-9\\])_+|(?<!\\)_+(?![A-Za-z0-9])/g, "")
+    // Unescape common Markdown backslash escapes (e.g. get\_tuple -> get_tuple)
+    .replace(/\\([_*~`[\]()#+\-.!|])/g, "$1");
+
+  const cleaned = deduplicateAdjacentSentences(stripped)
     .replace(/\s+/g, " ")
     .trim();
 

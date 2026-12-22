@@ -328,8 +328,10 @@
     transition: background 140ms ease;
   }
 
-  .kn-drop-row:hover {
+  .kn-drop-row:hover,
+  .kn-drop-row:focus-visible {
     background: var(--bg-hover);
+    outline: none;
   }
 
   .kn-drop-row[data-danger="true"] {
@@ -479,8 +481,10 @@
     transition: background 140ms ease;
   }
 
-  .kn-sub-opt:hover {
+  .kn-sub-opt:hover,
+  .kn-sub-opt:focus-visible {
     background: var(--bg-hover);
+    outline: none;
   }
 
   /* ── 4. Optical Magnifying Crystal Slider ───────────────────────────────── */
