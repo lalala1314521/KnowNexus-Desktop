@@ -1,0 +1,919 @@
+[
+  {
+    "id": "A01",
+    "genre": "academic",
+    "title": "《荀子》天论",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E8%8D%80%E5%AD%90.json",
+    "sha256": "a938de38e1ff31b124b2d8670aeecd2a5cad139c56fe6a85ca7ad1f9a05d3325",
+    "chars": 2132,
+    "features": [
+      "condition",
+      "negation"
+    ],
+    "facts": [
+      {
+        "text": "荀子认为自然运行有定律，尧或桀在位都不会改变它。",
+        "start": 0,
+        "end": 29
+      },
+      {
+        "text": "禹、桀经历相同的天象和时节，治乱的差异不能归因于这些条件。",
+        "start": 707,
+        "end": 788
+      },
+      {
+        "text": "荀子把陨星、树鸣归为不必惧怕的自然异变。",
+        "start": 1118,
+        "end": 1171
+      },
+      {
+        "text": "在荀子看来，求雨仪式后下雨不能证明祈求起了作用。",
+        "start": 1507,
+        "end": 1559
+      },
+      {
+        "text": "荀子提倡把握时令为人所用，反对一味等待天时。",
+        "start": 1724,
+        "end": 1828
+      }
+    ],
+    "relations": [
+      {
+        "subject": "强本节用",
+        "predicate": "能抵御",
+        "object": "天时不利带来的贫困",
+        "modality": "qualified",
+        "start": 0,
+        "end": 41
+      },
+      {
+        "subject": "陨星与树鸣",
+        "predicate": "属于",
+        "object": "罕见的自然变化",
+        "modality": "asserted",
+        "start": 1118,
+        "end": 1171
+      },
+      {
+        "subject": "礼",
+        "predicate": "是",
+        "object": "治理民众的准则",
+        "modality": "asserted",
+        "start": 1906,
+        "end": 1936
+      }
+    ],
+    "questions": {
+      "positive": "荀子怎样借禹、桀的例子说明天时与国家治乱的关系？",
+      "negative": "荀子写作《天论》时依据的是哪一地连续多少年的灾异记录？"
+    }
+  },
+  {
+    "id": "A02",
+    "genre": "academic",
+    "title": "《颜氏家训》音辞篇",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E9%A2%9C%E6%B0%8F%E5%AE%B6%E8%AE%AD.json",
+    "sha256": "2b43ec9bf259090efe17d2e609a7a72c77e07bfe755c9c5bdf7cab6ba631386c",
+    "chars": 1692,
+    "features": [
+      "list",
+      "negation",
+      "condition"
+    ],
+    "facts": [
+      {
+        "text": "作者认为扬雄等人整理的是名物差异，未判定读音正误。",
+        "start": 47,
+        "end": 78
+      },
+      {
+        "text": "作者综合方俗和古今用法，主要取金陵、洛阳两地的语音为参照。",
+        "start": 232,
+        "end": 267
+      },
+      {
+        "text": "作者指出前代反切也有不准确之处，不能全盘照用。",
+        "start": 710,
+        "end": 774
+      },
+      {
+        "text": "作者赞成依意义和语法功能区分“焉”的读音，对河北混读持否定意见。",
+        "start": 1083,
+        "end": 1254
+      },
+      {
+        "text": "作者指出人名读错还会给后代避讳带来麻烦。",
+        "start": 1635,
+        "end": 1692
+      }
+    ],
+    "relations": [
+      {
+        "subject": "扬雄",
+        "predicate": "撰写",
+        "object": "《方言》",
+        "modality": "asserted",
+        "start": 47,
+        "end": 78
+      },
+      {
+        "subject": "表示“何”或“安”的“焉”",
+        "predicate": "依葛洪的区分读作",
+        "object": "于愆反",
+        "modality": "qualified",
+        "start": 1105,
+        "end": 1160
+      },
+      {
+        "subject": "人名误读",
+        "predicate": "导致",
+        "object": "后代避讳混乱",
+        "modality": "asserted",
+        "start": 1635,
+        "end": 1692
+      }
+    ],
+    "questions": {
+      "positive": "作者怎样依据字义和句法区分“焉”的读音，又如何评价河北的读法？",
+      "negative": "颜之推在金陵与洛阳分别访谈了多少人来比较两地的口音？"
+    }
+  },
+  {
+    "id": "A03",
+    "genre": "academic",
+    "title": "《文心雕龙》书记",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E6%96%87%E5%BF%83%E9%9B%95%E9%BE%99.json",
+    "sha256": "b6c46b1b78a8bf5db198c83398d73479c51ea9292b55925ae7307d7a9a07192d",
+    "chars": 1853,
+    "features": [
+      "list",
+      "condition",
+      "negation"
+    ],
+    "facts": [
+      {
+        "text": "作者认为书面文字用来陈述心中之言，重在表达明白确切。",
+        "start": 0,
+        "end": 97
+      },
+      {
+        "text": "本篇把表奏作为独立文体的出现追溯到秦汉建立礼仪制度之时。",
+        "start": 432,
+        "end": 496
+      },
+      {
+        "text": "作者把日用文书视为政务之先，即便它们在文学中地位较低。",
+        "start": 664,
+        "end": 785
+      },
+      {
+        "text": "文辞质朴的俗谚曾被《诗》《书》引用，因而也值得重视。",
+        "start": 1645,
+        "end": 1681
+      },
+      {
+        "text": "各类文书需按事务选择体式，措辞务求精要而不损其义。",
+        "start": 1682,
+        "end": 1758
+      }
+    ],
+    "relations": [
+      {
+        "subject": "秦汉礼仪制度的建立",
+        "predicate": "促成",
+        "object": "表奏文体的出现",
+        "modality": "asserted",
+        "start": 432,
+        "end": 496
+      },
+      {
+        "subject": "符、契、券、疏",
+        "predicate": "用作",
+        "object": "朝市交往中的凭证",
+        "modality": "asserted",
+        "start": 685,
+        "end": 735
+      },
+      {
+        "subject": "删去必要字词",
+        "predicate": "可能导致",
+        "object": "文书表意不全",
+        "modality": "qualified",
+        "start": 1682,
+        "end": 1758
+      }
+    ],
+    "questions": {
+      "positive": "为什么作者把各类日用文书看成政务要务，又要求依事定体、言简意足？",
+      "negative": "文中提到的张敞写给胶后的奏书，具体请求了哪一项政务调整？"
+    }
+  },
+  {
+    "id": "A04",
+    "genre": "academic",
+    "title": "《礼记》学记",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E7%A4%BC%E8%AE%B0.json",
+    "sha256": "d3f6f03cb335c92584fd08828c21a93c7823117eeb22df181d45b34f78439d7c",
+    "chars": 1524,
+    "features": [
+      "list",
+      "condition",
+      "negation"
+    ],
+    "facts": [
+      {
+        "text": "《学记》把教育视为改变社会风俗的必要途径。",
+        "start": 0,
+        "end": 50
+      },
+      {
+        "text": "篇中用学习时察觉不足、教学时觉察困难来解释教学相长。",
+        "start": 133,
+        "end": 178
+      },
+      {
+        "text": "第七年考察论学与择友的能力，对应小成。",
+        "start": 252,
+        "end": 283
+      },
+      {
+        "text": "缺少同伴而独自学习会使人见闻狭窄。",
+        "start": 733,
+        "end": 807
+      },
+      {
+        "text": "教师应启发学生思考，避免直接讲尽答案。",
+        "start": 835,
+        "end": 890
+      },
+      {
+        "text": "仅有背记得来的学问不足以胜任教师。",
+        "start": 1300,
+        "end": 1341
+      }
+    ],
+    "relations": [
+      {
+        "subject": "学习中认识到不足",
+        "predicate": "促使",
+        "object": "自我反省",
+        "modality": "asserted",
+        "start": 133,
+        "end": 178
+      },
+      {
+        "subject": "错过适学时机",
+        "predicate": "增加",
+        "object": "学有所成的难度",
+        "modality": "qualified",
+        "start": 733,
+        "end": 784
+      },
+      {
+        "subject": "尊重教师",
+        "predicate": "促进",
+        "object": "对所学道理的尊重",
+        "modality": "asserted",
+        "start": 1097,
+        "end": 1123
+      }
+    ],
+    "questions": {
+      "positive": "《学记》如何从学习和教学中遇到的困难说明教学相长？",
+      "negative": "《学记》规定在九年考校中未达大成的学生要接受何种补考？"
+    }
+  },
+  {
+    "id": "A05",
+    "genre": "academic",
+    "title": "《韩非子》八说",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E9%9F%A9%E9%9D%9E%E5%AD%90.json",
+    "sha256": "474aaa40141851d0911e0c038e33a5627c427a968b97a6f634d28adb212e53b5",
+    "chars": 2204,
+    "features": [
+      "list",
+      "condition",
+      "negation"
+    ],
+    "facts": [
+      {
+        "text": "作者认为私下赢得赞誉的八类行为会损害君主的利益。",
+        "start": 0,
+        "end": 179
+      },
+      {
+        "text": "在作者看来，聪明的任职者未必可信。",
+        "start": 254,
+        "end": 406
+      },
+      {
+        "text": "作者主张按照能力分派职务。",
+        "start": 439,
+        "end": 474
+      },
+      {
+        "text": "作者主张权衡利弊，成效大于损害的事情仍值得做。",
+        "start": 1011,
+        "end": 1075
+      },
+      {
+        "text": "若宠臣掌握政事裁断权，臣下会更看重宠臣而轻视君主。",
+        "start": 1897,
+        "end": 1944
+      },
+      {
+        "text": "作者区分凭功劳取得高位的贵臣和掌握过大权力的重臣。",
+        "start": 2131,
+        "end": 2204
+      }
+    ],
+    "relations": [
+      {
+        "subject": "以公财施惠",
+        "predicate": "造成",
+        "object": "公共财物损失",
+        "modality": "asserted",
+        "start": 0,
+        "end": 108
+      },
+      {
+        "subject": "奖赏的分配",
+        "predicate": "应依据",
+        "object": "功劳",
+        "modality": "asserted",
+        "start": 439,
+        "end": 474
+      },
+      {
+        "subject": "把政事裁断交给宠臣",
+        "predicate": "会导致",
+        "object": "臣下轻视君主",
+        "modality": "qualified",
+        "start": 1897,
+        "end": 1944
+      }
+    ],
+    "questions": {
+      "positive": "韩非为什么认为仅凭才智或操守选人有风险，主张用什么标准授职与行赏？",
+      "negative": "韩非为各级官员提出的功劳考核周期和晋升分数门槛分别是多少？"
+    }
+  },
+  {
+    "id": "A06",
+    "genre": "academic",
+    "title": "Adam Smith, The Wealth of Nations, Book I, Chapter VII — Of the Natural and Market Price of Commodities",
+    "url": "https://raw.githubusercontent.com/standardebooks/adam-smith_the-wealth-of-nations/11f215305837f285cb18b7f3bd475b7a4b448652/src/epub/text/chapter-1-7.xhtml",
+    "sha256": "08c87b867bcb3a55ed481fce10caea4a335bacfbea12b0bab947c6cfeaab26e2",
+    "chars": 21222,
+    "features": [
+      "long",
+      "negation",
+      "condition",
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "商品的自然价格恰好足以按自然率支付地租、工资和资本利润。",
+        "start": 887,
+        "end": 1212
+      },
+      {
+        "text": "商品的市场价格可以高于、低于或等于自然价格。",
+        "start": 2507,
+        "end": 2669
+      },
+      {
+        "text": "当上市量恰好满足有效需求时，市价通常等于或接近自然价格。",
+        "start": 5208,
+        "end": 5428
+      },
+      {
+        "text": "按固定货币额计付的地租不受商品市价短期波动的影响。",
+        "start": 9967,
+        "end": 10301
+      },
+      {
+        "text": "自然条件和特定规章都可能使市价长期明显高于自然价格。",
+        "start": 11953,
+        "end": 12324
+      },
+      {
+        "text": "垄断者可以持续限制供应，把商品售价抬到自然价格之上。",
+        "start": 15706,
+        "end": 15973
+      },
+      {
+        "text": "自然价格本身也会随工资、利润和地租自然率的变动而改变。",
+        "start": 19231,
+        "end": 19507
+      }
+    ],
+    "relations": [
+      {
+        "subject": "商品自然价格",
+        "predicate": "包含",
+        "object": "按自然率计算的资本利润",
+        "modality": "asserted",
+        "start": 887,
+        "end": 1212
+      },
+      {
+        "subject": "供给恰好满足有效需求时的市场价格",
+        "predicate": "趋近于",
+        "object": "自然价格",
+        "modality": "qualified",
+        "start": 5208,
+        "end": 5428
+      },
+      {
+        "subject": "垄断者持续限制供应",
+        "predicate": "推高",
+        "object": "商品市场价格",
+        "modality": "asserted",
+        "start": 15706,
+        "end": 15973
+      }
+    ],
+    "questions": {
+      "positive": "亚当·斯密如何界定自然价格，为什么市场价格即使趋向自然价格也可能长期高于它？",
+      "negative": "作者举例的法国葡萄园每英亩地租比相邻土地高出百分之几？"
+    }
+  },
+  {
+    "id": "N01",
+    "genre": "narrative",
+    "title": "《史记》八书·河渠书",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E5%8F%B2%E8%AE%B0.json",
+    "sha256": "76ba8dc71ceba00058b0d4f053dc98546a23cce8404c1fda3b9e0608589c225d",
+    "chars": 2051,
+    "features": [
+      "negation",
+      "condition",
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "文中记载禹因黄河水急难以在平地行流，另分两渠引水。",
+        "start": 115,
+        "end": 150
+      },
+      {
+        "text": "秦国在得知郑国原是间谍后仍让他完成水渠。",
+        "start": 438,
+        "end": 534
+      },
+      {
+        "text": "田蚡以决口属天意为由反对强堵，天子此后很久没有再堵瓠子。",
+        "start": 566,
+        "end": 713
+      },
+      {
+        "text": "褒斜道虽缩短了行程，沿线水急、多石，未能实现漕运。",
+        "start": 1060,
+        "end": 1251
+      },
+      {
+        "text": "瓠子决口二十多年后，天子命汲仁、郭昌动员数万人堵口。",
+        "start": 1393,
+        "end": 1525
+      },
+      {
+        "text": "瓠子堵口后黄河被分两渠北引，梁楚水患得以平息。",
+        "start": 1738,
+        "end": 1782
+      }
+    ],
+    "relations": [
+      {
+        "subject": "韩国",
+        "predicate": "派遣",
+        "object": "水工郑国",
+        "modality": "asserted",
+        "start": 380,
+        "end": 438
+      },
+      {
+        "subject": "开渠引渭后的漕运耗时",
+        "predicate": "据郑当时估计可缩短至",
+        "object": "约三个月",
+        "modality": "qualified",
+        "start": 714,
+        "end": 790
+      },
+      {
+        "subject": "天子",
+        "predicate": "委派",
+        "object": "汲仁、郭昌率众堵塞瓠子决口",
+        "modality": "asserted",
+        "start": 1393,
+        "end": 1459
+      }
+    ],
+    "questions": {
+      "positive": "《河渠书》记载的瓠子决口为什么搁置多年，最后如何堵住，梁楚受到什么影响？",
+      "negative": "汉廷修建龙首渠的工程总开支是多少，哪些郡县分摊了这笔款项？"
+    }
+  },
+  {
+    "id": "N02",
+    "genre": "narrative",
+    "title": "《左传》僖公·僖公三十三年",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E5%B7%A6%E4%BC%A0.json",
+    "sha256": "e4474289fe018c5d2e6a305162e998d963725160fc3d28ac72a579e52d4e389f",
+    "chars": 1621,
+    "features": [
+      "dialogue",
+      "negation",
+      "condition"
+    ],
+    "facts": [
+      {
+        "text": "弦高遇到秦军后，一面犒军，一面派人紧急向郑国报信。",
+        "start": 211,
+        "end": 294
+      },
+      {
+        "text": "孟明判断郑国已有准备，攻城难克且无法久围，决定回师。",
+        "start": 391,
+        "end": 427
+      },
+      {
+        "text": "晋方在殽战中俘获秦军三帅孟明视、西乞术和白乙丙。",
+        "start": 639,
+        "end": 681
+      },
+      {
+        "text": "晋君听从文嬴的请求，释放了三名秦军将领。",
+        "start": 682,
+        "end": 760
+      },
+      {
+        "text": "秦伯将失败归因于自己不听蹇叔之言，没有撤换孟明。",
+        "start": 884,
+        "end": 939
+      },
+      {
+        "text": "晋楚两军撤走后，太子商臣以受贿退兵谗毁子上，楚王将其杀死。",
+        "start": 1401,
+        "end": 1583
+      }
+    ],
+    "relations": [
+      {
+        "subject": "弦高",
+        "predicate": "派人急告",
+        "object": "郑国",
+        "modality": "asserted",
+        "start": 211,
+        "end": 294
+      },
+      {
+        "subject": "郑国已有防备",
+        "predicate": "促使",
+        "object": "孟明决定回师",
+        "modality": "asserted",
+        "start": 391,
+        "end": 427
+      },
+      {
+        "subject": "子上",
+        "predicate": "被商臣诬称收受",
+        "object": "晋方贿赂",
+        "modality": "qualified",
+        "start": 1550,
+        "end": 1583
+      }
+    ],
+    "questions": {
+      "positive": "秦军为何放弃攻郑，三帅在殽战被俘后又如何获释？",
+      "negative": "弦高犒劳秦军用的十二头牛原本以什么价格购得？"
+    }
+  },
+  {
+    "id": "N03",
+    "genre": "narrative",
+    "title": "《三国志》蜀书·庞统法正传",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E4%B8%89%E5%9B%BD%E5%BF%97.json",
+    "sha256": "6d9ba0418f33eca706e9b1879b2badddcd1cca1430144b036edd2ec55024c60d",
+    "chars": 3344,
+    "features": [
+      "dialogue",
+      "condition",
+      "negation"
+    ],
+    "facts": [
+      {
+        "text": "庞统在耒阳被免职，经鲁肃和诸葛亮举荐后，先主任命他为治中从事。",
+        "start": 358,
+        "end": 448
+      },
+      {
+        "text": "先主认为初入益州还未树立恩信，拒绝庞统在涪扣押刘璋的建议。",
+        "start": 480,
+        "end": 544
+      },
+      {
+        "text": "先主采纳庞统的中计，除掉杨怀和高沛后进军成都。",
+        "start": 607,
+        "end": 782
+      },
+      {
+        "text": "庞统攻打雒县时中流矢身亡，年三十六。",
+        "start": 933,
+        "end": 1002
+      },
+      {
+        "text": "法正预判刘璋不会采纳郑度迁民、焚粮以困敌的方案。",
+        "start": 1395,
+        "end": 1570
+      },
+      {
+        "text": "先主采纳法正趁机进取汉中的建议，法正随军出征。",
+        "start": 2819,
+        "end": 3006
+      },
+      {
+        "text": "东征失败后，诸葛亮推想法正若在世或能阻止先主东行。",
+        "start": 3198,
+        "end": 3274
+      }
+    ],
+    "relations": [
+      {
+        "subject": "鲁肃",
+        "predicate": "向先主推荐",
+        "object": "庞统",
+        "modality": "asserted",
+        "start": 381,
+        "end": 448
+      },
+      {
+        "subject": "刘璋",
+        "predicate": "拒绝",
+        "object": "郑度迁民焚粮的计策",
+        "modality": "asserted",
+        "start": 1395,
+        "end": 1570
+      },
+      {
+        "subject": "法正若仍在世",
+        "predicate": "按诸葛亮的推想本可阻止",
+        "object": "先主东征",
+        "modality": "qualified",
+        "start": 3198,
+        "end": 3274
+      }
+    ],
+    "questions": {
+      "positive": "先主分别如何处理庞统在涪提出的建议和法正后来进取汉中的建议？",
+      "negative": "先主为汉中之战具体调拨了多少军粮，法正负责哪条运输路线？"
+    }
+  },
+  {
+    "id": "N04",
+    "genre": "narrative",
+    "title": "《后汉书》列传·郭符许列传",
+    "url": "https://raw.githubusercontent.com/hanzhaodeng/chinese-ancient-text/01a1183cd9bbc243bb156967043c32b6685c0d2f/%E5%90%8E%E6%B1%89%E4%B9%A6.json",
+    "sha256": "e431ca7f9fc8b1918673c61ea3c156a1948454f92342d23c74e063a1252605bb",
+    "chars": 2972,
+    "features": [
+      "dialogue",
+      "condition",
+      "negation",
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "郭太早年拒绝了母亲让他到县廷当差的安排，转而向屈伯彦学习。",
+        "start": 9,
+        "end": 116
+      },
+      {
+        "text": "郭太品评人物时避免激烈言论，得以避过党祸。",
+        "start": 340,
+        "end": 404
+      },
+      {
+        "text": "编者警惕后人夸饰，选录了识人判断有明显事实可验的事例。",
+        "start": 546,
+        "end": 597
+      },
+      {
+        "text": "郭太担忧黄允操守不坚，后来黄允被前妻当众揭短而失去声望。",
+        "start": 1333,
+        "end": 1495
+      },
+      {
+        "text": "符融把初到京师、尚无人认识的郭林宗介绍给李膺。",
+        "start": 1959,
+        "end": 1990
+      },
+      {
+        "text": "符融告知李膺晋文经和黄子艾名不副实，二人的声名随后衰落。",
+        "start": 1991,
+        "end": 2162
+      },
+      {
+        "text": "许劭与从兄许靖按月更新对乡人的品评，汝南由此有了“月旦评”的说法。",
+        "start": 2677,
+        "end": 2753
+      }
+    ],
+    "relations": [
+      {
+        "subject": "黄允操守不坚",
+        "predicate": "在郭太看来可能损害",
+        "object": "黄允的前程",
+        "modality": "qualified",
+        "start": 1333,
+        "end": 1383
+      },
+      {
+        "subject": "符融",
+        "predicate": "向李膺引荐",
+        "object": "郭林宗",
+        "modality": "asserted",
+        "start": 1959,
+        "end": 1990
+      },
+      {
+        "subject": "许劭与许靖逐月品评乡人",
+        "predicate": "催生",
+        "object": "汝南月旦评",
+        "modality": "asserted",
+        "start": 2677,
+        "end": 2753
+      }
+    ],
+    "questions": {
+      "positive": "符融如何使郭太获得声名，又如何处理晋文经和黄子艾名不副实的问题？",
+      "negative": "许劭与许靖最初实行月旦评时，每月固定评议多少位乡人？"
+    }
+  },
+  {
+    "id": "N05",
+    "genre": "narrative",
+    "title": "Frederick Douglass, Narrative of the Life of Frederick Douglass, Chapter XI",
+    "url": "https://raw.githubusercontent.com/standardebooks/frederick-douglass_narrative-of-the-life-of-frederick-douglass/c6d67391bc74e7d685d346da5289221f22dc1da2/src/epub/text/chapter-11.xhtml",
+    "sha256": "bdbb7ab78c88ede3e8061d935025066c6e9a2c739a1dc7b8ea2983c094d04d52",
+    "chars": 28494,
+    "features": [
+      "long",
+      "condition",
+      "negation"
+    ],
+    "facts": [
+      {
+        "text": "道格拉斯担心披露逃亡细节会让奴隶主加强戒备，堵住他人的逃生之路。",
+        "start": 530,
+        "end": 795
+      },
+      {
+        "text": "道格拉斯争取自行安排受雇时间，是为了攒下逃走的钱。",
+        "start": 4443,
+        "end": 4615
+      },
+      {
+        "text": "道格拉斯于1838年9月3日出逃，顺利抵达纽约。",
+        "start": 11996,
+        "end": 12340
+      },
+      {
+        "text": "到纽约后的激动很快被孤独和不安全感取代，他仍面临被抓回去的风险。",
+        "start": 12697,
+        "end": 13033
+      },
+      {
+        "text": "拉格尔斯认为纽约不安全，建议道格拉斯前往新贝德福德谋生。",
+        "start": 16126,
+        "end": 16491
+      },
+      {
+        "text": "为帆船装载油货是道格拉斯第一份能独自保留全部报酬的工作。",
+        "start": 25288,
+        "end": 25667
+      },
+      {
+        "text": "阅读《解放者》报帮助道格拉斯理解并投身废奴运动。",
+        "start": 27368,
+        "end": 27548
+      }
+    ],
+    "relations": [
+      {
+        "subject": "详述逃亡过程",
+        "predicate": "可能连累",
+        "object": "其他人",
+        "modality": "qualified",
+        "start": 349,
+        "end": 529
+      },
+      {
+        "subject": "约翰逊先生",
+        "predicate": "提议采用",
+        "object": "道格拉斯这个姓氏",
+        "modality": "asserted",
+        "start": 19793,
+        "end": 20075
+      },
+      {
+        "subject": "白人填缝工的种族偏见",
+        "predicate": "阻碍",
+        "object": "道格拉斯重操船体填缝旧业",
+        "modality": "asserted",
+        "start": 25924,
+        "end": 26151
+      }
+    ],
+    "questions": {
+      "positive": "道格拉斯为什么隐去逃亡细节，成功到达纽约后又为何仍感到不安全？",
+      "negative": "道格拉斯是沿哪条具体路线、乘坐什么交通工具从巴尔的摩逃到纽约的？"
+    }
+  },
+  {
+    "id": "N06",
+    "genre": "narrative",
+    "title": "John Muir, My First Summer in the Sierra, Chapter VIII — The Mono Trail",
+    "url": "https://raw.githubusercontent.com/standardebooks/john-muir_my-first-summer-in-the-sierra/4904158044f6a3890a67dae46c544ada7a734d2c/src/epub/text/chapter-8.xhtml",
+    "sha256": "a4a90a9b3cbc343dfe308699a776f61651000fbff722be4358e6a28fa14b02a4",
+    "chars": 23425,
+    "features": [
+      "long",
+      "condition",
+      "negation",
+      "dialogue"
+    ],
+    "facts": [
+      {
+        "text": "8 月 7 日，作者离开银杉营地，沿莫诺小径向东行进。",
+        "start": 15,
+        "end": 146
+      },
+      {
+        "text": "作者根据岩面的刻痕和压碎痕迹，判断古冰流来自东方。",
+        "start": 1359,
+        "end": 1681
+      },
+      {
+        "text": "作者在这些高山湖中没有看到鱼，推测瀑布可能阻断了鱼的去路。",
+        "start": 6526,
+        "end": 6819
+      },
+      {
+        "text": "作者推测林木长势齐整在很大程度上可能与火灾有关。",
+        "start": 9814,
+        "end": 10105
+      },
+      {
+        "text": "比利与文中的“Don”因驱使牧羊犬的频率发生争执，随后动身前往平原。",
+        "start": 12532,
+        "end": 12811
+      },
+      {
+        "text": "两名牧人每晚在羊圈四周生火，并安排其中一人在松树平台上持枪守望。",
+        "start": 19534,
+        "end": 19808
+      },
+      {
+        "text": "接近午夜，两头熊从火堆之间进入羊圈，杀死两只羊，另有十只被闷死。",
+        "start": 20134,
+        "end": 20494
+      },
+      {
+        "text": "作者后来得知，这些牧人比往年提前一个月离开了山区。",
+        "start": 20495,
+        "end": 20825
+      }
+    ],
+    "relations": [
+      {
+        "subject": "日记作者",
+        "predicate": "沿此路东行",
+        "object": "莫诺小径",
+        "modality": "asserted",
+        "start": 15,
+        "end": 146
+      },
+      {
+        "subject": "林火",
+        "predicate": "可能促成",
+        "object": "林木生长齐整",
+        "modality": "qualified",
+        "start": 9814,
+        "end": 10105
+      },
+      {
+        "subject": "担心误杀羊只",
+        "predicate": "导致",
+        "object": "树上的守夜人未开枪",
+        "modality": "asserted",
+        "start": 20134,
+        "end": 20494
+      }
+    ],
+    "questions": {
+      "positive": "葡萄牙牧人用什么办法守护羊圈，午夜的熊袭和此后的撤营说明这些办法收效如何？",
+      "negative": "葡萄牙牧人整个放牧季因熊袭共损失多少只羊，按当地售价合计价值多少？"
+    }
+  }
+]
