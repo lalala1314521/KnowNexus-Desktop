@@ -4,10 +4,11 @@ import re
 
 from app.config import config
 from app.services import native_extraction
+from app.services.generation_guards import is_placeholder
 
 
 def _topic(value, evidence):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or is_placeholder(value):
         return ""
     term = value.strip("《》“”「」 \t")
     if not re.fullmatch(r"[一-鿿A-Za-z0-9·]{2,18}", term):
@@ -114,10 +115,11 @@ def ground(question, title, source, spans, *, llm=None, audit=None):
             evidence.append(span["quote"])
     if not evidence:
         return "", "withheld"
-    if _supported(question, evidence, source):
+    placeholder = is_placeholder(question)
+    if not placeholder and _supported(question, evidence, source):
         return question, "model"
 
-    verify = native_extraction.enabled(llm, config.QUESTION_VERIFICATION_MODELS)
+    verify = not placeholder and native_extraction.enabled(llm, config.QUESTION_VERIFICATION_MODELS)
     answer = verify_answer(question, evidence, llm) if verify else None
     if answer:
         if audit is not None:
@@ -137,7 +139,8 @@ def ground(question, title, source, spans, *, llm=None, audit=None):
         if topic:
             return f"围绕“{topic}”，文中有哪些具体说明？", "source_topic"
     for quote in evidence:
-        if (re.fullmatch(r"[^\n。！？!?]{8,54}[。！？!?]", quote) and re.search("[一-鿿]", quote)
+        if (not is_placeholder(quote) and re.fullmatch(r"[^\n。！？!?]{8,54}[。！？!?]", quote)
+                and re.search("[一-鿿]", quote)
                 and re.search(r"(?:^|[。！？!?\n])\s*" + re.escape(quote), source)):
             return f"“{quote}”这句话在全文中起什么作用？", "source_quote"
     return "", "withheld"
@@ -147,10 +150,13 @@ def check_single(contract, source, *, llm=None):
     """Single-pass generation still has raw evidence. Resolve it before using it."""
     from app.services.knowledge_contract import _normalize_evidence
 
+    question = contract.get("main_question")
     points = contract.get("key_points")
-    if not isinstance(points, list) or not points or not re.search("[一-鿿]", source):
+    if not is_placeholder(question) and (
+        not isinstance(points, list) or not points or not re.search("[一-鿿]", source)
+    ):
         return contract
-    spans = [s for p in points if isinstance(p, dict)
+    spans = [s for p in (points if isinstance(points, list) else []) if isinstance(p, dict)
              for s in _normalize_evidence(p.get("evidence"), source, [], "question")]
-    question, origin = ground(contract.get("main_question"), contract.get("title"), source, spans, llm=llm)
+    question, origin = ground(question, contract.get("title"), source, spans, llm=llm)
     return {**contract, "main_question": question, "question_origin": origin}

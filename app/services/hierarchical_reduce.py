@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import re
 
+from app.services.generation_guards import MAX_OUTLINE_POINTS, normalize_order
 from app.services.jobs import ensure_job_active
 from app.services.token_budget import BudgetExceeded, TokenBudget
 
@@ -37,26 +38,22 @@ def distinct_evidence(points: list[dict]) -> list[dict]:
     return [p for i, p in enumerate(points) if i not in redundant]
 
 
-def _order_keys(data):
+def _order_keys(data, count):
     order = data.get("order") if isinstance(data, dict) else None
     if isinstance(order, str) and re.fullmatch(r"P\d+(?:[\s,，、]+P\d+)*", order.strip()):
         order = re.findall(r"P\d+", order)
-    for key in order if isinstance(order, list) else []:
-        if type(key) is int or (isinstance(key, str) and key.isascii() and key.isdigit()):
-            key = f"P{key}"
-        if isinstance(key, str):
-            yield key
+    if isinstance(order, list) and all(isinstance(key, str) and re.fullmatch(r"P[0-9]+", key) for key in order):
+        return order
+    return [f"P{i}" for i in normalize_order(order, count)]
 
 
-def point_order(data, allowed, points, *, limit=8, balanced=False):
+def point_order(data, allowed, points, *, limit=MAX_OUTLINE_POINTS, balanced=False):
     """Accept only visible references. Keep fallback IDs separate from model decisions."""
+    limit = max(0, min(limit, MAX_OUTLINE_POINTS))
     visible = {f"P{i}": p for i, p in enumerate(points) if f"P{i}" in allowed and p.get("spans")}
-    chosen = []
-    for key in _order_keys(data):
-        if key in visible and key not in chosen:
-            chosen.append(key)
-    if not visible:
-        return chosen, []
+    chosen = list(dict.fromkeys(key for key in _order_keys(data, len(points)) if key in visible))
+    if not chosen or not limit:
+        return [], list(visible)[:limit]
 
     def start(key):
         return visible[key]["spans"][0]["start"]
@@ -114,25 +111,26 @@ def order_retry(points, allowed, budget, directives):
 
 def retry_order(data, visible, points=None):
     raw = data.get("order") if isinstance(data, dict) else None
-    if not isinstance(raw, list) or len(raw) > 6:
+    indexes = normalize_order(raw, len(visible), limit=4)
+    if indexes:
+        return [visible[i] for i in indexes]
+    if not isinstance(raw, list) or not raw:
         return []
+    if all(isinstance(key, str) and re.fullmatch(r"P[0-9]+", key) for key in raw):
+        return list(dict.fromkeys(raw))[:4] if all(key in visible for key in raw) else []
+    if points is None or not all(
+        isinstance(quote, str) and 12 <= len(quote) <= 320 and not quote.strip().isdigit()
+        for quote in raw
+    ):
+        return []
+    # A copied phrase must identify a unique visible point. Render the original evidence.
     result = []
-    for number in raw:
-        if isinstance(number, str) and re.fullmatch(r"[0-9]{1,2}", number):
-            number = int(number)
-        elif points is not None and isinstance(number, str) and 12 <= len(number) <= 320:
-            # Small models may copy a phrase instead of its ID. Remap only an
-            # exact, unique substring and display the full original evidence.
-            matches = [i for i, key in enumerate(visible, 1)
-                       if number in points[int(key[1:])]["text"]]
-            if len(matches) != 1:
-                return []
-            number = matches[0]
-        if type(number) is not int or not 1 <= number <= len(visible):
+    for quote in raw:
+        matches = [key for key in visible if quote in points[int(key[1:])]["text"]]
+        if len(matches) != 1:
             return []
-        if visible[number - 1] not in result:
-            result.append(visible[number - 1])
-    return result[:4]
+        result.append(matches[0])
+    return list(dict.fromkeys(result))[:4]
 
 
 def candidates(concepts, relations, points):
@@ -278,7 +276,8 @@ def restore_order_ids(data, aliases):
     """Resolve overview IDs before checking the underlying evidence or rendering."""
     if not aliases or not isinstance(data, dict):
         return data
-    mapped = [aliases[key] for key in _order_keys(data) if key in aliases]
+    mapped = list(dict.fromkeys(aliases[key] for key in _order_keys(data, len(aliases))
+                                if key in aliases))[:MAX_OUTLINE_POINTS]
     links = data.get("links")
     resolved = [[aliases[item[0]], *item[1:]] for item in links
                 if isinstance(item, list) and len(item) == 3
@@ -291,7 +290,8 @@ def render_outline(plan, allowed, key_points):
     order = plan.get("order") if isinstance(plan, dict) else None
     order = order if isinstance(order, list) else []
     index = {f"P{i}": p for i, p in enumerate(key_points) if p.get("spans")}
-    chosen = list(dict.fromkeys(k for k in order if isinstance(k, str) and k in allowed and k in index))[:16]
+    chosen = list(dict.fromkeys(k for k in order if isinstance(k, str) and k in allowed and k in index))
+    chosen = chosen[:MAX_OUTLINE_POINTS]
     rest = sorted(index.keys() - set(chosen), key=lambda k: (index[k]["spans"][0]["start"], k))
     lines = []
     seen = set()

@@ -11,6 +11,9 @@ from app.memory import repository
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.services.chunking import chunk_content, detect_chapters, select_chapters
 from app.services.llm import invoke_structured
+from app.services import sourced_outline
+from app.services.generation_guards import is_placeholder
+from app.services.model_tier import model_tier
 from app.services import evidence_selection, layered_extraction, native_extraction, question_grounding
 from app.services.evidence_context import claim_risk, restore_points
 from app.services.hierarchical_reduce import (
@@ -440,7 +443,7 @@ def _merge_key_points(chunks: list[list[dict]]) -> list[dict]:
     for points in chunks:
         for point in points:
             text = str(point.get("text") or "").strip()
-            if not text:
+            if not text or is_placeholder(text):
                 continue
             key = text
             evidence = _evidence_values(point.get("evidence"))
@@ -479,10 +482,14 @@ def _fallback_mermaid(concepts: list[dict], relations: list[dict]) -> tuple[str,
     return "\n".join(lines), f"# 长文本脉络\n{markdown}"
 
 
-def extraction_chunks(content: str, llm=None) -> list[dict]:
+def extraction_chunks(content: str, llm=None, directives: str = "") -> list[dict]:
     if llm is None:
         return chunk_content(content)
     budget = model_budget(llm)
+    if model_tier(llm) == "standard":
+        return chunk_content(content, fit=lambda text: budget.window_size(
+            lambda body: sourced_outline.prompt(body, directives), text, config.SINGLE_LLM_CHUNK_LIMIT,
+        ))
     conservative = budget.conservative()
 
     def render(body: str) -> str:
@@ -518,11 +525,33 @@ def _supported_relations(relations):
     ]
 
 
+def _embed_chunks(chunks):
+    ensure_job_active()
+    detail = embed_texts_detailed([c["text"] for c in chunks], semantic_only=True)
+    ensure_job_active()
+    embeddings = detail["vectors"] if detail["semantic_available"] else []
+    for index, chunk in enumerate(chunks):
+        chunk["embedding"] = embeddings[index] if embeddings else []
+        if detail["semantic_available"]:
+            chunk["embedding_space"] = detail["space"]
+    return detail
+
+
 def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     ensure_job_active()
     budget = model_budget(llm)
-    chunks = extraction_chunks(content, llm)
+    chunks = extraction_chunks(content, llm, directives)
     ensure_job_active()
+    if llm is not None and model_tier(llm) == "standard":
+        result = sourced_outline.generate(
+            content, chunks, directives, budget,
+            lambda prompt: invoke_structured(prompt, llm=llm, retries=0),
+        )
+        if result.get("error"):
+            return {**result, "mermaid": "", "markdown": "", "chunks": chunks}
+        detail = _embed_chunks(chunks)
+        return {**result, "chunks": chunks, "embedding_status": detail["backend"],
+                "embedding_space": detail["space"] if detail["semantic_available"] else None}
     extracted = _parallel_extract_payloads([c["text"] for c in chunks], llm=llm)
     ensure_job_active()
     evidence_issues = []
@@ -592,6 +621,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         bound_nodes = _ground_chunk(nodes, chunk, f"{prefix}.nodes", evidence_issues)
         if selected_count:
             bound_nodes[0].pop("_selected_count", None)
+        points = [p for p in points if not is_placeholder(p.get("text"))]
         bound_points = _ground_chunk(points, chunk, f"{prefix}.key_points", evidence_issues)
         texts = selected_texts if selected_count else proposed_texts
         if native:
@@ -606,6 +636,8 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
         for i, node in enumerate(bound_nodes):
             quote = "\n".join(dict.fromkeys(node["evidence"]))
             reason = claim_risk(node.get("note", ""), quote)
+            if is_placeholder(node.get("note")):
+                reason = "placeholder"
             if reason:
                 node["note"] = quote
                 checks.append({"code": "claim_" + reason, "path": f"nodes[{i}].note",
@@ -651,7 +683,8 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 bound_points.extend(extra_points)
                 recovery["recovered"].append(index)
                 recovery["points"] += len(extra_points)
-        grounded.append((bound_nodes, bound_edges, question, bound_points))
+        bound_nodes = [n for n in bound_nodes if not is_placeholder(n.get("label", ""))]
+        grounded.append((bound_nodes, bound_edges, "" if is_placeholder(question) else question, bound_points))
     extracted = grounded
     concepts, relations = _merge_extractions([(item[0], item[1]) for item in extracted])
     # Rule-only results are useful for a local preview, never a model success.
@@ -780,7 +813,14 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
             previous = len(key_points)
             key_points = _merge_key_points([key_points, extra])
             recovery["point_origins"]["boundary_repair"] = len(key_points) - previous
+        # Resolve all model P references before expanding or deduplicating articles.
+        if not incomplete_chunks:
+            key_points, conditions = sourced_outline.protect(content, key_points)
+            key_points = [*key_points, *conditions]
+            recovery["supplemented"] += len(conditions)
+            recovery["point_origins"]["local_supplement"] += len(conditions)
         markdown, displayed = render_outline(plan, allowed, key_points)
+        key_points = _merge_key_points([key_points])
         chosen = len(chosen_ids)
         reduction.update(ordered_points=chosen, ordered_ids=chosen_ids,
                          local_order_ids=extra_ids, displayed_points=displayed)
@@ -790,6 +830,8 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
                 "code": "reduce_display_fallback", "path": "summary",
                 "message": "部分候选未能按模型顺序归并，已保留可定位的分段依据", "severity": "warning",
             })
+    if is_placeholder(main_question):
+        main_question = ""
     if llm is not None and re.search("[一-鿿]", content):
         # Prefer primary evidence. Locally supplemented statements must not validate a premise.
         priority = reduction.get("ordered_ids", [])
@@ -875,14 +917,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     for issue in contract_issues:
         if issue not in knowledge_contract["quality_issues"]:
             knowledge_contract["quality_issues"].append(issue)
-    ensure_job_active()
-    detail = embed_texts_detailed([c["text"] for c in chunks], semantic_only=True)
-    ensure_job_active()
-    embeddings = detail["vectors"] if detail["semantic_available"] else []
-    for index, chunk in enumerate(chunks):
-        chunk["embedding"] = embeddings[index] if embeddings else []
-        if detail["semantic_available"]:
-            chunk["embedding_space"] = detail["space"]
+    detail = _embed_chunks(chunks)
     return {
         "mermaid": mermaid,
         "markdown": markdown,
@@ -943,8 +978,6 @@ def prepare_book_payload(
     for index, chapter in enumerate(chapter_payloads):
         safe = chapter["title"].replace('"', "'")[:40]
         lines.append(f'    C{index}["{safe}"]')
-        if index:
-            lines.append(f"    C{index - 1} --> C{index}")
     markdown = "\n".join(f"## {c['title']}" for c in chapter_payloads)
     chapter_contracts = [chapter.get("knowledge_contract") or {} for chapter in chapter_payloads]
     questions = list(dict.fromkeys(
@@ -997,6 +1030,7 @@ def prepare_book_payload(
             "tier": "L",
             "token_budget": model_budget(llm).report(),
             "reduction_groups": sum(c["report"]["reduction"].get("groups", 0) for c in chapter_payloads),
+            "partial": any(c["report"].get("partial") for c in chapter_payloads),
             "chapters": len(chapter_payloads),
             "total_chapters": len(chapters),
             "source_chars": sum(len(chapter["text"]) for chapter in chapter_payloads),

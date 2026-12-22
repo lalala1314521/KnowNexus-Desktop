@@ -13,10 +13,11 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit, urlunsplit
 
 from app.memory.repos import generation_cache_repo
+from app.services.model_tier import ModelTier, model_tier
 from app.services.token_budget import model_budget
 
 
-CACHE_FORMAT_VERSION = "graph-generation-artifact/v1"
+CACHE_FORMAT_VERSION = "graph-generation-artifact/v2"
 _SENSITIVE_OPTION_MARKERS = (
     "api_key", "apikey", "auth_token", "access_token", "refresh_token",
     "authorization", "bearer", "secret", "credential", "password",
@@ -258,6 +259,7 @@ def build_cache_key(
     model: object | None,
     pipeline_fingerprint: str,
     database_path: str | None = None,
+    capability_tier: ModelTier | None = None,
 ) -> tuple[str | None, str]:
     model_id = model_fingerprint(model)
     if model_id is None:
@@ -278,6 +280,7 @@ def build_cache_key(
         "selected_chapters": list(selected_chapters or []),
         "output_format": output_format,
         "model": model_id,
+        "model_capability_tier": capability_tier or model_tier(model),
         "token_budget": model_budget(model).report(),
         "pipeline_sha256": pipeline_fingerprint,
     }

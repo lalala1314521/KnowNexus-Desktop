@@ -24,7 +24,10 @@ from app.memory.repos.source_scope_repo import (
     validate_source_version_ids,
 )
 from app.services import question_evidence, source_index
+from app.services.answer_quantities import SOURCE_MARKER
+from app.services.answer_verification import verify_answer
 from app.services.evidence_context import Sentences
+from app.services.model_tier import model_tier
 from app.services.token_budget import BudgetExceeded, check_messages, is_truncated, model_budget, stop_reason
 from app.services.llm import (
     get_llm,
@@ -237,7 +240,7 @@ def _prioritize_cited_sources(answer: str, sources: list[dict]) -> list[dict]:
     if not answer or len(sources) <= 1:
         return sources
     # Never reorder if the answer uses positional [1] / [2] citation markers.
-    if re.search(r"(?<!\[)\[\d+\](?!\()", answer):
+    if SOURCE_MARKER.search(answer):
         return sources
     mentioned_chunks = {
         int(m.group(1))
@@ -1199,6 +1202,25 @@ def _ask_user_message(question: str, context: str, conversation: str) -> str:
     )
 
 
+class _GroundedMeta(dict):
+    """Keep the actual synthesis model private and out of serializable usage metadata."""
+    verifier: object | None = None
+
+
+def _review_turn(llm, system: str, payload: str, check_active: Callable[[], None] | None) -> str:
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    messages = [SystemMessage(content=system), HumanMessage(content=payload)]
+    check_messages(llm, messages)
+    response = (
+        invoke_safe(llm, messages, context="ask.verify")
+        if check_active is None
+        else invoke_cancellable(llm, messages, check_active=check_active, context="ask.verify")
+    )
+    # Keep complete JSON lines even if the provider stopped during a later paragraph.
+    return split_think_blocks(response if isinstance(response, str) else _chunk_text(response))[0]
+
+
 def answer_question(
     question: str,
     use_database: bool = True,
@@ -1705,7 +1727,8 @@ def answer_question(
     })
 
     checkpoint()
-    llm_meta: dict = {}
+    guarded = bool(gate.body or gate.field)
+    llm_meta: dict = _GroundedMeta() if guarded else {}
     ask_options: dict = {
         "conversation_context": conversation,
         "reasoning_effort": effective_effort,
@@ -1715,7 +1738,6 @@ def answer_question(
         ask_options["check_active"] = check_active
     # Grounded answers must be checked as a whole, including qualifications
     # after the first sentence. Keep the provider stream cancellable.
-    guarded = bool(gate.body or gate.field)
     if on_token is not None:
         ask_options["on_token"] = (lambda _: None) if guarded else on_token
     if on_reasoning is not None and not gate.field:
@@ -1726,15 +1748,25 @@ def answer_question(
     decision = gate.decision
     checkpoint()
     if guarded and not decision and not llm_meta.get("llm_error"):
-        value_error = gate.verify(answer)
-        replacement = value_error or gate.review(question, answer)
-        if replacement:
-            decision = "unsupported_value" if value_error else "unsupported_claim"
-            answer = replacement
+        verifier = llm_meta.verifier if isinstance(llm_meta, _GroundedMeta) else None
+        if verifier is not None:
+            answer, decision = verify_answer(
+                question, answer, sources,
+                lambda system, payload: _review_turn(verifier, system, payload, check_active),
+                check_active,
+            )
+        else:
+            value_error = gate.verify(answer)
+            replacement = value_error or gate.review(question, answer)
+            if replacement:
+                decision = "unsupported_value" if value_error else "unsupported_claim"
+                answer = replacement
+        if decision:
             llm_meta.pop("reasoning", None)
             emit({"type": "tool", "tool_name": "synthesize_answer",
-                  "text": "回答中有未经本轮资料支持的表述，已停止推断", "tokens": 0})
-        elif gate.field and on_reasoning is not None and llm_meta.get("reasoning"):
+                  "text": ("已逐段核对回答并标明未确认的内容" if verifier is not None else
+                           "回答中有未经本轮资料支持的表述，已停止推断"), "tokens": 0})
+        elif (gate.field or verifier is not None) and on_reasoning is not None and llm_meta.get("reasoning"):
             on_reasoning(llm_meta["reasoning"])
     partial = is_truncated(llm_meta.get("finish_reason"))
     notice = "\n\n> 已达到模型输出上限，回答可能不完整。请缩小问题范围后重试。" if partial else ""
@@ -2061,6 +2093,11 @@ def ask_llm(
         answer_parts: list[str] = []
         reason_parts: list[str] = []
         usage_acc: dict[str, int] | None = None
+        emit_reasoning = on_reasoning
+        if isinstance(meta_out, _GroundedMeta):
+            meta_out.verifier = llm if model_tier(llm) == "standard" else None
+            if meta_out.verifier is not None:
+                emit_reasoning = None
 
         if (on_token is not None or on_reasoning is not None) and hasattr(llm, "stream"):
             check_messages(llm, messages)
@@ -2074,15 +2111,15 @@ def ask_llm(
                         native_reason = _chunk_reasoning(chunk)
                         if native_reason:
                             reason_parts.append(native_reason)
-                            if on_reasoning is not None:
-                                on_reasoning(native_reason)
+                            if emit_reasoning is not None:
+                                emit_reasoning(native_reason)
                         raw_delta = _chunk_text(chunk)
                         if raw_delta:
                             ans_delta, tag_reason = parser.feed(raw_delta)
                             if tag_reason:
                                 reason_parts.append(tag_reason)
-                                if on_reasoning is not None:
-                                    on_reasoning(tag_reason)
+                                if emit_reasoning is not None:
+                                    emit_reasoning(tag_reason)
                             if ans_delta:
                                 answer_parts.append(ans_delta)
                                 if on_token is not None:
@@ -2096,8 +2133,8 @@ def ask_llm(
                     ans_tail, tag_reason_tail = parser.flush()
                     if tag_reason_tail:
                         reason_parts.append(tag_reason_tail)
-                        if on_reasoning is not None:
-                            on_reasoning(tag_reason_tail)
+                        if emit_reasoning is not None:
+                            emit_reasoning(tag_reason_tail)
                     if ans_tail:
                         answer_parts.append(ans_tail)
                         if on_token is not None:
@@ -2128,8 +2165,8 @@ def ask_llm(
         native_reason = _chunk_reasoning(response)
         clean_answer, tag_reason = split_think_blocks(raw_content)
         combined_reason = "\n".join(p for p in (native_reason.strip(), tag_reason) if p).strip()
-        if combined_reason and on_reasoning is not None:
-            on_reasoning(combined_reason)
+        if combined_reason and emit_reasoning is not None:
+            emit_reasoning(combined_reason)
         if on_token is not None and clean_answer:
             on_token(clean_answer)
         return clean_answer, combined_reason, _extract_usage_dict(response)

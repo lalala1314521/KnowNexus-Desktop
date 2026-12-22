@@ -24,7 +24,9 @@ from app.memory.repository import (
 )
 from app.memory.embeddings import embed_texts, embed_texts_detailed
 from app.memory.repos import generation_cache_repo
-from app.prompts.graph_gen import GRAPH_GEN_PROMPT
+from app.services import sourced_outline, generation_guards
+from app.services.model_tier import model_tier
+from app.services.sourced_outline import READ as GRAPH_GEN_PROMPT
 from app.services import evidence_context, evidence_selection, generation_cache, question_grounding
 from app.services.chunking import chunk_content, classify_content
 from app.services.llm import (
@@ -42,7 +44,7 @@ from app.services.longtext import (
     map_reduce,
     prepare_book_payload,
 )
-from app.services.token_budget import BudgetExceeded, message_text, model_budget
+from app.services.token_budget import BudgetExceeded, OutputTruncated, message_text, model_budget
 from app.services.mermaid import repair_instruction, validate_mermaid
 from app.services.knowledge_contract import (
     KNOWLEDGE_CONTRACT_VERSION,
@@ -275,7 +277,7 @@ def _invoke_text(llm, prompt: str) -> str:
     try:
         response = invoke_safe(llm, [HumanMessage(content=prompt)], context="graph_gen")
         return message_text(response)
-    except (BudgetExceeded, JobCancelled, JobTimeout):
+    except (BudgetExceeded, OutputTruncated, JobCancelled, JobTimeout):
         raise
     except Exception as exc:
         logger.exception("单次生成 LLM 调用失败: %s", exc)
@@ -283,55 +285,40 @@ def _invoke_text(llm, prompt: str) -> str:
 
 
 def _single_prompt(content: str, directives: str) -> str:
-    prompt = GRAPH_GEN_PROMPT.replace("{content}", content)
-    return prompt + (f"\n\n## 生成约束\n{directives}" if directives else "")
+    return sourced_outline.prompt(content, directives)
 
 
 def _generate_single_shot(content: str, output_format: str, llm, directives: str = "") -> dict:
-    """S 级内容：单次 LLM 调用生成，带 Mermaid 校验 + 1 次重试 + 节点详情兜底。"""
+    """One reading pass. Reject partial JSON and build both views from verified offsets."""
     if len(content) > config.MAX_CONTENT_LENGTH:
         return {"error": "正文超过单次提取上限，请分段生成"}
-    prompt = _single_prompt(content, directives)
-    last_reason = ""
-    output: dict = {}
-    for _attempt in range(2):
-        text = _invoke_text(
-            llm, prompt + (repair_instruction(last_reason) if last_reason else "")
-        )
-        output = _extract_graph_output(text, content)
-        mermaid = output["graph_mermaid"]
-        if not mermaid:
-            break  # 无 Mermaid 时按 markdown 处理，不重试
-        ok, reason = validate_mermaid(mermaid)
-        if ok:
-            break
-        logger.warning("Mermaid 校验失败，重试: %s", reason)
-        last_reason = reason
-        output["graph_mermaid"] = ""
-    # 节点详情兜底：主生成未产出【节点数据】时，用一次轻量调用补全
-    if output.get("graph_mermaid") and not output.get("node_payloads"):
+
+    def read(prompt):
+        text = _invoke_text(llm, prompt)
+        if not text or not text.strip():
+            return None
+        text = text.strip()
+        if text.startswith("```") and text.endswith("```"):
+            text = text[3:-3].strip().removeprefix("json").strip()
         try:
-            enrich_llm = llm if llm is not None else get_fast_llm()
-        except Exception:
-            enrich_llm = llm
-        enriched = _enrich_node_payloads(output["graph_mermaid"], content, enrich_llm)
-        if enriched:
-            output["node_payloads"] = enriched
-            logger.info("节点详情兜底补全 %d 节点", len(json.loads(enriched)))
-    contract = output.get("knowledge_contract") or {}
-    if not contract.get("nodes") and output.get("node_payloads"):
-        output["knowledge_contract"] = _extract_knowledge_contract(
-            text, output["node_payloads"],
-        )
-    contract = output.get("knowledge_contract")
-    if isinstance(contract, dict):
-        restored = evidence_context.restore_single_contract(contract, content)
-        output["knowledge_contract"] = question_grounding.check_single(restored, content, llm=llm)
-    if output_format == "mermaid":
-        output["graph_markdown"] = ""
-    elif output_format == "markdown":
-        output["graph_mermaid"] = ""
-    return output
+            return json.loads(text)
+        except (ValueError, RecursionError):
+            # Older providers sometimes wrap a complete contract in section markers.
+            # Read only its evidence-bound data. Never accept generated views or edges.
+            return _extract_knowledge_contract(text) if "【知识合同】" in text else {}
+
+    result = sourced_outline.generate(
+        content, [{"text": content, "char_start": 0}], directives, model_budget(llm), read, single=True,
+    )
+    if result.get("error"):
+        return {"error": get_last_llm_error() or result["error"]}
+    return {
+        "graph_mermaid": result["mermaid"] if output_format != "markdown" else "",
+        "graph_markdown": result["markdown"] if output_format != "mermaid" else "",
+        "node_payloads": json.dumps(result["node_payloads"], ensure_ascii=False),
+        "knowledge_contract": result["knowledge_contract"],
+        "long_text_report": result["report"],
+    }
 
 
 def _enrich_node_payloads(mermaid: str, content: str, llm) -> str:
@@ -415,7 +402,8 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
             nodes,
             llm=llm,
             include_source_endpoints=True,
-            require_explicit_type_cue=False,
+            require_explicit_type_cue=model_tier(llm) == "standard",
+            strict_direction=model_tier(llm) == "standard",
         )
     except (JobTimeout, Exception) as exc:
         logger.warning("源文关系候选生成失败，保留原候选待审核: %s", exc)
@@ -534,6 +522,26 @@ def _generation_pipeline_fingerprint() -> str | None:
             _extract_graph_output,
             _single_prompt,
             _generate_single_shot,
+            sourced_outline.generate,
+            _directives,
+            sourced_outline.prompt,
+            sourced_outline._merge_prompt,
+            sourced_outline.frames,
+            sourced_outline._plain,
+            sourced_outline._label,
+            sourced_outline.distinct,
+            relation_service._strict_source_direction,
+            relation_service._matches_strict_endpoint,
+            sourced_outline.align,
+            sourced_outline._citations,
+            sourced_outline._ordered,
+            sourced_outline._reduce,
+            sourced_outline.protect,
+            sourced_outline.protected_spans,
+            sourced_outline.render,
+            generation_guards.is_placeholder,
+            generation_guards.normalize_order,
+            model_tier,
             extraction_chunks,
             hierarchical_reduce.candidates,
             hierarchical_reduce.distinct_evidence,
@@ -651,7 +659,7 @@ def _generation_pipeline_fingerprint() -> str | None:
                 callable_implementation_identity(function).encode("utf-8")
             ).hexdigest()
         policy = {
-            "schema_version": "graph-generation-pipeline/v1",
+            "schema_version": "graph-generation-pipeline/v2",
             "source_structure_revision": source_structure.STRUCTURE_REVISION,
             "knowledge_contract_version": KNOWLEDGE_CONTRACT_VERSION,
             "layered_extraction": [layered_extraction.PROMPT, layered_extraction.REDUCE,
@@ -671,6 +679,10 @@ def _generation_pipeline_fingerprint() -> str | None:
             },
             "prompts": {
                 "graph": GRAPH_GEN_PROMPT,
+                "strict_relations": [relation_service._DIRECTION_FORMS, relation_service._DIRECTION_QUALIFIER.pattern],
+                "placeholders": sorted(generation_guards._PLACEHOLDERS),
+                "reading": [sourced_outline.READ, sourced_outline.MERGE, generation_guards.MAX_OUTLINE_POINTS],
+                "conditions": [sourced_outline._ARTICLE.pattern, sourced_outline._LIMIT.pattern],
                 "select": hierarchical_reduce.SELECT,
                 "max_rows": hierarchical_reduce.MAX_ROWS,
                 "longtext_map": longtext_service._MAP_PROMPT,
@@ -717,11 +729,11 @@ def _embedding_groups(result: dict) -> list[list[dict]]:
     return groups
 
 
-def _chunk_spans_match(chunks: object, source_text: str, llm=None) -> bool:
+def _chunk_spans_match(chunks: object, source_text: str, llm=None, directives="") -> bool:
     """Match canonical chunks; their offsets are metadata, not source-span proof."""
     if not isinstance(chunks, list) or not chunks:
         return False
-    expected_chunks = extraction_chunks(source_text, llm)
+    expected_chunks = extraction_chunks(source_text, llm, directives)
     if len(chunks) != len(expected_chunks):
         return False
     for index, (chunk, expected) in enumerate(zip(chunks, expected_chunks)):
@@ -773,6 +785,7 @@ def _revalidate_cache_result(
     *,
     require_embeddings: bool = True,
     llm=None,
+    directives: str = "",
 ) -> tuple[dict | None, str]:
     """Check artifact shape and rebind every evidence span to current input."""
     if not isinstance(result, dict) or result.get("error") or result.get("partial"):
@@ -817,7 +830,7 @@ def _revalidate_cache_result(
             return None, "node_payload_shape_invalid"
         if tier == "M":
             chunks = snapshot.get("long_text_chunks")
-            if not _chunk_spans_match(chunks, content, llm):
+            if not _chunk_spans_match(chunks, content, llm, directives):
                 return None, "long_text_chunk_shape_invalid"
     elif tier == "L":
         from app.services.chunking import detect_chapters, select_chapters
@@ -865,7 +878,7 @@ def _revalidate_cache_result(
             if not chapter_mermaid and not chapter_markdown.strip():
                 return None, f"chapter_{index + 1}_graph_output_empty"
             chapter_chunks = chapter.get("chunks")
-            if not _chunk_spans_match(chapter_chunks, chapter["text"], llm):
+            if not _chunk_spans_match(chapter_chunks, chapter["text"], llm, directives):
                 return None, "chapter_chunk_shape_invalid"
     else:
         return None, "long_text_tier_invalid"
@@ -935,6 +948,18 @@ def _refresh_cached_embeddings(result: dict) -> str:
     return "available"
 
 
+def _directives(learning_goal, generation_depth, supplementary_info):
+    directives: list[str] = []
+    if learning_goal:
+        directives.append(f"学习目标：{learning_goal}")
+    if generation_depth:
+        directives.append(f"展开深度：{generation_depth}")
+    if supplementary_info:
+        directives.append(f"联网搜索补充信息：{supplementary_info}")
+
+    return "；".join(directives)
+
+
 def _generate_graph_fields_impl(
     content: str,
     output_format: str = "both",
@@ -950,14 +975,7 @@ def _generate_graph_fields_impl(
     content = content or ""
     if not content.strip():
         return {"error": "没有可解析的内容"}
-    directives: list[str] = []
-    if learning_goal:
-        directives.append(f"学习目标：{learning_goal}")
-    if generation_depth:
-        directives.append(f"展开深度：{generation_depth}")
-    if supplementary_info:
-        directives.append(f"联网搜索补充信息：{supplementary_info}")
-
+    directives = _directives(learning_goal, generation_depth, supplementary_info)
     logger.info("generate_graph_fields ~%dtok", estimate_tokens(content))
     clear_last_llm_error()
     depth_norm = (generation_depth or "standard").strip().lower()
@@ -980,10 +998,8 @@ def _generate_graph_fields_impl(
     tier = "L" if selected_chapters else classify_content(content)
     budget = model_budget(current)
     if tier == "S" and current is not None:
-        # S emits Markdown, Mermaid and structured evidence in one response.
-        # A tighter *input* count alone cannot buy more output space. Keep
-        # previously split requests on M and check the active counter too.
-        prompt = _single_prompt(content, "；".join(directives))
+        # Reserve output once. The numbered source and user directives both count.
+        prompt = _single_prompt(content, directives)
         if (len(content) > config.MAX_CONTENT_LENGTH
                 or not budget.conservative().fits(prompt) or not budget.fits(prompt)):
             tier = "M"
@@ -1005,7 +1021,7 @@ def _generate_graph_fields_impl(
 
     result: dict = {}
     if tier == "M":
-        mr = map_reduce(content, llm=current, directives="；".join(directives))
+        mr = map_reduce(content, llm=current, directives=directives)
         mermaid, markdown = mr["mermaid"], mr["markdown"]
         if fmt == "mermaid":
             markdown = ""
@@ -1026,7 +1042,7 @@ def _generate_graph_fields_impl(
     elif tier == "L":
         book = prepare_book_payload(
             content, llm=current, selected_indices=selected_chapters or None,
-            directives="；".join(directives),
+            directives=directives,
         )
         mermaid, markdown = book["mermaid"], book["markdown"]
         if fmt == "mermaid":
@@ -1044,10 +1060,10 @@ def _generate_graph_fields_impl(
             "chapter_payloads": book.get("chapter_payloads", []),
         })
     else:
-        output = _generate_single_shot(content, fmt, current, directives="；".join(directives))
+        output = _generate_single_shot(content, fmt, current, directives=directives)
         result.update(output)
         result.update({
-            "long_text_report": {"tier": "S", "token_budget": budget.report()},
+            "long_text_report": output.get("long_text_report") or {"tier": "S", "token_budget": budget.report()},
             "long_text_tier": "S",
             "long_text_chunks": [],
             "chapter_payloads": [],
@@ -1062,7 +1078,7 @@ def _generate_graph_fields_impl(
         result.get("graph_mermaid", ""), result.get("graph_markdown", ""),
     ):
         return {"error": "模型未返回有效节点，未保存脉络。"}
-    if depth_norm != "overview" and not selected_chapters:
+    if depth_norm != "overview" and not selected_chapters and model_tier(current) == "standard":
         report_job_progress("正在抽取并核验原文关系证据…", progress=76)
         _generate_source_bound_relation_candidates(result, content, fast_current)
     else:
@@ -1072,9 +1088,11 @@ def _generate_graph_fields_impl(
             {**relation, "review_status": "pending"}
             for relation in contract.get("relations", []) if isinstance(relation, dict)
         ]
+        if depth_norm != "overview" and not selected_chapters:
+            contract["relation_generation"] = {"status": "completed", "strategy": "compact_evidence_only"}
         result["knowledge_contract"] = contract
         report_job_progress("已完成所选内容的核心提取，准备保存…", progress=84)
-    # 统一 Mermaid 校验（S 级已带重试；此处为 M/L 级与降级路径补记日志）
+    # 所有层级统一校验程序渲染的 Mermaid。
     mermaid = result.get("graph_mermaid") or ""
     if mermaid:
         valid, reason = validate_mermaid(mermaid)
@@ -1101,6 +1119,7 @@ def _generate_graph_fields_with_cache(
     key_reason: str,
     database_path: str,
 ) -> dict:
+    directives = _directives(learning_goal, generation_depth, supplementary_info)
     cache_read_ok = False
     cache_read_reason = ""
     invalid_entry = False
@@ -1116,6 +1135,7 @@ def _generate_graph_fields_with_cache(
             cached_result = generation_cache.decode_result(entry)
             validated, invalid_reason = _revalidate_cache_result(
                 cached_result, content, selected_chapters, require_embeddings=False, llm=llm,
+                directives=directives,
             )
             if validated is not None:
                 try:
@@ -1161,7 +1181,7 @@ def _generate_graph_fields_with_cache(
         return result
 
     reusable, reuse_reason = _revalidate_cache_result(
-        result, content, selected_chapters, require_embeddings=False, llm=llm,
+        result, content, selected_chapters, require_embeddings=False, llm=llm, directives=directives,
     )
     if reusable is None:
         result["generation_cache"] = {"status": "bypass", "reason": reuse_reason}
