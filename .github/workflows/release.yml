@@ -93,7 +93,7 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **全新 Apple macOS Tahoe 26 液态玻璃界面体系**：重构全站 12 个路由与桌面外壳为统一 4 级材质架构（底幕 / 纸面 / 常驻导航玻璃 / 瞬态折射玻璃），全部组件规则隔离入 `@layer components`；升级悬浮圆角玻璃侧栏（单色高对比图标 + 弹簧滑行激活囊）、Finder 单行融合工具栏与 3D 磨砂玻璃文件夹、纯 React 响应式泪滴菜单、Apple Notes 纯净三栏纸面与 System Settings 分组设置面板；首屏入口 CSS 压降至 `54.19 KiB`（远低于 `60 KiB` 红线）。
+          - **原生桌面液态玻璃界面体系**：重构全站 12 个路由与无边框桌面外壳为统一 4 级材质架构（底幕 / 纸面 / 常驻导航玻璃 / 瞬态折射玻璃），全部组件规则隔离入 `@layer components`；升级悬浮圆角玻璃侧栏（单色高对比图标 + 弹簧滑行激活囊）、单行分组胶囊工具栏与 3D 磨砂玻璃文件夹、纯 React 响应式泪滴菜单、纯净三栏写作纸面与圆角分组设置面板；首屏入口 CSS 压降至 `54.19 KiB`（远低于 `60 KiB` 红线）。
           - **模型能力分级单合同生成与问答逐段事实核验**：自动识别 `compact`（本地小模型）与 `standard`（主流云端/强模型）分档（支持 `LLM_CAPABILITY_TIER` 覆写），全模型统一单 JSON 合同由 Python 确定性渲染 Markdown / Mermaid 彻底消除 S 级 2,048 输出截断，补齐零基编号归一化、占位语拦截与长法规限定条件保真；强模型默认启用独立关系抽取（核对原文方向）与逐段语义核验 + 数值复算 + 失败局部隔离。
           - **全文检索真实分页与深度摘要清洗**：检索页接入 `offset + limit` 增量「加载更多」让全部命中可访问；前后端双保险清洗截断 URL 编码碎片、残缺 CDN 路径、尾部 `###`、GitHub `[!NOTE]`、反斜杠转义与相邻重复句，同时保持精准高亮坐标。
           - **白板、星图、首页星环与 AI 伴读深度打磨**：
@@ -108,14 +108,14 @@ jobs:
 
           ### English Highlights
 
-          - **macOS Tahoe 26 Liquid Glass UI Architecture**: Rebuilt all 12 workspace routes and the frameless desktop shell around a unified 4-tier material system inside `@layer components`—featuring a floating monochrome glass sidebar with spring-gliding active pill, single-row Finder-style grouped toolbars with 3D frosted folders, pure-React liquid teardrop menus, Apple Notes paper layout, and System Settings inset cards, keeping first-load entry CSS at `54.19 KiB` (`< 60 KiB` budget).
+          - **Native Desktop Liquid Glass UI Architecture**: Rebuilt all 12 workspace routes and the frameless desktop shell around a unified 4-tier material system inside `@layer components`—featuring a floating monochrome glass sidebar with spring-gliding active pill, single-row grouped pill toolbars with 3D frosted folders, pure-React liquid teardrop menus, serene three-pane writing paper, and rounded inset settings panels, keeping first-load entry CSS at `54.19 KiB` (`< 60 KiB` budget).
           - **Model-Tiered Single-Contract Generation & Isolated Paragraph Fact Verification**: Added automatic `compact` vs. `standard` capability tiering (`LLM_CAPABILITY_TIER` override supported), deterministic Python Markdown/Mermaid rendering from a single JSON contract to eliminate S-tier 2,048-token truncation, zero-based index normalization, placeholder rejection, and long-document qualifier preservation; `standard` models enable independent grounded relation extraction and per-paragraph semantic + numeric verification with failure isolation.
           - **Full-Text Search Pagination & Deep Snippet Cleaning**: Wired `offset + limit` "Load More" pagination so every search match is reachable, and added dual backend/frontend cleaning for truncated percent-encoded URL fragments, trailing `###`, callout tokens, backslash escapes, and adjacent duplicate sentences while preserving exact highlight ranges.
           - **Whiteboard, Concept Galaxy, Home Orbit & AI Companion Polish**:
             - **Whiteboard Source Drawer**: Precise container `scrollTop` scrolling with viewport verification and layout/image retry guards;
             - **Concept Galaxy**: Stripped internal `claim-*` audit text and false-positive warning badges in list view, added zoom-adaptive label collision gating, and eliminated per-frame `afterRender` layout reflows;
             - **Home Orbit Ring**: 4-tier container-width density with pairwise AABB repulsion (zero overlap from 1360×860 to 2560×1392) and cached geometry for zero per-frame layout thrashing;
-            - **AI Companion & Notes**: Full-width history titles with hover overlay actions, collapsible cleaned citation pills, and decluttered Apple Notes floating controls;
+            - **AI Companion & Notes**: Full-width history titles with hover overlay actions, collapsible cleaned citation pills, and decluttered floating writing controls;
             - **Platform Native Consistency & Accessibility**: Platform-native shortcuts (`Ctrl+K` / `Ctrl+Shift+N` on Windows), Windows UIA accessibility fixes for `DropdownMenu` (`modal={false}`) and `LiquidTeardropMenu` keyboard navigation, clear destructive hierarchy in Trash, and responsive wide-screen layouts.
           - **Storage & Generation Reliability**: Fixed vector index restart persistence, whiteboard archive cleanup, deletion leftovers, token budget accuracy, long-document generation windows, and interrupted job recovery.
           '@
