@@ -118,24 +118,14 @@ def list_all_source_annotations(*, limit: int | None = None) -> list[dict[str, A
     """查询全部未软删除的资料批注，按最近更新与创建时间倒序返回。"""
     conn = get_connection()
     try:
-        if limit is not None:
-            rows = conn.execute(
-                """SELECT id, source_id, source_version_id, quote, note, color,
-                          char_start, char_end, page, rects_json, created_at, updated_at
-                   FROM source_annotations
-                   WHERE deleted_at IS NULL
-                   ORDER BY updated_at DESC, created_at DESC, id DESC
-                   LIMIT ?""",
-                (int(limit),),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """SELECT id, source_id, source_version_id, quote, note, color,
-                          char_start, char_end, page, rects_json, created_at, updated_at
-                   FROM source_annotations
-                   WHERE deleted_at IS NULL
-                   ORDER BY updated_at DESC, created_at DESC, id DESC"""
-            ).fetchall()
+        rows = conn.execute(
+            """SELECT a.id, a.source_id, a.source_version_id, a.quote, a.note, a.color,
+                      a.char_start, a.char_end, a.page, a.rects_json, a.created_at, a.updated_at
+               FROM source_annotations a JOIN source_documents d ON d.id = a.source_id
+               WHERE a.deleted_at IS NULL AND d.deleted_at IS NULL
+               ORDER BY a.updated_at DESC, a.created_at DESC, a.id DESC LIMIT ?""",
+            (int(limit) if limit is not None else -1,),
+        ).fetchall()
         return [_row_to_dict(row) for row in rows]
     finally:
         conn.close()
@@ -181,7 +171,8 @@ def get_source_annotation(annotation_id: str) -> dict[str, Any] | None:
             """SELECT id, source_id, source_version_id, quote, note, color,
                       char_start, char_end, page, rects_json, created_at, updated_at
                FROM source_annotations
-               WHERE id = ? AND deleted_at IS NULL""",
+               WHERE id = ? AND deleted_at IS NULL
+                 AND source_id IN (SELECT id FROM source_documents WHERE deleted_at IS NULL)""",
             (annotation_id,),
         ).fetchone()
         return _row_to_dict(row) if row else None
@@ -216,6 +207,12 @@ def create_source_annotation(
 
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute(
+            """SELECT 1 FROM source_documents d JOIN source_versions v ON v.source_id = d.id
+               WHERE d.id = ? AND v.id = ? AND d.deleted_at IS NULL""", (source_id, source_version_id),
+        ).fetchone():
+            raise ValueError("资料不存在或版本不匹配")
         conn.execute(
             """INSERT INTO source_annotations
                    (id, source_id, source_version_id, quote, note, color,
@@ -284,7 +281,8 @@ def update_source_annotation(
     conn = get_connection()
     try:
         cursor = conn.execute(
-            f"UPDATE source_annotations SET {', '.join(updates)} WHERE id = ? AND deleted_at IS NULL",
+            f"""UPDATE source_annotations SET {', '.join(updates)} WHERE id = ? AND deleted_at IS NULL
+                AND source_id IN (SELECT id FROM source_documents WHERE deleted_at IS NULL)""",
             params,
         )
         if cursor.rowcount == 0:
@@ -311,7 +309,8 @@ def delete_source_annotation(annotation_id: str, *, source_id: str | None = None
         if source_id:
             cursor = conn.execute(
                 """UPDATE source_annotations SET deleted_at = ?, updated_at = ?
-                   WHERE id = ? AND source_id = ? AND deleted_at IS NULL""",
+                   WHERE id = ? AND source_id = ? AND deleted_at IS NULL
+                     AND source_id IN (SELECT id FROM source_documents WHERE deleted_at IS NULL)""",
                 (_now(), _now(), annotation_id, source_id),
             )
         else:
@@ -335,7 +334,8 @@ def restore_source_annotation(annotation_id: str) -> bool:
     try:
         cursor = conn.execute(
             """UPDATE source_annotations SET deleted_at = NULL, updated_at = ?
-               WHERE id = ? AND deleted_at IS NOT NULL""",
+               WHERE id = ? AND deleted_at IS NOT NULL
+                 AND source_id IN (SELECT id FROM source_documents WHERE deleted_at IS NULL)""",
             (_now(), annotation_id),
         )
         if cursor.rowcount > 0:
@@ -397,12 +397,14 @@ def purge_source_annotation(annotation_id: str) -> bool:
         conn.close()
 
 
-def purge_expired_source_annotations(cutoff_iso: str) -> int:
+def purge_expired_source_annotations(cutoff_iso: str | None) -> int:
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        # An explicit empty-trash request has no age cutoff.
+        condition = "deleted_at IS NOT NULL AND (? IS NULL OR datetime(deleted_at) < datetime(?))"
         rows = conn.execute(
-            "SELECT id FROM source_annotations WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            (cutoff_iso,),
+            f"SELECT id FROM source_annotations WHERE {condition}", (cutoff_iso, cutoff_iso),
         ).fetchall()
         for row in rows:
             conn.execute(
@@ -417,8 +419,7 @@ def purge_expired_source_annotations(cutoff_iso: str) -> int:
             )
             delete_workspace_fts(conn, "annotation", str(row["id"]))
         cursor = conn.execute(
-            "DELETE FROM source_annotations WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            (cutoff_iso,),
+            f"DELETE FROM source_annotations WHERE {condition}", (cutoff_iso, cutoff_iso),
         )
         conn.commit()
         return int(cursor.rowcount)
@@ -466,7 +467,7 @@ def search_source_annotations(
                      ON m.scope_id = ? AND m.source_version_id = a.source_version_id
                    JOIN source_documents d ON d.id = a.source_id
                    JOIN source_versions v ON v.id = a.source_version_id
-                   WHERE a.deleted_at IS NULL
+                   WHERE a.deleted_at IS NULL AND d.deleted_at IS NULL
                    ORDER BY a.updated_at DESC
                    LIMIT 200""",
                 (source_scope_id,),
@@ -481,7 +482,7 @@ def search_source_annotations(
                     JOIN source_documents d ON d.id = a.source_id
                     JOIN source_versions v ON v.id = a.source_version_id
                     WHERE a.source_version_id IN ({placeholders})
-                      AND a.deleted_at IS NULL
+                      AND a.deleted_at IS NULL AND d.deleted_at IS NULL
                     ORDER BY a.updated_at DESC
                     LIMIT 200""",
                 tuple(source_version_ids),

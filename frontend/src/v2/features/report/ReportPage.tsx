@@ -27,6 +27,7 @@ import {
   useWeeklyReportQuery,
 } from "../../api/queries";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { ExLibrisSeal } from "../../components/tactile";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import {
@@ -160,6 +161,7 @@ export default function ReportPage() {
   const [previewPoster, setPreviewPoster] = useState<RenderedPoster | null>(null);
   const [editingExId, setEditingExId] = useState<string | null>(null);
   const [editingExDraft, setEditingExDraft] = useState("");
+  const [scrolled, setScrolled] = useState(false);
 
   const sourceById = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
 
@@ -511,12 +513,13 @@ export default function ReportPage() {
 
   return (
     <TooltipProvider>
-      <div className="flex flex-col h-full min-h-0">
+      <div className="flex flex-col h-full min-h-0 bg-[var(--bg-surface)]">
         {/* Unified Desktop Page Header */}
         <DesktopPageHeader
           title="统计与导出"
           subtitle={report?.week_end ? `截至 ${report.week_end}` : undefined}
           backTo="/"
+          scrolled={scrolled}
           center={
             <AnimatedTabs
               value={String(range)}
@@ -533,7 +536,7 @@ export default function ReportPage() {
             <>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button size="sm" variant="outline" disabled={!report}>
+                  <Button size="sm" variant="secondary" disabled={!report}>
                     <Download className="h-3.5 w-3.5" />
                     导出
                   </Button>
@@ -569,7 +572,13 @@ export default function ReportPage() {
           }
         />
 
-      <div className="flex-1 overflow-y-auto px-5 sm:px-8 py-6 sm:py-8">
+      <div
+        className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-8 py-6 sm:py-8"
+        onScroll={(e) => {
+          const next = e.currentTarget.scrollTop > 8;
+          setScrolled((prev) => (prev === next ? prev : next));
+        }}
+      >
         {isLoading ? (
           <div className="py-16 flex items-center justify-center gap-2 text-sm text-[var(--ink-muted)]">
             <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
@@ -589,7 +598,7 @@ export default function ReportPage() {
         ) : (
           <div style={{ maxWidth: 1440 }} className="mx-auto space-y-5">
             {/* Editorial Weekly Magazine Masthead with Delicate Watercolor Wash */}
-            <section className="relative overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 sm:p-7 space-y-5 shadow-xs">
+            <section className="v2-report-card relative overflow-hidden p-6 sm:p-7 space-y-5">
               <div className="absolute inset-0 pointer-events-none">
                 <WatercolorHeroWash tone="report" />
               </div>
@@ -647,7 +656,7 @@ export default function ReportPage() {
             {/* Adaptive 2-Column Bento Row: 90-Day Time Capsule + Multi-Metric Activity Chart */}
             <div className="v2-report-bento">
               {/* Interactive 90-Day Footprint Heatmap */}
-              <section className="v2-report-bento-main v2-section-group p-5 sm:p-6 flex flex-col justify-between gap-4">
+              <section className="v2-report-bento-main v2-report-card p-5 sm:p-6 flex flex-col justify-between gap-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">
@@ -658,18 +667,12 @@ export default function ReportPage() {
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)] tabular-nums">
-                    {heatmap.streak > 0 ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--warm-soft)] text-[var(--warm)] font-medium">
-                        <Flame className="h-3 w-3" />
-                        连续 {heatmap.streak} 天
-                      </span>
-                    ) : null}
                     {heatmapMeta.activeCells.length > 1 ? (
                       <button
                         type="button"
                         onClick={handleWanderRandomDay}
                         title="随机抽选一个有学习足迹的日子重温"
-                        className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
+                        className="v2-pressable inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent)] text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
                       >
                         <Sparkles className="h-3 w-3" />
                         随机漫游
@@ -833,14 +836,14 @@ export default function ReportPage() {
                                 ? `/sources/${encodeURIComponent(src.id)}?version_id=${encodeURIComponent(src.latest_version_id)}`
                                 : `/sources/${encodeURIComponent(src.id)}`
                             }
-                            className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
+                            className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] hover:text-[var(--accent)] transition-colors"
                           >
                             <BookOpen className="h-3 w-3 text-[var(--warm)]" />
                             <span className="v2-report-chip-label">{cleanDisplayTitle(src.title || src.source_name)}</span>
                           </Link>
                         ))}
                         {dayFootprint.daySources.length > 8 ? (
-                          <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-muted)] tabular-nums">
+                          <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs text-[var(--ink-muted)] tabular-nums">
                             +{dayFootprint.daySources.length - 8} 份
                           </span>
                         ) : null}
@@ -848,7 +851,7 @@ export default function ReportPage() {
                           <Link
                             key={g.id}
                             to={buildKnowledgeHref({ graph: g.id })}
-                            className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
+                            className="v2-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] hover:text-[var(--accent)] transition-colors"
                           >
                             <GitBranch className="h-3 w-3 text-[var(--accent)]" />
                             <span className="v2-report-chip-label">{cleanDisplayTitle(g.title)}</span>
@@ -861,7 +864,7 @@ export default function ReportPage() {
               </section>
 
               {/* Multi-Metric Activity Chart */}
-              <section className="v2-report-bento-side v2-section-group p-5 sm:p-6 flex flex-col justify-between gap-4">
+              <section className="v2-report-bento-side v2-report-card overflow-visible p-5 sm:p-6 flex flex-col justify-between gap-4">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)] tabular-nums">
@@ -878,32 +881,16 @@ export default function ReportPage() {
                       ) : null}
                     </div>
                   </div>
-                  <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setChartMode("reading")}
-                      className={cn(
-                        "px-2 py-1 rounded-md transition-colors",
-                        resolvedChartMode === "reading"
-                          ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
-                      )}
-                    >
-                      研读与收录
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setChartMode("knowledge")}
-                      className={cn(
-                        "px-2 py-1 rounded-md transition-colors",
-                        resolvedChartMode === "knowledge"
-                          ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
-                      )}
-                    >
-                      概念与连线
-                    </button>
-                  </div>
+                  <AnimatedTabs
+                    nested
+                    value={resolvedChartMode}
+                    onValueChange={setChartMode}
+                    ariaLabel="切换图表指标"
+                    items={[
+                      { value: "reading", label: "研读与收录" },
+                      { value: "knowledge", label: "概念与连线" },
+                    ]}
+                  />
                 </div>
 
                 {enrichedDays.length > 0 ? (
@@ -946,7 +933,7 @@ export default function ReportPage() {
             {/* Adaptive 3-Column Bottom Row: Domains + Recent Boards + Milestones */}
             <div className="v2-report-bottom">
               {/* Active Domains */}
-              <section className="v2-section-group p-5 sm:p-6 space-y-4">
+              <section className="v2-report-card p-5 sm:p-6 space-y-4">
                 <div className="flex items-center justify-between">
                   <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">活跃领域版图</h2>
                   <Link to="/galaxy" className="text-xs font-medium text-[var(--accent)] hover:underline">
@@ -977,7 +964,7 @@ export default function ReportPage() {
                                 {formatNum(count)} 个概念
                               </span>
                             </div>
-                            <div className="h-2 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                            <div className="h-2 w-full rounded-full bg-[var(--glass-track)] overflow-hidden">
                               <div
                                 className="h-full rounded-full bg-[var(--accent)]"
                                 style={{ width: `${widthPct}%` }}
@@ -992,7 +979,7 @@ export default function ReportPage() {
               </section>
 
               {/* Recent Knowledge Boards */}
-              <section className="v2-section-group p-5 sm:p-6 space-y-3">
+              <section className="v2-report-card p-5 sm:p-6 space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">近期沉淀白板</h2>
                   <Link to="/knowledge" className="text-xs font-medium text-[var(--accent)] hover:underline">
@@ -1009,16 +996,18 @@ export default function ReportPage() {
                 ) : (
                   <ul className="divide-y divide-[var(--border-default)]">
                     {graphs.slice(0, 6).map((g) => (
-                      <li key={g.id} className="py-2.5 flex items-center justify-between gap-2">
+                      <li key={g.id} className="py-1 first:pt-0 last:pb-0">
                         <Link
                           to={buildKnowledgeHref({ graph: g.id })}
-                          className="text-sm font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] truncate"
+                          className="flex items-center justify-between gap-2 px-2.5 py-2 -mx-2.5 rounded-xl hover:bg-[var(--bg-hover)] transition-colors group"
                         >
-                          {cleanDisplayTitle(g.title)}
+                          <span className="text-sm font-medium text-[var(--ink-primary)] group-hover:text-[var(--accent)] truncate transition-colors">
+                            {cleanDisplayTitle(g.title)}
+                          </span>
+                          <span className="text-xs tabular-nums text-[var(--ink-muted)] shrink-0">
+                            {formatShortDate(g.updated_at || g.created_at)}
+                          </span>
                         </Link>
-                        <span className="text-xs tabular-nums text-[var(--ink-muted)] shrink-0">
-                          {formatShortDate(g.updated_at || g.created_at)}
-                        </span>
                       </li>
                     ))}
                   </ul>
@@ -1027,7 +1016,7 @@ export default function ReportPage() {
 
               {/* Ex-Libris Stamp Achievements */}
               {achievements.length > 0 ? (
-                <section className="v2-report-milestones v2-section-group p-5 sm:p-6 space-y-3.5">
+                <section className="v2-report-milestones v2-report-card p-5 sm:p-6 space-y-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Award className="h-4 w-4 text-[var(--warm)]" />
@@ -1073,7 +1062,7 @@ export default function ReportPage() {
                                 {ach.unlocked ? "藏书票已收藏 · 点击重印" : `进度 ${pct}%`}
                               </p>
                               {!ach.unlocked ? (
-                                <div className="mt-1 h-1 w-24 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                                <div className="mt-1 h-1 w-24 rounded-full bg-[var(--glass-track)] overflow-hidden">
                                   <div
                                     className="h-full rounded-full bg-[var(--warm)]"
                                     style={{ width: `${Math.max(4, pct)}%` }}
@@ -1084,8 +1073,9 @@ export default function ReportPage() {
                           </div>
                           {ach.unlocked ? (
                             <span
+                              data-size="sm"
                               data-stamping={isStamping ? "true" : "false"}
-                              className="v2-exlibris-seal shrink-0"
+                              className="kn-exlibris-seal v2-report-stamp shrink-0"
                             >
                               {isStamping ? <span className="v2-exlibris-bloom" aria-hidden="true" /> : null}
                               已落印
@@ -1099,14 +1089,14 @@ export default function ReportPage() {
               ) : null}
             </div>
             {/* Collected Reading Ex-Libris Album (Real Stamped Books + Reflections + PNG Export) */}
-            <section id="exlibris" className="v2-section-group p-5 sm:p-6 space-y-4">
+            <section id="exlibris" className="v2-report-card p-5 sm:p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Stamp className="h-4 w-4 text-[var(--warm)]" />
                   <h2 className="reader-serif text-base font-semibold text-[var(--ink-primary)]">
                     我的藏书票印册
                   </h2>
-                  <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-muted)] tabular-nums">
+                  <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs text-[var(--ink-muted)] tabular-nums">
                     已收藏 {exLibrisList.length} 枚
                   </span>
                 </div>
@@ -1116,7 +1106,7 @@ export default function ReportPage() {
               </div>
 
               {exLibrisList.length === 0 ? (
-                <div className="py-7 px-4 rounded-2xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-col items-center text-center gap-2.5">
+                <div className="py-7 px-4 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] flex flex-col items-center text-center gap-2.5">
                   <span className="h-10 w-10 rounded-full bg-[var(--warm-soft)] text-[var(--warm)] inline-flex items-center justify-center">
                     <Stamp className="h-5 w-5" />
                   </span>
@@ -1156,10 +1146,16 @@ export default function ReportPage() {
                             className="v2-wc-strip"
                           />
                           <div className="absolute inset-x-3 top-2.5 flex items-center justify-between gap-2">
-                            <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-[10px] font-mono tracking-wider text-[var(--ink-secondary)]">
+                            <span className="v2-exlibris-date-pill">
                               EX LIBRIS · {formatShortDate(entry.stampedAt)}
                             </span>
-                            <span className="v2-exlibris-seal">已落印</span>
+                            <ExLibrisSeal
+                              reflection={entry.reflection}
+                              stampedAt={entry.stampedAt}
+                              tooltip="点击预览并导出实体藏书票海报"
+                              size="sm"
+                              onClick={() => void handleExportExLibrisPoster(entry)}
+                            />
                           </div>
                         </div>
 

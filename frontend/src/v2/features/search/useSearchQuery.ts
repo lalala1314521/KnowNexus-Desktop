@@ -1,19 +1,28 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../../../api";
 import {
+  SEARCH_PAGE_SIZE,
+  computeNextSearchOffset,
+  mergeSearchPages,
   normalizeSearchTypes,
   type SearchTimeRange,
   type SearchType,
 } from "./searchUtils";
 
 export {
+  SEARCH_MAX_OFFSET,
+  SEARCH_PAGE_SIZE,
   SEARCH_TIME_RANGE_OPTIONS,
   SEARCH_TYPE_LABELS,
   SEARCH_TYPE_ORDER,
+  computeNextSearchOffset,
+  computeRemainingSearchCount,
+  countSearchResponseItems,
   flattenSearchGroups,
   highlightCleanSnippet,
   isSearchType,
+  mergeSearchPages,
   normalizeSearchTypes,
   parseSearchSpaceParam,
   parseSearchTimeRangeParam,
@@ -107,6 +116,73 @@ export function useSearchQuery(
   });
 
   return { ...result, debouncedQuery };
+}
+
+export function useInfiniteSearchQuery(
+  query: string,
+  types: readonly SearchType[] = [],
+  options: UseSearchQueryOptions = {},
+) {
+  const {
+    limit = SEARCH_PAGE_SIZE,
+    enabled = true,
+    spaceId = "",
+    timeRange = "all",
+    titleOnly = false,
+  } = options;
+  const pageSize = Math.max(1, Math.min(Math.floor(limit), 50));
+  const trimmedQuery = query.trim();
+  const debouncedQuery = useDebouncedValue(trimmedQuery, SEARCH_DEBOUNCE_MS).trim();
+  const orderedTypes = normalizeSearchTypes(types);
+  const typesKey = orderedTypes.join(",");
+  const cleanSpaceId = spaceId.trim();
+
+  const result = useInfiniteQuery({
+    queryKey: [
+      "search-infinite",
+      {
+        q: debouncedQuery,
+        types: typesKey,
+        limit: pageSize,
+        spaceId: cleanSpaceId,
+        timeRange,
+        titleOnly,
+      },
+    ] as const,
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) =>
+      api.search(
+        debouncedQuery,
+        {
+          types: orderedTypes,
+          limit: pageSize,
+          offset: pageParam,
+          ...(cleanSpaceId ? { spaceId: cleanSpaceId } : {}),
+          ...(timeRange !== "all" ? { timeRange } : {}),
+          ...(titleOnly ? { titleOnly: true } : {}),
+        },
+        signal,
+      ),
+    getNextPageParam: (lastPage, _allPages, lastPageParam) =>
+      computeNextSearchOffset(lastPage, lastPageParam),
+    enabled: enabled && debouncedQuery.length > 0,
+    staleTime: 30_000,
+    retry: 1,
+    placeholderData: keepPreviousData,
+  });
+
+  const mergedData = useMemo(
+    () => mergeSearchPages(result.data?.pages),
+    [result.data?.pages],
+  );
+  const pagesCount = result.data?.pages.length ?? 0;
+
+  return {
+    ...result,
+    data: mergedData,
+    pagesCount,
+    debouncedQuery,
+  };
 }
 
 function storageOrNull(): Storage | null {

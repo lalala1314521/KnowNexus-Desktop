@@ -46,8 +46,14 @@ import type {
   SystemRuntimeInfo,
 } from "../../../types";
 import { queryKeys, useModelsQuery } from "../../api/queries";
-import { COMMAND_GROUPS, commandsInGroup } from "../../app/commands";
+import { COMMAND_GROUPS, commandsInGroup, formatShortcutKeys } from "../../app/commands";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import {
+  getOpticalTuning,
+  LiquidOpticalSlider,
+  setOpticalTuning,
+  type OpticalTuning,
+} from "../../components/tactile";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
@@ -62,6 +68,7 @@ import {
   copyPlainText,
   desktopBridge,
   desktopRuntimeLabel,
+  isMacPlatform,
   isTauriDesktop,
   openExternalUrl,
   type AppPreferences,
@@ -92,6 +99,52 @@ const SETTINGS_TABS: Array<{ id: SettingsTabId; label: string; icon: typeof KeyR
   { id: "keyboard", label: "键盘", icon: Keyboard },
   { id: "about", label: "关于", icon: Info },
 ];
+
+const QUICK_CAPTURE_SHORTCUT_PRESETS: ReadonlyArray<{
+  id: string;
+  macLabel: string;
+  winLabel: string;
+}> = [
+  { id: "CmdOrCtrl+Shift+N", macLabel: "⌘⇧N", winLabel: "Ctrl+Shift+N" },
+  { id: "Alt+Space", macLabel: "⌥Space", winLabel: "Alt+Space" },
+  { id: "CmdOrCtrl+Alt+N", macLabel: "⌘⌥N", winLabel: "Ctrl+Alt+N" },
+];
+
+function formatAcceleratorLabel(accelerator: string, isMac: boolean): string {
+  const trimmed = accelerator.trim();
+  if (!trimmed) return "—";
+  const preset = QUICK_CAPTURE_SHORTCUT_PRESETS.find(
+    (item) => item.id.toLowerCase() === trimmed.toLowerCase(),
+  );
+  if (preset) return isMac ? preset.macLabel : preset.winLabel;
+
+  const tokens = trimmed
+    .split("+")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (
+        lower === "cmdorctrl" ||
+        lower === "cmdorcontrol" ||
+        lower === "commandorcontrol"
+      ) {
+        return isMac ? "⌘" : "Ctrl";
+      }
+      if (lower === "cmd" || lower === "command" || lower === "meta" || lower === "super") {
+        return isMac ? "⌘" : "Ctrl";
+      }
+      if (lower === "ctrl" || lower === "control") return isMac ? "⌃" : "Ctrl";
+      if (lower === "alt" || lower === "option") return isMac ? "⌥" : "Alt";
+      if (lower === "shift") return isMac ? "⇧" : "Shift";
+      if (lower === "escape") return "Esc";
+      if (lower === "space") return "Space";
+      return part.length === 1 ? part.toUpperCase() : part;
+    });
+
+  if (tokens.length === 0) return trimmed;
+  return isMac ? tokens.join("") : tokens.join("+");
+}
 
 function resolveSettingsTab(rawTab: string | null, hash: string): SettingsTabId {
   if (rawTab === "models" || rawTab === "appearance" || rawTab === "data" || rawTab === "keyboard" || rawTab === "about") {
@@ -166,6 +219,7 @@ function formatBackupTime(value?: string | null): string {
 
 export default function SettingsPage() {
   const qc = useQueryClient();
+  const isMac = isMacPlatform();
   const location = useLocation();
   const [params, setParams] = useSearchParams();
   const activeTab = resolveSettingsTab(params.get("tab"), location.hash);
@@ -266,6 +320,17 @@ export default function SettingsPage() {
   const [copyingDiagnostics, setCopyingDiagnostics] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
+  const [opticalTuning, setOpticalTuningState] = useState<OpticalTuning>(() => getOpticalTuning());
+  const [scrolled, setScrolled] = useState(false);
+
+  useEffect(() => {
+    setScrolled(false);
+  }, [activeTab]);
+
+  const updateOpticalParam = (patch: Partial<OpticalTuning>) => {
+    const next = setOpticalTuning(patch);
+    setOpticalTuningState(next);
+  };
 
   const handleCheckUpdate = async () => {
     if (checkingUpdate) return;
@@ -1010,11 +1075,12 @@ export default function SettingsPage() {
 
   return (
     <TooltipProvider>
-      <div className="flex flex-col h-full min-h-0">
+      <div className="flex flex-col h-full min-h-0 bg-[var(--bg-surface)]">
         {/* Unified Desktop Page Header */}
         <DesktopPageHeader
           title="工作台设置"
           backTo="/"
+          scrolled={scrolled}
           actions={
             <Button size="sm" variant="ghost" onClick={() => void refreshModels()} disabled={isFetching}>
               <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
@@ -1050,14 +1116,9 @@ export default function SettingsPage() {
                       );
                     }
                   }}
-                  className={cn(
-                    "v2-pressable inline-flex items-center gap-2 px-3 h-9 rounded-xl text-xs font-medium whitespace-nowrap transition-colors text-left",
-                    active
-                      ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs border border-[var(--border-default)]"
-                      : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                  )}
+                  className="v2-pressable v2-settings-tab"
                 >
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <Icon className="h-4 w-4 shrink-0" />
                   <span>{tab.label}</span>
                 </button>
               );
@@ -1071,21 +1132,25 @@ export default function SettingsPage() {
           id={`settings-panel-${activeTab}`}
           role="tabpanel"
           aria-labelledby={`settings-tab-${activeTab}`}
-          className="v2-tab-panel flex-1 overflow-y-auto px-5 py-6"
+          onScroll={(e) => {
+            const next = e.currentTarget.scrollTop > 8;
+            setScrolled((prev) => (prev === next ? prev : next));
+          }}
+          className="v2-tab-panel flex-1 overflow-y-auto px-5 sm:px-8 py-6 sm:py-7"
         >
-          <div className="max-w-4xl xl:max-w-5xl mx-auto space-y-6">
+          <div className="v2-settings-content mx-auto space-y-6">
             {/* Unknown Mutation Warning */}
             {unknownWarning ? (
               <div
                 role="alert"
-                className="flex items-start gap-3 p-3.5 rounded-2xl bg-[var(--warn-soft)] border border-[var(--warn)] text-sm"
+                className="flex items-start gap-3 px-4 py-3.5 rounded-2xl bg-[var(--warn-soft)] text-sm"
               >
                 <AlertTriangle className="h-4 w-4 text-[var(--warn)] mt-0.5 shrink-0" />
                 <div className="flex-1 text-[var(--ink-primary)]">
                   <p className="font-medium">操作结果尚未确认</p>
                   <p className="mt-0.5 text-[var(--ink-secondary)]">{unknownWarning}</p>
                 </div>
-                <Button size="sm" variant="outline" onClick={() => void refreshModels()}>
+                <Button size="sm" variant="secondary" onClick={() => void refreshModels()}>
                   刷新核对
                 </Button>
               </div>
@@ -1093,16 +1158,16 @@ export default function SettingsPage() {
 
             {/* TAB 1: AI MODELS */}
             {activeTab === "models" ? (
-              <section aria-labelledby="settings-models-heading">
-                <div className="flex items-center justify-between gap-3 mb-3">
+              <section aria-labelledby="settings-models-heading" className="space-y-3.5">
+                <div className="flex items-center justify-between gap-3 px-0.5">
                   <div>
                     <h2
                       id="settings-models-heading"
-                      className="reader-serif text-base font-semibold text-[var(--ink-primary)]"
+                      className="reader-serif text-base font-semibold tracking-tight text-[var(--ink-primary)]"
                     >
                       AI 模型配置
                     </h2>
-                    <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                    <p className="text-xs text-[var(--ink-muted)] mt-1">
                       配置用于伴读问答、脉络提取与理解评估的模型，API Key 仅加密保存在本地服务端。
                     </p>
                   </div>
@@ -1112,7 +1177,7 @@ export default function SettingsPage() {
                   </Button>
                 </div>
 
-                <div className="v2-section-group overflow-hidden">
+                <div className="v2-settings-card overflow-visible">
                   {isLoading ? (
                     <div className="p-8 flex items-center justify-center gap-2 text-sm text-[var(--ink-muted)]">
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -1150,7 +1215,7 @@ export default function SettingsPage() {
                         return (
                           <li
                             key={profile.id}
-                            className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--bg-hover)] transition-colors"
+                            className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--bg-hover)] transition-colors"
                           >
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
@@ -1241,22 +1306,25 @@ export default function SettingsPage() {
             {/* TAB 2: APPEARANCE & READING & LIFECYCLE */}
             {activeTab === "appearance" ? (
               <>
-                <section aria-labelledby="settings-appearance-heading">
-                  <h2
-                    id="settings-appearance-heading"
-                    className="reader-serif text-base font-semibold text-[var(--ink-primary)] mb-3"
-                  >
-                    外观与阅读体验
-                  </h2>
-                  <div className="v2-section-group divide-y divide-[var(--border-default)] overflow-hidden">
-                    <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <section aria-labelledby="settings-appearance-heading" className="space-y-3">
+                  <div className="px-0.5">
+                    <h2
+                      id="settings-appearance-heading"
+                      className="reader-serif text-base font-semibold tracking-tight text-[var(--ink-primary)]"
+                    >
+                      外观与阅读体验
+                    </h2>
+                  </div>
+                  <div className="v2-settings-card divide-y divide-[var(--border-default)] overflow-visible">
+                    <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <p className="text-sm font-medium text-[var(--ink-primary)]">界面主题</p>
-                        <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
                           切换纯净白日、极简深炭或跟随操作系统主题。
                         </p>
                       </div>
                       <AnimatedTabs
+                        nested
                         value={theme}
                         onValueChange={setTheme}
                         ariaLabel="主题模式"
@@ -1271,14 +1339,15 @@ export default function SettingsPage() {
                       />
                     </div>
 
-                    <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <p className="text-sm font-medium text-[var(--ink-primary)]">默认阅读底色</p>
-                        <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
                           同步应用于所有文档阅读器（可随时在浮窗「Aa」中切换）。
                         </p>
                       </div>
                       <AnimatedTabs
+                        nested
                         value={readerPaper}
                         onValueChange={setReaderPaper}
                         ariaLabel="默认阅读底色"
@@ -1296,7 +1365,7 @@ export default function SettingsPage() {
                       />
                     </div>
 
-                    <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                    <div className="px-5 py-4 flex items-center justify-between gap-4">
                       <div>
                         <label
                           htmlFor="v2-reduced-motion"
@@ -1304,7 +1373,7 @@ export default function SettingsPage() {
                         >
                           减少动态效果
                         </label>
-                        <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
                           关闭星环漂浮、弹性搜索与平滑滚动动画，立即生效。
                         </p>
                       </div>
@@ -1314,29 +1383,76 @@ export default function SettingsPage() {
                         onCheckedChange={setReducedMotion}
                       />
                     </div>
+
+                    <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-[var(--ink-primary)]">
+                          液态玻璃折射强度
+                        </p>
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                          调节导航栏、悬浮坞与弹出菜单的光学边缘折射深度（{Math.round(opticalTuning.refractionStrength * 100)}%）。
+                        </p>
+                      </div>
+                      <div className="w-full sm:w-48 shrink-0 overflow-visible">
+                        <LiquidOpticalSlider
+                          ariaLabel="液态玻璃折射强度"
+                          value={opticalTuning.refractionStrength}
+                          min={0.5}
+                          max={1.6}
+                          step={0.05}
+                          ticks={7}
+                          onChange={(v) => updateOpticalParam({ refractionStrength: v })}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-[var(--ink-primary)]">
+                          棱镜色散高光
+                        </p>
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                          控制分段器按压绽放与双文档融合核的光学色散强度（{Math.round(opticalTuning.dispersionStrength * 100)}%）。
+                        </p>
+                      </div>
+                      <div className="w-full sm:w-48 shrink-0 overflow-visible">
+                        <LiquidOpticalSlider
+                          ariaLabel="棱镜色散高光"
+                          value={opticalTuning.dispersionStrength}
+                          min={0}
+                          max={1.5}
+                          step={0.05}
+                          ticks={7}
+                          onChange={(v) => updateOpticalParam({ dispersionStrength: v })}
+                        />
+                      </div>
+                    </div>
                   </div>
                 </section>
 
-                <section aria-labelledby="settings-lifecycle-heading">
-                  <h2
-                    id="settings-lifecycle-heading"
-                    className="reader-serif text-base font-semibold text-[var(--ink-primary)] mb-3"
-                  >
-                    桌面窗口与关闭行为
-                  </h2>
-                  <div className="v2-section-group divide-y divide-[var(--border-default)] overflow-hidden">
-                    <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <section aria-labelledby="settings-lifecycle-heading" className="space-y-3">
+                  <div className="px-0.5">
+                    <h2
+                      id="settings-lifecycle-heading"
+                      className="reader-serif text-base font-semibold tracking-tight text-[var(--ink-primary)]"
+                    >
+                      桌面窗口与关闭行为
+                    </h2>
+                  </div>
+                  <div className="v2-settings-card divide-y divide-[var(--border-default)] overflow-visible">
+                    <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <p className="text-sm font-medium text-[var(--ink-primary)]">关闭窗口时</p>
-                        <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
-                          退出会同时停止本地服务；驻留托盘可继续使用 Ctrl+Shift+N 快速捕获。
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                          退出会同时停止本地服务；驻留托盘可继续使用 {formatAcceleratorLabel("CmdOrCtrl+Shift+N", isMac)} 快速捕获。
                         </p>
                       </div>
                       <AnimatedTabs
+                        nested
                         value={closeAction}
                         onValueChange={(next) => void setCloseAction(next)}
                         ariaLabel="关闭窗口行为"
-                        className={cn("shrink-0", !isTauriDesktop() && "opacity-50")}
+                        className="shrink-0"
                         items={[
                           { value: "quit", label: "退出应用", disabled: !isTauriDesktop() },
                           { value: "tray", label: "驻留托盘", disabled: !isTauriDesktop() },
@@ -1344,16 +1460,16 @@ export default function SettingsPage() {
                       />
                     </div>
 
-                    <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <p className="text-sm font-medium text-[var(--ink-primary)]">立即退出</p>
-                        <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
                           先安全关闭本地服务，再结束应用。请确认当前笔记已保存。
                         </p>
                       </div>
                       <Button
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                         disabled={!isTauriDesktop()}
                         onClick={() => void desktopBridge.app.quit()}
                       >
@@ -1362,12 +1478,12 @@ export default function SettingsPage() {
                       </Button>
                     </div>
 
-                    <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <p className="text-sm font-medium text-[var(--ink-primary)]">
                           工作台状态迁移（Web ↔ 桌面端）
                         </p>
-                        <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
                           导出或导入本地专题、独立笔记、白板叠加层、窗口布局与问答会话。
                         </p>
                       </div>
@@ -1381,7 +1497,7 @@ export default function SettingsPage() {
                         />
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="secondary"
                           disabled={migrating}
                           onClick={() => void handleExportWorkspaceBundle()}
                         >
@@ -1390,7 +1506,7 @@ export default function SettingsPage() {
                         </Button>
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="secondary"
                           disabled={migrating}
                           onClick={() => importBundleRef.current?.click()}
                         >
@@ -1407,20 +1523,20 @@ export default function SettingsPage() {
             {/* TAB 3: DATA, WATCHED VAULTS & BACKUPS */}
             {activeTab === "data" ? (
               <section aria-labelledby="settings-data-heading" className="space-y-4">
-                <div>
+                <div className="px-0.5">
                   <h2
                     id="settings-data-heading"
-                    className="reader-serif text-base font-semibold text-[var(--ink-primary)]"
+                    className="reader-serif text-base font-semibold tracking-tight text-[var(--ink-primary)]"
                   >
                     数据与备份
                   </h2>
-                  <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                  <p className="text-xs text-[var(--ink-muted)] mt-1">
                     管理本地数据库、回收站保留期、已登记本地目录与 SHA-256 联合备份。
                   </p>
                 </div>
 
                 {/* Local Storage Summary */}
-                <div className="v2-section-group overflow-hidden">
+                <div className="v2-settings-card overflow-visible">
                   {systemQuery.isPending ? (
                     <div className="px-4 py-5 flex items-center gap-2 text-sm text-[var(--ink-muted)]">
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -1452,7 +1568,7 @@ export default function SettingsPage() {
                     </div>
                   ) : (
                     <dl className="divide-y divide-[var(--border-default)]">
-                      <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
+                      <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
                         <dt className="text-sm text-[var(--ink-secondary)] shrink-0 flex items-center gap-1.5">
                           <span>数据目录</span>
                           {appPrefs?.customDataDir ? <Badge variant="brand">自定义</Badge> : null}
@@ -1468,7 +1584,7 @@ export default function SettingsPage() {
                           <div className="flex items-center gap-1.5 shrink-0">
                             <Button
                               size="sm"
-                              variant="outline"
+                              variant="secondary"
                               onClick={() => openStorageDirDialog("data")}
                             >
                               <FolderCog className="h-3.5 w-3.5" />
@@ -1489,7 +1605,7 @@ export default function SettingsPage() {
                         </dd>
                       </div>
 
-                      <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <div className="px-5 py-3.5 flex items-center justify-between gap-4">
                         <dt className="text-sm text-[var(--ink-secondary)]">数据库与原件</dt>
                         <dd className="text-sm text-[var(--ink-primary)] tabular-nums">
                           {formatBytes(systemInfo?.database_bytes)}
@@ -1499,10 +1615,11 @@ export default function SettingsPage() {
                         </dd>
                       </div>
 
-                      <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
+                      <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
                         <dt className="text-sm text-[var(--ink-secondary)] shrink-0">回收站保留期</dt>
                         <dd className="flex items-center gap-1.5 flex-wrap sm:justify-end">
                           <AnimatedTabs
+                            nested
                             value={String(trashSettingsQuery.data?.retention_days ?? 30)}
                             onValueChange={(next) => void handleRetentionChange(Number(next))}
                             ariaLabel="回收站保留期"
@@ -1519,7 +1636,7 @@ export default function SettingsPage() {
                         </dd>
                       </div>
 
-                      <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
+                      <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
                         <dt className="text-sm text-[var(--ink-secondary)] shrink-0 flex items-center gap-1.5">
                           <span>日志目录</span>
                           {appPrefs?.customLogDir ? <Badge variant="brand">自定义</Badge> : null}
@@ -1535,7 +1652,7 @@ export default function SettingsPage() {
                           <div className="flex items-center gap-1.5 shrink-0">
                             <Button
                               size="sm"
-                              variant="outline"
+                              variant="secondary"
                               onClick={() => openStorageDirDialog("logs")}
                             >
                               <FolderCog className="h-3.5 w-3.5" />
@@ -1556,7 +1673,7 @@ export default function SettingsPage() {
                         </dd>
                       </div>
 
-                      <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
+                      <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
                         <dt className="text-sm text-[var(--ink-secondary)] shrink-0 flex items-center gap-1.5">
                           <span>备份目录</span>
                           {appPrefs?.customBackupDir ? <Badge variant="brand">自定义</Badge> : null}
@@ -1572,7 +1689,7 @@ export default function SettingsPage() {
                           <div className="flex items-center gap-1.5 shrink-0">
                             <Button
                               size="sm"
-                              variant="outline"
+                              variant="secondary"
                               onClick={() => openStorageDirDialog("backup")}
                             >
                               <FolderCog className="h-3.5 w-3.5" />
@@ -1597,8 +1714,8 @@ export default function SettingsPage() {
                 </div>
 
                 {/* Watched Vaults (WP-12) */}
-                <div className="v2-section-group overflow-hidden">
-                  <div className="px-4 py-3 border-b border-[var(--border-default)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="v2-settings-card overflow-visible">
+                  <div className="px-5 py-3.5 border-b border-[var(--border-default)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-medium text-[var(--ink-primary)]">
                         已登记本地资料目录
@@ -1608,7 +1725,7 @@ export default function SettingsPage() {
                       </p>
                     </div>
                   </div>
-                  <div className="p-4 border-b border-[var(--border-default)] flex flex-col sm:flex-row gap-2">
+                  <div className="px-5 py-3.5 border-b border-[var(--border-default)] flex flex-col sm:flex-row gap-2">
                     <Input
                       value={vaultPathInput}
                       onChange={(e) => setVaultPathInput(e.target.value)}
@@ -1619,7 +1736,7 @@ export default function SettingsPage() {
                       {isTauriDesktop() ? (
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="secondary"
                           disabled={addingVault}
                           onClick={() => void handlePickWatchedVault()}
                         >
@@ -1639,7 +1756,7 @@ export default function SettingsPage() {
                     </div>
                   </div>
                   {watchedVaults.length === 0 ? (
-                    <p className="px-4 py-6 text-center text-xs text-[var(--ink-muted)]">
+                    <p className="px-5 py-6 text-center text-xs text-[var(--ink-muted)]">
                       暂未登记本地资料目录。
                     </p>
                   ) : (
@@ -1647,7 +1764,7 @@ export default function SettingsPage() {
                       {watchedVaults.map((vault) => (
                         <li
                           key={vault.id}
-                          className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-[var(--bg-hover)] transition-colors"
+                          className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-[var(--bg-hover)] transition-colors"
                         >
                           <div className="min-w-0">
                             <code className="text-xs text-[var(--ink-primary)] break-all">
@@ -1693,8 +1810,8 @@ export default function SettingsPage() {
                 </div>
 
                 {/* Backups List */}
-                <div className="v2-section-group overflow-hidden">
-                  <div className="px-4 py-3 border-b border-[var(--border-default)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="v2-settings-card overflow-visible">
+                  <div className="px-5 py-3.5 border-b border-[var(--border-default)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <h3 className="text-sm font-medium text-[var(--ink-primary)]">联合备份列表</h3>
                       {backupsQuery.isFetching ? (
@@ -1768,7 +1885,7 @@ export default function SettingsPage() {
                         return (
                           <li
                             key={backup.id}
-                            className="px-4 py-3.5 flex flex-col gap-2 hover:bg-[var(--bg-hover)] transition-colors"
+                            className="px-5 py-4 flex flex-col gap-2 hover:bg-[var(--bg-hover)] transition-colors"
                           >
                             <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                               <div className="min-w-0">
@@ -1883,7 +2000,7 @@ export default function SettingsPage() {
                     </ul>
                   )}
 
-                  <p className="px-4 py-2.5 border-t border-[var(--border-default)] text-xs text-[var(--ink-muted)]">
+                  <p className="px-5 py-3 border-t border-[var(--border-default)] text-xs text-[var(--ink-muted)]">
                     恢复前必须先通过校验；桌面端会自动停止本地服务、保留当前数据目录副本（data.pre-restore-*），替换失败时自动回滚。
                   </p>
                 </div>
@@ -1893,21 +2010,21 @@ export default function SettingsPage() {
             {/* TAB 4: KEYBOARD SHORTCUTS */}
             {activeTab === "keyboard" ? (
               <section aria-labelledby="settings-keyboard-heading" className="space-y-4">
-                <div>
+                <div className="px-0.5">
                   <h2
                     id="settings-keyboard-heading"
-                    className="reader-serif text-base font-semibold text-[var(--ink-primary)]"
+                    className="reader-serif text-base font-semibold tracking-tight text-[var(--ink-primary)]"
                   >
                     键盘与快捷键
                   </h2>
-                  <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                  <p className="text-xs text-[var(--ink-muted)] mt-1">
                     展示全部内置命令快捷键（只读）；若全局快捷键被系统或其他软件占用，会在此标红提示。
                   </p>
                 </div>
 
                 {/* Global OS Shortcuts Status & Quick-Capture Preset Switcher */}
-                <div className="v2-section-group overflow-hidden">
-                  <div className="px-4 py-3 border-b border-[var(--border-default)] flex flex-wrap items-center justify-between gap-2">
+                <div className="v2-settings-card overflow-visible">
+                  <div className="px-5 py-3.5 border-b border-[var(--border-default)] flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-medium text-[var(--ink-primary)]">系统级全局快捷键</h3>
                       <p className="text-xs text-[var(--ink-muted)] mt-0.5">
@@ -1915,14 +2032,9 @@ export default function SettingsPage() {
                       </p>
                     </div>
                     {isTauriDesktop() ? (
-                      <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs">
-                        {(
-                          [
-                            { id: "CmdOrCtrl+Shift+N", label: "Ctrl+Shift+N" },
-                            { id: "Alt+Space", label: "Alt+Space" },
-                            { id: "CmdOrCtrl+Alt+N", label: "Ctrl+Alt+N" },
-                          ] as const
-                        ).map((preset) => {
+                      <div className="v2-settings-inline-pills">
+                        {QUICK_CAPTURE_SHORTCUT_PRESETS.map((preset) => {
+                          const displayLabel = isMac ? preset.macLabel : preset.winLabel;
                           const active = shortcutStatuses.some(
                             (s) => s.id === "global.quickCapture" && s.accelerator === preset.id,
                           );
@@ -1930,16 +2042,17 @@ export default function SettingsPage() {
                             <button
                               key={preset.id}
                               type="button"
+                              data-active={active ? "true" : "false"}
                               onClick={async () => {
                                 try {
                                   const status = await desktopBridge.app.setQuickCaptureShortcut(preset.id);
                                   setShortcutStatuses([status]);
                                   pushToast(
                                     status.registered
-                                      ? { kind: "success", title: `已将全局灵感胶囊快捷键设为 ${preset.label}` }
+                                      ? { kind: "success", title: `已将全局灵感胶囊快捷键设为 ${displayLabel}` }
                                       : {
                                           kind: "error",
-                                          title: `${preset.label} 注册失败`,
+                                          title: `${displayLabel} 注册失败`,
                                           description: status.error ?? "可能已被其他程序占用",
                                         },
                                   );
@@ -1951,14 +2064,9 @@ export default function SettingsPage() {
                                   });
                                 }
                               }}
-                              className={cn(
-                                "h-6 px-2 rounded-md font-mono transition-colors",
-                                active
-                                  ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
-                              )}
+                              className="v2-settings-inline-pill"
                             >
-                              {preset.label}
+                              {displayLabel}
                             </button>
                           );
                         })}
@@ -1966,17 +2074,17 @@ export default function SettingsPage() {
                     ) : null}
                   </div>
                   {shortcutStatuses.length === 0 ? (
-                    <p className="px-4 py-4 text-xs text-[var(--ink-muted)]">
+                    <p className="px-5 py-4 text-xs text-[var(--ink-muted)]">
                       {isTauriDesktop()
                         ? "未检测到已声明的系统级全局快捷键。"
-                        : "浏览器模式不注册系统级全局快捷键（桌面端支持 Ctrl+Shift+N 或 Alt+Space 随时唤起全局灵感胶囊）。"}
+                        : `浏览器模式不注册系统级全局快捷键（桌面端支持 ${formatAcceleratorLabel("CmdOrCtrl+Shift+N", isMac)} 或 ${formatAcceleratorLabel("Alt+Space", isMac)} 随时唤起全局灵感胶囊）。`}
                     </p>
                   ) : (
                     <ul className="divide-y divide-[var(--border-default)]">
                       {shortcutStatuses.map((item) => (
                         <li
                           key={item.id}
-                          className="px-4 py-3 flex items-center justify-between gap-3 text-xs"
+                          className="px-5 py-3 flex items-center justify-between gap-3 text-xs"
                         >
                           <div className="min-w-0">
                             <p className="font-medium text-[var(--ink-primary)]">{item.label}</p>
@@ -1985,8 +2093,8 @@ export default function SettingsPage() {
                             ) : null}
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
-                            <kbd className="px-2 py-0.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-primary)] font-mono">
-                              {item.accelerator}
+                            <kbd className="v2-settings-kbd">
+                              {formatAcceleratorLabel(item.accelerator, isMac)}
                             </kbd>
                             <Badge variant={item.registered ? "success" : "danger"}>
                               {item.registered ? "已注册" : "被系统占用"}
@@ -2001,21 +2109,34 @@ export default function SettingsPage() {
                 {/* App Commands grouped from COMMANDS */}
                 <div className="space-y-4">
                   {groupedCommands.map(({ group, items }) => (
-                    <div key={group} className="space-y-1.5">
-                      <h3 className="px-1 text-xs font-semibold text-[var(--ink-muted)]">{group}</h3>
-                      <div className="v2-section-group overflow-hidden">
+                    <div key={group} className="space-y-2">
+                      <h3 className="px-1 text-xs font-semibold text-[var(--ink-muted)] tracking-wide">{group}</h3>
+                      <div className="v2-settings-card overflow-visible">
                         <ul className="divide-y divide-[var(--border-default)]">
-                          {items.map((cmd) => (
-                            <li
-                              key={cmd.id}
-                              className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
-                            >
-                              <span className="text-[var(--ink-primary)]">{cmd.label}</span>
-                              <span className="text-[var(--ink-muted)] font-mono tabular-nums">
-                                {cmd.shortcut || "—"}
-                              </span>
-                            </li>
-                          ))}
+                          {items.map((cmd) => {
+                            const keys = formatShortcutKeys(cmd, isMac);
+                            const displayShortcut =
+                              keys.length === 0
+                                ? null
+                                : cmd.chord
+                                  ? keys.join(" ")
+                                  : isMac
+                                    ? keys.join("")
+                                    : keys.join("+");
+                            return (
+                              <li
+                                key={cmd.id}
+                                className="px-5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                              >
+                                <span className="text-[var(--ink-primary)]">{cmd.label}</span>
+                                {displayShortcut ? (
+                                  <kbd className="v2-settings-kbd tabular-nums">{displayShortcut}</kbd>
+                                ) : (
+                                  <span className="text-[var(--ink-muted)]">—</span>
+                                )}
+                              </li>
+                            );
+                          })}
                         </ul>
                       </div>
                     </div>
@@ -2027,34 +2148,34 @@ export default function SettingsPage() {
             {/* TAB 5: ABOUT, DIAGNOSTICS & TRI-VIEW GUIDE */}
             {activeTab === "about" ? (
               <section aria-labelledby="settings-about-heading" className="space-y-4">
-                <div>
+                <div className="px-0.5">
                   <h2
                     id="settings-about-heading"
-                    className="reader-serif text-base font-semibold text-[var(--ink-primary)]"
+                    className="reader-serif text-base font-semibold tracking-tight text-[var(--ink-primary)]"
                   >
                     关于脉络 KnowNexus
                   </h2>
-                  <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                  <p className="text-xs text-[var(--ink-muted)] mt-1">
                     面向资料、论文与零散笔记的本地优先个人资料库、随记库与深度阅读工作台。
                   </p>
                 </div>
 
-                <div className="v2-section-group overflow-hidden">
+                <div className="v2-settings-card overflow-visible">
                   <dl className="divide-y divide-[var(--border-default)] text-sm">
-                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="px-5 py-3.5 flex items-center justify-between gap-4">
                       <dt className="text-[var(--ink-secondary)]">应用版本</dt>
                       <dd className="text-[var(--ink-primary)] font-mono text-xs tabular-nums">
                         v{appInfo?.appVersion || systemInfo?.app_version || "0.2.0"}
                       </dd>
                     </div>
-                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="px-5 py-3.5 flex items-center justify-between gap-4">
                       <dt className="text-[var(--ink-secondary)]">桌面壳与平台</dt>
                       <dd className="text-[var(--ink-primary)] text-xs tabular-nums">
                         {desktopRuntimeLabel()}
                         {appInfo ? ` · Tauri ${appInfo.tauriVersion} (${appInfo.os}/${appInfo.arch})` : ""}
                       </dd>
                     </div>
-                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="px-5 py-3.5 flex items-center justify-between gap-4">
                       <dt className="text-[var(--ink-secondary)]">本地服务运行时</dt>
                       <dd className="text-[var(--ink-primary)] text-xs tabular-nums">
                         {systemInfo?.python_version
@@ -2062,7 +2183,7 @@ export default function SettingsPage() {
                           : "—"}
                       </dd>
                     </div>
-                    <div className="px-4 py-3.5 space-y-3">
+                    <div className="px-5 py-4 space-y-3">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
                           <dt className="text-[var(--ink-primary)] font-medium flex items-center gap-2">
@@ -2122,12 +2243,12 @@ export default function SettingsPage() {
                         </div>
                       </div>
                       {updateInfo?.has_update && updateInfo.release_notes ? (
-                        <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] p-3 text-xs text-[var(--ink-secondary)] whitespace-pre-wrap max-h-40 overflow-y-auto leading-relaxed">
+                        <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] p-3.5 text-xs text-[var(--ink-secondary)] whitespace-pre-wrap max-h-40 overflow-y-auto leading-relaxed">
                           {updateInfo.release_notes.slice(0, 900)}
                         </div>
                       ) : null}
                     </div>
-                    <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div>
                         <dt className="text-[var(--ink-primary)] font-medium">诊断信息与上手引导</dt>
                         <dd className="text-xs text-[var(--ink-muted)] mt-0.5">
@@ -2137,7 +2258,7 @@ export default function SettingsPage() {
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="secondary"
                           disabled={copyingDiagnostics}
                           onClick={() => void handleCopyDiagnostics()}
                         >
@@ -2158,7 +2279,7 @@ export default function SettingsPage() {
                         </Button>
                       </div>
                     </div>
-                    <div className="px-4 py-3 space-y-1">
+                    <div className="px-5 py-3.5 space-y-1">
                       <dt className="text-xs font-medium text-[var(--ink-secondary)]">开源组件许可</dt>
                       <dd className="text-xs text-[var(--ink-muted)] leading-relaxed">
                         本软件基于 Tauri v2 (MIT/Apache-2.0)、React (MIT)、FastAPI (MIT)、PDF.js
@@ -2169,20 +2290,20 @@ export default function SettingsPage() {
                 </div>
 
                 {/* #guide Tri-View Narrative Quick Guide (WP-16 / WP-19) */}
-                <div id="guide" className="v2-section-group p-5 space-y-3">
+                <div id="guide" className="v2-settings-card p-5 space-y-3">
                   <div className="flex items-center gap-2">
                     <Compass className="h-4 w-4 text-[var(--accent)]" />
                     <h3 className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
                       三个空间如何配合？
                     </h3>
                   </div>
-                  <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
+                  <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
                     脉络 KnowNexus 将知识整理拆为三个互补视图，数据互通且支持从任意卡片互相跳转：
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                     <Link
                       to="/notes?view=wall"
-                      className="v2-pressable p-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--accent)] transition-colors space-y-1"
+                      className="v2-pressable v2-settings-guide-tile space-y-1"
                     >
                       <p className="font-semibold text-[var(--ink-primary)]">1. 笔记与随记 · 看素材</p>
                       <p className="text-[var(--ink-secondary)] leading-relaxed">
@@ -2191,7 +2312,7 @@ export default function SettingsPage() {
                     </Link>
                     <Link
                       to="/knowledge"
-                      className="v2-pressable p-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--accent)] transition-colors space-y-1"
+                      className="v2-pressable v2-settings-guide-tile space-y-1"
                     >
                       <p className="font-semibold text-[var(--ink-primary)]">2. 线索白板 · 做编排</p>
                       <p className="text-[var(--ink-secondary)] leading-relaxed">
@@ -2200,7 +2321,7 @@ export default function SettingsPage() {
                     </Link>
                     <Link
                       to="/galaxy"
-                      className="v2-pressable p-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--accent)] transition-colors space-y-1"
+                      className="v2-pressable v2-settings-guide-tile space-y-1"
                     >
                       <p className="font-semibold text-[var(--ink-primary)]">3. 概念星图 · 看全局</p>
                       <p className="text-[var(--ink-secondary)] leading-relaxed">
@@ -2243,7 +2364,7 @@ export default function SettingsPage() {
                     >
                       <span>{preset.name}</span>
                       {preset.badge ? (
-                        <span className="text-[10px] px-1 py-0.2 rounded bg-[var(--bg-subtle)] text-[var(--ink-muted)]">
+                        <span className="text-[10px] px-1 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-muted)]">
                           {preset.badge}
                         </span>
                       ) : null}
@@ -2417,7 +2538,7 @@ export default function SettingsPage() {
 
               {/* Live Fetched Model Chips */}
               {fetchedModels.length > 0 ? (
-                <div className="mt-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2.5 space-y-2">
+                <div className="mt-2 rounded-xl bg-[var(--bg-subtle)] p-3 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
                       服务端返回 {fetchedModels.length} 个可用模型（点击选中）
@@ -2567,7 +2688,7 @@ export default function SettingsPage() {
             </div>
 
             {dirDialogKind === "data" ? (
-              <label className="flex items-start gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2.5 text-xs cursor-pointer">
+              <label className="flex items-start gap-2.5 rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs cursor-pointer">
                 <input
                   type="checkbox"
                   checked={dirMigrateExisting}

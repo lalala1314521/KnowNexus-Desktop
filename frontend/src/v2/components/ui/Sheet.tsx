@@ -16,10 +16,9 @@ export type SheetContentProps = ComponentPropsWithoutRef<typeof RadixDialog.Cont
 };
 
 const SIDE_CLASSES: Record<SheetSide, string> = {
-  right: "fixed inset-y-0 right-0 z-50 h-full w-full max-w-md border-l border-[var(--border-default)]",
-  left: "fixed inset-y-0 left-0 z-50 h-full w-full max-w-sm border-r border-[var(--border-default)]",
-  bottom:
-    "fixed left-0 right-0 bottom-0 z-50 w-full rounded-t-2xl border-t border-[var(--border-default)]",
+  right: "fixed inset-y-0 right-0 md:inset-y-3 md:right-3 z-50 h-full md:h-auto w-full max-w-md md:rounded-3xl",
+  left: "fixed inset-y-0 left-0 md:inset-y-3 md:left-3 z-50 h-full md:h-auto w-full max-w-sm md:rounded-3xl",
+  bottom: "fixed left-0 right-0 bottom-0 z-50 w-full rounded-t-3xl",
 };
 
 export const SheetContent = forwardRef<HTMLDivElement, SheetContentProps>(function SheetContent(
@@ -42,6 +41,7 @@ export const SheetContent = forwardRef<HTMLDivElement, SheetContentProps>(functi
       <RadixDialog.Content
         ref={ref}
         data-side={side}
+        data-glass-container="true"
         style={side === "bottom" ? { maxHeight: "85dvh", ...style } : style}
         className={cn(
           "v2-sheet-content v2-glass-surface flex flex-col text-[var(--ink-primary)] overflow-hidden focus:outline-none",
@@ -56,7 +56,7 @@ export const SheetContent = forwardRef<HTMLDivElement, SheetContentProps>(functi
             <button
               type="button"
               aria-label="关闭抽屉"
-              className="v2-pressable absolute top-3 right-3 h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+              className="v2-pressable absolute top-3.5 right-3.5 h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
             >
               <X className="h-4 w-4" />
             </button>

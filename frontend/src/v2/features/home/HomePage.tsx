@@ -3,13 +3,11 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   ArrowRight,
   ArrowUpRight,
-  BookOpen,
   Clock,
   Compass,
   FileText,
   GitBranch,
   Loader2,
-  MessageSquare,
   Plus,
   RefreshCw,
   Search,
@@ -29,17 +27,24 @@ import {
   type SearchType,
 } from "../search/useSearchQuery";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import {
+  BookmarkResumeStrip,
+  FormatPaperIcon,
+  LiquidOpticalSearchCapsule,
+  ReadingStatusBadge,
+  formatHumanRelativeTime,
+} from "../../components/tactile";
 import { AssociativeGlyph } from "../../components/ui/AssociativeGlyphs";
 import { Button } from "../../components/ui/Button";
 import { LibraryEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
+import { isMacPlatform } from "../../lib/desktopBridge";
 import {
   cleanDisplayTitle,
   cleanPlainSummary,
   extractSourceDisplayMeta,
   formatCompactSourcePath,
-  formatShortDate,
 } from "../../lib/format";
 import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationStore";
 import { sessionDisplayTitle, useAskSessionStore } from "../../stores/askSessionStore";
@@ -75,9 +80,11 @@ function extractReadingScrollMeta(raw: ScrollRecordInput): {
 
 export default function HomePage() {
   const navigate = useNavigate();
+  const isMac = isMacPlatform();
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const readingProgress = useUiStore((s) => s.readingProgressBySource);
   const readingScroll = useUiStore((s) => s.readingScrollBySource);
+  const exLibrisBySource = useUiStore((s) => s.exLibrisBySource);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const byDoc = useAnnotationStore((s) => s.byDoc);
@@ -97,8 +104,10 @@ export default function HomePage() {
   const [quickNoteOpen, setQuickNoteOpen] = useState(false);
   const [quickNoteBody, setQuickNoteBody] = useState("");
   const [orbitBatch, setOrbitBatch] = useState(0);
+  const [scrolled, setScrolled] = useState(false);
   const heroRef = useRef<HTMLElement | null>(null);
   const parallaxRafRef = useRef<number | null>(null);
+  const blurTimerRef = useRef<number | null>(null);
 
   const handleHeroPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const el = heroRef.current;
@@ -126,6 +135,9 @@ export default function HomePage() {
     return () => {
       if (parallaxRafRef.current !== null) {
         window.cancelAnimationFrame(parallaxRafRef.current);
+      }
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current);
       }
     };
   }, []);
@@ -330,10 +342,16 @@ export default function HomePage() {
 
     const best = candidates[0];
     const meta = extractSourceDisplayMeta(best.source);
+    const subtitle = best.updatedAt
+      ? `${meta.format} · ${formatHumanRelativeTime(best.updatedAt)}`
+      : best.pct >= 98
+        ? `${meta.format} · 已完成精读，点击回顾`
+        : `${meta.format} · 回到上次停留段落`;
     return {
       source: best.source,
       title: meta.displayTitle,
       pct: best.pct,
+      subtitle,
       isCompleted: best.pct >= 98,
     };
   }, [sources, readingScroll, readingProgress]);
@@ -414,10 +432,10 @@ export default function HomePage() {
 
   return (
     <TooltipProvider>
-      <div className="flex flex-col flex-1 min-h-0 bg-[var(--bg-surface)]">
+      <div className="relative flex flex-col flex-1 min-h-0 bg-[var(--bg-surface)]">
         <DesktopPageHeader
           title="探索首页"
-          borderless
+          scrolled={scrolled}
           actions={
             <>
               <Button size="sm" variant="ghost" onClick={() => navigate("/search")}>
@@ -432,7 +450,13 @@ export default function HomePage() {
           }
         />
 
-        <div className="flex-1 min-h-0 overflow-y-auto">
+        <div
+          className="flex-1 min-h-0 overflow-y-auto"
+          onScroll={(e) => {
+            const next = e.currentTarget.scrollTop > 8;
+            setScrolled((prev) => (prev === next ? prev : next));
+          }}
+        >
           {/* Airy Explore Hero Stage with Subtle Watercolor Wash & Parallax Orbit */}
           <section
             ref={heroRef}
@@ -440,7 +464,7 @@ export default function HomePage() {
             onPointerLeave={handleHeroPointerLeave}
             className="v2-home-hero"
           >
-            <div className="absolute inset-0 pointer-events-none">
+            <div className="absolute inset-0 pointer-events-none overflow-hidden">
               <WatercolorHeroWash tone="explore" />
             </div>
             <OrbitCardsRing items={orbitItems} batchKey={orbitBatch} />
@@ -453,9 +477,9 @@ export default function HomePage() {
                 探索下一个灵感脉络
               </h2>
 
-              {/* Expressive Omni Search Dock */}
+              {/* Expressive Real 2D SDF Optical Liquid Glass Omni Search Dock */}
               <form onSubmit={handleSearchSubmit} className="w-full max-w-xl">
-                <div className="v2-search-capsule px-4 rounded-full flex items-center gap-2.5">
+                <LiquidOpticalSearchCapsule focused={searchFocused}>
                   {searchFetching && searchQuery.trim() ? (
                     <Loader2 className="h-4 w-4 text-[var(--accent)] animate-spin shrink-0" />
                   ) : (
@@ -463,9 +487,21 @@ export default function HomePage() {
                   )}
                   <input
                     value={searchQuery}
-                    onFocus={() => setSearchFocused(true)}
+                    onFocus={() => {
+                      if (blurTimerRef.current !== null) {
+                        window.clearTimeout(blurTimerRef.current);
+                        blurTimerRef.current = null;
+                      }
+                      setSearchFocused(true);
+                    }}
                     onBlur={() => {
-                      window.setTimeout(() => setSearchFocused(false), 160);
+                      if (blurTimerRef.current !== null) {
+                        window.clearTimeout(blurTimerRef.current);
+                      }
+                      blurTimerRef.current = window.setTimeout(() => {
+                        blurTimerRef.current = null;
+                        setSearchFocused(false);
+                      }, 160);
                     }}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="搜索资料标题、正文、随记或划线… 支持模糊匹配"
@@ -487,8 +523,8 @@ export default function HomePage() {
                       <X className="h-3.5 w-3.5" />
                     </button>
                   ) : (
-                    <kbd className="hidden sm:inline-flex px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] text-xs font-sans text-[var(--ink-muted)] shrink-0">
-                      ⌘K
+                    <kbd className="v2-home-search-kbd hidden sm:inline-flex shrink-0">
+                      {isMac ? "⌘K" : "Ctrl+K"}
                     </kbd>
                   )}
                   <SimpleTooltip label="向伴读提问">
@@ -496,13 +532,13 @@ export default function HomePage() {
                       type="button"
                       aria-label="向伴读提问"
                       onClick={askWithQuery}
-                      className="v2-pressable h-8 px-3 rounded-full inline-flex items-center gap-1 bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] text-xs font-medium shrink-0"
+                      className="v2-pressable v2-btn-primary h-8 px-3.5 rounded-full inline-flex items-center gap-1 bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] text-xs font-medium shrink-0"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
                       <span>问伴读</span>
                     </button>
                   </SimpleTooltip>
-                </div>
+                </LiquidOpticalSearchCapsule>
 
                 {/* Scope Filter Pills & Quick Recent Searches (Smooth Grid Accordion) */}
                 <div
@@ -549,7 +585,7 @@ export default function HomePage() {
                               tabIndex={searchQuery.trim() || searchFocused ? 0 : -1}
                               onMouseDown={(e) => e.preventDefault()}
                               onClick={() => setSearchQuery(term)}
-                              className="px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+                              className="v2-home-recent-chip"
                             >
                               {term}
                             </button>
@@ -603,11 +639,12 @@ export default function HomePage() {
                       ))}
                     </div>
                   ) : searchFetching ? (
-                    <div className="v2-reveal-card rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-4 text-xs text-[var(--ink-muted)]">
-                      正在检索资料库…
+                    <div className="v2-reveal-card v2-home-panel p-4 flex items-center gap-2 text-xs text-[var(--ink-muted)]">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                      <span>正在检索资料库…</span>
                     </div>
                   ) : (
-                    <div className="v2-reveal-card rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-4 flex items-center justify-between gap-3">
+                    <div className="v2-reveal-card v2-home-panel p-4 flex items-center justify-between gap-3">
                       <p className="text-xs text-[var(--ink-secondary)]">
                         {searchError
                           ? "检索服务暂不可用，按回车进入搜索页重试，或让伴读语义检索全部资料。"
@@ -630,38 +667,52 @@ export default function HomePage() {
                   </div>
                 </div>
               ) : (
-                /* Lightweight Quick Action Controls */
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  <Button size="sm" variant="secondary" onClick={() => setImportOpen(true)}>
-                    <Plus className="h-3.5 w-3.5" />
-                    放入资料
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
+                /* Minimal Translucent Quick Action Row */
+                <div className="v2-hero-actions pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setImportOpen(true)}
+                    className="v2-hero-action-chip v2-pressable"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>放入资料</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-active={quickNoteOpen ? "true" : "false"}
+                    aria-pressed={quickNoteOpen}
                     onClick={() => setQuickNoteOpen((v) => !v)}
+                    className="v2-hero-action-chip v2-pressable"
                   >
                     <StickyNote className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
-                    记一条随记
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => navigate("/notes")}>
+                    <span>记随记</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/notes")}
+                    className="v2-hero-action-chip v2-pressable"
+                  >
                     <AssociativeGlyph kind="notes" />
-                    打开笔记库
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => navigate("/knowledge")}>
+                    <span>笔记库</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/knowledge")}
+                    className="v2-hero-action-chip v2-pressable"
+                  >
                     <AssociativeGlyph kind="board" />
-                    进入线索白板
-                  </Button>
+                    <span>线索白板</span>
+                  </button>
                   {totalOrbitPool > ORBIT_SLOT_COUNT ? (
                     <SimpleTooltip label={`共 ${totalOrbitPool} 项，换一批展示内容`}>
-                      <Button
-                        size="sm"
-                        variant="ghost"
+                      <button
+                        type="button"
                         onClick={() => setOrbitBatch((n) => n + 1)}
+                        className="v2-hero-action-chip v2-pressable"
                       >
                         <RefreshCw className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
-                        换一批
-                      </Button>
+                        <span>换一批</span>
+                      </button>
                     </SimpleTooltip>
                   ) : null}
                 </div>
@@ -671,6 +722,7 @@ export default function HomePage() {
               {quickNoteOpen ? (
                 <form
                   onSubmit={handleSaveQuickNote}
+                  data-glass-container="true"
                   className="v2-reveal-card v2-glass-island w-full max-w-xl rounded-2xl p-3.5 text-left space-y-2.5"
                 >
                   <textarea
@@ -697,90 +749,36 @@ export default function HomePage() {
                 </form>
               ) : null}
 
-              {/* Compact One-Click Resume Card: Last Reading Progress + Recent Companion */}
+              {/* Tactile Glass Bookmark Resume Strip: Last Reading Progress + Recent Companion */}
               {!searchQuery.trim() && (resumeReading || resumeAsk) ? (
                 <div
                   aria-label="继续研读快捷续读卡"
-                  className="v2-reveal-card v2-glass-island w-full max-w-xl rounded-2xl border border-[var(--border-default)] text-left overflow-hidden"
+                  className="v2-reveal-card w-full max-w-xl pt-1"
                 >
-                  <div
-                    className="v2-resume-grid"
-                    data-dual={resumeReading && resumeAsk ? "true" : "false"}
-                  >
-                    {resumeReading ? (
-                      <button
-                        type="button"
-                        onClick={() => openSource(resumeReading.source)}
-                        className="group p-3.5 text-left hover:bg-[var(--bg-hover)] transition-colors flex flex-col justify-between gap-2 min-w-0"
-                      >
-                        <div className="space-y-1.5 min-w-0">
-                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-muted)]">
-                              <BookOpen className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                              <span>上次阅读进度</span>
-                            </span>
-                            <span className="font-semibold tabular-nums text-[var(--accent)] shrink-0">
-                              已读 {resumeReading.pct}%
-                            </span>
-                          </div>
-                          <p className="text-xs font-semibold text-[var(--ink-primary)] truncate group-hover:text-[var(--accent)] transition-colors">
-                            {resumeReading.title}
-                          </p>
-                        </div>
-                        <div className="space-y-1.5">
-                          <div className="h-1.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                            <div
-                              className="h-full rounded-full transition-all duration-300"
-                              style={{
-                                width: `${Math.max(4, resumeReading.pct)}%`,
-                                backgroundColor: resumeReading.isCompleted
-                                  ? "var(--ok)"
-                                  : "var(--accent)",
-                              }}
-                            />
-                          </div>
-                          <div className="flex items-center justify-end">
-                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] group-hover:translate-x-0.5 transition-transform">
-                              继续精读
-                              <ArrowRight className="h-3 w-3" />
-                            </span>
-                          </div>
-                        </div>
-                      </button>
-                    ) : null}
-
-                    {resumeAsk ? (
-                      <button
-                        type="button"
-                        onClick={() => handleResumeAsk(resumeAsk.threadId)}
-                        className="group p-3.5 text-left hover:bg-[var(--bg-hover)] transition-colors flex flex-col justify-between gap-2 min-w-0"
-                      >
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-muted)]">
-                              <MessageSquare className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                              <span>最近伴读</span>
-                            </span>
-                            <span className="tabular-nums text-[var(--ink-muted)] shrink-0">
-                              {resumeAsk.roundCount} 轮对话
-                            </span>
-                          </div>
-                          <p className="text-xs font-semibold text-[var(--ink-primary)] truncate group-hover:text-[var(--accent)] transition-colors">
-                            {resumeAsk.title}
-                          </p>
-                          <p className="text-[11px] text-[var(--ink-secondary)] truncate leading-relaxed">
-                            {resumeAsk.preview}
-                          </p>
-                        </div>
-                        <div className="flex items-center justify-end">
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] group-hover:translate-x-0.5 transition-transform">
-                            接续伴读
-                            <ArrowRight className="h-3 w-3" />
-                          </span>
-                        </div>
-                      </button>
-                    ) : null}
-                  </div>
+                  <BookmarkResumeStrip
+                    source={
+                      resumeReading
+                        ? {
+                            id: resumeReading.source.id,
+                            title: resumeReading.title,
+                            pct: resumeReading.pct,
+                            subtitle: resumeReading.subtitle,
+                            onOpen: () => openSource(resumeReading.source),
+                          }
+                        : null
+                    }
+                    ask={
+                      resumeAsk
+                        ? {
+                            threadId: resumeAsk.threadId,
+                            title: resumeAsk.title,
+                            turnCount: resumeAsk.roundCount,
+                            preview: resumeAsk.preview,
+                            onOpen: () => handleResumeAsk(resumeAsk.threadId),
+                          }
+                        : null
+                    }
+                  />
                 </div>
               ) : null}
             </div>
@@ -789,29 +787,32 @@ export default function HomePage() {
           {/* Below-the-Fold Clean Workspace Stream (adaptive up to 27" monitors) */}
           <div className="v2-home-stream mx-auto px-5 sm:px-8">
             {/* Continue Reading */}
-            <section className="space-y-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
+            <section className="space-y-4">
+              <div className="v2-home-section-head">
+                <div className="flex items-center gap-2.5 text-[var(--ink-secondary)]">
                   <AssociativeGlyph kind="library" />
-                  <h2 className="text-sm font-semibold text-[var(--ink-primary)]">继续研读</h2>
+                  <h2 className="v2-home-section-title">继续研读</h2>
                 </div>
                 <Link
                   to="/sources"
-                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline tabular-nums"
+                  className="v2-home-section-link group tabular-nums"
                 >
-                  全部资料（{sources.length}）
-                  <ArrowRight className="h-3.5 w-3.5" />
+                  <span>全部资料（{sources.length}）</span>
+                  <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
                 </Link>
               </div>
 
               {sourcesLoading ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                  {[0, 1, 2, 3].map((idx) => (
-                    <div key={idx} className="h-36 rounded-xl v2-skeleton" />
-                  ))}
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="v2-home-panel v2-home-loading-panel"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)] shrink-0" aria-hidden="true" />
+                  <span className="text-xs text-[var(--ink-muted)]">正在载入最近研读…</span>
                 </div>
               ) : continueSources.length === 0 ? (
-                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-8 text-center space-y-3">
+                <div className="v2-home-panel p-8 text-center space-y-3">
                   <div className="flex justify-center">
                     <LibraryEmptyArt />
                   </div>
@@ -827,53 +828,55 @@ export default function HomePage() {
                   </Button>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   {continueSources.map((source) => {
                     const meta = extractSourceDisplayMeta(source);
                     const pct = readingProgress[source.id] ?? 0;
-                    const isActiveReading = pct > 0 && pct < 95;
-                    const isCompleted = pct >= 95;
+                    const scrollMeta = extractReadingScrollMeta(
+                      readingScroll[source.id] as ScrollRecordInput,
+                    );
+                    const isStamped = Boolean(exLibrisBySource[source.id]);
+                    const isCompleted = isStamped || pct >= 95;
                     return (
                       <button
                         key={source.id}
                         type="button"
                         onClick={() => openSource(source)}
-                        className="v2-soft-card v2-home-source-card group p-4 text-left flex flex-col justify-between"
+                        className="v2-soft-card v2-home-source-card group p-4 text-left flex flex-col justify-between gap-3.5"
                       >
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between gap-2 text-xs">
-                            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink-secondary)]">
-                              <span
-                                className="h-1.5 w-1.5 rounded-full shrink-0"
-                                style={{
-                                  backgroundColor: isCompleted
-                                    ? "var(--ok)"
-                                    : isActiveReading
-                                      ? "var(--accent)"
-                                      : meta.formatTint,
-                                }}
-                              />
-                              {meta.format}
-                            </span>
-                            <span className="text-[var(--ink-muted)] tabular-nums">
-                              {pct > 0 ? `${pct}%` : formatShortDate(source.captured_at)}
+                        <div className="flex items-start gap-3 min-w-0">
+                          <FormatPaperIcon
+                            format={meta.format}
+                            className="mt-0.5 transition-transform duration-200 group-hover:-translate-y-0.5"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <h3 className="text-sm font-semibold text-[var(--ink-primary)] line-clamp-2 leading-snug group-hover:text-[var(--accent)] transition-colors">
+                              {meta.displayTitle}
+                            </h3>
+                            {meta.excerpt ? (
+                              <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
+                                {meta.excerpt}
+                              </p>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        <div className="space-y-2 pt-1">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                            <ReadingStatusBadge
+                              readPct={pct}
+                              stamped={isStamped}
+                              showPercent={pct > 0 && pct < 95}
+                            />
+                            <span className="tabular-nums truncate">
+                              {formatHumanRelativeTime(scrollMeta.updatedAt || source.captured_at)}
                             </span>
                           </div>
-                          <h3 className="text-sm font-semibold text-[var(--ink-primary)] line-clamp-2 leading-snug group-hover:text-[var(--accent)] transition-colors">
-                            {meta.displayTitle}
-                          </h3>
-                          {meta.excerpt ? (
-                            <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                              {meta.excerpt}
-                            </p>
-                          ) : null}
-                        </div>
-                        <div className="pt-3">
-                          <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                          <div className="v2-home-progress-track h-1 w-full rounded-full overflow-hidden">
                             <div
                               className="h-full rounded-full transition-all duration-300"
                               style={{
-                                width: `${pct > 0 ? Math.max(8, pct) : 0}%`,
+                                width: `${isCompleted ? 100 : pct > 0 ? Math.max(8, pct) : 0}%`,
                                 backgroundColor: isCompleted ? "var(--ok)" : "var(--accent)",
                               }}
                             />
@@ -888,25 +891,23 @@ export default function HomePage() {
 
             {/* Bottom 2-Column Row: Recent Notes & Recent Clue Boards */}
             <div className="v2-home-bottom-grid">
-              <section className="space-y-3.5 min-w-0">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
+              <section className="space-y-4 min-w-0">
+                <div className="v2-home-section-head">
+                  <div className="flex items-center gap-2.5 text-[var(--ink-secondary)]">
                     <AssociativeGlyph kind="notes" />
-                    <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
-                      最近随记与摘录
-                    </h2>
+                    <h2 className="v2-home-section-title">最近随记与摘录</h2>
                   </div>
                   <Link
                     to="/notes"
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline tabular-nums"
+                    className="v2-home-section-link group tabular-nums"
                   >
-                    进入笔记库（{totalNotesCount}）
-                    <ArrowRight className="h-3.5 w-3.5" />
+                    <span>进入笔记库（{totalNotesCount}）</span>
+                    <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
                   </Link>
                 </div>
 
                 {recentNotes.length === 0 ? (
-                  <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-6 flex flex-wrap items-center justify-between gap-3">
+                  <div className="v2-home-panel p-6 flex flex-wrap items-center justify-between gap-4">
                     <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
                       阅读时划线批注，或点上方「记一条随记」，所有想法会自动汇总于此并支持点击直跳原文。
                     </p>
@@ -915,7 +916,7 @@ export default function HomePage() {
                     </Button>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     {recentNotes.map((item) => (
                       <button
                         key={item.id}
@@ -931,16 +932,19 @@ export default function HomePage() {
                             {item.subtext}
                           </p>
                         ) : null}
-                        <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)] pt-1">
-                          <span className="truncate inline-flex items-center gap-1">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)] pt-1">
+                          <span className="truncate inline-flex items-center gap-1.5">
                             {item.isHighlight ? (
                               <FileText className="h-3 w-3 shrink-0" />
                             ) : (
                               <StickyNote className="h-3 w-3 shrink-0" />
                             )}
-                            {item.sourceLabel}
+                            <span className="truncate">{item.sourceLabel}</span>
                           </span>
-                          <span className="text-[var(--accent)] shrink-0">直跳定位 →</span>
+                          <span className="inline-flex items-center gap-2 shrink-0 tabular-nums">
+                            <span>{formatHumanRelativeTime(item.updatedAt)}</span>
+                            <span className="text-[var(--accent)] font-medium">直跳 →</span>
+                          </span>
                         </div>
                       </button>
                     ))}
@@ -948,23 +952,23 @@ export default function HomePage() {
                 )}
               </section>
 
-              <section className="space-y-3.5 min-w-0">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
+              <section className="space-y-4 min-w-0">
+                <div className="v2-home-section-head">
+                  <div className="flex items-center gap-2.5 text-[var(--ink-secondary)]">
                     <AssociativeGlyph kind="board" />
-                    <h2 className="text-sm font-semibold text-[var(--ink-primary)]">线索白板</h2>
+                    <h2 className="v2-home-section-title">线索白板</h2>
                   </div>
                   <Link
                     to="/knowledge"
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline tabular-nums"
+                    className="v2-home-section-link group tabular-nums"
                   >
-                    全部白板（{graphs.length}）
-                    <ArrowRight className="h-3.5 w-3.5" />
+                    <span>全部白板（{graphs.length}）</span>
+                    <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
                   </Link>
                 </div>
 
                 {graphs.length === 0 ? (
-                  <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-6 space-y-3">
+                  <div className="v2-home-panel p-6 space-y-3.5">
                     <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
                       导入资料时可提取结构脉络，也可以在「线索白板」中手动分区、连线并对照原文推演。
                     </p>
@@ -980,22 +984,22 @@ export default function HomePage() {
                     </div>
                   </div>
                 ) : (
-                  <div className="space-y-2.5">
+                  <div className="v2-home-list-panel">
                     {graphs.slice(0, 4).map((g) => (
                       <Link
                         key={g.id}
                         to={`/knowledge?graph=${encodeURIComponent(g.id)}`}
-                        className="v2-soft-card p-3.5 flex items-center justify-between gap-3"
+                        className="v2-home-list-row group"
                       >
                         <div className="min-w-0">
-                          <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
+                          <p className="text-sm font-medium text-[var(--ink-primary)] group-hover:text-[var(--accent)] transition-colors truncate">
                             {cleanDisplayTitle(g.title)}
                           </p>
                           <p className="text-xs text-[var(--ink-muted)] truncate mt-0.5 tabular-nums">
-                            {g.source_name || formatShortDate(g.updated_at || g.created_at)}
+                            {g.source_name || formatHumanRelativeTime(g.updated_at || g.created_at)}
                           </p>
                         </div>
-                        <GitBranch className="h-4 w-4 text-[var(--ink-muted)] shrink-0" />
+                        <GitBranch className="h-4 w-4 text-[var(--ink-muted)] group-hover:text-[var(--accent)] transition-colors shrink-0" />
                       </Link>
                     ))}
                   </div>

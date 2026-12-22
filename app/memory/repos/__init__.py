@@ -72,6 +72,7 @@ from app.memory.repos.graph_repo import (
     create_graph,
     create_link,
     delete_graph,
+    trash_graph,
     delete_link,
     delete_node,
     find_graph_by_source_version,

@@ -94,7 +94,6 @@ def _hard_crash_worker(
     input_sha: str,
     attempt: int,
     owner_token: str,
-    runtime_id: str,
     marker_path: str,
     marker_token: str,
     ready,
@@ -116,8 +115,10 @@ def _hard_crash_worker(
         restore_guards = _remove_guards
         from app import config
         from app.memory.repos import generation_job_repo, generation_phase_repo
+        from app.services import jobs
 
         config.DATABASE_PATH = database_path
+        runtime_id = jobs._runtime_id
         claimed = generation_job_repo.claim_job(
             job_id,
             attempt=attempt,
@@ -462,7 +463,6 @@ class GenerationProcessRecoveryTest(unittest.TestCase):
                 input_sha,
                 2,
                 f"hard-kill-owner-{uuid.uuid4().hex}",
-                f"hard-kill-runtime-{uuid.uuid4().hex}",
                 str(marker_path),
                 marker_token,
                 ready,
@@ -492,6 +492,13 @@ class GenerationProcessRecoveryTest(unittest.TestCase):
             self.assertEqual(len(exact_before), 1)
             self.assertEqual(exact_before[0]["status"], "done")
             self.assertEqual(exact_before[0]["attempt"], 2)
+            self.assertEqual(self.fixture.jobs.recover_interrupted_jobs(), 0)
+            observed = generation_job_repo.get_job(
+                job["id"], runtime_id=self.fixture.jobs._runtime_id, path=self.database_path,
+            )
+            self.assertEqual(observed["status"], "running")
+            self.assertNotEqual(observed["runtime_id"], self.fixture.jobs._runtime_id)
+            self.assertGreater(observed["lease_expires_at"], time.time())
             self.assertTrue(child.is_alive())
             self.assertEqual(child.pid, int(marker["pid"]))
             self.assertAlmostEqual(
@@ -503,21 +510,11 @@ class GenerationProcessRecoveryTest(unittest.TestCase):
             self.assertIsNotNone(child.exitcode)
             self.assertNotEqual(child.exitcode, 0)
 
-            # Advance only this synthetic row's lease deadline. This is a
-            # logical expiry in the fresh fixture, not a claim of waiting for
-            # a real lease timeout or automatic scheduler execution.
-            conn = self.fixture.get_connection(self.database_path)
-            try:
-                changed = conn.execute(
-                    "UPDATE generation_jobs SET lease_expires_at = ? WHERE job_id = ? AND attempt = 2",
-                    (time.time() - 1, job["id"]),
-                ).rowcount
-                conn.commit()
-            finally:
-                conn.close()
-            self.assertEqual(changed, 1)
+            # A running observer must notice the handoff even if its startup
+            # sweep occurred before the previous owner actually exited.
+            self.assertGreater(observed["lease_expires_at"], time.time())
             interrupted = generation_job_repo.get_job(
-                job["id"], runtime_id="parent-observer-after-kill", path=self.database_path,
+                job["id"], runtime_id=self.fixture.jobs._runtime_id, path=self.database_path,
             )
             self.assertEqual(interrupted["status"], "interrupted")
             self.assertTrue(interrupted["resumable"])

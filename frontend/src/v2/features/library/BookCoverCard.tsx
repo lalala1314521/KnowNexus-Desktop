@@ -1,12 +1,12 @@
 import type { CSSProperties, ReactNode } from "react";
-import { Check, FileCode2, FileText, Globe, Highlighter, GitBranch, Loader2, Stamp } from "lucide-react";
+import { Check, FileCode2, FileText, Globe, Highlighter, GitBranch, Loader2 } from "lucide-react";
 import type { SourceSummary } from "../../../types";
 import { cn } from "../../lib/cn";
 import {
   extractSourceDisplayMeta,
-  formatShortDate,
   sourceTypeLabel,
 } from "../../lib/format";
+import { ExLibrisSeal, formatHumanRelativeTime } from "../../components/tactile";
 import {
   pickWatercolorPalette,
   WatercolorWashStrip,
@@ -304,11 +304,24 @@ export function BookCoverCard({
   const isReading = !isStamped && readPct > 0 && readPct < 95;
   const hasCustomSurface = Boolean(coverOverride?.customImage || coverOverride?.customBg);
 
+  const showCheckboxAlways = selectionMode || selected;
+
   return (
-    <article className="group relative flex flex-col">
+    <article
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.setData("application/x-knownexus-source-id", source.id);
+        e.dataTransfer.setData("application/x-knownexus-source-title", headline);
+        e.dataTransfer.setData("application/x-knownexus-source-format", meta.format);
+        e.dataTransfer.setData("text/plain", source.id);
+        e.dataTransfer.effectAllowed = "link";
+      }}
+      className="group relative flex flex-col"
+    >
       <div
         role="button"
         tabIndex={0}
+        data-selected={selected ? "true" : undefined}
         onClick={selectionMode ? onToggleSelect : onOpen}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -318,10 +331,7 @@ export function BookCoverCard({
           }
         }}
         aria-label={selectionMode ? `切换选择：${headline}` : `打开《${headline}》`}
-        className={cn(
-          "v2-doc-card flex flex-col w-full text-left overflow-hidden cursor-pointer",
-          selected && "ring-2 ring-[var(--accent)] ring-offset-2",
-        )}
+        className="v2-doc-card flex flex-col w-full text-left overflow-hidden cursor-pointer"
       >
         {/* Top Watercolor / Custom Cover Header Band */}
         <div
@@ -336,14 +346,15 @@ export function BookCoverCard({
             />
           ) : null}
 
-          {/* Format Pill & Reading Status */}
+          {/* Format Pill & Tactile Ex-Libris Seal / Progress */}
           <div className="absolute inset-x-3 top-2.5 flex items-center justify-between gap-2">
             <span
               className={cn(
-                "inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-semibold tracking-wider uppercase v2-backdrop-blur",
+                "kn-cover-meta-pill inline-flex items-center gap-1 h-5 px-2 rounded-full font-semibold tracking-wider uppercase v2-backdrop-blur transition-transform duration-150",
                 coverOverride?.customImage
                   ? "v2-doc-pill-photo"
-                  : "v2-doc-pill shadow-xs",
+                  : "v2-doc-pill",
+                showCheckboxAlways ? "translate-x-7" : "group-hover:translate-x-7",
               )}
             >
               <span
@@ -354,46 +365,36 @@ export function BookCoverCard({
               {isArchived ? " · 归档" : ""}
             </span>
 
-            {isStamped ? (
-              <span
-                title={
-                  exLibris?.reflection
-                    ? `已落印收藏 · ${exLibris.reflection}`
-                    : "已落印收藏（已收入藏书票印册）"
-                }
-                className="h-5 px-2 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 bg-[var(--warm-soft)] text-[var(--warm)] border border-[var(--border-default)] v2-backdrop-blur"
-              >
-                <Stamp className="h-2.5 w-2.5" />
-                已落印
-              </span>
-            ) : isReading || isCompleted ? (
-              <span
-                className={cn(
-                  "h-5 px-1.5 rounded-full text-[11px] font-medium tabular-nums inline-flex items-center v2-backdrop-blur",
-                  isCompleted
-                    ? "bg-[var(--ok-soft)] text-[var(--ok)]"
-                    : "v2-doc-pill",
-                )}
-              >
-                {isCompleted ? "已读完" : `${readPct}%`}
-              </span>
-            ) : null}
-          </div>
-
-          {/* Subtle filename tag at bottom-left of header when headline differs from filename */}
-          {meta.fileName && meta.fileName.replace(/\.[^.]+$/, "") !== headline ? (
-            <span
-              style={{ maxWidth: "78%" }}
+            <div
               className={cn(
-                "absolute left-3 bottom-2 truncate px-1.5 py-0.5 rounded-md text-[11px] font-mono",
-                coverOverride?.customImage
-                  ? "v2-doc-pill-photo"
-                  : "v2-doc-pill",
+                "flex items-center transition-transform duration-150",
+                runningTask ? "-translate-x-16" : "group-hover:-translate-x-9",
               )}
             >
-              {meta.fileName}
-            </span>
-          ) : null}
+              {isStamped ? (
+                <ExLibrisSeal
+                  size="sm"
+                  reflection={exLibris?.reflection}
+                  stampedAt={exLibris?.stampedAt}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpen();
+                  }}
+                />
+              ) : isReading || isCompleted ? (
+                <span
+                  className={cn(
+                    "kn-cover-meta-pill h-5 px-1.5 rounded-full font-medium tabular-nums inline-flex items-center v2-backdrop-blur",
+                    isCompleted
+                      ? "bg-[var(--ok-soft)] text-[var(--ok)]"
+                      : "v2-doc-pill",
+                  )}
+                >
+                  {isCompleted ? "已读" : `${readPct}%`}
+                </span>
+              ) : null}
+            </div>
+          </div>
         </div>
 
         {/* Clean Crisp Paper Body */}
@@ -420,7 +421,7 @@ export function BookCoverCard({
               </div>
             ) : null}
 
-            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)] tabular-nums">
+            <div className="kn-cover-foot flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0 truncate">
                 {collections[0] ? (
                   <span className="inline-flex items-center gap-1 truncate">
@@ -433,7 +434,7 @@ export function BookCoverCard({
                 ) : meta.folderName ? (
                   <span className="truncate">{meta.folderName}</span>
                 ) : (
-                  <span>{formatShortDate(source.captured_at)}</span>
+                  <span>{formatHumanRelativeTime(source.captured_at)}</span>
                 )}
               </div>
 
@@ -451,7 +452,7 @@ export function BookCoverCard({
                   </span>
                 ) : null}
                 {collections[0] || meta.folderName ? (
-                  <span>{formatShortDate(source.captured_at)}</span>
+                  <span>{formatHumanRelativeTime(source.captured_at)}</span>
                 ) : null}
               </div>
             </div>
@@ -459,27 +460,25 @@ export function BookCoverCard({
         </div>
       </div>
 
-      {/* Multi-Select Checkbox */}
-      {selectionMode ? (
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={selected}
-          aria-label={`选择 ${headline}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleSelect();
-          }}
-          className={cn(
-            "absolute top-2.5 left-2.5 h-5 w-5 rounded-full border inline-flex items-center justify-center transition-colors shadow-xs z-10",
-            selected
-              ? "bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-ink)]"
-              : "bg-[var(--bg-surface)] border-[var(--border-strong)] text-transparent",
-          )}
-        >
-          <Check className="h-3 w-3" strokeWidth={2.5} />
-        </button>
-      ) : null}
+      {/* Discreet Hover / Active Multi-Select Checkbox */}
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={selected}
+        aria-label={`选择 ${headline}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleSelect();
+        }}
+        className={cn(
+          "kn-cover-checkbox",
+          showCheckboxAlways
+            ? "opacity-100"
+            : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+        )}
+      >
+        <Check className="h-3 w-3" strokeWidth={2.5} />
+      </button>
 
       {/* Running Task Badge & Discreet Hover Actions */}
       <div className="absolute top-2 right-2 flex items-center gap-1 z-10">
@@ -498,7 +497,7 @@ export function BookCoverCard({
         ) : null}
         <div
           onClick={(e) => e.stopPropagation()}
-          className="v2-book-actions v2-cover-actions-pill opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity rounded-full shadow-xs"
+          className="v2-book-actions v2-cover-actions-pill rounded-full"
         >
           {actionsSlot}
         </div>

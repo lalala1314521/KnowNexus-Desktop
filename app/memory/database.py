@@ -140,6 +140,9 @@ def init_db(database_path: str | Path | None = None) -> None:
             _ensure_column(conn, "knowledge_graphs", "source_id", "TEXT")
             _ensure_column(conn, "knowledge_graphs", "source_version_id", "TEXT")
             _ensure_column(conn, "knowledge_graphs", "archived_at", "TIMESTAMP")
+            # Historical archives have no deletion intent and must never acquire an expiry.
+            _ensure_column(conn, "knowledge_graphs", "deleted_at", "TIMESTAMP")
+            _ensure_column(conn, "knowledge_graphs", "source_detached_at", "TIMESTAMP")
             _ensure_column(conn, "generation_jobs", "metrics_json", "TEXT NOT NULL DEFAULT '{}'")
             _ensure_column(conn, "source_documents", "archived_at", "TIMESTAMP")
             # Never infer deletion from a legacy archive timestamp.
@@ -149,6 +152,15 @@ def init_db(database_path: str | Path | None = None) -> None:
             _ensure_column(conn, "source_annotations", "deleted_at", "TIMESTAMP")
             _ensure_column(conn, "source_annotations", "page", "INTEGER")
             _ensure_column(conn, "source_annotations", "rects_json", "TEXT")
+            conn.execute(
+                """CREATE VIEW IF NOT EXISTS workspace_hidden_items(kind, id) AS
+                   SELECT 'note', id FROM standalone_notes WHERE deleted_at IS NOT NULL
+                   UNION ALL SELECT 'graph', id FROM knowledge_graphs WHERE deleted_at IS NOT NULL
+                   UNION ALL SELECT 'source', id FROM source_documents WHERE deleted_at IS NOT NULL
+                   UNION ALL SELECT 'annotation', a.id FROM source_annotations a
+                     JOIN source_documents d ON d.id = a.source_id
+                     WHERE a.deleted_at IS NOT NULL OR d.deleted_at IS NOT NULL"""
+            )
             _ensure_column(conn, "spaces", "deleted_at", "TIMESTAMP")
             conn.execute(
                 """CREATE INDEX IF NOT EXISTS idx_standalone_notes_active
@@ -492,7 +504,8 @@ def backfill_workspace_fts(conn: sqlite3.Connection, *, force: bool = False) -> 
         )
 
     for row in conn.execute(
-        "SELECT id, quote, note FROM source_annotations WHERE deleted_at IS NULL"
+        """SELECT a.id, a.quote, a.note FROM source_annotations a JOIN source_documents d ON d.id = a.source_id
+           WHERE a.deleted_at IS NULL AND d.deleted_at IS NULL"""
     ).fetchall():
         rows_to_insert.append(
             (
@@ -504,7 +517,7 @@ def backfill_workspace_fts(conn: sqlite3.Connection, *, force: bool = False) -> 
         )
 
     for row in conn.execute(
-        "SELECT id, title FROM knowledge_graphs WHERE archived_at IS NULL"
+        "SELECT id, title FROM knowledge_graphs WHERE archived_at IS NULL AND deleted_at IS NULL"
     ).fetchall():
         rows_to_insert.append(
             (

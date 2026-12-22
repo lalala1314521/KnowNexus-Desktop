@@ -52,6 +52,101 @@ _OPERATION = re.compile(
     r"execut\w*|run|running|check\w*|verif\w*|measur\w*|revis\w*|"
     r"submit\w*|load\w*|import\w*|export\w*|start\w*|stop\w*)\b", re.I,
 )
+_SENTENCE_BOUNDARY = re.compile(r"[。！？!?；;\n]|\.(?=\s|$)")
+_DIRECTION_QUALIFIER = re.compile(
+    r"如果|假如|假设|除非|仅当|只有|条件下|情况下|可能|或许|也许|未必|不一定|有时|通常|"
+    r"并非|并不|无需|不必|不能|不会|未能|没有|"
+    r"不\s*(?:依赖|需要|要求|取决于|导致|引起|造成|包含|包括|支持|证明|扩展)|"
+    r"\b(?:if|unless|not|never|cannot|may|might|could|possibly|sometimes|usually)\b", re.I,
+)
+_DIRECTION_FORMS = {
+    # Each form describes the connector, the suffix, and whether the right
+    # endpoint is the source of the edge defined by the alignment contract.
+    "contains": (
+        (r"包括|包含|分为|includes?|contains?|consists? of", "", False),
+        (r"由", r"组成|构成", False),
+        (r"属于|is part of", "", True),
+    ),
+    "depends": (
+        (r"依赖(?:于)?|取决于|依靠|必须使用|需要|要求|depends? on|requires?", "", False),
+        (r"is required by", "", True),
+    ),
+    "prerequisite": (
+        (r"(?:之后|以后|后)[，,]?\s*(?:才能|才可|方可)|[，,]?\s*才能", "", False),
+        (r"(?:之前|以前|前)[，,]?\s*必须|requires first", "", True),
+    ),
+    "cause": (
+        (r"导致|引起|造成|使得?|会使|causes?|leads? to|results? in", "", False),
+        (r"由", r"导致|引起|造成", True),
+        (r"is caused by|results? from", "", True),
+    ),
+    "extends": (
+        (r"扩展为|拓展为|延伸为", "", False),
+        (r"扩展(?:了)?|拓展(?:了)?|extends?|builds? on", "", True),
+        (r"在|基于", r"基础上扩展|的基础上扩展|基础上拓展|的基础上拓展", True),
+    ),
+    "example": (
+        (r"[，,：:]?\s*(?:例如|比如|譬如|such as|for example)", "", False),
+        (r"是", r"的(?:例子|示例|实例)", True),
+        (r"is an example of", "", True),
+    ),
+    "supports": (
+        (r"支持|支撑|验证|证明|表明|显示|说明|限制|supports?|validates?|demonstrates?", "", False),
+        (r"由", r"支持|支撑|验证|证明", True),
+        (r"is supported by|is demonstrated by", "", True),
+    ),
+}
+
+
+def _strict_source_direction(
+    source: str, claim: dict[str, Any], relation_type: str,
+) -> tuple[str, str] | None:
+    """Prove the direction using a complete, explicit source proposition."""
+    directions: set[tuple[str, str]] = set()
+    predicate = claim["predicate"].casefold()
+    for evidence in claim["evidence_spans"]:
+        quote = evidence["quote"]
+        subject = claim["subject_quote"]
+        object_ = claim["object_quote"]
+        if quote.count(subject) != 1 or quote.count(object_) != 1:
+            continue
+        subject_first = quote.index(subject) < quote.index(object_)
+        left, right = (subject, object_) if subject_first else (object_, subject)
+        left_at, right_at = quote.index(left), quote.index(right)
+        if left_at + len(left) > right_at:
+            continue
+        gap = quote[left_at + len(left):right_at].strip()
+        start = evidence["start"] + left_at
+        end = evidence["start"] + right_at + len(right)
+        # Inspect context around the exact quote so a cropped quotation cannot
+        # omit a negation, conditional prefix, or qualifying suffix.
+        left_limit = max(0, start - 240)
+        right_limit = min(len(source), end + 240)
+        before = _SENTENCE_BOUNDARY.split(source[left_limit:start])
+        after = _SENTENCE_BOUNDARY.split(source[end:right_limit], maxsplit=1)
+        if (left_limit and len(before) == 1) or (right_limit < len(source) and len(after) == 1):
+            continue
+        proposition = source[start:end]
+        if (
+            before[-1].strip()
+            or _SENTENCE_BOUNDARY.search(proposition)
+            or _DIRECTION_QUALIFIER.search(proposition)
+        ):
+            continue
+        suffix = after[0].strip()
+        if suffix and not quote[right_at + len(right):].lstrip().startswith(suffix):
+            continue
+        if predicate not in gap.casefold() and predicate not in suffix.casefold():
+            continue
+        if relation_type == "prerequisite" and not all(
+            _OPERATION.search(endpoint) or "完成" in endpoint for endpoint in (left, right)
+        ):
+            continue
+        for connector, ending, reverse in _DIRECTION_FORMS[relation_type]:
+            if re.fullmatch(connector, gap, re.I) and re.fullmatch(ending, suffix, re.I):
+                roles = ("subject", "object") if subject_first != reverse else ("object", "subject")
+                directions.add(roles)
+    return next(iter(directions)) if len(directions) == 1 else None
 
 
 class RelationClaimError(ValueError):
@@ -62,11 +157,17 @@ def _source_windows(source: str, llm=None) -> list[tuple[int, int, str]]:
     """Split source into exact, overlapping windows with absolute offsets."""
     from app.memory.source_structure import window_ranges
 
-    template = RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", "")
-    size = model_budget(llm).window_size(template, source, MAX_WINDOW_CHARS)
+    budget = model_budget(llm)
+
+    def fit(text: str) -> int:
+        return budget.window_size(
+            lambda body: RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", body),
+            text, MAX_WINDOW_CHARS,
+        )
+
     return [
         (start, end, source[start:end])
-        for start, end in window_ranges(source, size, min(WINDOW_OVERLAP_CHARS, size // 4))
+        for start, end in window_ranges(source, MAX_WINDOW_CHARS, WINDOW_OVERLAP_CHARS, fit=fit)
     ]
 
 
@@ -326,6 +427,19 @@ def _exact_existing_endpoint_id(quote: str, nodes: list[dict[str, Any]]) -> str 
     return next(iter(matches)) if len(matches) == 1 else None
 
 
+def _matches_strict_endpoint(
+    node_id: str,
+    role: str,
+    claim: dict[str, Any],
+    nodes: list[dict[str, Any]],
+    source_anchors: dict[str, dict[str, Any]],
+) -> bool:
+    anchor = source_anchors.get(node_id)
+    if anchor is not None:
+        return anchor["source_claim_id"] == claim["claim_id"] and anchor["source_endpoint_role"] == role
+    return _exact_existing_endpoint_id(claim[f"{role}_quote"], nodes) == node_id
+
+
 def _endpoint_quote_span(claim: dict[str, Any], quote: str) -> dict[str, Any]:
     for evidence in claim.get("evidence_spans") or []:
         start = evidence.get("start")
@@ -393,6 +507,7 @@ def generate_source_first_relations(
     llm=None,
     include_source_endpoints: bool = False,
     require_explicit_type_cue: bool = True,
+    strict_direction: bool = False,
 ) -> dict[str, Any]:
     """Extract source claims, map/type them, and return source-bound candidates.
 
@@ -579,7 +694,7 @@ def generate_source_first_relations(
         from_id = decision["from_node_id"]
         to_id = decision["to_node_id"]
         relation_type = decision["relation_type"]
-        temporal, operation_order = _temporal_operation_order(claim)
+        temporal, operation_order = (False, False) if strict_direction else _temporal_operation_order(claim)
         temporal_check = relation_type == "prerequisite" or (
             relation_type == "cause" and not _has_explicit_type_cue("cause", claim)
         )
@@ -619,7 +734,10 @@ def generate_source_first_relations(
             }
             audit_row["type_correction"] = {"from": "cause", "to": "prerequisite"}
             audit_row["mapping"] = decision
-        if require_explicit_type_cue and not _has_explicit_type_cue(relation_type, claim):
+        directed = relation_type not in UNDIRECTED_TYPES
+        # Strict directional forms verify the type cue and direction together.
+        verify_direction = strict_direction and directed
+        if require_explicit_type_cue and not verify_direction and not _has_explicit_type_cue(relation_type, claim):
             skipped_claim_ids.add(claim["claim_id"])
             audit_row["reason"] = f"原文没有可匹配的 {relation_type} 关系触发语"
             quality_issues.append(_issue(
@@ -629,9 +747,22 @@ def generate_source_first_relations(
             ))
             claim_audit.append(audit_row)
             continue
+        if verify_direction:
+            roles = _strict_source_direction(source, claim, relation_type)
+            if roles is None or not all(
+                _matches_strict_endpoint(node_id, role, claim, relation_nodes, endpoint_node_by_id)
+                for node_id, role in zip((from_id, to_id), roles)
+            ):
+                skipped_claim_ids.add(claim["claim_id"])
+                audit_row["reason"] = "原文未明确支持此关系方向，或映射端点与原文方向不一致"
+                quality_issues.append(_issue(
+                    "relation_claim_direction_not_grounded",
+                    f"relation_claims.{claim['claim_id']}", audit_row["reason"],
+                ))
+                claim_audit.append(audit_row)
+                continue
         mapped_claim_ids.add(claim["claim_id"])
         audit_row["status"] = "mapped"
-        directed = relation_type not in UNDIRECTED_TYPES
         identity = (from_id, to_id, relation_type, directed)
         if not directed and to_id < from_id:
             identity = (to_id, from_id, relation_type, directed)

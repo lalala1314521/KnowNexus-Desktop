@@ -13,8 +13,11 @@ import {
   Download,
   FileText,
   Highlighter,
+  List,
   Loader2,
   Minus,
+  MoreHorizontal,
+  MoveHorizontal,
   Plus,
   RotateCw,
   SquareDashedMousePointer,
@@ -30,7 +33,16 @@ import {
   type RenderTask,
 } from "pdfjs-dist";
 import { api } from "../../../api";
+import { LiquidGlassDock } from "../../components/tactile";
 import { Button } from "../../components/ui/Button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "../../components/ui/DropdownMenu";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
@@ -465,6 +477,7 @@ export function PdfOriginalViewer({
   filename,
   sourceTitle,
   jumpToPageSignal,
+  onScrolledChange,
   onSwitchToMarkdown,
   onSendExcerptToBoard,
 }: {
@@ -473,6 +486,7 @@ export function PdfOriginalViewer({
   filename?: string;
   sourceTitle?: string;
   jumpToPageSignal?: { page: number; nonce: number } | null;
+  onScrolledChange?: (scrolled: boolean) => void;
   onSwitchToMarkdown: () => void;
   onSendExcerptToBoard?: (anchor: {
     sourceId: string;
@@ -507,8 +521,12 @@ export function PdfOriginalViewer({
   const [draft, setDraft] = useState<PendingDraftAnnotation | null>(null);
   const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null);
   const [showAnnDrawer, setShowAnnDrawer] = useState(false);
+  const [pageJumpOpen, setPageJumpOpen] = useState(false);
+  const [pageJumpDraft, setPageJumpDraft] = useState("");
+  const [toolPopoverOpen, setToolPopoverOpen] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const stageScrolledRef = useRef(false);
   const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const visiblePagesRef = useRef<Set<number>>(new Set([1]));
   const docKey = pdfPageStorageKey(sourceId, versionId);
@@ -523,6 +541,25 @@ export function PdfOriginalViewer({
   const wheelLastTimeRef = useRef(0);
   const wheelCooldownUntilRef = useRef(0);
   const pendingZoomScrollRatioRef = useRef<number | null>(null);
+
+  const handleStageScroll = useCallback(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const next = stage.scrollTop > 8;
+    if (next !== stageScrolledRef.current) {
+      stageScrolledRef.current = next;
+      onScrolledChange?.(next);
+    }
+  }, [onScrolledChange]);
+
+  useEffect(() => {
+    stageScrolledRef.current = false;
+    onScrolledChange?.(false);
+    return () => {
+      stageScrolledRef.current = false;
+      onScrolledChange?.(false);
+    };
+  }, [sourceId, versionId, forceIframe, fallbackReason, onScrolledChange]);
 
   const flushSavedPdfPage = useCallback(() => {
     if (pageSaveTimerRef.current !== null) {
@@ -687,6 +724,8 @@ export function PdfOriginalViewer({
     setTextLayerStats({});
     setDraft(null);
     setSelectedAnnId(null);
+    setPageJumpOpen(false);
+    setPageJumpDraft("");
 
     void api
       .downloadSource(sourceId, versionId)
@@ -872,6 +911,51 @@ export function PdfOriginalViewer({
     scrollToPage(jumpToPageSignal.page);
   }, [jumpToPageSignal, numPages, scrollToPage]);
 
+  const handleFitWidth = useCallback(() => {
+    if (!pdfDoc) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+    const targetPage = Math.min(Math.max(1, currentPage), Math.max(1, numPages));
+    void pdfDoc
+      .getPage(targetPage)
+      .then((page) => {
+        const baseVp = page.getViewport({ scale: 1, rotation });
+        if (baseVp.width <= 0) return;
+        const availWidth = Math.max(240, stage.clientWidth - 48);
+        const nextScale = Math.round((availWidth / baseVp.width) * 100) / 100;
+        applyScaleChange(() => nextScale);
+      })
+      .catch(() => {
+        // Ignore transient page viewport lookup error cleanly.
+      });
+  }, [pdfDoc, currentPage, numPages, rotation, applyScaleChange]);
+
+  const pageJumpCancelledRef = useRef(false);
+
+  const commitPageJump = useCallback(() => {
+    if (pageJumpCancelledRef.current) {
+      pageJumpCancelledRef.current = false;
+      return;
+    }
+    const parsed = Number.parseInt(pageJumpDraft.trim(), 10);
+    setPageJumpOpen(false);
+    setPageJumpDraft("");
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      scrollToPage(parsed);
+    }
+  }, [pageJumpDraft, scrollToPage]);
+
+  const triggerDownloadOriginal = useCallback(() => {
+    if (!blobUrl) return;
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = filename || `${sourceId}.pdf`;
+    link.click();
+  }, [blobUrl, filename, sourceId]);
+
+  const activeColorMeta =
+    HIGHLIGHT_COLORS.find((c) => c.id === activeColor) ?? HIGHLIGHT_COLORS[0];
+
   const handleCreateDraft = useCallback(
     (payload: { page: number; quote: string; rects: PdfNormRect[] }) => {
       setSelectedAnnId(null);
@@ -965,160 +1049,6 @@ export function PdfOriginalViewer({
   return (
     <TooltipProvider>
       <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
-        {/* Compact PDF Toolbar */}
-        <div className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-surface)] border-b border-[var(--border-default)] text-xs shrink-0">
-          {/* Pagination & Zoom & Rotation */}
-          <div className="flex items-center gap-1.5">
-            <SimpleTooltip label="上一页" disabled={currentPage <= 1}>
-              <button
-                type="button"
-                aria-label="上一页"
-                disabled={currentPage <= 1}
-                onClick={() => scrollToPage(currentPage - 1)}
-                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-              </button>
-            </SimpleTooltip>
-            <span className="tabular-nums text-[var(--ink-primary)] font-medium px-1">
-              {currentPage} / {numPages}
-            </span>
-            <SimpleTooltip label="下一页" disabled={currentPage >= numPages}>
-              <button
-                type="button"
-                aria-label="下一页"
-                disabled={currentPage >= numPages}
-                onClick={() => scrollToPage(currentPage + 1)}
-                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </SimpleTooltip>
-
-            <span className="mx-1 h-4 w-px bg-[var(--border-default)]" aria-hidden="true" />
-
-            <SimpleTooltip label="缩小页面（支持 Ctrl+滚轮）" disabled={scale <= PDF_MIN_SCALE + 0.005}>
-              <button
-                type="button"
-                aria-label="缩小"
-                disabled={scale <= PDF_MIN_SCALE + 0.005}
-                onClick={() => applyScaleChange((s) => stepPdfScale(s, -1))}
-                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-              >
-                <Minus className="h-3.5 w-3.5" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="点击恢复默认缩放（支持 Ctrl+滚轮平滑缩放）">
-              <button
-                type="button"
-                aria-label={`当前缩放 ${Math.round(scale * 100)}%，点击重置缩放`}
-                onClick={() =>
-                  applyScaleChange((s) =>
-                    Math.abs(s - PDF_DEFAULT_SCALE) < 0.01 ? 1 : PDF_DEFAULT_SCALE,
-                  )
-                }
-                className="tabular-nums w-12 h-7 rounded-lg text-center text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-              >
-                {Math.round(scale * 100)}%
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="放大页面（支持 Ctrl+滚轮）" disabled={scale >= PDF_MAX_SCALE - 0.005}>
-              <button
-                type="button"
-                aria-label="放大"
-                disabled={scale >= PDF_MAX_SCALE - 0.005}
-                onClick={() => applyScaleChange((s) => stepPdfScale(s, 1))}
-                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-            </SimpleTooltip>
-            <SimpleTooltip label="顺时针旋转 90°">
-              <button
-                type="button"
-                aria-label="旋转页面"
-                onClick={() => setRotation((r) => normalizeRotation(r + 90))}
-                className="v2-pressable h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-              </button>
-            </SimpleTooltip>
-          </div>
-
-          {/* Annotation Mode & Color Swatches */}
-          <div className="flex items-center gap-2">
-            <AnimatedTabs<"text" | "box">
-              value={toolMode}
-              onValueChange={setToolMode}
-              ariaLabel="原件划线工具模式"
-              items={[
-                { value: "text", label: "划词", icon: <Highlighter className="h-3 w-3" /> },
-                {
-                  value: "box",
-                  label: "框选",
-                  icon: <SquareDashedMousePointer className="h-3 w-3" />,
-                },
-              ]}
-            />
-
-            <div className="inline-flex items-center gap-1">
-              {HIGHLIGHT_COLORS.map((c) => (
-                <SimpleTooltip key={c.id} label={`默认划线颜色：${c.label}`}>
-                  <button
-                    type="button"
-                    aria-label={`默认划线颜色：${c.label}`}
-                    onClick={() => setActiveColor(c.id)}
-                    className={cn(
-                      "h-4 w-4 rounded-full transition-transform",
-                      activeColor === c.id
-                        ? "ring-2 ring-[var(--ink-primary)] scale-110"
-                        : "opacity-75 hover:opacity-100",
-                    )}
-                    style={{ backgroundColor: c.swatch }}
-                  />
-                </SimpleTooltip>
-              ))}
-            </div>
-
-            <SimpleTooltip label={showAnnDrawer ? "收起页内划线批注列表" : "展开页内划线批注列表"}>
-              <button
-                type="button"
-                aria-expanded={showAnnDrawer}
-                onClick={() => setShowAnnDrawer((v) => !v)}
-                className={cn(
-                  "v2-pressable px-2.5 h-7 rounded-full border text-xs transition-colors tabular-nums",
-                  showAnnDrawer
-                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                    : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                )}
-              >
-                划线批注 ({pdfAnnotations.length})
-              </button>
-            </SimpleTooltip>
-
-            <SimpleTooltip label="切换至浏览器原生 iframe 原样查看">
-              <button
-                type="button"
-                onClick={() => setForceIframe(true)}
-                className="v2-pressable text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              >
-                原样预览
-              </button>
-            </SimpleTooltip>
-
-            <SimpleTooltip label="下载原件 PDF">
-              <a
-                href={blobUrl}
-                download={filename || `${sourceId}.pdf`}
-                className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline shrink-0"
-              >
-                <Download className="h-3 w-3" />
-                保存
-              </a>
-            </SimpleTooltip>
-          </div>
-        </div>
-
       {/* Scanned PDF Notice */}
       {isLikelyScanned ? (
         <div className="px-4 py-2 bg-[var(--warn-soft)] border-b border-[var(--border-default)] flex items-center justify-between gap-3 text-xs text-[var(--ink-primary)] shrink-0">
@@ -1131,8 +1061,8 @@ export function PdfOriginalViewer({
         </div>
       ) : null}
 
-      {/* Main Scrollable Virtualized Pages Stage */}
-      <div ref={stageRef} className="v2-pdf-stage">
+      {/* Main Scrollable Virtualized Pages Stage (Full Viewport Returned to PDF Original) */}
+      <div ref={stageRef} onScroll={handleStageScroll} className="v2-pdf-stage">
         {Array.from({ length: numPages }, (_, idx) => {
           const pageNumber = idx + 1;
           const shouldRender = pageNumber >= visibleRange.min && pageNumber <= visibleRange.max;
@@ -1159,10 +1089,263 @@ export function PdfOriginalViewer({
         })}
       </div>
 
+      {/* Single-Instance Bottom-Center Liquid Glass PDF Control Dock */}
+      <div className="v2-pdf-dock-wrap">
+        <LiquidGlassDock ariaLabel="PDF 阅读控制" className="v2-pdf-dock">
+          {/* Pagination & Page Jump */}
+          <SimpleTooltip label="上一页" disabled={currentPage <= 1}>
+            <button
+              type="button"
+              aria-label="上一页"
+              disabled={currentPage <= 1}
+              onClick={() => scrollToPage(currentPage - 1)}
+              className="kn-liquid-btn px-2"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+          </SimpleTooltip>
+
+          {pageJumpOpen ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitPageJump();
+              }}
+              className="inline-flex items-center gap-1 px-1"
+            >
+              <input
+                type="text"
+                inputMode="numeric"
+                autoFocus
+                aria-label="输入目标页码"
+                value={pageJumpDraft}
+                onChange={(e) => setPageJumpDraft(e.target.value.replace(/[^\d]/g, ""))}
+                onBlur={commitPageJump}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    pageJumpCancelledRef.current = true;
+                    setPageJumpOpen(false);
+                    setPageJumpDraft("");
+                  }
+                }}
+                className="v2-pdf-page-input"
+              />
+              <span className="text-[11px] text-[var(--ink-muted)] tabular-nums pr-0.5">
+                / {numPages}
+              </span>
+            </form>
+          ) : (
+            <SimpleTooltip label="点击输入页码快速跳转">
+              <button
+                type="button"
+                aria-label={`第 ${currentPage} 页，共 ${numPages} 页，点击跳转页码`}
+                onClick={() => {
+                  pageJumpCancelledRef.current = false;
+                  setPageJumpDraft(String(currentPage));
+                  setPageJumpOpen(true);
+                }}
+                className="kn-liquid-btn px-2 tabular-nums text-[var(--ink-primary)]"
+              >
+                {currentPage} / {numPages}
+              </button>
+            </SimpleTooltip>
+          )}
+
+          <SimpleTooltip label="下一页" disabled={currentPage >= numPages}>
+            <button
+              type="button"
+              aria-label="下一页"
+              disabled={currentPage >= numPages}
+              onClick={() => scrollToPage(currentPage + 1)}
+              className="kn-liquid-btn px-2"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </SimpleTooltip>
+
+          <span className="kn-liquid-divider" aria-hidden="true" />
+
+          {/* Zoom & Fit Width */}
+          <SimpleTooltip label="缩小页面（支持 Ctrl+滚轮）" disabled={scale <= PDF_MIN_SCALE + 0.005}>
+            <button
+              type="button"
+              aria-label="缩小"
+              disabled={scale <= PDF_MIN_SCALE + 0.005}
+              onClick={() => applyScaleChange((s) => stepPdfScale(s, -1))}
+              className="kn-liquid-btn px-2"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+          </SimpleTooltip>
+
+          <SimpleTooltip label="点击切换原尺寸 100% / 默认缩放（支持 Ctrl+滚轮）">
+            <button
+              type="button"
+              aria-label={`当前缩放 ${Math.round(scale * 100)}%，点击切换默认或原尺寸`}
+              onClick={() =>
+                applyScaleChange((s) =>
+                  Math.abs(s - PDF_DEFAULT_SCALE) < 0.01 ? 1 : PDF_DEFAULT_SCALE,
+                )
+              }
+              className="kn-liquid-btn px-2 min-w-12 tabular-nums"
+            >
+              {Math.round(scale * 100)}%
+            </button>
+          </SimpleTooltip>
+
+          <SimpleTooltip label="放大页面（支持 Ctrl+滚轮）" disabled={scale >= PDF_MAX_SCALE - 0.005}>
+            <button
+              type="button"
+              aria-label="放大"
+              disabled={scale >= PDF_MAX_SCALE - 0.005}
+              onClick={() => applyScaleChange((s) => stepPdfScale(s, 1))}
+              className="kn-liquid-btn px-2"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </SimpleTooltip>
+
+          <SimpleTooltip label="适应视口宽度">
+            <button
+              type="button"
+              aria-label="适应宽"
+              onClick={handleFitWidth}
+              className="kn-liquid-btn px-2"
+            >
+              <MoveHorizontal className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">适应宽</span>
+            </button>
+          </SimpleTooltip>
+
+          <span className="kn-liquid-divider" aria-hidden="true" />
+
+          {/* Compact Annotation Tool & Color Popover */}
+          <Popover open={toolPopoverOpen} onOpenChange={setToolPopoverOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                data-active={toolMode === "box" || toolPopoverOpen ? "true" : "false"}
+                title={`划线工具（当前：${toolMode === "text" ? "划词" : "框选"} · ${activeColorMeta.label}）`}
+                aria-label="划线工具与颜色设置"
+                className="kn-liquid-btn px-2"
+              >
+                {toolMode === "box" ? (
+                  <SquareDashedMousePointer className="h-3.5 w-3.5" />
+                ) : (
+                  <Highlighter className="h-3.5 w-3.5" />
+                )}
+                <span
+                  aria-hidden="true"
+                  className="h-2 w-2 rounded-full shrink-0"
+                  style={{ backgroundColor: activeColorMeta.swatch }}
+                />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent
+              side="top"
+              align="center"
+              sideOffset={12}
+              className="w-56 rounded-2xl p-3 space-y-3 overflow-visible"
+            >
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[var(--ink-muted)]">原件划线模式</p>
+                <AnimatedTabs<"text" | "box">
+                  value={toolMode}
+                  onValueChange={setToolMode}
+                  nested
+                  ariaLabel="原件划线工具模式"
+                  className="w-full"
+                  items={[
+                    { value: "text", label: "划词", icon: <Highlighter className="h-3 w-3" /> },
+                    {
+                      value: "box",
+                      label: "框选",
+                      icon: <SquareDashedMousePointer className="h-3 w-3" />,
+                    },
+                  ]}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[var(--ink-muted)]">默认划线颜色</p>
+                <div className="flex items-center gap-2">
+                  {HIGHLIGHT_COLORS.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      aria-label={`默认划线颜色：${c.label}`}
+                      title={c.label}
+                      onClick={() => setActiveColor(c.id)}
+                      className={cn(
+                        "h-5 w-5 rounded-full transition-transform",
+                        activeColor === c.id
+                          ? "ring-2 ring-offset-1 ring-[var(--ink-primary)] scale-110"
+                          : "opacity-75 hover:opacity-100",
+                      )}
+                      style={{ backgroundColor: c.swatch }}
+                    />
+                  ))}
+                </div>
+              </div>
+            </PopoverContent>
+          </Popover>
+
+          <SimpleTooltip label={showAnnDrawer ? "收起页内划线批注列表" : "展开页内划线批注列表"}>
+            <button
+              type="button"
+              aria-label="原件划线批注列表"
+              aria-expanded={showAnnDrawer}
+              data-active={showAnnDrawer ? "true" : "false"}
+              onClick={() => setShowAnnDrawer((v) => !v)}
+              className="kn-liquid-btn px-2 tabular-nums"
+            >
+              <List className="h-3.5 w-3.5" />
+              {pdfAnnotations.length > 0 ? <span>{pdfAnnotations.length}</span> : null}
+            </button>
+          </SimpleTooltip>
+
+          {/* More PDF Controls Menu */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                title="更多 PDF 操作"
+                aria-label="更多 PDF 操作"
+                className="kn-liquid-btn px-2"
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent side="top" align="end" sideOffset={12} className="w-48">
+              <DropdownMenuItem onSelect={() => setRotation((r) => normalizeRotation(r + 90))}>
+                <RotateCw className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                <span>顺时针旋转 90°</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => applyScaleChange(() => 1)}>
+                <MoveHorizontal className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                <span>原尺寸 (100%)</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setForceIframe(true)}>
+                <FileText className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                <span>原样预览 (原生视图)</span>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={triggerDownloadOriginal}>
+                <Download className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                <span>下载原件 PDF</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </LiquidGlassDock>
+      </div>
+
       {/* New Draft Annotation Floating Composer */}
       {draft ? (
-        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 w-full max-w-md px-3">
-          <div className="v2-glass-surface v2-spotlight-enter rounded-2xl p-3.5 space-y-2.5">
+        <div className="v2-pdf-floating-card">
+          <div
+            data-glass-container="true"
+            className="v2-glass-surface v2-spotlight-enter rounded-2xl p-3.5 space-y-2.5"
+          >
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[var(--ink-primary)]">
                 第 {draft.page} 页 · {draft.quote ? "文本划线" : "区域框选划线"}
@@ -1244,8 +1427,11 @@ export function PdfOriginalViewer({
 
       {/* Selected Existing Highlight Quick Inspector */}
       {selectedAnn ? (
-        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 w-full max-w-md px-3">
-          <div className="v2-glass-surface v2-spotlight-enter rounded-2xl p-3.5 space-y-2.5">
+        <div className="v2-pdf-floating-card">
+          <div
+            data-glass-container="true"
+            className="v2-glass-surface v2-spotlight-enter rounded-2xl p-3.5 space-y-2.5"
+          >
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[var(--ink-primary)]">
                 第 {selectedAnn.page ?? "?"} 页划线批注
@@ -1334,7 +1520,8 @@ export function PdfOriginalViewer({
         aria-label="原件划线批注列表"
         aria-hidden={!showAnnDrawer}
         data-open={showAnnDrawer ? "true" : "false"}
-        className="v2-pdf-ann-drawer v2-glass-surface absolute top-12 right-3 bottom-3 w-72 z-20 rounded-2xl flex flex-col overflow-hidden"
+        data-glass-container="true"
+        className="v2-pdf-ann-drawer v2-glass-surface absolute top-3 right-3 bottom-20 w-72 z-20 rounded-2xl flex flex-col overflow-hidden"
       >
         <div className="px-3.5 py-2.5 border-b border-[var(--border-default)] flex items-center justify-between">
           <span className="text-xs font-semibold text-[var(--ink-primary)]">

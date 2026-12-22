@@ -185,7 +185,7 @@ def web_search_node(state: AgentState) -> dict:
             response = invoke_structured(
                 "请从下面内容提炼 2-5 个用于联网搜索的中文关键词或短语，"
                 '只输出 JSON：{"query": "关键词"}\n\n'
-                f"{content[:6000]}",
+                + content,
                 llm=get_llm(),
                 retries=0,
             )
@@ -427,9 +427,7 @@ def persist_graph_memory_node(state: AgentState) -> dict:
         source = state.get("parsed_content", "")
     if not source:
         return {}
-    prompt = MEMORY_SUMMARY_PROMPT.replace(
-        "{content}", source[: config.MAX_CONTENT_LENGTH]
-    )
+    prompt = MEMORY_SUMMARY_PROMPT.replace("{content}", source)
     data = None
     try:
         data = invoke_structured(prompt, retries=1)

@@ -14,6 +14,7 @@ from app.memory.embeddings import (
     cosine_similarity,
     decode_embedding,
     embed_texts_detailed,
+    embedding_space_status,
     encode_embedding,
 )
 from app.memory.repos import source_index_repo
@@ -198,7 +199,7 @@ def index_saved_version(version: dict) -> dict:
 
 
 def get_source_index_status(version_id: str) -> dict:
-    snapshot = source_index_repo.get_index_snapshot(version_id)
+    snapshot = get_source_vector_status(version_id)
     ready = snapshot.get("parse_status") == "ready"
     active = bool(snapshot.get("lexical_available"))
     missing = "parse_status" not in snapshot
@@ -302,8 +303,22 @@ def _fts_match_query(tokens: list[str]) -> str:
 
 
 def get_source_vector_status(version_id: str) -> dict:
-    """Return persisted semantic state without loading or probing an embedding model."""
-    return source_index_repo.get_vector_status(version_id)
+    """Distinguish a complete sidecar from one usable by this process, without model I/O."""
+    snapshot = source_index_repo.get_vector_status(version_id)
+    model = snapshot.pop("active_model", None)
+    revision = snapshot.pop("active_revision", None)
+    if snapshot.get("active_matches_current_lexical"):
+        availability = embedding_space_status(snapshot["active_embedding_space_id"], model, revision)
+        snapshot["semantic_available"] = availability == "ready"
+        # A failed or in-progress replacement still has its own status even if
+        # the previous generation is usable. Never mutate the stored generation.
+        stored_status = snapshot.get("semantic_status")
+        if stored_status == "ready" or (
+            stored_status == "unavailable" and availability in {"ready", "needs_rebuild"}
+        ):
+            snapshot["semantic_status"] = availability
+            snapshot["semantic_error"] = None
+    return snapshot
 
 
 def ensure_source_vector_index(version_id: str, force: bool = False) -> dict:

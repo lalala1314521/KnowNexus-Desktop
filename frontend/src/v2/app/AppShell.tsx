@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
-import { BarChart3, FileUp, Minimize2, PanelLeft, Plus, Search, Settings } from "lucide-react";
+import { BarChart3, Minimize2, PanelLeft, Plus, Search, Settings } from "lucide-react";
 import { AppMenuBar } from "../components/desktop/AppMenuBar";
 import { DesktopContextMenu } from "../components/desktop/DesktopContextMenu";
 import { PageHeaderRegistrationContext } from "../components/desktop/DesktopPageHeader";
@@ -21,7 +21,12 @@ import { BrandMark } from "../components/ui/BrandMark";
 import { ThemeToggleIcon } from "../components/ui/ThemeToggleIcon";
 import { Toaster } from "../components/ui/Toaster";
 import { cn } from "../lib/cn";
-import { desktopBridge, isDetachedWindow } from "../lib/desktopBridge";
+import {
+  desktopBridge,
+  isDetachedWindow,
+  isMacPlatform,
+  isTauriDesktop,
+} from "../lib/desktopBridge";
 import { flushAllPendingWrites } from "../lib/flushRegistry";
 import { useLibraryOverviewQuery } from "../api/queries";
 import { LAST_ROUTE_KEY, shouldPersistLastRoute } from "../lib/lastRoute";
@@ -49,6 +54,9 @@ const ShortcutSheet = lazy(() =>
 );
 const FirstRunTour = lazy(() =>
   import("./FirstRunTour").then((module) => ({ default: module.FirstRunTour })),
+);
+const GlassDropTray = lazy(() =>
+  import("../components/tactile/GlassDropTray").then((module) => ({ default: module.GlassDropTray })),
 );
 
 const MOBILE_NAV_ITEMS: Array<{
@@ -357,153 +365,158 @@ export function AppShell({
   };
 
   const hideChrome = detached || zenMode;
+  const hasWindowsMenuStrip = isTauriDesktop() && !isMacPlatform() && !hideChrome;
 
   return (
     <div
-      className="h-full w-full flex flex-col md:flex-row bg-[var(--bg-surface)] text-[var(--ink-primary)] overflow-hidden"
+      className="h-full w-full flex flex-col bg-[var(--bg-app)] text-[var(--ink-primary)] overflow-hidden"
       onDragEnter={handleShellDragEnter}
       onDragOver={handleShellDragOver}
       onDragLeave={handleShellDragLeave}
       onDrop={handleShellDrop}
     >
-      {/* Desktop Seamless Left Sidebar */}
-      {!hideChrome ? <DesktopSidebar /> : null}
+      {/* Windows / Linux Tauri Outermost 36px Frameless Menu & Drag Strip */}
+      {!hideChrome ? <AppMenuBar /> : null}
 
-      {/* Mobile Compact Header (< md only) */}
-      {!hideChrome ? (
-        <header className="md:hidden h-12 px-3 flex items-center justify-between gap-2 border-b border-[var(--border-default)] bg-[var(--bg-app)] shrink-0">
-          <Link to="/" className="flex items-center gap-2 min-w-0">
-            <BrandMark className="h-6 w-6 shrink-0" />
-            <span className="text-sm font-semibold tracking-tight truncate">脉络</span>
-          </Link>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setCommandOpen(true)}
-              aria-label="全局搜索"
-              className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
-            >
-              <Search className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setImportOpen(true)}
-              aria-label="放入资料"
-              className="h-8 w-8 inline-flex items-center justify-center rounded-full bg-[var(--ink-primary)] text-[var(--bg-surface)]"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
-            <Link
-              to="/report"
-              aria-label="统计"
-              className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)]"
-            >
-              <BarChart3 className="h-4 w-4" />
+      <div
+        className={cn(
+          "flex-1 min-h-0 w-full flex flex-col md:flex-row overflow-hidden",
+          !hideChrome &&
+            (hasWindowsMenuStrip ? "md:px-2.5 md:pb-2.5 md:gap-2.5" : "md:p-2.5 md:gap-2.5"),
+        )}
+      >
+        {/* Desktop Seamless Left Sidebar */}
+        {!hideChrome ? <DesktopSidebar /> : null}
+
+        {/* Mobile Compact Header (< md only) */}
+        {!hideChrome ? (
+          <header className="md:hidden h-12 px-3 flex items-center justify-between gap-2 border-b border-[var(--border-default)] bg-[var(--bg-app)] shrink-0">
+            <Link to="/" className="flex items-center gap-2 min-w-0">
+              <BrandMark className="h-6 w-6 shrink-0" />
+              <span className="text-sm font-semibold tracking-tight truncate">脉络</span>
             </Link>
-            <Link
-              to="/settings"
-              aria-label="设置"
-              className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)]"
-            >
-              <Settings className="h-4 w-4" />
-            </Link>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label="切换主题"
-              className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)]"
-            >
-              <ThemeToggleIcon dark={resolvedTheme === "dark"} />
-            </button>
-          </div>
-        </header>
-      ) : null}
-
-      {/* Main Seamless Open Canvas */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col relative overflow-hidden">
-        {!hideChrome ? <AppMenuBar /> : null}
-        <FloatingWindowControls />
-        <TaskTray />
-
-        <main className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
-          <PageHeaderRegistrationContext.Provider value={registerPageHeader}>
-            {children}
-          </PageHeaderRegistrationContext.Provider>
-        </main>
-
-        {/* Global Floating Exit Focus Mode Pill (workspace routes render their own reader zen pill) */}
-        {zenMode && !detached && !isWorkspaceRoute ? (
-          <button
-            type="button"
-            onClick={() => setZenMode(false)}
-            className="v2-glass-surface v2-pressable v2-pop-in fixed bottom-5 right-5 z-40 inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
-          >
-            <Minimize2 className="h-3.5 w-3.5" />
-            退出专注模式 (Esc)
-          </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setCommandOpen(true)}
+                aria-label="全局搜索"
+                className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                <Search className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                aria-label="放入资料"
+                className="h-8 w-8 inline-flex items-center justify-center rounded-full bg-[var(--ink-primary)] text-[var(--bg-surface)]"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+              <Link
+                to="/report"
+                aria-label="统计"
+                className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)]"
+              >
+                <BarChart3 className="h-4 w-4" />
+              </Link>
+              <Link
+                to="/settings"
+                aria-label="设置"
+                className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)]"
+              >
+                <Settings className="h-4 w-4" />
+              </Link>
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label="切换主题"
+                className="h-8 w-8 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)]"
+              >
+                <ThemeToggleIcon dark={resolvedTheme === "dark"} />
+              </button>
+            </div>
+          </header>
         ) : null}
 
-        {/* Restrained fallback indicator for detached windows whose page has no DesktopPageHeader yet */}
-        {detached && pageHeaderCount === 0 ? (
-          <button
-            type="button"
-            onClick={() => {
-              void desktopBridge.window.focusMainWindow(`${location.pathname}${location.search}`);
-            }}
-            title="在主窗口中打开当前页面"
-            style={{
-              right: "calc(var(--win-controls-inset-right, 0px) + 10px)",
-              top: 8,
-            }}
-            className="v2-glass-bar fixed z-40 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-lg text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors v2-pressable"
+        {/* Main Concentric Paper Workspace Stage */}
+        <div
+          className={cn(
+            "flex-1 min-w-0 min-h-0 flex flex-col relative overflow-hidden",
+            !hideChrome && "v2-tahoe-canvas md:rounded-3xl",
+          )}
+        >
+          <FloatingWindowControls />
+          <TaskTray />
+
+          <main className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
+            <PageHeaderRegistrationContext.Provider value={registerPageHeader}>
+              {children}
+            </PageHeaderRegistrationContext.Provider>
+          </main>
+
+          {/* Global Floating Exit Focus Mode Pill (workspace routes render their own reader zen pill) */}
+          {zenMode && !detached && !isWorkspaceRoute ? (
+            <button
+              type="button"
+              onClick={() => setZenMode(false)}
+              className="v2-glass-surface v2-pressable v2-pop-in fixed bottom-5 right-5 z-40 inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+            >
+              <Minimize2 className="h-3.5 w-3.5" />
+              退出专注模式 (Esc)
+            </button>
+          ) : null}
+
+          {/* Restrained fallback indicator for detached windows whose page has no DesktopPageHeader yet */}
+          {detached && pageHeaderCount === 0 ? (
+            <button
+              type="button"
+              onClick={() => {
+                void desktopBridge.window.focusMainWindow(`${location.pathname}${location.search}`);
+              }}
+              title="在主窗口中打开当前页面"
+              style={{
+                right: "calc(var(--win-controls-inset-right, 0px) + 10px)",
+                top: 8,
+              }}
+              className="v2-glass-bar fixed z-40 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-lg text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors v2-pressable"
+            >
+              <PanelLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>回到主窗口</span>
+            </button>
+          ) : null}
+        </div>
+
+        {/* Mobile Bottom Tab Navigation (< md only) */}
+        {!hideChrome ? (
+          <nav
+            aria-label="移动端底部导航"
+            className="md:hidden h-14 px-2 border-t border-[var(--border-default)] bg-[var(--bg-app)] grid grid-cols-5 items-center shrink-0"
           >
-            <PanelLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>回到主窗口</span>
-          </button>
+            {MOBILE_NAV_ITEMS.map((item) => {
+              const active = isNavActive(item.to);
+              return (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  className={cn(
+                    "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-xs transition-colors",
+                    active ? "text-[var(--accent)] font-medium" : "text-[var(--ink-muted)]",
+                  )}
+                >
+                  <AssociativeGlyph kind={item.glyph} active={active} />
+                  <span>{item.shortLabel}</span>
+                </NavLink>
+              );
+            })}
+          </nav>
         ) : null}
       </div>
 
-      {/* Mobile Bottom Tab Navigation (< md only) */}
-      {!hideChrome ? (
-        <nav
-          aria-label="移动端底部导航"
-          className="md:hidden h-14 px-2 border-t border-[var(--border-default)] bg-[var(--bg-app)] grid grid-cols-5 items-center shrink-0"
-        >
-          {MOBILE_NAV_ITEMS.map((item) => {
-            const active = isNavActive(item.to);
-            return (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                className={cn(
-                  "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-xs transition-colors",
-                  active ? "text-[var(--accent)] font-medium" : "text-[var(--ink-muted)]",
-                )}
-              >
-                <AssociativeGlyph kind={item.glyph} active={active} />
-                <span>{item.shortLabel}</span>
-              </NavLink>
-            );
-          })}
-        </nav>
-      ) : null}
-
-      {/* Global Window Drag-and-Drop Overlay */}
+      {/* Global Window Drag-and-Drop Overlay (Lazy Frosted 3D Glass Drop Tray) */}
       {windowDragging ? (
-        <div
-          aria-live="polite"
-          className="fixed inset-0 z-50 bg-[var(--bg-surface)]/80 v2-backdrop-blur flex items-center justify-center p-6 pointer-events-none"
-        >
-          <div className="v2-glass-island rounded-3xl px-10 py-8 border-2 border-dashed border-[var(--accent)] flex flex-col items-center text-center gap-3 max-w-md v2-spotlight-enter">
-            <span className="h-14 w-14 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center">
-              <FileUp className="h-7 w-7" />
-            </span>
-            <p className="text-lg font-semibold text-[var(--ink-primary)]">松开以放入本地资料</p>
-            <p className="text-sm text-[var(--ink-secondary)]">
-              支持单份或多份 PDF、DOCX、Markdown、TXT、HTML、Notebook、字幕与代码文件。
-            </p>
-          </div>
-        </div>
+        <Suspense fallback={null}>
+          <GlassDropTray />
+        </Suspense>
       ) : null}
 
       {importOpen || droppedFiles.length > 0 ? (

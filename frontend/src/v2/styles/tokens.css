@@ -1,0 +1,122 @@
+/* KnowNexus Desktop — Apple macOS Tahoe 26 Design Tokens (Single Source of Truth) */
+
+:root {
+  color-scheme: light;
+
+  /* Tier 0 & Tier 1: Stage & Calm Paper */
+  --bg-app: #eceff4;
+  --bg-surface: #ffffff;
+  --bg-canvas: #f8f9fc;
+  --bg-paper: #ffffff;
+  --bg-subtle: #f3f5f8;
+  --bg-elevated: #ffffff;
+  --bg-hover: rgba(17, 20, 26, 0.048);
+  --bg-active: rgba(17, 20, 26, 0.082);
+
+  /* Hairline Borders & Ink Hierarchy (WCAG AA locked) */
+  --border-default: rgba(17, 20, 26, 0.06);
+  --border-strong: rgba(17, 20, 26, 0.125);
+  --ink-primary: #14171f;
+  --ink-secondary: #4e5668;
+  --ink-muted: #5c667a;
+
+  /* Semantic Accents */
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.09);
+  --accent-ink: #ffffff;
+  --coral: #e1495c;
+  --coral-soft: rgba(225, 73, 92, 0.1);
+  --warm: #d96b38;
+  --warm-soft: rgba(217, 107, 56, 0.1);
+  --ok: #0d9488;
+  --ok-soft: rgba(13, 148, 136, 0.1);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.1);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.09);
+  --mark-bg: rgba(250, 204, 21, 0.32);
+  --mark-border: #eab308;
+
+  /* Tier 2 & Tier 3: Unified Neutral Daylight Liquid Glass */
+  --glass-bg: rgba(255, 255, 255, 0.74);
+  --glass-island-bg: rgba(255, 255, 255, 0.86);
+  --glass-border: rgba(17, 20, 26, 0.065);
+  --glass-rim: linear-gradient(135deg, rgba(255, 255, 255, 0.98) 0%, rgba(235, 238, 245, 0.62) 28%, rgba(165, 172, 186, 0.22) 52%, rgba(235, 238, 245, 0.58) 76%, rgba(255, 255, 255, 0.96) 100%);
+  --glass-highlight: inset 0 1px 1px rgba(255, 255, 255, 0.95), inset 0 -1.5px 3px rgba(17, 20, 26, 0.045);
+  --glass-shadow: 0 0 0 0.6px rgba(17, 20, 26, 0.055), 0 12px 32px -12px rgba(17, 20, 26, 0.11), 0 2px 8px -2px rgba(17, 20, 26, 0.05);
+  --glass-island-shadow: 0 0 0 0.6px rgba(17, 20, 26, 0.06), 0 22px 48px -14px rgba(17, 20, 26, 0.16), 0 4px 12px -3px rgba(17, 20, 26, 0.06);
+  --glass-track: rgba(17, 20, 26, 0.055);
+  --glass-nested-bg: rgba(17, 20, 26, 0.055);
+
+  /* Concentric Radii (R_inner = max(0, R_outer - padding)) */
+  --r-shell: 22px;
+  --r-panel: 16px;
+  --r-control: 12px;
+  --r-item: 8px;
+  --r-pill: 9999px;
+
+  /* Unified Z-Index Ladder */
+  --z-base: 1;
+  --z-sticky: 20;
+  --z-dock: 30;
+  --z-popover: 50;
+  --z-dialog: 60;
+  --z-teardrop: 80;
+  --z-toast: 100;
+  --z-window-controls: 120;
+
+  /* Frameless Desktop Safe-Area Defaults */
+  --win-controls-inset-left: 0px;
+  --win-controls-inset-right: 0px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Tier 0 & Tier 1: Obsidian Stage & Calm Paper */
+  --bg-app: #0a0b0e;
+  --bg-surface: #121317;
+  --bg-canvas: #121317;
+  --bg-paper: #14151a;
+  --bg-subtle: #181a20;
+  --bg-elevated: #1e2027;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: rgba(255, 255, 255, 0.1);
+
+  /* Hairline Borders & Ink Hierarchy (WCAG AA locked) */
+  --border-default: rgba(255, 255, 255, 0.065);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --ink-primary: #f2f3f6;
+  --ink-secondary: #a2a6b0;
+  --ink-muted: #8892a8;
+
+  /* Semantic Accents */
+  --accent: #4c8dff;
+  --accent-hover: #6ea4ff;
+  --accent-soft: rgba(76, 141, 255, 0.16);
+  --accent-ink: #ffffff;
+  --coral: #f26879;
+  --coral-soft: rgba(242, 104, 121, 0.16);
+  --warm: #f59e0b;
+  --warm-soft: rgba(245, 158, 11, 0.15);
+  --ok: #30d186;
+  --ok-soft: rgba(48, 209, 134, 0.14);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.14);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --mark-bg: rgba(250, 204, 21, 0.22);
+  --mark-border: #fbbf24;
+
+  /* Tier 2 & Tier 3: Pure Neutral Obsidian Liquid Glass */
+  --glass-bg: rgba(30, 32, 36, 0.68);
+  --glass-island-bg: rgba(34, 36, 41, 0.84);
+  --glass-border: rgba(255, 255, 255, 0.09);
+  --glass-rim: linear-gradient(135deg, rgba(255, 255, 255, 0.38) 0%, rgba(255, 255, 255, 0.12) 28%, rgba(255, 255, 255, 0.03) 52%, rgba(255, 255, 255, 0.1) 76%, rgba(255, 255, 255, 0.28) 100%);
+  --glass-highlight: inset 0 1px 0.8px rgba(255, 255, 255, 0.16), inset 0 -2px 4px rgba(0, 0, 0, 0.45);
+  --glass-shadow: 0 18px 42px -12px rgba(0, 0, 0, 0.68), 0 3px 10px -2px rgba(0, 0, 0, 0.42);
+  --glass-island-shadow: 0 28px 60px -14px rgba(0, 0, 0, 0.78), 0 5px 14px -3px rgba(0, 0, 0, 0.48);
+  --glass-track: rgba(255, 255, 255, 0.075);
+  --glass-nested-bg: rgba(255, 255, 255, 0.075);
+}

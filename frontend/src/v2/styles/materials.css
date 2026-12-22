@@ -1,0 +1,212 @@
+/* KnowNexus Desktop — Apple macOS Tahoe 26 Layered Materials (strictly inside @layer components) */
+
+@layer components {
+  /* Frameless desktop window controls safe-area helper */
+  .v2-header-safe {
+    padding-left: max(var(--header-pad-x, 1.25rem), var(--win-controls-inset-left));
+    padding-right: max(var(--header-pad-x, 1.25rem), var(--win-controls-inset-right));
+  }
+
+  .v2-backdrop-blur {
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+  }
+
+  /* Tier 2: Regular Liquid Glass with 1px gradient Fresnel specular rim.
+     Scoped to @layer components so Tailwind @layer utilities (`fixed`, `absolute`, `sticky`) always win. */
+  .v2-glass-bar,
+  .v2-glass-surface,
+  .v2-glass-island,
+  .v2-tahoe-sidebar {
+    position: relative;
+  }
+
+  :is(.v2-glass-bar, .v2-glass-surface, .v2-glass-island, .v2-tahoe-sidebar)::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--glass-rim);
+    -webkit-mask-image: linear-gradient(#fff 0 0), linear-gradient(#fff 0 0);
+    -webkit-mask-clip: content-box, border-box;
+    -webkit-mask-composite: xor;
+    mask-image: linear-gradient(#fff 0 0), linear-gradient(#fff 0 0);
+    mask-clip: content-box, border-box;
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .v2-glass-bar,
+  .v2-tahoe-sidebar {
+    background-color: var(--glass-bg);
+    -webkit-backdrop-filter: blur(26px) saturate(150%);
+    backdrop-filter: blur(26px) saturate(150%);
+    box-shadow: var(--glass-highlight), var(--glass-shadow);
+  }
+
+  .v2-glass-surface,
+  .v2-glass-island {
+    background-color: var(--glass-island-bg);
+    -webkit-backdrop-filter: blur(28px) saturate(152%);
+    backdrop-filter: blur(28px) saturate(152%);
+    box-shadow: var(--glass-highlight), var(--glass-island-shadow);
+  }
+
+  /* Nested glass automatic backoff: prevent muddy glass-on-glass stacking inside glass containers */
+  [data-glass-container="true"] :is(.v2-glass-bar, .v2-glass-surface, .v2-glass-island) {
+    background-color: var(--glass-nested-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: inset 0 0 0 1px var(--border-default);
+  }
+
+  [data-glass-container="true"] :is(.v2-glass-bar, .v2-glass-surface, .v2-glass-island)::before {
+    display: none;
+  }
+
+  /* macOS Tahoe 26 Sidebar Spring Pill & Concentric Paper Canvas */
+  .v2-tahoe-nav-pill {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    border-radius: var(--r-control);
+    pointer-events: none;
+    background: rgba(255, 255, 255, 0.88);
+    box-shadow: var(--glass-highlight), 0 6px 16px -6px rgba(17, 20, 26, 0.14);
+    will-change: transform, height;
+  }
+
+  [data-theme="dark"] .v2-tahoe-nav-pill {
+    background: rgba(255, 255, 255, 0.105);
+    box-shadow: inset 0 1px 0.8px rgba(255, 255, 255, 0.16), 0 8px 18px -6px rgba(0, 0, 0, 0.62);
+  }
+
+  .v2-tahoe-canvas {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    box-shadow: 0 1px 3px rgba(17, 20, 26, 0.04), 0 12px 30px -18px rgba(17, 20, 26, 0.1);
+  }
+
+  [data-theme="dark"] .v2-tahoe-canvas {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 16px 40px -16px rgba(0, 0, 0, 0.6);
+  }
+
+  /* Apple Tahoe Grouped Toolbar Capsule Cluster */
+  .v2-toolbar-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-pill);
+    background-color: var(--glass-track);
+    border: 1px solid var(--border-default);
+  }
+
+  /* Primary Restrained Specular Button */
+  .v2-btn-primary {
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.34), 0 6px 16px -6px rgba(37, 99, 235, 0.42);
+  }
+
+  /* Tier 1: Calm Paper Surfaces & Grouped Settings Sections */
+  .v2-section-group {
+    background-color: var(--bg-subtle);
+    border-radius: var(--r-panel);
+    border: 1px solid var(--border-default);
+  }
+
+  .v2-paper-card {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
+    transition: border-color var(--motion-fast) var(--ease-out-crisp), box-shadow var(--motion-fast) var(--ease-out-crisp);
+  }
+
+  .v2-paper-card:hover {
+    border-color: var(--border-strong);
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
+  }
+
+  [data-theme="dark"] .v2-paper-card:hover {
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  }
+
+  /* Local Serif Stack (zero external CDN, CJK-safe Windows/macOS fallbacks) */
+  .reader-serif {
+    font-family:
+      "Georgia",
+      "Iowan Old Style",
+      "Cambria",
+      "Source Han Serif SC",
+      "Noto Serif CJK SC",
+      "Noto Serif SC",
+      "Songti SC",
+      "SimSun",
+      "NSimSun",
+      "STSong",
+      serif;
+  }
+
+  [cmdk-group-heading] {
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-muted);
+  }
+
+  .v2-brand-emblem {
+    color: #ffffff;
+    background: linear-gradient(145deg, #163a70 0%, #1e56a0 60%, #3b82f6 140%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 4px rgba(30, 86, 160, 0.2);
+  }
+
+  [data-theme="dark"] .v2-brand-emblem {
+    background: linear-gradient(145deg, #1d4ed8 0%, #2563eb 60%, #60a5fa 145%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 6px rgba(0, 0, 0, 0.36);
+  }
+
+  .v2-nav-active {
+    background-color: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .v2-wc-hero-wash {
+    opacity: 0.55;
+  }
+
+  [data-theme="dark"] .v2-wc-hero-wash {
+    opacity: 0.3;
+  }
+
+  .v2-wc-strip {
+    opacity: 0.88;
+  }
+
+  [data-theme="dark"] .v2-wc-strip {
+    opacity: 0.5;
+  }
+
+  .v2-skeleton {
+    position: relative;
+    overflow: hidden;
+    background-color: var(--bg-subtle);
+    border-radius: var(--r-item);
+  }
+
+  .v2-skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 55%;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.24), transparent);
+    animation: v2-shimmer 1.5s ease-in-out infinite;
+  }
+
+  [data-theme="dark"] .v2-skeleton::after {
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.06), transparent);
+  }
+}

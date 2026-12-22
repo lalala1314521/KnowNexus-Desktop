@@ -25,6 +25,7 @@ import {
   RotateCcw,
   Search,
   SendHorizontal,
+  SlidersHorizontal,
   Sparkles,
   Square,
   StickyNote,
@@ -66,7 +67,8 @@ import {
   resolveComposerMaxHeight,
 } from "../../lib/contentWidthUtils";
 import { copyPlainText } from "../../lib/desktopBridge";
-import { cleanDisplayTitle, sourceTypeTint } from "../../lib/format";
+import { cleanCitationPreview } from "../../lib/citationPreview";
+import { cleanDisplayTitle, cleanPlainSummary, sourceTypeTint } from "../../lib/format";
 import { formatThreadCitationMarkdown } from "../../lib/studioLogic";
 import { scrollIntoViewSafe } from "../../lib/motion";
 import { buildKnowledgeHref } from "../../lib/navigation";
@@ -304,6 +306,39 @@ const BOARD_POINT_CARD_COLORS: ReadonlyArray<string> = [
   CARD_COLOR_PALETTE[5].value, // 云朵白
 ];
 
+function sanitizeCitationSnippet(raw?: string | null): string {
+  if (!raw) return "";
+  const preCleaned = raw
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(
+      /\[!\s*(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION|INFO|SUMMARY|TODO|SUCCESS|QUESTION|FAILURE|DANGER|BUG|EXAMPLE|QUOTE)\s*\]?/gi,
+      " ",
+    )
+    .replace(/(^|\s)\.\.\s+[a-zA-Z0-9_-]+::/g, "$1")
+    .replace(/\\([_*[\]()~`>#+\-=|{}.!\\])/g, "$1")
+    .replace(/(^|\s)#{1,6}\s+/g, "$1");
+  const viaPreview = cleanCitationPreview(preCleaned);
+  return cleanPlainSummary(viaPreview || preCleaned);
+}
+
+function sanitizeCitationContextPreview(
+  preview: CitationContextPreview | null,
+): CitationContextPreview | null {
+  if (!preview) return null;
+  const before = preview.before ? sanitizeCitationSnippet(preview.before) : undefined;
+  const highlight = sanitizeCitationSnippet(preview.highlight) || preview.highlight;
+  const after = preview.after ? sanitizeCitationSnippet(preview.after) : undefined;
+  const sectionTitle = preview.sectionTitle
+    ? sanitizeCitationSnippet(preview.sectionTitle) || preview.sectionTitle
+    : undefined;
+  return {
+    ...(before ? { before } : {}),
+    highlight,
+    ...(after ? { after } : {}),
+    ...(sectionTitle ? { sectionTitle } : {}),
+  };
+}
+
 type AskTurnRowProps = {
   turn: V2AskTurn;
   turnIdx: number;
@@ -350,6 +385,47 @@ const AskTurnRow = memo(function AskTurnRow({
   onOpenCitation,
   resolveCitationContext,
 }: AskTurnRowProps) {
+  const [citationsExpanded, setCitationsExpanded] = useState(false);
+
+  const sanitizedCitations = useMemo<V2Citation[]>(() => {
+    if (!turn.citations || turn.citations.length === 0) return [];
+    return turn.citations.map((cite) => ({
+      ...cite,
+      snippet: sanitizeCitationSnippet(cite.snippet),
+    }));
+  }, [turn.citations]);
+
+  const citationSourceNames = useMemo(() => {
+    if (sanitizedCitations.length === 0) return [];
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const cite of sanitizedCitations) {
+      const name = cleanDisplayTitle(cite.title, cite.title).trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      names.push(name);
+      if (names.length >= 3) break;
+    }
+    return names;
+  }, [sanitizedCitations]);
+
+  const resolveSanitizedCitationContext = useCallback(
+    (
+      citation: MarkdownCitation,
+      index: number,
+    ): Promise<CitationContextPreview | null> | CitationContextPreview | null => {
+      const rawCite = turn.citations?.[index] ?? citation;
+      const result = resolveCitationContext(rawCite, index);
+      if (result && typeof (result as Promise<CitationContextPreview | null>).then === "function") {
+        return (result as Promise<CitationContextPreview | null>).then(
+          sanitizeCitationContextPreview,
+        );
+      }
+      return sanitizeCitationContextPreview(result as CitationContextPreview | null);
+    },
+    [turn.citations, resolveCitationContext],
+  );
+
   const handleCitationIndexClick = useCallback(
     (idx: number) => {
       const cite = turn.citations?.[idx];
@@ -481,28 +557,64 @@ const AskTurnRow = memo(function AskTurnRow({
 
           <MarkdownView
             content={turn.text}
-            citations={turn.citations}
+            citations={sanitizedCitations}
             onObjectClick={onObjectClick}
             onCitationClick={handleCitationIndexClick}
-            resolveCitationContext={resolveCitationContext}
+            resolveCitationContext={resolveSanitizedCitationContext}
           />
 
-          {turn.citations && turn.citations.length > 0 ? (
-            <div className="pt-2.5 border-t border-[var(--border-default)] space-y-2">
-              <p className="text-[11px] font-semibold text-[var(--ink-muted)]">
-                引用出处（{turn.citations.length}）· 悬停预览上下文，点击跳至原文
-              </p>
-              <div className="grid grid-cols-1 gap-1.5">
-                {turn.citations.map((cite, index) => (
-                  <CitationChipWithPreview
-                    key={cite.id}
-                    citation={cite}
-                    index={index}
-                    onOpenCitation={onOpenCitation}
-                    resolveCitationContext={resolveCitationContext}
-                  />
-                ))}
-              </div>
+          {sanitizedCitations.length > 0 ? (
+            <div className="pt-2.5 border-t space-y-2" style={{ borderColor: "var(--border-default)" }}>
+              <button
+                type="button"
+                aria-expanded={citationsExpanded}
+                onClick={() => setCitationsExpanded((prev) => !prev)}
+                className="v2-pressable w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-full text-xs transition-colors"
+                style={{
+                  backgroundColor: "var(--bg-subtle)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <span
+                    className="inline-flex items-center gap-1.5 font-medium shrink-0"
+                    style={{ color: "var(--ink-primary)" }}
+                  >
+                    <BookOpen className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="tabular-nums">引用 {sanitizedCitations.length} 处来源</span>
+                  </span>
+                  {citationSourceNames.length > 0 ? (
+                    <span className="truncate" style={{ color: "var(--ink-muted)" }}>
+                      {citationSourceNames.join(" · ")}
+                      {sanitizedCitations.length > citationSourceNames.length ? " …" : ""}
+                    </span>
+                  ) : null}
+                </span>
+                <ChevronDown
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0 transition-transform duration-200",
+                    citationsExpanded && "rotate-180",
+                  )}
+                  style={{ color: "var(--ink-muted)" }}
+                />
+              </button>
+
+              {citationsExpanded ? (
+                <div className="grid grid-cols-1 gap-1.5">
+                  {sanitizedCitations.map((cite, index) => (
+                    <CitationChipWithPreview
+                      key={cite.id}
+                      citation={cite}
+                      index={index}
+                      onOpenCitation={() => {
+                        const rawCite = turn.citations?.[index] ?? cite;
+                        onOpenCitation(rawCite);
+                      }}
+                      resolveCitationContext={resolveSanitizedCitationContext}
+                    />
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1282,7 +1394,7 @@ export function AskPane({
               <div
                 key={item.threadId}
                 className={cn(
-                  "group flex items-start gap-1 px-2.5 py-2 rounded-xl transition-colors",
+                  "group relative flex items-start px-2.5 py-2 rounded-xl transition-colors",
                   active ? "v2-nav-active" : "hover:bg-[var(--bg-hover)]",
                 )}
               >
@@ -1308,11 +1420,12 @@ export function AskPane({
                 ) : (
                   <button
                     type="button"
+                    title={title}
                     onClick={() => {
                       onSelectSession(item.threadId);
                       closePopover?.();
                     }}
-                    className="flex-1 min-w-0 text-left"
+                    className="w-full min-w-0 text-left"
                   >
                     <p className="flex items-center gap-1 text-xs font-medium text-[var(--ink-primary)]">
                       {item.pinned ? (
@@ -1335,7 +1448,14 @@ export function AskPane({
                 )}
 
                 {!isRenaming ? (
-                  <div className="flex items-center gap-0.5 shrink-0 pt-0.5">
+                  <div
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5 pl-4 pr-1 py-0.5 rounded-lg opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity"
+                    style={{
+                      background: active
+                        ? "linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--accent-soft) 92%, var(--bg-subtle)) 28%, color-mix(in srgb, var(--accent-soft) 92%, var(--bg-subtle)) 100%)"
+                        : "linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--bg-hover) 92%, var(--bg-subtle)) 28%, color-mix(in srgb, var(--bg-hover) 92%, var(--bg-subtle)) 100%)",
+                    }}
+                  >
                     <button
                       type="button"
                       title={item.pinned ? "取消置顶" : "置顶会话"}
@@ -1345,10 +1465,10 @@ export function AskPane({
                         togglePinSession(item.threadId);
                       }}
                       className={cn(
-                        "p-1 rounded transition-opacity",
+                        "p-1 rounded transition-colors",
                         item.pinned
-                          ? "opacity-100 text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-                          : "opacity-0 group-hover:opacity-100 focus:opacity-100 text-[var(--ink-muted)] hover:text-[var(--accent)]",
+                          ? "text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                          : "text-[var(--ink-muted)] hover:text-[var(--accent)]",
                       )}
                     >
                       <Pin className={cn("h-3 w-3", item.pinned && "fill-current")} />
@@ -1361,7 +1481,7 @@ export function AskPane({
                         e.stopPropagation();
                         startRenameSession(item);
                       }}
-                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-opacity"
+                      className="p-1 rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors"
                     >
                       <Pencil className="h-3 w-3" />
                     </button>
@@ -1378,7 +1498,7 @@ export function AskPane({
                             if (fallback) onSelectSession(fallback.threadId);
                           }
                         }}
-                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity"
+                        className="p-1 rounded text-[var(--ink-muted)] hover:text-[var(--danger)] transition-colors"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -1398,6 +1518,13 @@ export function AskPane({
     session.scope.kind === "all"
       ? "全部资料"
       : cleanDisplayTitle(session.scope.label, session.scope.label);
+  const hasCustomOptions = session.webEnabled || session.reasoningEffort !== "medium";
+  const compactOptionsLabel = useMemo(() => {
+    const parts: string[] = [];
+    if (session.reasoningEffort !== "medium") parts.push(currentEffortMeta.shortLabel);
+    if (session.webEnabled) parts.push("联网");
+    return parts.join(" · ");
+  }, [session.reasoningEffort, session.webEnabled, currentEffortMeta.shortLabel]);
 
   return (
     <section
@@ -1409,6 +1536,7 @@ export function AskPane({
     >
       {!compactIsland ? (
         <DesktopPageHeader
+          borderless
           title={session.turns.length > 0 ? sessionDisplayTitle(session) : "伴读工作台"}
           leading={
             <Button
@@ -1428,8 +1556,8 @@ export function AskPane({
           }
           actions={
             <>
-              <span className="hidden lg:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] max-w-44 truncate">
-                <Layers className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
+              <span className="hidden lg:inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 text-xs text-[var(--ink-secondary)] max-w-44 truncate">
+                <Layers className="h-3 w-3 text-[var(--accent)] shrink-0" />
                 <span className="truncate">{cleanScopeLabel}</span>
               </span>
               {showSourceToggle ? (
@@ -1474,7 +1602,7 @@ export function AskPane({
         {historyOpen && !compactIsland ? (
           <aside
             aria-label="历史对话"
-            className="hidden sm:flex flex-col w-56 shrink-0 h-full border-r border-[var(--border-default)] bg-[var(--bg-app)]"
+            className="hidden sm:flex flex-col w-60 lg:w-64 shrink-0 h-full border-r border-[var(--border-default)] bg-[var(--bg-subtle)]"
           >
             <div className="h-11 px-3 flex items-center justify-between gap-2 shrink-0">
               <span className="text-xs font-semibold text-[var(--ink-primary)]">
@@ -1513,9 +1641,13 @@ export function AskPane({
             safeEdge={16}
           />
           {compactIsland ? (
-            <div className="px-3 py-1.5 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
-              <span className="text-xs text-[var(--ink-secondary)] truncate">
-                范围：{cleanScopeLabel}
+            <div className="px-3.5 py-2 flex items-center justify-between gap-2 border-b border-[var(--border-default)]/60 shrink-0">
+              <span
+                className="inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 text-[11px] font-medium text-[var(--ink-secondary)] min-w-0 max-w-[60%]"
+                title={`问答范围：${cleanScopeLabel}`}
+              >
+                <Layers className="h-3 w-3 text-[var(--accent)] shrink-0" />
+                <span className="truncate">{cleanScopeLabel}</span>
               </span>
               <div className="flex items-center gap-1 shrink-0">
                 <Popover open={compactHistoryOpen} onOpenChange={setCompactHistoryOpen}>
@@ -1523,7 +1655,7 @@ export function AskPane({
                     <button
                       type="button"
                       title="历史对话（搜索、置顶、重命名）"
-                      className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                      className="v2-pressable inline-flex items-center gap-1 h-6 px-2 rounded-full text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                     >
                       <History className="h-3 w-3" />
                       <span>历史</span>
@@ -1538,7 +1670,7 @@ export function AskPane({
                     align="end"
                     side="bottom"
                     sideOffset={6}
-                    className="w-72 max-h-80 flex flex-col rounded-2xl p-2 bg-[var(--bg-app)]"
+                    className="w-72 max-h-80 flex flex-col rounded-2xl p-2"
                   >
                     <div className="px-2 pb-1.5 flex items-center justify-between">
                       <span className="text-xs font-semibold text-[var(--ink-primary)]">
@@ -1561,7 +1693,7 @@ export function AskPane({
                 <button
                   type="button"
                   onClick={() => onNewSession(session.scope)}
-                  className="v2-pressable inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                  className="v2-pressable inline-flex items-center gap-1 h-6 px-2 rounded-full text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)]"
                 >
                   <MessageSquarePlus className="h-3 w-3" />
                   新对话
@@ -1747,15 +1879,17 @@ export function AskPane({
           </div>
         </div>
 
-        {/* Clean Border-Reduced Composer (width locked to response column, auto-grow height) */}
+        {/* Frosted-Glass Floating Composer Capsule (width locked to response column, auto-grow height) */}
         <div
           className={cn(
             "relative z-10 shrink-0",
-            compactIsland ? "p-2.5" : "px-4 sm:px-6 pt-2 pb-3 bg-[var(--bg-surface)]",
+            compactIsland
+              ? "px-2.5 pb-2.5 pt-1"
+              : "px-4 sm:px-6 pt-1.5 pb-4 bg-gradient-to-t from-[var(--bg-surface)] via-[var(--bg-surface)]/92 to-transparent",
           )}
         >
           <div
-            className="w-full mx-auto rounded-2xl bg-[var(--bg-subtle)] focus-within:bg-[var(--bg-surface)] border border-[var(--border-default)] focus-within:border-[var(--accent)] transition-colors overflow-hidden"
+            className="w-full mx-auto v2-ask-composer-glass overflow-hidden"
             style={compactIsland ? undefined : { maxWidth: "var(--kn-content-width, 680px)" }}
           >
             <textarea
@@ -1766,16 +1900,16 @@ export function AskPane({
               onKeyDown={handleKeyDown}
               placeholder={`向「${cleanScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`}
               aria-label="输入提问内容"
-              className="block w-full px-3.5 pt-2.5 pb-1.5 bg-transparent text-sm leading-6 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none resize-none"
+              className="block w-full px-4 pt-3 pb-1.5 bg-transparent text-sm leading-6 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none resize-none"
             />
-            <div className="px-2.5 pt-1 pb-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <div className="px-3 pt-1 pb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1 min-w-0">
                 <Popover open={scopeOpen} onOpenChange={handleOpenScopePopover}>
                   <PopoverTrigger asChild>
                     <button
                       type="button"
                       title="切换问答资料范围"
-                      className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-surface)] text-xs font-medium text-[var(--ink-primary)] max-w-44 transition-colors"
+                      className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--ink-primary)] max-w-44 transition-colors"
                     >
                       <Layers className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                       <span className="truncate">{cleanScopeLabel}</span>
@@ -1875,7 +2009,7 @@ export function AskPane({
                       "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium max-w-48 transition-colors",
                       focusContextEnabled
                         ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                        : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                     )}
                   >
                     <Crosshair className="h-3.5 w-3.5 shrink-0" />
@@ -1883,87 +2017,116 @@ export function AskPane({
                   </button>
                 ) : null}
 
+                {/* Folded Low-Frequency Retrieval & Reasoning Controls (Web Search + Reasoning Effort) */}
                 <Popover open={effortOpen} onOpenChange={setEffortOpen}>
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      title={`思考强度：${currentEffortMeta.label} — ${currentEffortMeta.description}`}
-                      aria-label={`切换思考强度，当前${currentEffortMeta.label}`}
+                      title={`检索与思考设置：${currentEffortMeta.label}${session.webEnabled ? " · 联网检索已开启" : ""}`}
+                      aria-label={`检索与思考设置，当前${currentEffortMeta.label}${session.webEnabled ? "，联网已开" : ""}`}
                       className={cn(
-                        "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition-colors",
-                        session.reasoningEffort === "high"
+                        "v2-pressable inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full text-xs font-medium transition-colors",
+                        hasCustomOptions
                           ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                          : session.reasoningEffort === "off"
-                            ? "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                            : "bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                          : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                       )}
                     >
-                      <Brain className="h-3.5 w-3.5 shrink-0" />
-                      <span>{currentEffortMeta.shortLabel}</span>
-                      <ChevronDown className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
+                      <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                      <span>{hasCustomOptions ? compactOptionsLabel : "选项"}</span>
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent align="start" side="top" sideOffset={8} className="w-64 rounded-2xl p-2 space-y-1">
-                    <div className="px-2 py-1 text-[11px] font-semibold text-[var(--ink-muted)]">
-                      思考强度与检索深度
-                    </div>
-                    {REASONING_EFFORT_OPTIONS.map((opt) => {
-                      const active = session.reasoningEffort === opt.value;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => {
-                            updateSession(session.threadId, (cur) => ({
-                              ...cur,
-                              reasoningEffort: opt.value,
-                            }));
-                            setEffortOpen(false);
-                          }}
+                  <PopoverContent align="start" side="top" sideOffset={8} className="w-72 rounded-2xl p-2.5 space-y-2.5">
+                    {/* Web Search Switch */}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={session.webEnabled}
+                      onClick={() =>
+                        updateSession(session.threadId, (cur) => ({
+                          ...cur,
+                          webEnabled: !cur.webEnabled,
+                        }))
+                      }
+                      className={cn(
+                        "w-full px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition-colors text-left",
+                        session.webEnabled ? "bg-[var(--accent-soft)]" : "bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-hover)]",
+                      )}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Globe
                           className={cn(
-                            "w-full text-left px-2.5 py-2 rounded-xl transition-colors flex items-start justify-between gap-2",
-                            active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]",
+                            "h-3.5 w-3.5 shrink-0",
+                            session.webEnabled ? "text-[var(--accent)]" : "text-[var(--ink-muted)]",
                           )}
-                        >
-                          <div className="min-w-0">
-                            <p
-                              className={cn(
-                                "text-xs font-medium",
-                                active ? "text-[var(--accent)]" : "text-[var(--ink-primary)]",
-                              )}
-                            >
-                              {opt.label}
-                            </p>
-                            <p className="text-[11px] text-[var(--ink-muted)] mt-0.5 leading-snug">
-                              {opt.description}
-                            </p>
-                          </div>
-                          {active ? <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0 mt-0.5" /> : null}
-                        </button>
-                      );
-                    })}
+                        />
+                        <span className="min-w-0">
+                          <span className="block text-xs font-medium text-[var(--ink-primary)]">
+                            联网检索增强
+                          </span>
+                          <span className="block text-[11px] text-[var(--ink-muted)]">
+                            本地库外同步检索最新网络资料
+                          </span>
+                        </span>
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full transition-colors p-0.5",
+                          session.webEnabled ? "bg-[var(--accent)]" : "bg-[var(--border-strong)]",
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform",
+                            session.webEnabled ? "translate-x-3.5" : "translate-x-0",
+                          )}
+                        />
+                      </span>
+                    </button>
+
+                    {/* Reasoning Effort Selector */}
+                    <div className="space-y-1 pt-1 border-t border-[var(--border-default)]">
+                      <div className="px-2 py-0.5 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink-muted)]">
+                        <Brain className="h-3 w-3 shrink-0" />
+                        <span>思考强度与检索深度</span>
+                      </div>
+                      {REASONING_EFFORT_OPTIONS.map((opt) => {
+                        const active = session.reasoningEffort === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => {
+                              updateSession(session.threadId, (cur) => ({
+                                ...cur,
+                                reasoningEffort: opt.value,
+                              }));
+                            }}
+                            className={cn(
+                              "w-full text-left px-2.5 py-2 rounded-xl transition-colors flex items-start justify-between gap-2",
+                              active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]",
+                            )}
+                          >
+                            <div className="min-w-0">
+                              <p
+                                className={cn(
+                                  "text-xs font-medium",
+                                  active ? "text-[var(--accent)]" : "text-[var(--ink-primary)]",
+                                )}
+                              >
+                                {opt.label}
+                              </p>
+                              <p className="text-[11px] text-[var(--ink-muted)] mt-0.5 leading-snug">
+                                {opt.description}
+                              </p>
+                            </div>
+                            {active ? <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0 mt-0.5" /> : null}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </PopoverContent>
                 </Popover>
-
-                <button
-                  type="button"
-                  aria-pressed={session.webEnabled}
-                  onClick={() =>
-                    updateSession(session.threadId, (cur) => ({
-                      ...cur,
-                      webEnabled: !cur.webEnabled,
-                    }))
-                  }
-                  className={cn(
-                    "inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition-colors",
-                    session.webEnabled
-                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                      : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  <Globe className="h-3.5 w-3.5" />
-                  <span>联网{session.webEnabled ? "开" : ""}</span>
-                </button>
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -2004,14 +2167,9 @@ export function AskPane({
                           strokeDashoffset={40.84 * (1 - Math.min(1, Math.max(0.03, contextSummary.usagePct / 100)))}
                         />
                       </svg>
-                      <span>
-                        {contextSummary.usedTokens > 0
-                          ? `${contextSummary.usagePct < 1 ? contextSummary.usagePct.toFixed(1) : Math.round(contextSummary.usagePct)}%`
-                          : "上下文"}
-                      </span>
-                      {!compactIsland && contextSummary.usedTokens > 0 ? (
-                        <span className="hidden sm:inline opacity-75">
-                          · {formatCompactTokens(contextSummary.usedTokens)}/{formatCompactTokens(contextSummary.contextWindow)}
+                      {contextSummary.usedTokens > 0 ? (
+                        <span>
+                          {contextSummary.usagePct < 1 ? contextSummary.usagePct.toFixed(1) : Math.round(contextSummary.usagePct)}%
                         </span>
                       ) : null}
                     </button>
@@ -2095,7 +2253,7 @@ export function AskPane({
                 </Popover>
 
                 {isRunning ? (
-                  <Button size="sm" variant="danger" onClick={handleCancel} className="h-7">
+                  <Button size="sm" variant="danger" onClick={handleCancel} className="h-8 px-3.5 rounded-full">
                     <Square className="h-3 w-3" />
                     停止
                   </Button>
@@ -2105,7 +2263,7 @@ export function AskPane({
                     variant="primary"
                     disabled={!localDraft.trim()}
                     onClick={() => void submitQuestion(localDraft)}
-                    className="h-7"
+                    className="h-8 px-3.5 rounded-full shadow-xs"
                   >
                     <SendHorizontal className="h-3.5 w-3.5" />
                     发送

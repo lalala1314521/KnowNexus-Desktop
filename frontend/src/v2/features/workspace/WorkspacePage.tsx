@@ -11,7 +11,6 @@ import {
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
-  ArrowLeftRight,
   BookOpen,
   ChevronDown,
   ChevronRight,
@@ -24,10 +23,8 @@ import {
   Minimize2,
   Network,
   Radar,
-  Scale,
   Sparkles,
   StickyNote,
-  Trash2,
   Type,
   X,
 } from "lucide-react";
@@ -41,6 +38,7 @@ import {
   useSourcesQuery,
 } from "../../api/queries";
 import { ErrorBoundary } from "../../components/desktop/ErrorBoundary";
+import { CompareClasp, LiquidGlassDock } from "../../components/tactile";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { RelatedRadarPanel } from "./RelatedRadarPanel";
 import { CARD_COLOR_PALETTE, useBoardStore, type BoardSourceAnchor } from "../../stores/boardStore";
@@ -201,6 +199,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const [comparePickerOpen, setComparePickerOpen] = useState(false);
   const [compareFilter, setCompareFilter] = useState("");
   const [collapsedCompareFolders, setCollapsedCompareFolders] = useState<Record<string, boolean>>({});
+  const [zenTocOpen, setZenTocOpen] = useState(false);
   const [pendingBoardExcerpt, setPendingBoardExcerpt] = useState<PendingBoardExcerpt | null>(null);
   const [draggingExcerpt, setDraggingExcerpt] = useState(false);
   const [edgeWakeHovering, setEdgeWakeHovering] = useState(false);
@@ -1092,7 +1091,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       pushToast({
         kind: "info",
         title: "暂无可合成的对照摘录",
-        description: "请先在左右栏划词，或点击「采左栏 / 采右栏」采集观点。",
+        description: "请先在左右栏划词，或点击中缝合页磁扣采集左右栏观点。",
       });
       return;
     }
@@ -1148,7 +1147,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       pushToast({
         kind: "info",
         title: "暂无可合成的对照摘录",
-        description: "请先在左右栏划词，或点击「采左栏 / 采右栏」采集观点。",
+        description: "请先在左右栏划词，或点击中缝合页磁扣采集左右栏观点。",
       });
       return;
     }
@@ -1201,6 +1200,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const hasDoc = Boolean(docTarget?.sourceId);
   const zenActive = zenMode && hasDoc && showDocPane;
+  const zenReadProgress = useUiStore((s) =>
+    docTarget?.sourceId ? (s.readingProgressBySource[docTarget.sourceId] ?? 0) : 0,
+  );
+
+  useEffect(() => {
+    if (!zenActive) setZenTocOpen(false);
+  }, [zenActive]);
 
   // In source reader mode, detect whether a plugin island is docked on the right
   const dockedPluginId: IslandPluginId | null = useMemo(() => {
@@ -1332,7 +1338,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           {hasDoc && !zenActive ? (
             <div
               data-tauri-drag-region=""
-              className="lg:hidden flex items-center justify-between gap-2 h-10 border-b border-[var(--border-default)] bg-[var(--bg-app)] shrink-0"
+              className="lg:hidden flex items-center justify-between gap-2 h-11 border-b border-[var(--border-default)] bg-[var(--bg-surface)] shrink-0 overflow-visible"
               style={{
                 paddingLeft: "max(0.75rem, var(--win-controls-inset-left, 0px))",
                 paddingRight: "max(0.75rem, var(--win-controls-inset-right, 0px))",
@@ -1382,6 +1388,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     locator={docTarget.locator}
                     zenMode={zenActive}
                     showPageHeader={false}
+                    topLevel={false}
                     onToggleZen={toggleZenMode}
                     onVersionChange={(nextVer) =>
                       setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur))
@@ -1448,6 +1455,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   }
 
   // Borderless Document Reader + Frosted-Glass Floating Plugin Islands (`/sources/:sourceId`)
+  const isComparing = Boolean(compareSourceId && !parallelBoardOpen);
+  const isSplitRightActive = Boolean(dockedPluginId || parallelBoardOpen || compareSourceId);
+
   return (
     <TooltipProvider>
       <div
@@ -1469,14 +1479,77 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         }}
       >
         {zenActive ? (
-          <button
-            type="button"
-            onClick={() => setZenMode(false)}
-            className="v2-glass-surface v2-pressable v2-pop-in fixed bottom-5 right-5 z-40 inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
-          >
-            <Minimize2 className="h-3.5 w-3.5" />
-            退出沉浸阅读 (Esc)
-          </button>
+          <div className="v2-zen-dock-wrap">
+            <LiquidGlassDock
+              ariaLabel="沉浸阅读控制"
+              className={cn("v2-zen-dock", zenTocOpen && "v2-zen-dock--engaged")}
+            >
+              <div className="flex items-center gap-2 pl-2.5 pr-1.5 max-w-44 sm:max-w-64">
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] shrink-0" aria-hidden="true" />
+                <span
+                  className="text-xs font-medium text-[var(--ink-primary)] truncate"
+                  title={currentSourceTitle || "沉浸阅读"}
+                >
+                  {currentSourceTitle || "沉浸阅读"}
+                </span>
+                <span className="text-[11px] font-medium text-[var(--ink-muted)] tabular-nums shrink-0">
+                  {Math.max(0, Math.min(100, Math.round(zenReadProgress)))}%
+                </span>
+              </div>
+
+              <span className="kn-liquid-divider" aria-hidden="true" />
+
+              <Popover open={zenTocOpen} onOpenChange={setZenTocOpen}>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    data-active={zenTocOpen ? "true" : "false"}
+                    aria-label="展开章节目录"
+                    className="kn-liquid-btn"
+                  >
+                    <List className="h-3.5 w-3.5" />
+                    <span>目录</span>
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  side="top"
+                  align="center"
+                  sideOffset={12}
+                  className="w-72 max-h-80 p-0 flex flex-col overflow-hidden"
+                >
+                  <div className="px-3.5 py-2.5 border-b border-[var(--border-default)] flex items-center justify-between gap-2 shrink-0">
+                    <span className="text-xs font-semibold text-[var(--ink-primary)]">章节目录</span>
+                    <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                      {(readerMeta?.sections ?? []).length} 节
+                    </span>
+                  </div>
+                  <ReaderTocPanel
+                    sections={readerMeta?.sections ?? []}
+                    activeOffset={readerMeta?.activeOffset ?? 0}
+                    onJump={(section) => {
+                      setJumpSecSignal({ section, nonce: Date.now() });
+                      setZenTocOpen(false);
+                    }}
+                  />
+                </PopoverContent>
+              </Popover>
+
+              <span className="kn-liquid-divider" aria-hidden="true" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setZenTocOpen(false);
+                  setZenMode(false);
+                }}
+                className="kn-liquid-btn"
+              >
+                <Minimize2 className="h-3.5 w-3.5" />
+                <span>退出沉浸</span>
+                <kbd className="hidden sm:inline text-[10px] font-mono opacity-65">Esc</kbd>
+              </button>
+            </LiquidGlassDock>
+          </div>
         ) : null}
 
         <div
@@ -1491,37 +1564,15 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             <div
               ref={leftDocPaneRef}
               style={
-                dockedPluginId || parallelBoardOpen || compareSourceId
+                isSplitRightActive
                   ? ({ "--split-w": `${splitRatio}%` } as React.CSSProperties)
                   : { width: "100%" }
               }
               className={cn(
                 "h-full min-h-0 overflow-hidden flex flex-col",
-                dockedPluginId || parallelBoardOpen || compareSourceId ? "v2-split-left md:shrink-0 w-full" : "w-full",
+                isSplitRightActive ? "v2-split-left md:shrink-0 w-full" : "w-full",
               )}
             >
-              {compareSourceId && !parallelBoardOpen ? (
-                <div className="hidden md:flex h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] items-center justify-between gap-2 shrink-0">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="inline-flex h-5 px-1.5 items-center rounded bg-[var(--bg-surface)] border border-[var(--border-default)] text-[10px] font-medium text-[var(--ink-secondary)] shrink-0">
-                      左栏
-                    </span>
-                    <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
-                      {cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧资料")}
-                    </span>
-                  </div>
-                  <span
-                    className={cn(
-                      "inline-flex items-center h-5 px-2 rounded-full text-[11px] font-medium shrink-0 tabular-nums",
-                      leftCompareCapture
-                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "bg-[var(--bg-surface)] text-[var(--ink-muted)]",
-                    )}
-                  >
-                    {leftCompareCapture ? `已采 · ${leftCompareCapture.text.length}字` : "未采"}
-                  </span>
-                </div>
-              ) : null}
               <ErrorBoundary
                 variant="panel"
                 title="资料阅读面板渲染异常"
@@ -1533,6 +1584,40 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   locator={docTarget.locator}
                   zenMode={zenActive}
                   showPageHeader
+                  topLevel={!isSplitRightActive}
+                  compactBreadcrumbs={isComparing}
+                  hideSectionStrip={isComparing}
+                  headerLeading={
+                    isComparing ? (
+                      <div className="hidden md:inline-flex items-center gap-1.5 shrink-0">
+                        <span className="inline-flex h-5 px-1.5 items-center rounded-md bg-[var(--bg-subtle)] text-[10px] font-medium text-[var(--ink-secondary)]">
+                          左栏
+                        </span>
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-medium tabular-nums",
+                            leftCompareCapture
+                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]",
+                          )}
+                        >
+                          <span>
+                            {leftCompareCapture ? `已采·${leftCompareCapture.text.length}字` : "未采"}
+                          </span>
+                          {leftCompareCapture ? (
+                            <button
+                              type="button"
+                              aria-label="清空左栏采集"
+                              onClick={() => clearCompareCapture(docTarget.sourceId)}
+                              className="ml-0.5 text-[var(--accent)]/75 hover:text-[var(--danger)] transition-colors"
+                            >
+                              <X className="h-2.5 w-2.5" />
+                            </button>
+                          ) : null}
+                        </span>
+                      </div>
+                    ) : undefined
+                  }
                   tocOpen={islands.toc.mode !== "closed"}
                   jumpToHighlightSignal={jumpHlSignal}
                   jumpToSectionSignal={jumpSecSignal}
@@ -1581,200 +1666,109 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               onPointerDown={handleSplitPointerDown}
               onDoubleClick={resetSplitRatio}
               className="hidden md:block v2-split-handle"
-            />
+            >
+              {compareSourceId && !parallelBoardOpen ? (
+                <CompareClasp
+                  leftCaptured={Boolean(leftCompareCapture)}
+                  rightCaptured={Boolean(rightCompareCapture)}
+                  onCaptureLeft={() => handleCaptureCompareSide("left")}
+                  onCaptureRight={() => handleCaptureCompareSide("right")}
+                  onSynthesizeToBoard={handleSynthesizeCompareToBoard}
+                  onSynthesizeToNote={handleSynthesizeCompareToNote}
+                  onSwap={swapCompareSources}
+                />
+              ) : null}
+            </div>
           ) : null}
 
-          {/* Dual-Document Side-by-Side Compare Reader */}
-          {compareSourceId && !parallelBoardOpen ? (
-            <div className="hidden md:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-surface)] border-l border-[var(--border-default)] v2-board-panel-enter">
-              <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Columns2 className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                  <span className="inline-flex h-5 px-1.5 items-center rounded bg-[var(--bg-surface)] border border-[var(--border-default)] text-[10px] font-medium text-[var(--accent)] shrink-0">
-                    右栏
-                  </span>
-                  <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
-                    {cleanDisplayTitle(compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name, "对照资料")}
-                  </span>
-                  <span
-                    className={cn(
-                      "inline-flex items-center h-5 px-2 rounded-full text-[11px] font-medium shrink-0 tabular-nums",
-                      rightCompareCapture
-                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "bg-[var(--bg-surface)] text-[var(--ink-muted)]",
-                    )}
-                  >
-                    {rightCompareCapture ? `已采 · ${rightCompareCapture.text.length}字` : "未采"}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <SimpleTooltip label="交换左右资料">
-                    <button
-                      type="button"
-                      aria-label="交换左右资料"
-                      onClick={swapCompareSources}
-                      className="h-6 px-2 rounded-md text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 transition-colors"
-                    >
-                      <ArrowLeftRight className="h-3 w-3" />
-                      交换
-                    </button>
-                  </SimpleTooltip>
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/sources/${encodeURIComponent(compareSourceId)}`)}
-                    className="h-6 px-2 rounded-md text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                  >
-                    全屏打开
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="收起对照阅读"
-                    onClick={closeCompareSource}
-                    className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-              {/* Dual-Document Compare Capture & Card Synthesis Strip */}
-              <div
-                aria-label="双资料对比采集工具条"
-                className="px-3 py-1.5 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 shrink-0"
+          {/* Dual-Document Side-by-Side Compare Reader (single-row header, zero double border-b) */}
+          {isComparing && compareSourceId ? (
+            <div
+              ref={rightComparePaneRef}
+              className="hidden md:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-surface)] overflow-hidden v2-board-panel-enter"
+            >
+              <ErrorBoundary
+                variant="panel"
+                title="对照资料面板渲染异常"
+                resetKey={compareSourceId}
+                onClosePanel={closeCompareSource}
               >
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink-muted)] shrink-0">
-                    <Scale className="h-3 w-3 text-[var(--accent)]" />
-                    对比采集
-                  </span>
-
-                  <div className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] overflow-hidden max-w-[200px]">
-                    <SimpleTooltip
-                      label={`采集左栏「${cleanDisplayTitle(readerMeta?.title || currentSourceTitle, "左侧资料")}」当前划词（未划词则采集当前章节摘要）`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleCaptureCompareSide("left")}
+                <DocumentPane
+                  key={`compare:${compareSourceId}`}
+                  sourceId={compareSourceId}
+                  versionId={compareSourceObj?.latest_version_id ?? undefined}
+                  showPageHeader={false}
+                  topLevel={false}
+                  hideSectionStrip
+                  headerLeading={
+                    <div className="inline-flex items-center gap-1.5 shrink-0">
+                      <Columns2 className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" aria-hidden="true" />
+                      <span className="inline-flex h-5 px-1.5 items-center rounded-md bg-[var(--accent-soft)] text-[10px] font-medium text-[var(--accent)]">
+                        右栏
+                      </span>
+                      <span
                         className={cn(
-                          "h-6 px-2 text-[11px] font-medium transition-colors inline-flex items-center gap-1 min-w-0",
-                          leftCompareCapture
-                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                            : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                        )}
-                      >
-                        <span className="truncate">
-                          {leftCompareCapture
-                            ? `已采 ${leftCompareCapture.title.slice(0, 8)} · ${leftCompareCapture.text.length}字`
-                            : "采左栏观点"}
-                        </span>
-                      </button>
-                    </SimpleTooltip>
-                    {leftCompareCapture ? (
-                      <button
-                        type="button"
-                        aria-label="清空左栏采集"
-                        onClick={() => clearCompareCapture(docTarget?.sourceId)}
-                        className="h-6 px-1.5 bg-[var(--accent-soft)] text-[var(--accent)] hover:text-[var(--danger)] transition-colors shrink-0"
-                      >
-                        <X className="h-2.5 w-2.5" />
-                      </button>
-                    ) : null}
-                  </div>
-
-                  <div className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] overflow-hidden max-w-[200px]">
-                    <SimpleTooltip
-                      label={`采集右栏「${cleanDisplayTitle(compareReaderMeta?.title || compareSourceObj?.title || compareSourceObj?.source_name, "右侧资料")}」当前划词（未划词则采集当前章节摘要）`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleCaptureCompareSide("right")}
-                        className={cn(
-                          "h-6 px-2 text-[11px] font-medium transition-colors inline-flex items-center gap-1 min-w-0",
+                          "inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-medium tabular-nums",
                           rightCompareCapture
                             ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                            : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                            : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]",
                         )}
                       >
-                        <span className="truncate">
-                          {rightCompareCapture
-                            ? `已采 ${rightCompareCapture.title.slice(0, 8)} · ${rightCompareCapture.text.length}字`
-                            : "采右栏观点"}
+                        <span>
+                          {rightCompareCapture ? `已采·${rightCompareCapture.text.length}字` : "未采"}
                         </span>
-                      </button>
-                    </SimpleTooltip>
-                    {rightCompareCapture ? (
+                        {rightCompareCapture ? (
+                          <button
+                            type="button"
+                            aria-label="清空右栏采集"
+                            onClick={() => clearCompareCapture(compareSourceId)}
+                            className="ml-0.5 text-[var(--accent)]/75 hover:text-[var(--danger)] transition-colors"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        ) : null}
+                      </span>
+                    </div>
+                  }
+                  headerExtraActions={
+                    <div className="inline-flex items-center gap-0.5 pl-1 ml-0.5 border-l border-[var(--border-default)] shrink-0">
                       <button
                         type="button"
-                        aria-label="清空右栏采集"
-                        onClick={() => clearCompareCapture(compareSourceId)}
-                        className="h-6 px-1.5 bg-[var(--accent-soft)] text-[var(--accent)] hover:text-[var(--danger)] transition-colors shrink-0"
+                        onClick={() => setComparePickerOpen(true)}
+                        className="h-7 px-2 rounded-lg text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                       >
-                        <X className="h-2.5 w-2.5" />
+                        切换
                       </button>
-                    ) : null}
-                  </div>
-
-                  {leftCompareCapture || rightCompareCapture ? (
-                    <button
-                      type="button"
-                      title="清空双栏采集内容"
-                      aria-label="清空双栏采集内容"
-                      onClick={() => {
-                        clearCompareCapture(docTarget?.sourceId);
-                        clearCompareCapture(compareSourceId);
-                      }}
-                      className="h-6 px-1.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-0.5 transition-colors"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                      清空
-                    </button>
-                  ) : null}
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleSynthesizeCompareToBoard}
-                    className="v2-pressable inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] text-[11px] font-medium transition-colors"
-                  >
-                    <Network className="h-3 w-3" />
-                    <span>合成对比卡 → 白板</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleSynthesizeCompareToNote}
-                    className="v2-pressable inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[var(--bg-subtle)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] text-[11px] font-medium transition-colors"
-                  >
-                    <StickyNote className="h-3 w-3 text-[var(--warm)]" />
-                    <span>合成对比随记</span>
-                  </button>
-                </div>
-              </div>
-              <div ref={rightComparePaneRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <ErrorBoundary
-                  variant="panel"
-                  title="对照资料面板渲染异常"
-                  resetKey={compareSourceId}
-                  onClosePanel={closeCompareSource}
-                >
-                  <DocumentPane
-                    key={`compare:${compareSourceId}`}
-                    sourceId={compareSourceId}
-                    versionId={compareSourceObj?.latest_version_id ?? undefined}
-                    showPageHeader={false}
-                    onAskSelection={handleAskSelection}
-                    onReaderMetaChange={setCompareReaderMeta}
-                    onSendExcerptToBoard={handleSendExcerptToParallelBoard}
-                    onSendImageToBoard={handleSendImageToParallelBoard}
-                  />
-                </ErrorBoundary>
-              </div>
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/sources/${encodeURIComponent(compareSourceId)}`)}
+                        className="h-7 px-2 rounded-lg text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                      >
+                        全屏
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="收起对照阅读"
+                        onClick={closeCompareSource}
+                        className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  }
+                  onAskSelection={handleAskSelection}
+                  onReaderMetaChange={setCompareReaderMeta}
+                  onSendExcerptToBoard={handleSendExcerptToParallelBoard}
+                  onSendImageToBoard={handleSendImageToParallelBoard}
+                />
+              </ErrorBoundary>
             </div>
           ) : null}
 
           {/* Parallel Spatial Whiteboard Docked Right */}
           {parallelBoardOpen && parallelBoardId ? (
-            <div className="hidden md:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-app)] border-l border-[var(--border-default)] v2-board-panel-enter">
-              <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
+            <div className="hidden md:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-app)] v2-board-panel-enter">
+              <div className="h-12 px-4 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <Network className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                   <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
@@ -1964,7 +1958,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
         {/* Minimal Right-Edge Frosted-Glass Plugin Dock */}
         {!zenActive ? (
-          <aside aria-label="阅读插件浮空岛坞" className="v2-glass-surface v2-plugin-dock">
+          <aside
+            aria-label="阅读插件浮空岛坞"
+            data-glass-container="true"
+            className="v2-plugin-dock"
+          >
             <SimpleTooltip
               side="left"
               label={parallelBoardOpen ? "收起并行线索白板" : "展开并行线索白板（边读边摘录连线）"}
@@ -1985,21 +1983,17 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               </button>
             </SimpleTooltip>
             <Popover open={comparePickerOpen} onOpenChange={setComparePickerOpen}>
-              <SimpleTooltip
-                side="left"
-                label={compareSourceId ? "切换或收起双资料对照精读" : "双资料左右对照精读"}
-              >
-                <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    data-active={compareSourceId ? "true" : "false"}
-                    aria-label="双资料对照精读"
-                    className="v2-plugin-dock-btn v2-pressable"
-                  >
-                    <Columns2 className="h-4 w-4" />
-                  </button>
-                </PopoverTrigger>
-              </SimpleTooltip>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  data-active={compareSourceId ? "true" : "false"}
+                  title={compareSourceId ? "切换或收起双资料对照精读" : "双资料左右对照精读"}
+                  aria-label="双资料对照精读"
+                  className="v2-plugin-dock-btn v2-pressable"
+                >
+                  <Columns2 className="h-4 w-4" />
+                </button>
+              </PopoverTrigger>
               <PopoverContent
                 side="left"
                 align="center"

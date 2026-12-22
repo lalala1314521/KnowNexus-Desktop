@@ -2,7 +2,7 @@
 
 import hashlib
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 STRUCTURE_REVISION = "source-structure-v2"
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
@@ -26,17 +26,31 @@ def _paragraph_end(text: str, floor: int, ceiling: int) -> int | None:
 
 def window_ranges(
     content: str, size: int, overlap: int, *, align_overlap: bool = False,
+    fit: Callable[[str], int] | None = None,
 ) -> Iterator[tuple[int, int]]:
     """Keep v1 retrieval paragraph alignment. Generation also accepts sentence breaks."""
     if not 0 <= overlap < size:
         raise ValueError("窗口长度必须大于重叠长度且重叠长度不能为负")
-    start = 0
+    start = previous_end = 0
+    max_size, max_overlap = size, overlap
     while start < len(content):
+        if fit is not None:
+            size = fit(content[start:start + max_size])
+            if not 0 < size <= max_size:
+                raise ValueError("无效的模型分块长度")
+            # Shrink overlap at changes in text density. A window must always
+            # add new evidence, even if its first sentence consists of emoji.
+            if start + size <= previous_end:
+                start = previous_end
+                continue
+            overlap = min(max_overlap, size * max_overlap // max_size)
         end = min(len(content), start + size)
         if end == len(content):
             yield start, end
             return
         floor = start + max(size // 2, overlap)
+        if fit is not None:
+            floor = max(previous_end + 1, floor)
         boundary = _paragraph_end(content, floor, end)
         if boundary is not None:
             end = boundary
@@ -46,8 +60,26 @@ def window_ranges(
                 if pos >= 0:
                     end = pos + len(separator)
                     break
+        if fit is not None and end < start + size:
+            # Cutting on punctuation can change the final BPE merge.
+            end = start + fit(content[start:end])
+            if end <= previous_end:
+                start = previous_end
+                continue
         yield start, end
+        previous_end = end
         next_start = end - overlap
+        if fit is not None:
+            next_start = max(start + 1, next_start)
+            if overlap and not align_overlap:
+                # A partial first sentence can be mistaken for a complete
+                # quotation. Keep the closest break within twice the overlap.
+                # Only the generation path opts in; index offsets stay stable.
+                left = max(start, end - 2 * overlap)
+                breaks = (left + m.end() for m in re.finditer(
+                    r"\n|[。！？]|[.!?][ \t]", content[left:end],
+                ) if left + m.end() < end)
+                next_start = min(breaks, key=lambda pos: abs(pos - next_start), default=next_start)
         if align_overlap and overlap:
             next_start = _paragraph_end(content, max(start + 1, end - 2 * overlap), next_start) or next_start
         start = next_start

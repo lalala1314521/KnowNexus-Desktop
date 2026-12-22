@@ -1,4 +1,11 @@
-import { useEffect, useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   pickWatercolorPalette,
   WatercolorWashStrip,
@@ -20,37 +27,102 @@ export type OrbitCardItem = {
   onClick: () => void;
 };
 
-type OrbitRingNode = {
-  /** Base orbital phase in radians (unevenly spaced for natural clusters + overlaps) */
-  baseAngle: number;
-  /** Radial multiplier so cards form organic inner/outer overlaps rather than a stiff circle */
-  radiusScale: number;
-  /** Vertical drift offset (% of hero height) for organic asymmetry */
-  yJitter: number;
-  /** Distinct playful card tilt */
+export type OrbitDensity = "hidden" | "compact" | "medium" | "wide";
+
+type OrbitWingSlot = {
+  /** -1 = left flank, 1 = right flank */
+  side: -1 | 1;
+  /** Horizontal position ratio within the wing's safe band [0..1] */
+  xFrac: number;
+  /** Vertical position ratio within the hero's safe vertical band [0..1] */
+  yFrac: number;
+  /** Restrained card tilt angle in degrees */
   rot: number;
-  /** Parallax depth sensitivity */
+  /** Modest mouse parallax depth in px */
   depth: number;
+  /** Phase offset for serene bilateral orbital drift */
+  phaseOffset: number;
+  /** Gentle drift amplitude in px */
+  swayX: number;
+  swayY: number;
   /** Base visual stacking layer */
   zBase: number;
 };
 
+type CachedCardMetric = {
+  halfW: number;
+  halfH: number;
+};
+
+type CachedOrbitMetrics = {
+  w: number;
+  h: number;
+  safeLeft: number;
+  safeRight: number;
+  safeTop: number;
+  safeBottom: number;
+  cards: CachedCardMetric[];
+};
+
 export const ORBIT_SLOT_COUNT = 8;
 
-/**
- * Intentionally asymmetric orbital angles & radial depths so adjacent cards
- * naturally drift closer (creating subtle layered overlaps) and apart as the ring turns.
- */
-const ORBIT_NODES: readonly OrbitRingNode[] = [
-  { baseAngle: 0.14, radiusScale: 1.02, yJitter: -5.5, rot: 4.8, depth: 18, zBase: 6 },
-  { baseAngle: 0.56, radiusScale: 0.85, yJitter: 3.5, rot: -5.4, depth: 24, zBase: 9 },
-  { baseAngle: 1.18, radiusScale: 0.96, yJitter: -2.0, rot: 3.2, depth: 14, zBase: 5 },
-  { baseAngle: 2.34, radiusScale: 1.04, yJitter: -6.0, rot: -5.8, depth: 20, zBase: 7 },
-  { baseAngle: 2.74, radiusScale: 0.84, yJitter: 2.8, rot: 5.2, depth: 25, zBase: 10 },
-  { baseAngle: 3.32, radiusScale: 0.98, yJitter: 6.5, rot: -3.6, depth: 15, zBase: 6 },
-  { baseAngle: 3.92, radiusScale: 0.87, yJitter: -3.5, rot: 4.2, depth: 22, zBase: 8 },
-  { baseAngle: 5.72, radiusScale: 0.92, yJitter: 5.0, rot: -4.4, depth: 17, zBase: 7 },
+const COLLISION_GAP = 16;
+
+const COMPACT_SLOTS: readonly OrbitWingSlot[] = [
+  { side: -1, xFrac: 0.36, yFrac: 0.08, rot: -3.0, depth: 4, phaseOffset: 0.0, swayX: 5, swayY: 6, zBase: 6 },
+  { side: 1, xFrac: 0.64, yFrac: 0.1, rot: 3.2, depth: 4, phaseOffset: 1.5, swayX: 5, swayY: 6, zBase: 7 },
+  { side: -1, xFrac: 0.56, yFrac: 0.92, rot: 2.6, depth: 4, phaseOffset: 3.1, swayX: 5, swayY: 6, zBase: 7 },
+  { side: 1, xFrac: 0.44, yFrac: 0.9, rot: -2.8, depth: 4, phaseOffset: 4.6, swayX: 5, swayY: 6, zBase: 6 },
 ];
+
+const MEDIUM_SLOTS: readonly OrbitWingSlot[] = [
+  { side: -1, xFrac: 0.78, yFrac: 0.04, rot: -3.0, depth: 5, phaseOffset: 0.2, swayX: 6, swayY: 5, zBase: 6 },
+  { side: 1, xFrac: 0.22, yFrac: 0.06, rot: 3.2, depth: 5, phaseOffset: 1.2, swayX: 6, swayY: 5, zBase: 6 },
+  { side: -1, xFrac: 0.1, yFrac: 0.5, rot: 2.4, depth: 5, phaseOffset: 2.3, swayX: 6, swayY: 5, zBase: 8 },
+  { side: 1, xFrac: 0.9, yFrac: 0.5, rot: -2.6, depth: 5, phaseOffset: 3.4, swayX: 6, swayY: 5, zBase: 8 },
+  { side: -1, xFrac: 0.78, yFrac: 0.96, rot: -2.6, depth: 5, phaseOffset: 4.5, swayX: 6, swayY: 5, zBase: 7 },
+  { side: 1, xFrac: 0.22, yFrac: 0.94, rot: 2.8, depth: 5, phaseOffset: 5.5, swayX: 6, swayY: 5, zBase: 7 },
+];
+
+const WIDE_SLOTS: readonly OrbitWingSlot[] = [
+  { side: -1, xFrac: 0.14, yFrac: 0.16, rot: -3.4, depth: 8, phaseOffset: 0.0, swayX: 10, swayY: 8, zBase: 6 },
+  { side: 1, xFrac: 0.86, yFrac: 0.14, rot: 3.6, depth: 8, phaseOffset: 0.85, swayX: 10, swayY: 8, zBase: 6 },
+  { side: -1, xFrac: 0.8, yFrac: 0.1, rot: 3.0, depth: 7, phaseOffset: 1.75, swayX: 9, swayY: 8, zBase: 8 },
+  { side: 1, xFrac: 0.2, yFrac: 0.12, rot: -3.2, depth: 7, phaseOffset: 2.6, swayX: 9, swayY: 8, zBase: 8 },
+  { side: -1, xFrac: 0.2, yFrac: 0.84, rot: 2.8, depth: 8, phaseOffset: 3.5, swayX: 10, swayY: 8, zBase: 7 },
+  { side: 1, xFrac: 0.8, yFrac: 0.86, rot: -3.0, depth: 8, phaseOffset: 4.35, swayX: 10, swayY: 8, zBase: 7 },
+  { side: -1, xFrac: 0.84, yFrac: 0.9, rot: -3.2, depth: 7, phaseOffset: 5.2, swayX: 9, swayY: 8, zBase: 9 },
+  { side: 1, xFrac: 0.16, yFrac: 0.88, rot: 3.2, depth: 7, phaseOffset: 5.95, swayX: 9, swayY: 8, zBase: 9 },
+];
+
+function resolveOrbitDensity(heroWidth: number): OrbitDensity {
+  if (heroWidth < 920) return "hidden";
+  if (heroWidth < 1180) return "compact";
+  if (heroWidth < 1680) return "medium";
+  return "wide";
+}
+
+function slotsForDensity(density: OrbitDensity): readonly OrbitWingSlot[] {
+  if (density === "compact") return COMPACT_SLOTS;
+  if (density === "medium") return MEDIUM_SLOTS;
+  if (density === "wide") return WIDE_SLOTS;
+  return [];
+}
+
+function clamp(value: number, min: number, max: number): number {
+  if (min > max) return (min + max) * 0.5;
+  return Math.min(max, Math.max(min, value));
+}
+
+function rotatedHalfExtents(width: number, height: number, deg: number): CachedCardMetric {
+  const rad = (Math.abs(deg) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return {
+    halfW: (width * cos + height * sin) * 0.5,
+    halfH: (width * sin + height * cos) * 0.5,
+  };
+}
 
 function takeRotatedSlice<T>(items: readonly T[], start: number, count: number): T[] {
   if (items.length === 0 || count <= 0) return [];
@@ -94,7 +166,8 @@ export function selectOrbitBatch<T>(
   return out.slice(0, maxSlots);
 }
 
-function resolveCardSize(item: OrbitCardItem, idx: number): OrbitCardSize {
+function resolveCardSize(item: OrbitCardItem, idx: number, density: OrbitDensity): OrbitCardSize {
+  if (density === "compact") return "sm";
   if (item.size) return item.size;
   if (item.kind === "note") {
     return item.title.length > 30 ? "md" : "sm";
@@ -137,15 +210,14 @@ function hashTiltOffset(seed: string): number {
     h ^= seed.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return (((h >>> 0) % 7) - 3) * 0.85;
+  return (((h >>> 0) % 5) - 2) * 0.55;
 }
 
 /**
- * Organic elliptical orbital memory ring:
- * - Cards glide smoothly along a wide planetary ring around the hero search center
- * - Natural radial staggering creates playful partial overlaps & separation
- * - Card dimensions adapt dynamically to content richness and reading engagement
- * - Prominent editorial titles remain crisp and legible on wide 27-inch monitors
+ * Adaptive bilateral orbital memory ring:
+ * - Adapts card count (0 / 4 / 6 / 8) and card proportions strictly to the measured Hero width
+ * - Clamps every card inside its left/right wing safe band with deterministic AABB collision repulsion
+ * - Caches container, safe-zone, and card dimensions via ResizeObserver for zero layout thrashing
  */
 export function OrbitCardsRing({
   items,
@@ -156,40 +228,74 @@ export function OrbitCardsRing({
 }) {
   const layerRef = useRef<HTMLDivElement | null>(null);
   const anchorRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const metricsRef = useRef<CachedOrbitMetrics | null>(null);
   const phaseRef = useRef(0);
   const pausedRef = useRef(false);
-  const visibleItems = items.slice(0, ORBIT_NODES.length);
+  const [density, setDensity] = useState<OrbitDensity>(() => {
+    if (typeof window === "undefined") return "hidden";
+    return resolveOrbitDensity(Math.max(0, window.innerWidth - 260));
+  });
+
+  const activeSlots = useMemo(() => slotsForDensity(density), [density]);
+  const visibleItems = useMemo(
+    () => (density === "hidden" ? [] : items.slice(0, activeSlots.length)),
+    [density, items, activeSlots.length],
+  );
+  const cardRotations = useMemo(
+    () =>
+      visibleItems.map((item, idx) => {
+        const slot = activeSlots[idx];
+        return (slot?.rot ?? 0) + hashTiltOffset(item.id);
+      }),
+    [visibleItems, activeSlots],
+  );
+
+  // Observe Hero container width to switch density cleanly without high-frequency re-renders
+  useEffect(() => {
+    const container = layerRef.current;
+    if (!container) return;
+
+    const syncDensity = () => {
+      const next = resolveOrbitDensity(container.clientWidth);
+      setDensity((prev) => (prev === next ? prev : next));
+    };
+
+    syncDensity();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(syncDensity);
+      ro.observe(container);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", syncDensity);
+    return () => window.removeEventListener("resize", syncDensity);
+  }, []);
 
   useEffect(() => {
     const count = visibleItems.length;
-    if (count === 0) return;
+    if (count === 0 || density === "hidden") return;
 
-    const reduced = prefersReducedMotion();
-    const applyPositions = (phase: number) => {
-      const container = layerRef.current;
-      if (!container) return;
+    const container = layerRef.current;
+    if (!container) return;
+    const safeEl =
+      container.parentElement?.querySelector<HTMLElement>('[data-orbit-safe-zone="true"]') ?? null;
+
+    const measureMetrics = () => {
       const w = container.clientWidth;
       const h = container.clientHeight;
-      if (w <= 0 || h <= 0) return;
+      if (w <= 0 || h <= 0) {
+        metricsRef.current = null;
+        return;
+      }
 
-      // Wide elliptical perimeter ring framing the central hero stack
-      // (title + search capsule + quick actions + resume reading/ask card)
-      const rx = w * 0.445;
-      const ry = h * 0.43;
       const cx = w * 0.5;
       const cy = h * 0.5;
+      let safeLeft = cx - Math.min(w * 0.27, 300);
+      let safeRight = cx + Math.min(w * 0.27, 300);
+      let safeTop = cy - Math.min(h * 0.3, 170);
+      let safeBottom = cy + Math.min(h * 0.32, 190);
 
-      // Measure the actual central hero/resume container so orbiting cards never
-      // overlap or clip behind the title, search capsule, actions, or 「继续研读」 card.
-      const containerRect = container.getBoundingClientRect();
-      const safeEl = container.parentElement?.querySelector<HTMLElement>(
-        '[data-orbit-safe-zone="true"]',
-      );
-      let safeLeft = cx - Math.min(w * 0.25, 290);
-      let safeRight = cx + Math.min(w * 0.25, 290);
-      let safeTop = cy - Math.min(h * 0.28, 165);
-      let safeBottom = cy + Math.min(h * 0.3, 185);
       if (safeEl) {
+        const containerRect = container.getBoundingClientRect();
         const sr = safeEl.getBoundingClientRect();
         if (sr.width > 0 && sr.height > 0) {
           safeLeft = sr.left - containerRect.left;
@@ -198,98 +304,188 @@ export function OrbitCardsRing({
           safeBottom = sr.bottom - containerRect.top;
         }
       }
-      const safeCenterX = (safeLeft + safeRight) * 0.5;
-      const safeCenterY = (safeTop + safeBottom) * 0.5;
 
+      const defaultW = density === "compact" ? 142 : density === "medium" ? 146 : 172;
+      const defaultH = density === "compact" ? 136 : density === "medium" ? 140 : 176;
+      const cards: CachedCardMetric[] = [];
       for (let idx = 0; idx < count; idx += 1) {
-        const el = anchorRefs.current[idx];
-        const node = ORBIT_NODES[idx];
-        if (!el || !node) continue;
+        const anchor = anchorRefs.current[idx];
+        const cardEl = anchor?.firstElementChild as HTMLElement | null;
+        const cw = cardEl?.offsetWidth || anchor?.offsetWidth || defaultW;
+        const ch = cardEl?.offsetHeight || anchor?.offsetHeight || defaultH;
+        const rotDeg = cardRotations[idx] ?? 0;
+        cards.push(rotatedHalfExtents(cw, ch, rotDeg));
+      }
 
-        const theta = node.baseAngle + phase;
-        const cosT = Math.cos(theta);
-        const sinT = Math.sin(theta);
+      metricsRef.current = {
+        w,
+        h,
+        safeLeft,
+        safeRight,
+        safeTop,
+        safeBottom,
+        cards,
+      };
+    };
 
-        // Gentle orbital breathing creates subtle convergence/overlap and separation
-        const radialBreath = node.radiusScale + Math.sin(theta * 2 + idx) * 0.045;
-        let x = cx + cosT * rx * radialBreath;
-        let y = cy + sinT * ry * (0.95 + Math.cos(theta) * 0.05) + (node.yJitter / 100) * h;
+    const applyPositions = (phase: number) => {
+      const metrics = metricsRef.current;
+      if (!metrics || metrics.w <= 0 || metrics.h <= 0) return;
 
-        // Account for actual card dimensions + ~6deg tilt margin + breathing gap
-        const cardHalfW = Math.max(82, ((el.offsetWidth || 176) * 0.54));
-        const cardHalfH = Math.max(88, ((el.offsetHeight || 186) * 0.54));
-        const pad = 18;
-        const exLeft = safeLeft - cardHalfW - pad;
-        const exRight = safeRight + cardHalfW + pad;
-        const exTop = safeTop - cardHalfH - pad;
-        const exBottom = safeBottom + cardHalfH + pad;
+      const { w, h, safeLeft, safeRight, cards } = metrics;
+      const parallaxMargin = density === "compact" ? 5 : density === "medium" ? 5 : 9;
+      const edgePadX = 16 + parallaxMargin;
+      const edgePadTop = 14 + parallaxMargin;
+      const edgePadBottom = 22 + parallaxMargin;
+      const safePadX = 18 + parallaxMargin;
+      const pairGap = COLLISION_GAP + (density === "wide" ? 6 : 2);
 
-        const minX = Math.min(w * 0.5, Math.max(64, cardHalfW * 0.65));
-        const maxX = Math.max(w * 0.5, w - Math.max(64, cardHalfW * 0.65));
-        const minY = Math.min(h * 0.5, 42);
-        const maxY = Math.max(h * 0.5, h - 42);
+      type CardState = {
+        idx: number;
+        x: number;
+        y: number;
+        halfW: number;
+        halfH: number;
+        minX: number;
+        maxX: number;
+        minY: number;
+        maxY: number;
+        zBase: number;
+        visible: boolean;
+      };
 
-        x = Math.min(maxX, Math.max(minX, x));
-        y = Math.min(maxY, Math.max(minY, y));
+      const states: CardState[] = [];
+      for (let idx = 0; idx < count; idx += 1) {
+        const slot = activeSlots[idx];
+        const card = cards[idx];
+        if (!slot || !card) continue;
 
-        let hiddenBehindCenter = false;
-        if (x > exLeft && x < exRight && y > exTop && y < exBottom) {
-          const candidates: Array<{ nx: number; ny: number; dist: number }> = [];
-          if (exLeft >= minX) {
-            candidates.push({ nx: exLeft, ny: y, dist: Math.abs(x - exLeft) });
-          }
-          if (exRight <= maxX) {
-            candidates.push({ nx: exRight, ny: y, dist: Math.abs(exRight - x) });
-          }
-          if (exTop >= minY) {
-            candidates.push({ nx: x, ny: exTop, dist: Math.abs(y - exTop) });
-          }
-          if (exBottom <= maxY) {
-            candidates.push({ nx: x, ny: exBottom, dist: Math.abs(exBottom - y) });
-          }
-          if (candidates.length > 0) {
-            candidates.sort((a, b) => a.dist - b.dist);
-            x = candidates[0].nx;
-            y = candidates[0].ny;
-          } else {
-            // Viewport too narrow to clear the safe box without clipping; push out horizontally & fade
-            x = x < safeCenterX ? minX : maxX;
-            y = y < safeCenterY ? minY : maxY;
-            hiddenBehindCenter = true;
+        const minX =
+          slot.side < 0 ? edgePadX + card.halfW : safeRight + safePadX + card.halfW;
+        const maxX =
+          slot.side < 0 ? safeLeft - safePadX - card.halfW : w - edgePadX - card.halfW;
+        const minY = edgePadTop + card.halfH;
+        const maxY = h - edgePadBottom - card.halfH;
+
+        const fitsWing = minX <= maxX && minY <= maxY;
+        const baseX = fitsWing ? minX + (maxX - minX) * slot.xFrac : (minX + maxX) * 0.5;
+        const baseY = fitsWing ? minY + (maxY - minY) * slot.yFrac : (minY + maxY) * 0.5;
+
+        const t = phase + slot.phaseOffset;
+        const driftX = Math.sin(t) * slot.swayX;
+        const driftY = Math.cos(t * 0.85 + idx * 0.5) * slot.swayY;
+
+        states.push({
+          idx,
+          x: clamp(baseX + driftX, minX, maxX),
+          y: clamp(baseY + driftY, minY, maxY),
+          halfW: card.halfW,
+          halfH: card.halfH,
+          minX,
+          maxX,
+          minY,
+          maxY,
+          zBase: slot.zBase,
+          visible: fitsWing,
+        });
+      }
+
+      // Deterministic 3-pass pairwise AABB collision separation within strict wing bounds
+      for (let iter = 0; iter < 3; iter += 1) {
+        let moved = false;
+        for (let i = 0; i < states.length; i += 1) {
+          const a = states[i];
+          if (!a.visible) continue;
+          for (let j = i + 1; j < states.length; j += 1) {
+            const b = states[j];
+            if (!b.visible) continue;
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const reqX = a.halfW + b.halfW + pairGap;
+            const reqY = a.halfH + b.halfH + pairGap;
+            const overlapX = reqX - Math.abs(dx);
+            const overlapY = reqY - Math.abs(dy);
+            if (overlapX > 0 && overlapY > 0) {
+              moved = true;
+              if (overlapX < overlapY) {
+                const dir = dx === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dx);
+                const push = overlapX * 0.5 + 0.5;
+                a.x = clamp(a.x - dir * push, a.minX, a.maxX);
+                b.x = clamp(b.x + dir * push, b.minX, b.maxX);
+              } else {
+                const dir = dy === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dy);
+                const push = overlapY * 0.5 + 0.5;
+                a.y = clamp(a.y - dir * push, a.minY, a.maxY);
+                b.y = clamp(b.y + dir * push, b.minY, b.maxY);
+              }
+            }
           }
         }
+        if (!moved) break;
+      }
 
-        // Cards crossing near the central vertical axis gently recede in visual weight
-        const flankFactor = Math.abs(cosT);
-        const nearCenterAxis = hiddenBehindCenter || Math.abs(x - safeCenterX) < (safeRight - safeLeft) * 0.5 + cardHalfW * 0.6;
-        const depthScale = 0.86 + flankFactor * 0.15;
-        const depthOpacity = hiddenBehindCenter
-          ? 0
-          : nearCenterAxis
-            ? Math.min(0.42, 0.2 + flankFactor * 0.8)
-            : Math.min(1, 0.74 + flankFactor * 0.26);
-        const zLayer = nearCenterAxis ? 1 : node.zBase + Math.round(sinT * 3);
+      // Final safeguard: if an unusually short viewport leaves residual overlap, gracefully hide lower-priority card
+      for (let i = 0; i < states.length; i += 1) {
+        const a = states[i];
+        if (!a.visible) continue;
+        for (let j = i + 1; j < states.length; j += 1) {
+          const b = states[j];
+          if (!b.visible) continue;
+          const overlapX = a.halfW + b.halfW + COLLISION_GAP - Math.abs(b.x - a.x);
+          const overlapY = a.halfH + b.halfH + COLLISION_GAP - Math.abs(b.y - a.y);
+          if (overlapX > 4 && overlapY > 4) {
+            b.visible = false;
+          }
+        }
+      }
 
-        el.style.setProperty("--ox", `${x.toFixed(1)}px`);
-        el.style.setProperty("--oy", `${y.toFixed(1)}px`);
-        el.style.setProperty("--oscale", depthScale.toFixed(3));
-        el.style.opacity = depthOpacity.toFixed(3);
-        el.style.zIndex = String(zLayer);
-        el.dataset.center = nearCenterAxis ? "true" : "false";
+      for (let i = 0; i < states.length; i += 1) {
+        const st = states[i];
+        const el = anchorRefs.current[st.idx];
+        if (!el) continue;
+
+        const opacity = st.visible ? 1 : 0;
+        const scale = st.visible ? 1 : 0.92;
+        el.style.setProperty("--ox", `${st.x.toFixed(1)}px`);
+        el.style.setProperty("--oy", `${st.y.toFixed(1)}px`);
+        el.style.setProperty("--oscale", scale.toFixed(3));
+        el.style.setProperty("--oopacity", opacity.toFixed(3));
+        el.style.setProperty("--oz", String(st.visible ? st.zBase : 1));
+        el.dataset.center = st.visible ? "false" : "true";
       }
     };
 
+    measureMetrics();
     applyPositions(phaseRef.current);
-    if (reduced) {
-      const onResize = () => applyPositions(phaseRef.current);
-      window.addEventListener("resize", onResize);
-      return () => window.removeEventListener("resize", onResize);
+
+    let ro: ResizeObserver | null = null;
+    const handleLayoutChange = () => {
+      measureMetrics();
+      applyPositions(phaseRef.current);
+    };
+
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(handleLayoutChange);
+      ro.observe(container);
+      if (safeEl) ro.observe(safeEl);
+      for (let idx = 0; idx < count; idx += 1) {
+        const anchor = anchorRefs.current[idx];
+        if (anchor) ro.observe(anchor);
+      }
+    }
+    window.addEventListener("resize", handleLayoutChange);
+
+    if (prefersReducedMotion()) {
+      return () => {
+        ro?.disconnect();
+        window.removeEventListener("resize", handleLayoutChange);
+      };
     }
 
     let rafId = 0;
     let lastTs = performance.now();
-    // Serene ~0.048 rad/s orbital drift (~2 minutes per full revolution — calm & readable)
-    const SPEED_RAD_PER_SEC = 0.048;
+    // Gentle serene breathing phase (~0.24 rad/s -> ~26s calm bilateral sway cycle)
+    const SPEED_RAD_PER_SEC = 0.24;
 
     const tick = (now: number) => {
       const dt = Math.min(0.06, Math.max(0, (now - lastTs) / 1000));
@@ -301,27 +497,33 @@ export function OrbitCardsRing({
       rafId = window.requestAnimationFrame(tick);
     };
 
-    const onResize = () => applyPositions(phaseRef.current);
-    window.addEventListener("resize", onResize);
     rafId = window.requestAnimationFrame(tick);
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      window.removeEventListener("resize", onResize);
+      ro?.disconnect();
+      window.removeEventListener("resize", handleLayoutChange);
     };
-  }, [visibleItems.length, batchKey]);
+  }, [visibleItems.length, density, batchKey, activeSlots, cardRotations]);
 
-  if (visibleItems.length === 0) {
+  if (items.length === 0) {
     return (
-      <div aria-hidden="true" className="v2-orbit-layer hidden lg:block">
-        <svg
-          viewBox="0 0 1200 480"
-          fill="none"
-          className="w-full h-full opacity-35 text-[var(--border-strong)]"
-        >
-          <ellipse cx="600" cy="240" rx="460" ry="180" stroke="currentColor" strokeDasharray="4 10" />
-          <ellipse cx="600" cy="240" rx="330" ry="130" stroke="currentColor" strokeDasharray="3 10" opacity="0.6" />
-        </svg>
+      <div
+        ref={layerRef}
+        aria-hidden="true"
+        data-density={density}
+        className="v2-orbit-layer"
+      >
+        {density !== "hidden" ? (
+          <svg
+            viewBox="0 0 1200 480"
+            fill="none"
+            className="w-full h-full opacity-35 text-[var(--border-strong)]"
+          >
+            <ellipse cx="600" cy="240" rx="460" ry="180" stroke="currentColor" strokeDasharray="4 10" />
+            <ellipse cx="600" cy="240" rx="330" ry="130" stroke="currentColor" strokeDasharray="3 10" opacity="0.6" />
+          </svg>
+        ) : null}
       </div>
     );
   }
@@ -330,140 +532,147 @@ export function OrbitCardsRing({
     <div
       ref={layerRef}
       aria-label="书桌环绕资料与随记"
-      className="v2-orbit-layer v2-orbit-layer-xl"
+      aria-hidden={density === "hidden" ? "true" : undefined}
+      data-density={density}
+      className="v2-orbit-layer"
     >
-      {/* Subtle orbital ring guide curves */}
-      <svg
-        aria-hidden="true"
-        viewBox="0 0 1440 620"
-        fill="none"
-        preserveAspectRatio="none"
-        className="v2-orbit-track-svg"
-      >
-        <ellipse
-          cx="720"
-          cy="310"
-          rx="626"
-          ry="262"
-          stroke="var(--border-strong)"
-          strokeDasharray="3 9"
-          opacity="0.35"
-        />
-        <ellipse
-          cx="720"
-          cy="310"
-          rx="542"
-          ry="226"
-          stroke="var(--border-default)"
-          strokeDasharray="2 10"
-          opacity="0.45"
-        />
-      </svg>
+      {density !== "hidden" ? (
+        <>
+          {/* Subtle orbital ring guide curves */}
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 1440 620"
+            fill="none"
+            preserveAspectRatio="none"
+            className="v2-orbit-track-svg"
+          >
+            <ellipse
+              cx="720"
+              cy="310"
+              rx="626"
+              ry="262"
+              stroke="var(--border-strong)"
+              strokeDasharray="3 9"
+              opacity="0.35"
+            />
+            <ellipse
+              cx="720"
+              cy="310"
+              rx="542"
+              ry="226"
+              stroke="var(--border-default)"
+              strokeDasharray="2 10"
+              opacity="0.45"
+            />
+          </svg>
 
-      {visibleItems.map((item, idx) => {
-        const node = ORBIT_NODES[idx];
-        const size = resolveCardSize(item, idx);
-        const rot = `${(node.rot + hashTiltOffset(item.id)).toFixed(1)}deg`;
-        const anchorStyle = {
-          "--depth": `${node.depth}px`,
-          "--rot": rot,
-          "--enter-delay": `${idx * 45}ms`,
-        } as CSSProperties;
+          {visibleItems.map((item, idx) => {
+            const slot = activeSlots[idx];
+            if (!slot) return null;
+            const size = resolveCardSize(item, idx, density);
+            const rot = `${(cardRotations[idx] ?? slot.rot).toFixed(1)}deg`;
+            const anchorStyle = {
+              "--depth": `${slot.depth}px`,
+              "--rot": rot,
+              "--enter-delay": `${idx * 45}ms`,
+            } as CSSProperties;
 
-        if (item.kind === "source") {
-          const watercolor = pickWatercolorPalette(item.id);
-          return (
-            <div
-              key={`${batchKey}:${item.id}`}
-              ref={(el) => {
-                anchorRefs.current[idx] = el;
-              }}
-              style={anchorStyle}
-              className="v2-orbit-anchor"
-              onMouseEnter={() => {
-                pausedRef.current = true;
-              }}
-              onMouseLeave={() => {
-                pausedRef.current = false;
-              }}
-            >
-              <button
-                type="button"
-                data-size={size}
-                onClick={item.onClick}
-                onPointerMove={applyCard3DTilt}
-                onPointerLeave={resetCard3DTilt}
-                className="v2-orbit-book v2-tilt-card group"
+            if (item.kind === "source") {
+              const watercolor = pickWatercolorPalette(item.id);
+              return (
+                <div
+                  key={`${batchKey}:${density}:${item.id}`}
+                  ref={(el) => {
+                    anchorRefs.current[idx] = el;
+                  }}
+                  style={anchorStyle}
+                  className="v2-orbit-anchor"
+                  onMouseEnter={() => {
+                    pausedRef.current = true;
+                  }}
+                  onMouseLeave={() => {
+                    pausedRef.current = false;
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-size={size}
+                    onClick={item.onClick}
+                    onPointerMove={applyCard3DTilt}
+                    onPointerLeave={resetCard3DTilt}
+                    className="v2-orbit-book v2-tilt-card group"
+                  >
+                    <div className="v2-orbit-book-wash">
+                      <WatercolorWashStrip
+                        palette={watercolor}
+                        variant={idx % 4}
+                        className="v2-wc-strip"
+                      />
+                      <span className="v2-orbit-pill absolute left-2.5 top-2 inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-semibold tracking-wider uppercase v2-backdrop-blur">
+                        <span
+                          className="h-1.5 w-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: item.accent }}
+                        />
+                        {item.badge}
+                      </span>
+                      {item.readPct && item.readPct > 0 ? (
+                        <span className="v2-orbit-pill absolute right-2.5 top-2 inline-flex items-center h-5 px-1.5 rounded-full text-[11px] font-medium tabular-nums v2-backdrop-blur">
+                          {item.readPct >= 95 ? "已读" : `${item.readPct}%`}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="v2-orbit-book-body">
+                      <span className="v2-orbit-title group-hover:text-[var(--accent)] transition-colors">
+                        {item.title}
+                      </span>
+                      <span className="v2-orbit-excerpt">
+                        {item.excerpt || item.fileName || "点击展开研读"}
+                      </span>
+                    </div>
+                  </button>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={`${batchKey}:${density}:${item.id}`}
+                ref={(el) => {
+                  anchorRefs.current[idx] = el;
+                }}
+                style={anchorStyle}
+                className="v2-orbit-anchor"
+                onMouseEnter={() => {
+                  pausedRef.current = true;
+                }}
+                onMouseLeave={() => {
+                  pausedRef.current = false;
+                }}
               >
-                <div className="v2-orbit-book-wash">
-                  <WatercolorWashStrip
-                    palette={watercolor}
-                    variant={idx % 4}
-                    className="v2-wc-strip"
-                  />
-                  <span className="v2-orbit-pill absolute left-3 top-2.5 inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-semibold tracking-wider uppercase v2-backdrop-blur">
+                <button
+                  type="button"
+                  data-size={size}
+                  onClick={item.onClick}
+                  onPointerMove={applyCard3DTilt}
+                  onPointerLeave={resetCard3DTilt}
+                  className="v2-orbit-note v2-tilt-card group"
+                >
+                  <p className="v2-orbit-note-title reader-serif group-hover:text-[var(--accent)] transition-colors">
+                    “{item.title}”
+                  </p>
+                  <div className="v2-orbit-meta mt-2 flex items-center gap-1.5 text-[var(--ink-muted)] truncate">
                     <span
                       className="h-1.5 w-1.5 rounded-full shrink-0"
                       style={{ backgroundColor: item.accent }}
                     />
-                    {item.badge}
-                  </span>
-                  {item.readPct && item.readPct > 0 ? (
-                    <span className="v2-orbit-pill absolute right-3 top-2.5 inline-flex items-center h-5 px-1.5 rounded-full text-[11px] font-medium tabular-nums v2-backdrop-blur">
-                      {item.readPct >= 95 ? "已读" : `${item.readPct}%`}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="v2-orbit-book-body">
-                  <span className="v2-orbit-title group-hover:text-[var(--accent)] transition-colors">
-                    {item.title}
-                  </span>
-                  <span className="v2-orbit-excerpt">
-                    {item.excerpt || item.fileName || "点击展开研读"}
-                  </span>
-                </div>
-              </button>
-            </div>
-          );
-        }
-
-        return (
-          <div
-            key={`${batchKey}:${item.id}`}
-            ref={(el) => {
-              anchorRefs.current[idx] = el;
-            }}
-            style={anchorStyle}
-            className="v2-orbit-anchor"
-            onMouseEnter={() => {
-              pausedRef.current = true;
-            }}
-            onMouseLeave={() => {
-              pausedRef.current = false;
-            }}
-          >
-            <button
-              type="button"
-              data-size={size}
-              onClick={item.onClick}
-              onPointerMove={applyCard3DTilt}
-              onPointerLeave={resetCard3DTilt}
-              className="v2-orbit-note v2-tilt-card group"
-            >
-              <p className="v2-orbit-note-title reader-serif group-hover:text-[var(--accent)] transition-colors">
-                “{item.title}”
-              </p>
-              <div className="v2-orbit-meta mt-2.5 flex items-center gap-1.5 text-[var(--ink-muted)] truncate">
-                <span
-                  className="h-1.5 w-1.5 rounded-full shrink-0"
-                  style={{ backgroundColor: item.accent }}
-                />
-                <span className="truncate">{item.excerpt || item.badge}</span>
+                    <span className="truncate">{item.excerpt || item.badge}</span>
+                  </div>
+                </button>
               </div>
-            </button>
-          </div>
-        );
-      })}
+            );
+          })}
+        </>
+      ) : null}
     </div>
   );
 }

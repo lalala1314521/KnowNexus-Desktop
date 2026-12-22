@@ -8,10 +8,13 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { flushSync } from "react-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  Archive,
+  ArchiveRestore,
   Bookmark,
   BookOpen,
   Check,
@@ -21,11 +24,13 @@ import {
   Clock,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   GitBranch,
   GitMerge,
   ListTree,
   Loader2,
+  MoreHorizontal,
   Network,
   PanelLeft,
   PanelLeftClose,
@@ -40,13 +45,15 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../../../api";
-import type { GraphDetail, GraphNode } from "../../../types";
+import type { Graph, GraphDetail, GraphNode } from "../../../types";
 import { cleanKnowledgeNodePreview } from "../../lib/boardOverlayUtils";
 import {
   queryKeys,
+  useArchivedGraphsQuery,
   useConceptAlignmentReviewsQuery,
   useGraphDetailQuery,
   useGraphsQuery,
+  useInvalidateWorkspace,
   useSourceContentQuery,
   useSourceDetailQuery,
   useSourcesQuery,
@@ -61,6 +68,8 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../../components/ui/DropdownMenu";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -78,7 +87,7 @@ import {
   nodeTypeLabel,
   relationTypeLabel,
 } from "../../lib/format";
-import { scrollIntoViewSafe } from "../../lib/motion";
+import { prefersReducedMotion } from "../../lib/motion";
 import {
   buildKnowledgeHref,
   readKnowledgeFocusParam,
@@ -86,8 +95,10 @@ import {
   type KnowledgeViewMode,
 } from "../../lib/navigation";
 import { locateClueParagraph } from "../../lib/tagTree";
+import { resolveActiveGraphId } from "../../lib/trashUtils";
 import { STAGE_COLORS, useBoardStore, type BoardSourceAnchor } from "../../stores/boardStore";
 import { useUiStore } from "../../stores/uiStore";
+import { MoveToTrashDialog } from "../trash/MoveToTrashDialog";
 import type { DocumentLocator } from "../workspace/DocumentPane";
 import { ConceptAlignmentDrawer } from "./ConceptAlignmentDrawer";
 import type { NormalizedEdge, PendingBoardExcerpt } from "./RelationGraphCanvas";
@@ -295,7 +306,47 @@ function formatInspectorMarkdown(raw: string): string {
   return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+type HighlightScrollState = "locating" | "verified" | "offscreen" | "none";
+
+function isHighlightVisibleInDrawer(container: HTMLElement, el: HTMLElement): boolean {
+  const containerRect = container.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  if (containerRect.height <= 0 || elRect.height <= 0) return false;
+  const visibleTop = Math.max(elRect.top, containerRect.top);
+  const visibleBottom = Math.min(elRect.bottom, containerRect.bottom);
+  const visibleHeight = visibleBottom - visibleTop;
+  const minRequired = Math.min(elRect.height * 0.45, 48);
+  return (
+    visibleHeight >= minRequired &&
+    elRect.top < containerRect.bottom - 16 &&
+    elRect.bottom > containerRect.top + 16
+  );
+}
+
+function scrollDrawerToHighlight(
+  container: HTMLElement,
+  el: HTMLElement,
+  behavior: ScrollBehavior,
+): void {
+  const containerRect = container.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  if (containerRect.height <= 0) return;
+  const offset =
+    elRect.height < containerRect.height
+      ? (containerRect.height - elRect.height) * 0.35
+      : 24;
+  const rawTarget = container.scrollTop + (elRect.top - containerRect.top) - offset;
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  const clampedTarget = Math.min(maxScroll, Math.max(0, rawTarget));
+  if (typeof container.scrollTo === "function") {
+    container.scrollTo({ top: clampedTarget, behavior });
+  } else {
+    container.scrollTop = clampedTarget;
+  }
+}
+
 export default function KnowledgePage() {
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const qc = useQueryClient();
   const setImportOpen = useUiStore((s) => s.setImportOpen);
@@ -306,16 +357,16 @@ export default function KnowledgePage() {
   const selectedGraphId = params.get("graph");
   const view: KnowledgeViewMode = readKnowledgeViewParam(params);
 
-  const {
-    data: graphs = [],
-    isLoading: catalogLoading,
-    isFetching: catalogFetching,
-    isError: catalogError,
-    error: catalogErr,
-    refetch: refetchCatalog,
-  } = useGraphsQuery(false);
+  const current = useGraphsQuery(false);
+  const graphs = current.data ?? [];
+  const invalidateWorkspace = useInvalidateWorkspace();
 
-  const activeGraphId = selectedGraphId || graphs[0]?.id || null;
+  const [leavingGraphId, setLeavingGraphId] = useState<string | null>(null);
+  const activeGraphId = resolveActiveGraphId(selectedGraphId, graphs, leavingGraphId);
+  useEffect(() => {
+    if (leavingGraphId && selectedGraphId !== leavingGraphId) setLeavingGraphId(null);
+  }, [selectedGraphId, leavingGraphId]);
+
   const {
     data: detail,
     isLoading: detailLoading,
@@ -329,6 +380,14 @@ export default function KnowledgePage() {
   const focusParam = readKnowledgeFocusParam(params);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [catalogQuery, setCatalogQuery] = useState("");
+  const [archivedOnly, setArchivedOnly] = useState(false);
+  const archived = useArchivedGraphsQuery(switcherOpen && archivedOnly);
+  const catalog = archivedOnly ? archived : current;
+  const entries = useMemo(() => {
+    if (!archivedOnly) return current.data ?? [];
+    const all = archived.data?.pages.flat() ?? [];
+    return [...new Map(all.map((g) => [g.id, g])).values()];
+  }, [archivedOnly, current.data, archived.data]);
   const [showRejected, setShowRejected] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(focusParam);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -343,7 +402,12 @@ export default function KnowledgePage() {
   const [cardColor, setCardColor] = useState<string>(STAGE_COLORS[0]);
   const [expandedEvidenceIds, setExpandedEvidenceIds] = useState<Set<string>>(() => new Set());
   const [nodeTypeFilter, setNodeTypeFilter] = useState<NodeMineralKey | "all">("all");
+  const [outlineScrolled, setOutlineScrolled] = useState(false);
   const highlightBlockRef = useRef<HTMLDivElement | null>(null);
+  const sourceDrawerScrollRef = useRef<HTMLDivElement | null>(null);
+  const sourceDrawerContentRef = useRef<HTMLDivElement | null>(null);
+  const [highlightScrollState, setHighlightScrollState] = useState<HighlightScrollState>("none");
+  const [highlightJumpNonce, setHighlightJumpNonce] = useState(0);
 
   const syncFocusParam = useCallback(
     (nextNodeId: string | null) => {
@@ -433,47 +497,47 @@ export default function KnowledgePage() {
   const pendingAlignmentCount = pendingAlignments?.items?.length ?? 0;
 
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
-  const [deletingGraph, setDeletingGraph] = useState(false);
+  const [archiveBusy, setArchiveBusy] = useState(false);
 
-  const handleConfirmDeleteGraph = async () => {
-    if (!deleteTarget || deletingGraph) return;
-    setDeletingGraph(true);
-    const { id: targetId, title: targetTitle } = deleteTarget;
+  const leaveGraph = (id: string) => {
+    // 避免删除最后一块白板后，在列表重新加载前又将其作为默认白板打开。
+    qc.setQueryData<Graph[]>(queryKeys.graphs(), (rows) => rows?.filter((g) => g.id !== id));
+    if (activeGraphId !== id) return;
+    // HashRouter 异步提交新地址。先让旧深链的详情订阅退出，再清理查询缓存。
+    if (selectedGraphId === id) flushSync(() => setLeavingGraphId(id));
+    setParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete("focus");
+      next.delete("node");
+      next.delete("graph");
+      return next;
+    }, { replace: true });
+  };
+
+  const changeArchive = async (graph: Graph, restore: boolean) => {
+    if (archiveBusy) return;
+    setArchiveBusy(true);
+    const title = cleanDisplayTitle(graph.title, "未命名白板");
     try {
-      await api.deleteGraph(targetId);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: queryKeys.graphs() }),
-        qc.invalidateQueries({ queryKey: ["galaxy"] }),
-        qc.invalidateQueries({ queryKey: queryKeys.libraryOverview() }),
-      ]);
-      if (activeGraphId === targetId) {
-        const nextGraph = graphs.find((g) => g.id !== targetId);
-        setParams(
-          (prev) => {
-            const next = new URLSearchParams(prev);
-            next.delete("focus");
-            next.delete("node");
-            if (nextGraph) next.set("graph", nextGraph.id);
-            else next.delete("graph");
-            return next;
-          },
-          { replace: true },
-        );
+      if (restore) {
+        await api.restoreGraph(graph.id);
+        pushToast({ kind: "success", title: `已取消归档白板「${title}」` });
+      } else {
+        await api.archiveGraph(graph.id);
+        leaveGraph(graph.id);
+        pushToast({
+          kind: "info",
+          title: `已归档白板「${title}」`,
+          description: "可在脉络书目的「已归档」中查看和恢复，长期保留。",
+          timeoutMs: 8000,
+          action: { label: "撤销", onClick: () => changeArchive(graph, true) },
+        });
       }
-      setDeleteTarget(null);
-      pushToast({
-        kind: "success",
-        title: `已删除白板「${targetTitle}」`,
-        description: "白板节点已清理，资料库原件保持完好。",
-      });
+      invalidateWorkspace();
     } catch (err) {
-      pushToast({
-        kind: "error",
-        title: "删除白板失败",
-        description: errorMessage(err),
-      });
+      pushToast({ kind: "error", title: restore ? "取消归档失败" : "归档失败", description: errorMessage(err) });
     } finally {
-      setDeletingGraph(false);
+      setArchiveBusy(false);
     }
   };
 
@@ -615,6 +679,7 @@ export default function KnowledgePage() {
     setSelectedEdgeId(null);
     setExpandedEvidenceIds(new Set());
     setNodeTypeFilter("all");
+    setOutlineScrolled(false);
     setParallelSourceId("");
     setParallelVersionId(undefined);
     setParallelLocator(null);
@@ -622,13 +687,13 @@ export default function KnowledgePage() {
 
   const filteredGraphs = useMemo(() => {
     const needle = catalogQuery.trim().toLowerCase();
-    if (!needle) return graphs;
-    return graphs.filter((g) =>
+    if (!needle) return entries;
+    return entries.filter((g) =>
       [g.title, g.source_name, g.description]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(needle)),
     );
-  }, [graphs, catalogQuery]);
+  }, [entries, catalogQuery]);
 
   const allEdges = useMemo(() => normalizeEdges(detail), [detail]);
   const visibleEdges = useMemo(
@@ -817,14 +882,190 @@ export default function KnowledgePage() {
     }
   }, [selectedNodeId, selectedEdgeId, detail?.graph.source_id]);
 
-  // Smoothly scroll to the pulsing highlighted paragraph whenever clue selection or content resolves.
+  const handleJumpToHighlight = useCallback(() => {
+    const container = sourceDrawerScrollRef.current;
+    const el = highlightBlockRef.current;
+    if (!container || !el) {
+      setHighlightScrollState("offscreen");
+      return;
+    }
+    const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
+    scrollDrawerToHighlight(container, el, behavior);
+    if (isHighlightVisibleInDrawer(container, el)) {
+      setHighlightScrollState("verified");
+    } else {
+      setHighlightScrollState("locating");
+    }
+    setHighlightJumpNonce((n) => n + 1);
+  }, []);
+
+  // Reliably scroll the source drawer container to the highlighted passage and verify viewport visibility.
   useEffect(() => {
-    if (drawerTab !== "source" || !locatedPassage) return;
-    const timer = window.setTimeout(() => {
-      scrollIntoViewSafe(highlightBlockRef.current, { block: "center" });
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, [drawerTab, locatedPassage, selectedNodeId, selectedEdgeId]);
+    if (!drawerOpen || drawerTab !== "source" || !detail?.graph.source_id || splitSourceLoading || !locatedPassage) {
+      setHighlightScrollState("none");
+      return;
+    }
+    const container = sourceDrawerScrollRef.current;
+    if (!container) {
+      setHighlightScrollState("offscreen");
+      return;
+    }
+
+    let cancelled = false;
+    let userInteracted = false;
+    let pendingRaf: number | null = null;
+    const timers: number[] = [];
+
+    const clearScheduledAutoScroll = () => {
+      for (const id of timers) window.clearTimeout(id);
+      timers.length = 0;
+      if (pendingRaf !== null) {
+        window.cancelAnimationFrame(pendingRaf);
+        pendingRaf = null;
+      }
+    };
+
+    const verifyOnly = () => {
+      if (cancelled) return;
+      const el = highlightBlockRef.current;
+      if (!el) {
+        setHighlightScrollState("offscreen");
+        return;
+      }
+      setHighlightScrollState(isHighlightVisibleInDrawer(container, el) ? "verified" : "offscreen");
+    };
+
+    const alignAndVerify = (finalCheck: boolean) => {
+      if (cancelled) return;
+      const el = highlightBlockRef.current;
+      if (!el) {
+        setHighlightScrollState(finalCheck ? "offscreen" : "locating");
+        return;
+      }
+      if (!userInteracted && !isHighlightVisibleInDrawer(container, el)) {
+        scrollDrawerToHighlight(container, el, "auto");
+      }
+      if (isHighlightVisibleInDrawer(container, el)) {
+        setHighlightScrollState("verified");
+      } else {
+        setHighlightScrollState(finalCheck || userInteracted ? "offscreen" : "locating");
+      }
+    };
+
+    const scheduleCoalescedAlign = () => {
+      if (cancelled || userInteracted) return;
+      if (pendingRaf !== null) return;
+      pendingRaf = window.requestAnimationFrame(() => {
+        pendingRaf = null;
+        alignAndVerify(false);
+      });
+    };
+
+    const handleUserTakeover = () => {
+      if (userInteracted) return;
+      userInteracted = true;
+      clearScheduledAutoScroll();
+      verifyOnly();
+    };
+
+    const handleUserKeyDown = (ev: KeyboardEvent) => {
+      if (
+        ev.key === "ArrowUp" ||
+        ev.key === "ArrowDown" ||
+        ev.key === "PageUp" ||
+        ev.key === "PageDown" ||
+        ev.key === "Home" ||
+        ev.key === "End" ||
+        ev.key === " "
+      ) {
+        handleUserTakeover();
+      }
+    };
+
+    const handleScroll = () => {
+      if (cancelled) return;
+      const el = highlightBlockRef.current;
+      if (!el) return;
+      const visible = isHighlightVisibleInDrawer(container, el);
+      if (visible) {
+        setHighlightScrollState("verified");
+      } else if (userInteracted) {
+        setHighlightScrollState("offscreen");
+      }
+    };
+
+    const handleMediaSettle = (ev: Event) => {
+      if (cancelled || userInteracted) return;
+      const target = ev.target;
+      if (target instanceof HTMLImageElement) {
+        scheduleCoalescedAlign();
+      }
+    };
+
+    setHighlightScrollState("locating");
+
+    pendingRaf = window.requestAnimationFrame(() => {
+      pendingRaf = null;
+      alignAndVerify(false);
+    });
+
+    const retryDelays = [80, 240, 520, 950] as const;
+    retryDelays.forEach((delay, idx) => {
+      const isFinal = idx === retryDelays.length - 1;
+      timers.push(
+        window.setTimeout(() => {
+          alignAndVerify(isFinal);
+        }, delay),
+      );
+    });
+
+    container.addEventListener("wheel", handleUserTakeover, { passive: true });
+    container.addEventListener("touchstart", handleUserTakeover, { passive: true });
+    container.addEventListener("touchmove", handleUserTakeover, { passive: true });
+    container.addEventListener("pointerdown", handleUserTakeover, { passive: true });
+    container.addEventListener("keydown", handleUserKeyDown);
+    container.addEventListener("scroll", handleScroll, { passive: true });
+    container.addEventListener("load", handleMediaSettle, true);
+    container.addEventListener("error", handleMediaSettle, true);
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        if (!userInteracted) {
+          scheduleCoalescedAlign();
+        } else {
+          verifyOnly();
+        }
+      });
+      resizeObserver.observe(container);
+      if (sourceDrawerContentRef.current) {
+        resizeObserver.observe(sourceDrawerContentRef.current);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      clearScheduledAutoScroll();
+      resizeObserver?.disconnect();
+      container.removeEventListener("wheel", handleUserTakeover);
+      container.removeEventListener("touchstart", handleUserTakeover);
+      container.removeEventListener("touchmove", handleUserTakeover);
+      container.removeEventListener("pointerdown", handleUserTakeover);
+      container.removeEventListener("keydown", handleUserKeyDown);
+      container.removeEventListener("scroll", handleScroll);
+      container.removeEventListener("load", handleMediaSettle, true);
+      container.removeEventListener("error", handleMediaSettle, true);
+    };
+  }, [
+    drawerOpen,
+    drawerTab,
+    detail?.graph.source_id,
+    splitSourceLoading,
+    locatedPassage,
+    selectedNodeId,
+    selectedEdgeId,
+    highlightJumpNonce,
+  ]);
 
   // Sync left parallel DocumentPane directly to the selected knowledge card / edge passage!
   const lastSyncedParallelClueRef = useRef("");
@@ -900,32 +1141,34 @@ export default function KnowledgePage() {
         {/* Unified Desktop Page Header */}
         <DesktopPageHeader
           title={activeTitle}
+          scrolled={view === "outline" && outlineScrolled}
           subtitle={[
+            detail?.graph.archived_at ? "已归档" : "",
             detail?.graph.excluded_from_galaxy ? "未纳入当前星图" : "",
             pendingCount > 0 ? `${pendingCount} 条待审关系` : "",
           ].filter(Boolean).join(" · ") || undefined}
           leading={
             <Popover open={switcherOpen} onOpenChange={setSwitcherOpen}>
-              <SimpleTooltip label="切换知识脉络" side="bottom" disabled={switcherOpen}>
-                <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label="切换知识脉络"
-                    className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
-                  >
-                    <GitBranch className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                    {graphs.length > 0 ? (
-                      <span className="tabular-nums">{graphs.length}</span>
-                    ) : null}
-                    <ChevronDown
-                      className={cn(
-                        "h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0 transition-transform duration-150",
-                        switcherOpen && "rotate-180",
-                      )}
-                    />
-                  </button>
-                </PopoverTrigger>
-              </SimpleTooltip>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  title="切换知识脉络"
+                  aria-label="切换知识脉络"
+                  aria-expanded={switcherOpen}
+                  className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+                >
+                  <GitBranch className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  {graphs.length > 0 ? (
+                    <span className="tabular-nums">{graphs.length}</span>
+                  ) : null}
+                  <ChevronDown
+                    className={cn(
+                      "h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0 transition-transform duration-150",
+                      switcherOpen && "rotate-180",
+                    )}
+                  />
+                </button>
+              </PopoverTrigger>
 
               <PopoverContent
                 side="bottom"
@@ -936,37 +1179,46 @@ export default function KnowledgePage() {
                 className="w-80 sm:w-96 max-w-full overflow-hidden"
               >
                 {/* Popover Header */}
-                <div className="px-4 py-3 border-b border-[var(--border-default)] flex items-center justify-between gap-2 bg-[var(--bg-subtle)]">
+                <div className="px-4 py-3 border-b border-[var(--border-default)] flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
                       知识脉络书目
                     </span>
-                    <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-xs text-[var(--ink-muted)] tabular-nums">
-                      {graphs.length}
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--glass-nested-bg)] text-xs text-[var(--ink-muted)] tabular-nums">
+                      {entries.length}{archivedOnly && archived.hasNextPage ? "+" : ""}
                     </span>
                   </div>
+                  <Button
+                    size="sm"
+                    variant={archivedOnly ? "secondary" : "ghost"}
+                    aria-pressed={archivedOnly}
+                    onClick={() => { setArchivedOnly(!archivedOnly); setCatalogQuery(""); }}
+                  >
+                    <Archive className="h-3.5 w-3.5" />
+                    {archivedOnly ? "返回未归档" : "已归档"}
+                  </Button>
                   <SimpleTooltip label="刷新脉络书目" side="bottom">
                     <Button
                       size="icon"
                       variant="ghost"
                       aria-label="刷新脉络书目"
-                      onClick={() => void refetchCatalog()}
+                      onClick={() => void catalog.refetch()}
                     >
-                      <RefreshCw className={cn("h-3.5 w-3.5", catalogFetching && "animate-spin")} />
+                      <RefreshCw className={cn("h-3.5 w-3.5", catalog.isFetching && "animate-spin")} />
                     </Button>
                   </SimpleTooltip>
                 </div>
 
                 {/* Search Filter */}
-                <div className="p-3 border-b border-[var(--border-default)] bg-[var(--bg-elevated)]">
+                <div className="p-3 border-b border-[var(--border-default)]">
                   <label className="relative block">
                     <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       value={catalogQuery}
                       onChange={(e) => setCatalogQuery(e.target.value)}
-                      placeholder="按标题、所属资料或简介筛选…"
+                      placeholder={archivedOnly ? "筛选已载入的归档白板…" : "按标题、所属资料或简介筛选…"}
                       aria-label="筛选脉络"
-                      className="w-full h-9 pl-9 pr-8 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                      className="w-full h-9 pl-9 pr-8 rounded-full bg-[var(--glass-nested-bg)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
                     />
                     {catalogQuery ? (
                       <button
@@ -982,17 +1234,17 @@ export default function KnowledgePage() {
                 </div>
 
                 {/* Book-list Entries */}
-                <div className="max-h-80 overflow-y-auto p-2 space-y-1 bg-[var(--bg-elevated)]">
-                  {catalogLoading ? (
+                <div className="max-h-80 overflow-y-auto p-2 space-y-1">
+                  {catalog.isLoading ? (
                     <div className="py-8 flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
                       <Loader2 className="h-4 w-4 animate-spin" />
                       正在读取脉络书目…
                     </div>
-                  ) : catalogError ? (
-                    <p className="p-3 text-xs text-[var(--danger)]">{errorMessage(catalogErr)}</p>
+                  ) : catalog.isError && !catalog.data ? (
+                    <p className="p-3 text-xs text-[var(--danger)]">{errorMessage(catalog.error)}</p>
                   ) : filteredGraphs.length === 0 ? (
                     <p className="py-8 text-center text-xs text-[var(--ink-muted)]">
-                      {catalogQuery.trim() ? "没有找到匹配的脉络" : "暂无知识脉络"}
+                      {catalogQuery.trim() ? "没有找到匹配的脉络" : archivedOnly ? "暂无已归档白板" : "暂无知识脉络"}
                     </p>
                   ) : (
                     filteredGraphs.map((g) => {
@@ -1035,10 +1287,22 @@ export default function KnowledgePage() {
                               <Check className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" />
                             ) : null}
                           </button>
-                          <SimpleTooltip label="删除此白板" side="right">
+                          <SimpleTooltip label={archivedOnly ? "取消归档" : "归档白板（长期保留）"} side="right">
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              disabled={archiveBusy}
+                              aria-label={`${archivedOnly ? "取消归档" : "归档白板"} ${cleanTitle}`}
+                              onClick={() => void changeArchive(g, archivedOnly)}
+                            >
+                              {archivedOnly ? <ArchiveRestore className="h-3.5 w-3.5" /> : <Archive className="h-3.5 w-3.5" />}
+                            </Button>
+                          </SimpleTooltip>
+                          <SimpleTooltip label="移入回收站" side="right">
                             <button
                               type="button"
-                              aria-label={`删除白板 ${cleanTitle}`}
+                              disabled={archiveBusy}
+                              aria-label={`将白板 ${cleanTitle} 移入回收站`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSwitcherOpen(false);
@@ -1053,6 +1317,16 @@ export default function KnowledgePage() {
                       );
                     })
                   )}
+                  {archivedOnly && archived.hasNextPage ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={archived.isFetching}
+                      onClick={() => void archived.fetchNextPage()}
+                    >
+                      {archived.isFetchNextPageError ? "重试加载" : archived.isFetchingNextPage ? "正在加载…" : "加载更多归档白板"}
+                    </Button>
+                  ) : null}
                 </div>
               </PopoverContent>
             </Popover>
@@ -1111,153 +1385,126 @@ export default function KnowledgePage() {
                 </SimpleTooltip>
               ) : null}
 
-              <SimpleTooltip label="查看并裁定概念对齐建议" side="bottom">
-                <Button size="sm" variant="ghost" onClick={() => setAlignmentOpen(true)}>
-                  <GitMerge className="h-3.5 w-3.5" />
-                  <span className="hidden lg:inline">概念对齐</span>
-                  {pendingAlignmentCount > 0 ? (
-                    <span className="tabular-nums text-xs font-semibold px-1.5 py-0.5 rounded-full bg-[var(--warn-soft)] text-[var(--warn)] leading-none">
-                      {pendingAlignmentCount}
-                    </span>
-                  ) : null}
-                </Button>
-              </SimpleTooltip>
-
-              {sourceLink ? (
-                <Link
-                  to={sourceLink}
-                  className="v2-pressable hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  全文
-                </Link>
-              ) : null}
-
-              {activeGraphId ? (
-                <SimpleTooltip label="在独立桌面窗口中打开此白板" side="bottom">
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
                   <Button
                     size="icon"
                     variant="ghost"
-                    aria-label="拆出独立白板窗口"
-                    onClick={() => {
-                      const route = buildKnowledgeHref({
-                        graph: activeGraphId,
-                        focus: selectedNodeId ?? undefined,
-                        view,
-                      });
-                      void desktopBridge.window.openDetached(route, activeTitle).then((ok) => {
-                        pushToast(
-                          ok
-                            ? { kind: "info", title: `已在独立窗口打开「${activeTitle}」` }
-                            : { kind: "error", title: `无法拆出独立窗口「${activeTitle}」` },
-                        );
-                      });
-                    }}
+                    aria-label="更多白板操作与导出"
+                    title={
+                      pendingAlignmentCount > 0
+                        ? `更多白板操作（${pendingAlignmentCount} 条待裁定概念对齐）`
+                        : "更多白板操作与导出"
+                    }
+                    className="relative"
                   >
-                    <ExternalLink className="h-4 w-4" />
+                    <MoreHorizontal className="h-4 w-4" />
+                    {pendingAlignmentCount > 0 ? (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--warn)]"
+                      />
+                    ) : null}
                   </Button>
-                </SimpleTooltip>
-              ) : null}
-
-              {detail ? (
-                <SimpleTooltip label="删除当前白板（保留原资料）" side="bottom">
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label="删除当前白板"
-                    onClick={() => setDeleteTarget({ id: detail.graph.id, title: activeTitle })}
-                    className="text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)]"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                </SimpleTooltip>
-              ) : null}
-
-              {detail ? (
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button size="icon" variant="ghost" aria-label="导出与选项" title="导出与选项">
-                      <Download className="h-4 w-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem
-                      onSelect={() =>
-                        downloadTextFile(
-                          `${detail.graph.title || "knowledge"}.md`,
-                          buildMarkdownExport(detail, allEdges),
-                        )
-                      }
-                    >
-                      导出 Markdown
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-56">
+                  <DropdownMenuLabel>视图与协作</DropdownMenuLabel>
+                  <DropdownMenuItem onSelect={() => setAlignmentOpen(true)}>
+                    <GitMerge className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                    <span className="flex-1">概念对齐建议</span>
+                    {pendingAlignmentCount > 0 ? (
+                      <span className="tabular-nums text-[11px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--warn-soft)] text-[var(--warn)] leading-none">
+                        {pendingAlignmentCount}
+                      </span>
+                    ) : null}
+                  </DropdownMenuItem>
+                  {sourceLink ? (
+                    <DropdownMenuItem onSelect={() => navigate(sourceLink)}>
+                      <FileText className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                      <span>打开关联全文</span>
                     </DropdownMenuItem>
-                    {detail.graph.mermaid_code ? (
+                  ) : null}
+                  {activeGraphId ? (
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        const route = buildKnowledgeHref({
+                          graph: activeGraphId,
+                          focus: selectedNodeId ?? undefined,
+                          view,
+                        });
+                        void desktopBridge.window.openDetached(route, activeTitle).then((ok) => {
+                          pushToast(
+                            ok
+                              ? { kind: "info", title: `已在独立窗口打开「${activeTitle}」` }
+                              : { kind: "error", title: `无法拆出独立窗口「${activeTitle}」` },
+                          );
+                        });
+                      }}
+                    >
+                      <ExternalLink className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                      <span>拆出独立白板窗口</span>
+                    </DropdownMenuItem>
+                  ) : null}
+
+                  {detail ? (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel>导出与显示</DropdownMenuLabel>
                       <DropdownMenuItem
                         onSelect={() =>
                           downloadTextFile(
-                            `${detail.graph.title || "knowledge"}.mmd`,
-                            detail.graph.mermaid_code!,
-                            "text/plain;charset=utf-8",
+                            `${detail.graph.title || "knowledge"}.md`,
+                            buildMarkdownExport(detail, allEdges),
                           )
                         }
                       >
-                        导出 Mermaid
+                        <Download className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                        <span>导出 Markdown</span>
                       </DropdownMenuItem>
-                    ) : null}
-                    {rejectedCount > 0 ? (
-                      <DropdownMenuItem onSelect={() => setShowRejected((v) => !v)}>
-                        {showRejected ? "隐藏已拒绝关系" : `显示已拒绝关系 (${rejectedCount})`}
+                      {detail.graph.mermaid_code ? (
+                        <DropdownMenuItem
+                          onSelect={() =>
+                            downloadTextFile(
+                              `${detail.graph.title || "knowledge"}.mmd`,
+                              detail.graph.mermaid_code!,
+                              "text/plain;charset=utf-8",
+                            )
+                          }
+                        >
+                          <Download className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                          <span>导出 Mermaid</span>
+                        </DropdownMenuItem>
+                      ) : null}
+                      {rejectedCount > 0 ? (
+                        <DropdownMenuItem onSelect={() => setShowRejected((v) => !v)}>
+                          <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                          <span>
+                            {showRejected ? "隐藏已拒绝关系" : `显示已拒绝关系 (${rejectedCount})`}
+                          </span>
+                        </DropdownMenuItem>
+                      ) : null}
+
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel>白板维护</DropdownMenuLabel>
+                      <DropdownMenuItem
+                        disabled={archiveBusy}
+                        onSelect={() => void changeArchive(detail.graph, Boolean(detail.graph.archived_at))}
+                      >
+                        <Archive className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                        <span>{detail.graph.archived_at ? "取消归档" : "归档白板（长期保留）"}</span>
                       </DropdownMenuItem>
-                    ) : null}
-                    <DropdownMenuItem
-                      className="text-[var(--danger)] focus:text-[var(--danger)]"
-                      onSelect={() => {
-                        const targetId = detail.graph.id;
-                        const targetTitle = activeTitle;
-                        void api
-                          .archiveGraph(targetId)
-                          .then(async () => {
-                            await qc.invalidateQueries({ queryKey: queryKeys.graphs() });
-                            const nextGraph = graphs.find((g) => g.id !== targetId);
-                            setParams(
-                              (prev) => {
-                                const next = new URLSearchParams(prev);
-                                next.delete("focus");
-                                next.delete("node");
-                                if (nextGraph) next.set("graph", nextGraph.id);
-                                else next.delete("graph");
-                                return next;
-                              },
-                              { replace: true },
-                            );
-                            pushToast({
-                              kind: "info",
-                              title: `已移除白板「${targetTitle}」（原资料已保留）`,
-                              timeoutMs: 8000,
-                              action: {
-                                label: "撤销",
-                                onClick: async () => {
-                                  await api.restoreGraph(targetId);
-                                  await qc.invalidateQueries({ queryKey: queryKeys.graphs() });
-                                  pushToast({ kind: "success", title: "已恢复该白板" });
-                                },
-                              },
-                            });
-                          })
-                          .catch((err) => {
-                            pushToast({
-                              kind: "error",
-                              title: "移除白板失败",
-                              description: errorMessage(err),
-                            });
-                          });
-                      }}
-                    >
-                      移除此白板（保留原资料）
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              ) : null}
+                      <DropdownMenuItem
+                        danger
+                        disabled={archiveBusy}
+                        onSelect={() => setDeleteTarget({ id: detail.graph.id, title: activeTitle })}
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>将当前白板移入回收站…</span>
+                      </DropdownMenuItem>
+                    </>
+                  ) : null}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </>
           }
         />
@@ -1274,12 +1521,13 @@ export default function KnowledgePage() {
           <>
             <section
               aria-label="并行原文阅读区"
-              style={{ width: `${parallelReaderPct}%` }}
-              className="hidden lg:flex h-full min-w-[300px] max-w-[65%] flex-col bg-[var(--bg-surface)] shrink-0 overflow-hidden"
+              style={{ width: `${parallelReaderPct}%`, minWidth: 300, maxWidth: "65%" }}
+              className="hidden lg:flex h-full flex-col bg-[var(--bg-surface)] shrink-0 overflow-hidden"
             >
-              <div className="h-10 px-3 border-b border-[var(--border-default)] bg-[var(--bg-app)] flex items-center justify-between gap-2 shrink-0">
+              {/* Minimalist seamlessly blended split-pane header (zero stacked bars / heavy double hairlines) */}
+              <div className="h-9 px-3.5 flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                  <BookOpen className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  <BookOpen className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" aria-hidden="true" />
                   {parallelSourceOptions.length > 1 ? (
                     <CompactSelect<string>
                       value={effectiveParallelSourceId}
@@ -1300,9 +1548,10 @@ export default function KnowledgePage() {
                 </div>
                 <button
                   type="button"
+                  title="关闭阅读分屏"
                   aria-label="关闭阅读分屏"
                   onClick={() => setParallelReaderOpen(false)}
-                  className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+                  className="v2-pressable h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors shrink-0"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1352,17 +1601,24 @@ export default function KnowledgePage() {
         ) : null}
 
         <div className="flex-1 min-w-0 h-full overflow-hidden">
-          {!activeGraphId && !catalogLoading ? (
+          {!activeGraphId && !current.isLoading ? (
             <div className="h-full flex items-center justify-center bg-[var(--bg-app)]">
               <EmptyState
                 icon={<GitBranch className="h-5 w-5" />}
-                title="还没有知识白板"
+                title="暂无未归档白板"
                 description="导入一份资料并开启「自动生成知识脉络」，即可在空间白板中拖拽卡片、拉线串联逻辑并对照原文。"
                 action={
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
                       <Plus className="h-3.5 w-3.5" />
                       导入资料生成白板
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => { setArchivedOnly(true); setCatalogQuery(""); setSwitcherOpen(true); }}
+                    >
+                      查看已归档白板
                     </Button>
                     <Link
                       to="/sources"
@@ -1432,6 +1688,10 @@ export default function KnowledgePage() {
             <ErrorBoundary variant="panel" title="结构大纲渲染遇到异常" resetKey={activeGraphId}>
             <div
               className="h-full overflow-y-auto bg-[var(--bg-app)]"
+              onScroll={(ev) => {
+                const next = ev.currentTarget.scrollTop > 8;
+                setOutlineScrolled((prev) => (prev === next ? prev : next));
+              }}
               onClick={(ev) => {
                 if (!drawerOpen) return;
                 const el = ev.target as HTMLElement | null;
@@ -1821,6 +2081,7 @@ export default function KnowledgePage() {
             <div className="h-12 px-4 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
               {detail?.graph.source_id && (selectedNode || selectedEdge) ? (
                 <AnimatedTabs
+                  nested
                   value={drawerTab}
                   onValueChange={setDrawerTab}
                   ariaLabel="切换抽屉视图"
@@ -1857,17 +2118,42 @@ export default function KnowledgePage() {
             {drawerTab === "source" && detail?.graph.source_id ? (
               <>
                 {/* Active Clue Context Strip inside Source Highlight Drawer */}
-                {selectedNode ? (
-                  <div className="px-5 py-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)]/50 space-y-1 shrink-0">
+                {selectedNode || selectedEdge ? (
+                  <div className="px-5 py-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] space-y-1 shrink-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
-                        {selectedNode.label}
+                        {selectedNode
+                          ? selectedNode.label
+                          : selectedEdge
+                            ? `${nodeById.get(selectedEdge.from)?.label ?? selectedEdge.from} → ${nodeById.get(selectedEdge.to)?.label ?? selectedEdge.to}`
+                            : ""}
                       </span>
-                      <span className="text-xs text-[var(--ink-muted)] shrink-0">
-                        {locatedPassage ? "已高亮定位原文" : "全文对照"}
-                      </span>
+                      {!locatedPassage ? (
+                        <span
+                          data-highlight-scroll-state={highlightScrollState}
+                          className="text-xs text-[var(--ink-muted)] shrink-0"
+                        >
+                          全文对照
+                        </span>
+                      ) : highlightScrollState === "verified" ? (
+                        <span
+                          data-highlight-scroll-state="verified"
+                          className="text-xs font-medium text-[var(--ok)] shrink-0"
+                        >
+                          已高亮定位原文
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          data-highlight-scroll-state={highlightScrollState}
+                          onClick={handleJumpToHighlight}
+                          className="v2-pressable text-xs font-medium text-[var(--accent)] hover:underline shrink-0"
+                        >
+                          跳到高亮段落
+                        </button>
+                      )}
                     </div>
-                    {cleanKnowledgeNodePreview(selectedNode.note) ? (
+                    {selectedNode && cleanKnowledgeNodePreview(selectedNode.note) ? (
                       <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
                         {cleanKnowledgeNodePreview(selectedNode.note)}
                       </p>
@@ -1876,7 +2162,7 @@ export default function KnowledgePage() {
                 ) : null}
 
                 {/* Borderless Paper Reading Body with Pulsing Clue Highlight */}
-                <div className="flex-1 overflow-y-auto px-6 py-5">
+                <div ref={sourceDrawerScrollRef} className="flex-1 overflow-y-auto px-6 py-5">
                   {splitSourceLoading ? (
                     <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -1884,7 +2170,7 @@ export default function KnowledgePage() {
                     </div>
                   ) : splitSourceContent?.version?.parsed_content ? (
                     locatedPassage ? (
-                      <div className="space-y-1">
+                      <div ref={sourceDrawerContentRef} className="space-y-1">
                         {locatedPassage.before ? (
                           <MarkdownView
                             content={locatedPassage.before}
@@ -1925,13 +2211,16 @@ export default function KnowledgePage() {
                   )}
                 </div>
 
-                {/* Sleek Dark Floating Reader Bottom Capsule */}
+                {/* Tahoe Floating Reader Bottom Capsule */}
                 <div className="px-4 py-3 flex items-center justify-center shrink-0">
-                  <div className="v2-reader-dark-capsule">
+                  <div
+                    data-glass-container="true"
+                    className="v2-glass-bar v2-reader-dark-capsule"
+                  >
                     {clueDeepSourceLink ? (
                       <Link
                         to={clueDeepSourceLink}
-                        className="hover:text-amber-300 transition-colors"
+                        className="font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] transition-colors"
                       >
                         全屏精读
                       </Link>
@@ -1951,7 +2240,7 @@ export default function KnowledgePage() {
                               );
                             });
                           }}
-                          className="hover:text-sky-300 transition-colors"
+                          className="font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] transition-colors"
                         >
                           独立窗 ↗
                         </button>
@@ -1965,7 +2254,7 @@ export default function KnowledgePage() {
                         setSelectedEdgeId(null);
                         setSourceSplitOpen(false);
                       }}
-                      className="opacity-80 hover:opacity-100"
+                      className="text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
                     >
                       回到全屏线索网
                     </button>
@@ -2269,40 +2558,12 @@ export default function KnowledgePage() {
         </DialogContent>
       </Dialog>
 
-      {/* Confirm Permanent Delete Whiteboard Dialog */}
-      <Dialog
-        open={Boolean(deleteTarget)}
-        onOpenChange={(next) => {
-          if (!deletingGraph && !next) setDeleteTarget(null);
-        }}
-      >
-        <DialogContent
-          title={`删除白板「${deleteTarget?.title ?? ""}」？`}
-          description="将永久删除该白板及其节点与画布编排，并自动清理概念星图中不再被引用的孤立概念；资料库中的原始文档保持完整不受影响。"
-          className="max-w-md"
-        >
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={deletingGraph}
-              onClick={() => setDeleteTarget(null)}
-            >
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={deletingGraph}
-              onClick={() => void handleConfirmDeleteGraph()}
-              className="bg-[var(--danger)] hover:bg-[var(--danger)]/90 text-white"
-            >
-              {deletingGraph ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-              {deletingGraph ? "正在删除…" : "确认删除"}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <MoveToTrashDialog
+        type="graph"
+        target={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onMoved={leaveGraph}
+      />
       </div>
     </TooltipProvider>
   );

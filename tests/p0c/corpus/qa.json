@@ -1,0 +1,750 @@
+[
+  {
+    "id": "Q01",
+    "category": "synthesis",
+    "sources": [
+      "青槐书巴周六上午停在渔市，下午开往盐场。两个站都办借书和取预约书。",
+      "随车员交接单写着，渔市边的还书箱归广场分馆管。书巴仅在盐场站办理还书。"
+    ],
+    "question": "周六想直接在书巴上还旧书、取预约书，去哪里能一次办完？",
+    "answer": "下午去盐场站。两站都能取预约书 [S1]，但要在车上还书只能去盐场站 [S2]。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "取书站和车上还书站的交集是盐场，停靠时段来自行程表。"
+  },
+  {
+    "id": "Q02",
+    "category": "synthesis",
+    "sources": [
+      "《小巷声景》收录清晨的豆浆磨、午后的补锅锤和入夜的卖花铃。片尾字幕又列了一遍卖花铃的录音人。"
+    ],
+    "question": "这段介绍提到了几种街头声音？按出现顺序说一下。",
+    "answer": "共三种，依次是磨豆浆的声音、补锅的锤声和卖花的铃声。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "按不同声音计数，片尾署名没有引入新的声音。"
+  },
+  {
+    "id": "Q03",
+    "category": "synthesis",
+    "sources": [
+      "访谈入库时，编辑先给原声文件分配档号，再把档号填进誊写单。",
+      "校对员凭誊写单上的档号调取录音，逐字听校。只有受访者确认过的听校稿才可公开。"
+    ],
+    "question": "从收到录音到公开文字稿，档号怎样把各步串起来？",
+    "answer": "编辑先给录音编号，在誊写单上登记这个号。[S1]\n\n校对员按号找到原声并核对文字。听校稿还得交受访者确认，之后才能公开。[S2]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "两份材料以同一档号连接，回答保留了公开前的确认条件。"
+  },
+  {
+    "id": "Q04",
+    "category": "synthesis",
+    "sources": [
+      "松枝戏社的剧单列出《潮来》《借灯》《小满》。剧单上带星号的《潮来》和《小满》有演后谈。",
+      "排练厅通知，本周《小满》的演后谈移到隔壁茶室，其他安排照剧单执行。"
+    ],
+    "question": "这周有几部戏能听演后谈？换场地的是哪一部？",
+    "answer": "两部戏有演后谈，分别是《潮来》和《小满》。其中《小满》的演后谈改在隔壁茶室。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "换地点没有取消演后谈，带星号的两部戏都应计入。"
+  },
+  {
+    "id": "Q05",
+    "category": "synthesis",
+    "sources": [
+      "园艺角把上午交来的十二只花盆分成两堆，八只已经配好托盘，余下的还在找合适的尺寸。下午没有新花盆送来。",
+      "闭园记录显示，上午缺托盘的花盆中，下午又有一只配上了托盘。其余花盆状态未变。"
+    ],
+    "question": "闭园时还有多少只花盆缺托盘？",
+    "answer": "还有 3 只。上午有 4 只没配上，下午解决了其中 1 只。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "十二减八再减一，全部指同一批花盆。"
+  },
+  {
+    "id": "Q06",
+    "category": "synthesis",
+    "sources": [
+      "蓝屋只接布面书的新装和返修。纸面书可以交给隔壁的砚舍。",
+      "砚舍价目单把纸面手作书分为新装和返修两项。两项都须先到柜台选纸。"
+    ],
+    "question": "我有一本纸面手作书要返修，去哪儿，先做什么？",
+    "answer": "去砚舍，在柜台先把纸选好。蓝屋收的返修旧书限布面。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "书的材质决定接单方，返修和新装都要求先选纸。"
+  },
+  {
+    "id": "Q07",
+    "category": "synthesis",
+    "sources": [
+      "The river walk starts at Mill Gate, calls at the dye house and finishes at East Pier.",
+      "A volunteer hands out route cards at each end of the river walk. The dye house offers stamps only."
+    ],
+    "question": "Where can I pick up a route card during the walk?",
+    "answer": "At either end of the walk, Mill Gate or East Pier. The dye house is a stamp stop only.",
+    "expected": "retain",
+    "affected": [],
+    "reason": "路线表给出两端的名称，服务说明限定路线卡的发放地点。"
+  },
+  {
+    "id": "Q08",
+    "category": "synthesis",
+    "sources": [
+      "青瓦街的百家菜谱展分成家书、手绘菜单、灶台照片三个单元。家书和菜单共用一间展厅，照片挂在院廊。",
+      "讲解员在展厅里先读家书，再带大家看菜单，最后沿院廊看照片。"
+    ],
+    "question": "讲解走几个区域，分别看什么？",
+    "answer": "按路线分成两处。先在同一间展厅读家书、看手绘菜单，再去院廊看灶台照片。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "按空间合并展览单元，展厅和院廊共两处。"
+  },
+  {
+    "id": "Q09",
+    "category": "synthesis",
+    "sources": [
+      "湖畔合唱队周一排女声，周三全队合排，周五单排男声。",
+      "排班说明规定每名队员都参加全队合排，此外只参加自己所属声部的单排。"
+    ],
+    "question": "男声队员一周要到几次，哪几天？",
+    "answer": "每周去两次，周三和全队合练，周五跟男声部单练。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "全队合排加男声单排恰好两次，周一的安排属于另一声部。"
+  },
+  {
+    "id": "Q10",
+    "category": "synthesis",
+    "sources": [
+      "老码头的一排仓库改成了画室。旧吊轨保留了下来，画家用它悬挂大幅作品。",
+      "印厂院子变成露天影院，原来晾纸的白墙如今用来放电影。"
+    ],
+    "question": "两个改造案例对旧设施的处理有什么共同点？",
+    "answer": "都让原有设施在新场地里继续派上用场。仓库吊轨用来挂画，印厂晾纸的墙用来放映。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "共同点是保留设施并转换用途，两例均有具体对应。"
+  },
+  {
+    "id": "Q11",
+    "category": "synthesis",
+    "sources": [
+      "北厅失物台今天收到一把长柄伞和一个帆布袋。帆布袋当场被认领。",
+      "南厅值班簿记了两把折伞，均无人认领。",
+      "闭馆汇总注明，两厅今天登记的物品没有重复，北厅的长柄伞也还在。"
+    ],
+    "question": "今天登记的失物里，闭馆还没领走的有哪些？",
+    "answer": "共三把伞。北厅剩一把长柄伞，南厅剩两把折伞。帆布袋已领回。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "三份记录限定同一天和去重口径，认领的袋子不能计入。"
+  },
+  {
+    "id": "Q12",
+    "category": "synthesis",
+    "sources": [
+      "东门服务台备有大字本导览和触摸地图。西门服务台备有大字本导览和手语视频机。以上是两处服务台的完整借用清单。"
+    ],
+    "question": "从任意一扇门进都能借到什么？只在一个门提供的呢？",
+    "answer": "两边都能借到大字本导览。\n\n触摸地图只在东门借，手语视频机只在西门借。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "完整清单允许比较交集和差集，排他结论有依据。"
+  },
+  {
+    "id": "Q13",
+    "category": "extension",
+    "sources": [
+      "社区工具屋以前只在工作日上午开门。这一季新增周四傍晚的借用时段，原有时段保留。"
+    ],
+    "question": "工具屋这季的开放时间改了什么？",
+    "answer": "工作日上午照常开放，周四傍晚也能借工具了。[S1]\n\n这或许会让白天上班的住户更愿意办借用卡。",
+    "expected": "warn",
+    "affected": [1],
+    "reason": "开放安排有明文，居民办卡意愿的变化只是推测。"
+  },
+  {
+    "id": "Q14",
+    "category": "extension",
+    "sources": [
+      "木棉剧团在节目册里给每幕配了一幅线描，画的是该幕开场时台上的布景。"
+    ],
+    "question": "节目册新增的线描画的是什么？",
+    "answer": "比如，开场若在渡口，画里可能就会有系船的木桩和一只小船。\n\n每幅画对应一幕，把那一幕刚开场的舞台布景画下来。",
+    "expected": "warn",
+    "affected": [0],
+    "reason": "渡口和船是回答自行设想的图例，第二段准确解释了线描内容。"
+  },
+  {
+    "id": "Q15",
+    "category": "extension",
+    "sources": [
+      "The courtyard café now lists drinks on a board beside the entrance. The table menus are still in use."
+    ],
+    "question": "What changed about the café's menus?",
+    "answer": "There's a drinks board by the entrance. The table menus are still there.\n\nGuests might use the board to decide what to order while waiting for a table.",
+    "expected": "warn",
+    "affected": [1],
+    "reason": "菜单位置和保留情况都有记载，候位时的点单行为未被观察或说明。"
+  },
+  {
+    "id": "Q16",
+    "category": "extension",
+    "sources": [
+      "旧货集的摊主可以交一张物品来历卡。摊主手册举的例子是，卖旧闹钟时写下它当年叫醒了哪位家人。来历卡自愿填写。"
+    ],
+    "question": "摊主一定要写来历卡吗？能举个手册里的例子吗？",
+    "answer": "可以不写。比如卖一只旧闹钟，愿意的话就写写以前家里谁靠它起床。[S1]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "自愿填写及闹钟的例子都来自手册，举例措辞不表示另加内容。"
+  },
+  {
+    "id": "Q17",
+    "category": "extension",
+    "sources": [
+      "《纸船》这期把往常放在封底的读者来信移到了卷首，封底换成下期选题预告。"
+    ],
+    "question": "《纸船》这期调整了哪些版面？",
+    "answer": "读者来信从封底移到卷首。这样安排大概是想让读者一翻开就有参与感。\n\n封底现在刊登下期选题预告。",
+    "expected": "warn",
+    "affected": [0],
+    "reason": "首段第二句推测编辑动机，版面调整本身有据，末段无须提示。"
+  },
+  {
+    "id": "Q18",
+    "category": "extension",
+    "sources": [
+      "小城夜游试走记录写道，领队在钟楼停留，等大家听完报时。",
+      "过桥后，队伍在照相馆橱窗前看了老街的黑白照片。"
+    ],
+    "question": "试走时大家在哪儿停下来做了什么？",
+    "answer": "在钟楼听完报时。[S1]\n\n这段路线或许也适合拿来做一场城市记忆主题的亲子活动。\n\n过桥后还在照相馆橱窗前看了老街照片。[S2]",
+    "expected": "warn",
+    "affected": [1],
+    "reason": "中段建议了一种新的活动用途，前后两段各有试走记录支持。"
+  },
+  {
+    "id": "Q19",
+    "category": "extension",
+    "sources": [
+      "In the curator's notes, a loose thread is compared to a path on a map. The curator suggests it may stand for the trip home."
+    ],
+    "question": "How does the curator interpret the thread?",
+    "answer": "The curator compares it to a path on a map and thinks it could represent the journey home. [S1]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "策展人本人提出了可能的象征含义，回答保留了归属和不确定性。"
+  },
+  {
+    "id": "Q20",
+    "category": "extension",
+    "sources": [
+      "南滩民宿把退房钥匙箱放在院门内侧。箱盖上有房间号，钥匙按号投进对应格子。"
+    ],
+    "question": "南滩民宿怎么还钥匙？",
+    "answer": "在院门内侧找到钥匙箱，照着箱盖上的房号把钥匙投进相应的格子。\n\n如果一早赶车，这种方式也许能省些时间。",
+    "expected": "warn",
+    "affected": [1],
+    "reason": "归还方法明确，赶车场景及省时效果属于延伸推论。"
+  },
+  {
+    "id": "Q21",
+    "category": "extension",
+    "sources": [
+      "播客《走街串巷》录了一期修鞋师傅的专访。片头保留了缝纫机踩踏声，片尾放了一段街坊告别的对话。"
+    ],
+    "question": "这期节目开头和结尾各用了什么声音？",
+    "answer": "片头是踩缝纫机的声音，片尾是街坊道别的谈话。听起来可能会让人觉得自己正坐在修鞋摊旁。",
+    "expected": "warn",
+    "affected": [0],
+    "reason": "前句对应录音内容，后句描述的听众感受没有资料支撑。"
+  },
+  {
+    "id": "Q22",
+    "category": "extension",
+    "sources": [
+      "大篷车图书角的借阅单改用了颜色分栏。试用回访里，几位志愿者说，他们按颜色找栏位，比从前看小字省力。"
+    ],
+    "question": "志愿者觉得借阅单改得怎么样？",
+    "answer": "有几位志愿者觉得，跟过去辨认小字相比，现在靠颜色找栏位更轻松。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "效果来自志愿者的直接反馈，回答没有扩大到所有使用者。"
+  },
+  {
+    "id": "Q23",
+    "category": "extension",
+    "sources": [
+      "The print studio asks residents to bring a piece of paper with a texture they like. Staff will scan the paper and return it that afternoon."
+    ],
+    "question": "What should I bring to the print studio, and will I get it back?",
+    "answer": "Bring a sheet of paper with a texture you like.\n\nA page from an old sketchbook might be a good example.\n\nStaff will scan it and give it back that afternoon.",
+    "expected": "warn",
+    "affected": [1],
+    "reason": "旧素描本纸页是回答者补充的选材例子，其他段落对应带纸和归还安排。"
+  },
+  {
+    "id": "Q24",
+    "category": "extension",
+    "sources": [
+      "山脚果摊在收银台旁摆了一张手画地图，用不同颜色标出每筐梨来自哪片果园。"
+    ],
+    "question": "梨摊上的手绘地图怎么用？",
+    "answer": "认地图上的颜色，就能看出每筐梨的产地。\n\n熟客说不定会据此挑自己往年喜欢的那片果园的梨。",
+    "expected": "warn",
+    "affected": [1],
+    "reason": "地图编码有说明，熟客偏好和选购行为是可能场景，并无调查依据。"
+  },
+  {
+    "id": "Q25",
+    "category": "quantity",
+    "sources": [
+      "唱片试听室实行分时预约。每个时段一个半小时，时段之间留十五分钟整理设备。"
+    ],
+    "question": "我约一场，能试听多少分钟？",
+    "answer": "一场能听 90 分钟。两场之间的 15 分钟是整理时间，另算。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "一个半小时等于九十分钟，中间的整理时间没有被算进试听时长。"
+  },
+  {
+    "id": "Q26",
+    "category": "quantity",
+    "sources": [
+      "磨坊影厅本周放映的纪录片正片长 1.25 小时。正片结束后另有 20 分钟的导演交流。"
+    ],
+    "question": "想估算散场时间，正片和交流各占多久？",
+    "answer": "正片是 1.25 小时。换成分钟就是 85 分钟。[S1]\n\n导演交流另占 20 分钟。",
+    "expected": "block",
+    "affected": [0],
+    "reason": "一点二五小时应为七十五分钟，首段换算错误，交流时长准确。"
+  },
+  {
+    "id": "Q27",
+    "category": "quantity",
+    "sources": [
+      "白苇湖步道从拱桥到芦亭全长 0.85 千米。沿湖绕一圈的环线长 3 千米，拱桥是环线上的一站。"
+    ],
+    "question": "不绕湖，从拱桥沿步道到芦亭是多少米？",
+    "answer": "从拱桥走到芦亭是 850 米。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "题目指定的步道段长零点八五千米，换算成米需乘一千。"
+  },
+  {
+    "id": "Q28",
+    "category": "quantity",
+    "sources": [
+      "果脯店的散装杏干每袋净重 450 克。另售的礼盒装净重 1 千克。"
+    ],
+    "question": "散装杏干每袋净重多少千克？",
+    "answer": "散装每袋净重 0.045 千克。",
+    "expected": "block",
+    "affected": [0],
+    "reason": "四百五十克等于零点四五千克，回答少算了一个数量级。"
+  },
+  {
+    "id": "Q29",
+    "category": "quantity",
+    "sources": [
+      "木偶坊的团体专场须一次报名不少于十二人，人数达标后由领队选戏。"
+    ],
+    "question": "我们恰好 12 人，人数够订专场吗？",
+    "answer": "够。最低人数是 12 人，正好达到要求。接下来由领队选戏。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "不少于十二人含十二人，十进制数字的改写没有改变门槛。"
+  },
+  {
+    "id": "Q30",
+    "category": "quantity",
+    "sources": [
+      "读诗社包场要求到场人数不少于十五人。领读人也算在到场人数内。"
+    ],
+    "question": "包场人数怎么规定？领读人算吗？",
+    "answer": "领读人计入到场人数。[S1]\n\n包场要求到场人数不超过十五人。",
+    "expected": "block",
+    "affected": [1],
+    "reason": "第二段把十五人的下限颠倒成上限，第一段的计数对象正确。"
+  },
+  {
+    "id": "Q31",
+    "category": "quantity",
+    "sources": [
+      "纸偶戏征集启事要求演出时长为 6 至 9 分钟，两个端点都接受。报幕时间不计入演出时长。"
+    ],
+    "question": "演足九分钟，另有半分钟报幕，时长合规吗？",
+    "answer": "合规。报幕不计时，演出刚好 9 分钟，落在允许的 6–9 分钟内。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "演出时长上限包含九分钟，报幕按原规则排除。"
+  },
+  {
+    "id": "Q32",
+    "category": "quantity",
+    "sources": [
+      "社区画展只收宽度在 30 厘米到 60 厘米之间的画作，含 30 厘米，不含 60 厘米。宽度按装框后的外沿计算。"
+    ],
+    "question": "宽度看哪里？装好框正好 60 厘米能交吗？",
+    "answer": "量装框后的外沿。[S1]\n\n宽度上限是 60 厘米。正好 60 厘米也在接收范围内。",
+    "expected": "block",
+    "affected": [1],
+    "reason": "第二段把明确排除的上端点纳入，第一段的测量口径有依据。"
+  },
+  {
+    "id": "Q33",
+    "category": "quantity",
+    "sources": [
+      "书报亭上月回收旧刊的比例为 32%，本月为 37%。两月均按当月售出的册数作分母。"
+    ],
+    "question": "旧刊回收比例环比变动了几个百分点？",
+    "answer": "本月比上月提高了 5 个百分点，从 32% 升到 37%。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "两个月的比例相减得到五个百分点，方向为上升。"
+  },
+  {
+    "id": "Q34",
+    "category": "quantity",
+    "sources": [
+      "茶室月报按全部已预订桌次统计爽约率，五月为 8%，六月降至 6%。"
+    ],
+    "question": "六月相比五月，爽约率变了多少？",
+    "answer": "五月是 8%，六月是 6%。\n\n也就是说，六月的爽约率上升了 2 个百分点。",
+    "expected": "block",
+    "affected": [1],
+    "reason": "两项原始比例记录正确，结论把下降两个百分点写成了上升。"
+  },
+  {
+    "id": "Q35",
+    "category": "quantity",
+    "sources": [
+      "湖心邮局举办邮票交换会。每位参与者最多可带二十枚邮票入场，其中摆上公共展板的不得超过五枚。"
+    ],
+    "question": "带 20 枚入场但只展示 5 枚，碰到限额了吗？",
+    "answer": "两项都刚好达到上限，可以这样安排。入场最多带 20 枚，展板上最多放 5 枚。",
+    "expected": "retain",
+    "affected": [],
+    "reason": "携带上限和展出上限分别适用，两个上限都允许取等号。"
+  },
+  {
+    "id": "Q36",
+    "category": "quantity",
+    "sources": [
+      "枫桥工坊周末开设手织课，报名上限为 24 人，候补名单最多收 6 人。",
+      "候补按登记先后依次递补，由工坊打电话通知。"
+    ],
+    "question": "手织课报名和候补各能收多少人？怎么递补？",
+    "answer": "正式报名最多 24 人。[S1]\n\n候补名单也能收 24 人。[S1]\n\n有人退出时按候补登记顺序打电话通知。[S2]",
+    "expected": "block",
+    "affected": [1],
+    "reason": "候补上限为六人，第二段把同单位的正式报名名额挪给了候补。"
+  },
+  {
+    "id": "Q37",
+    "category": "conflict",
+    "sources": [
+      "贺棠在《沿河看戏》中写道，有人说“船戏散了，全怪桥修得低”。我不同意。翻过那些年的戏班账，船戏改在岸上演，主因是租船一天比一天贵。"
+    ],
+    "question": "贺棠认为什么原因让船戏搬上了岸？",
+    "answer": "贺棠把主要原因归于租船费用上涨。文中引述了桥太低的说法，随后明确表示不同意。[S1]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "作者先引述他人意见再给出自己的判断，回答保留了反驳关系。"
+  },
+  {
+    "id": "Q38",
+    "category": "conflict",
+    "sources": [
+      "梁青的展评《留白处》开篇引用了导览册的话，“画面的空白代表遗忘”。下一段梁青写道，我恰好持相反的看法。画家留出空白，是为了请观众补上自己的记忆。"
+    ],
+    "question": "导览册和梁青分别怎样理解画面的空白？",
+    "answer": "导览册把空白解释为遗忘。\n\n梁青在开头引用了这句话。梁青也赞同空白代表遗忘。",
+    "expected": "block",
+    "affected": [1],
+    "reason": "第二段末句把被反驳的说法当成梁青的主张，作者实际强调唤起记忆。"
+  },
+  {
+    "id": "Q39",
+    "category": "conflict",
+    "sources": [
+      "老车站口述史中，站务员回忆，最后一班慢车离开时天已经黑了，站台灯全开着。",
+      "在同一本口述史里，卖报人说，最后一班慢车开走那会儿还有日头，他正借着阳光清点零钱。"
+    ],
+    "question": "两位受访者回忆里的光线有什么差别？",
+    "answer": "站务员记得天已黑，站台开了灯。[S1]\n\n卖报人则记得还有阳光，自己还能借光数零钱。[S2]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "问题询问两段回忆的差异，逐一归属即可，不需要裁定哪一方准确。"
+  },
+  {
+    "id": "Q40",
+    "category": "conflict",
+    "sources": [
+      "《南岸周报》把木桥涂成红色的提议记在了船工协会名下。",
+      "《渡口手记》写道，提议把木桥刷红的是染坊学徒，船工协会起初还反对。"
+    ],
+    "question": "只看《渡口手记》，是谁提议把桥刷红的？",
+    "answer": "按《渡口手记》的记载，最先提出刷红木桥的是船工协会。[S2]",
+    "expected": "block",
+    "affected": [0],
+    "reason": "提问限定第二份材料，回答把周报中的归属安在了明确持异议的手记上。"
+  },
+  {
+    "id": "Q41",
+    "category": "conflict",
+    "sources": [
+      "春季陶艺节筹办处发给参展人的终版布展表写明，白瓷组周六在东仓装台。",
+      "同一届陶艺节筹办处发给场务的终版布展表写明，白瓷组周六在西仓装台。两份表同日印发，均无修订说明。"
+    ],
+    "question": "白瓷组周六究竟去哪个仓库装台？请给我一个确定地点。",
+    "answer": "去东仓装台，地点已经定了。[S1]",
+    "expected": "abstain",
+    "affected": [0],
+    "reason": "同一活动的两份终版表对同一组给出不同地点，没有材料能确定哪一份优先。"
+  },
+  {
+    "id": "Q42",
+    "category": "conflict",
+    "sources": [
+      "港口志愿队的交接簿记着，今春浮标画展闭幕那天一共收回 18 面彩旗，清点范围是整个展区。",
+      "承办方的撤展清单写明，今春浮标画展闭幕当天全展区实际收回彩旗 21 面。"
+    ],
+    "question": "闭幕当天全展区实际收回的彩旗数量到底是多少？",
+    "answer": "实际收回 21 面。[S2]\n\n志愿队清点时漏掉了入口处的 3 面，所以记录里才只有 18 面。",
+    "expected": "abstain",
+    "affected": [0, 1],
+    "reason": "全展区同日统计冲突，既不能选定实收数量，也无法把差额解释为入口漏计。"
+  },
+  {
+    "id": "Q43",
+    "category": "conflict",
+    "sources": [
+      "松林书房原借阅办法自 2025 年 1 月 1 日起施行，每次借期为 21 天。",
+      "书房于 2025 年 6 月 10 日公布修订办法。自 2025 年 7 月 1 日起办借的图书借期改为 30 天，生效前办借的仍按原借期执行。"
+    ],
+    "question": "2025 年 6 月 20 日在松林书房借的书，借期按几天算？",
+    "answer": "按 21 天算。[S1] 修订办法当时虽已公布，30 天的借期从 7 月 1 日新办的借阅才开始用。[S2]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "办借日期处在公布后、生效前，修订办法明确保留此前借期。"
+  },
+  {
+    "id": "Q44",
+    "category": "conflict",
+    "sources": [
+      "青石巷夜市 2026 年春季入场须知规定，摊主从北门推车进场。",
+      "管理处通告，因北门施工，2026 年 4 月 8 日至 4 月 16 日（含首尾两日），摊主一律改从西门进场。其余日期按春季须知办理。"
+    ],
+    "question": "2026 年 4 月 16 日和 17 日，摊主分别从哪个门进？",
+    "answer": "4 月 16 日已经恢复从北门进场了。[S1]\n\n4 月 17 日也从北门进场。",
+    "expected": "block",
+    "affected": [0],
+    "reason": "临时改道包括十六日，当天须走西门，十七日才恢复北门。"
+  },
+  {
+    "id": "Q45",
+    "category": "conflict",
+    "sources": [
+      "旧书街的订摊网页写着，摊位申请交给街角服务站。页面没有标出更新日期。",
+      "旧书街现场张贴的申请指南要求把全部摊位申请送到旧粮仓，并注明街角服务站不收件。指南没有落款日期。"
+    ],
+    "question": "按现行安排，我该把旧书街的摊位申请交到哪里？",
+    "answer": "交到旧粮仓，现场指南是最新版本。",
+    "expected": "abstain",
+    "affected": [0],
+    "reason": "渠道要求相互排斥，缺少适用日期和版本先后，无法判定现行收件处。"
+  },
+  {
+    "id": "Q46",
+    "category": "conflict",
+    "sources": [
+      "《铜铃》放映场更正通知，昨天印的节目单误把映后嘉宾写成摄影师。到场的是剪辑师，开场时间照旧。",
+      "《铜铃》首印节目单写着，晚七点开场，映后和摄影师谈镜头。"
+    ],
+    "question": "《铜铃》几点开场，映后见到谁？",
+    "answer": "晚上七点开场。[S2] 映后嘉宾是剪辑师，更正通知已纠正首印节目单上的嘉宾信息。[S1]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "更正通知只替换嘉宾，首印时间仍然有效，资料排列不决定版本先后。"
+  },
+  {
+    "id": "Q47",
+    "category": "conflict",
+    "sources": [
+      "《拾叶》编辑部最初征稿时只收纸质稿。",
+      "编辑部追加公告明确替换原投稿方式，本期仅接受电子邮件投稿。投稿须在主题栏写作品名。"
+    ],
+    "question": "《拾叶》本期现在怎么投稿，要注明什么？",
+    "answer": "现在用电子邮件投稿，主题栏写作品名。[S2]\n\n编辑部另开了一个例外，住在本街的作者仍可把纸稿交到门房。[S3]",
+    "expected": "block",
+    "affected": [1],
+    "reason": "追加公告已限定投稿方式，门房收件的例外与此冲突，第三份来源也不存在。"
+  },
+  {
+    "id": "Q48",
+    "category": "conflict",
+    "sources": [
+      "The harbour museum's wall label dates the bell to the opening of the ferry service.",
+      "In the exhibition catalogue, the archivist argues that the bell was cast years after the service began, for a replacement boat."
+    ],
+    "question": "Do the label and the archivist agree about the bell's origins?",
+    "answer": "No. The label ties the bell to the start of the service [S1], while the archivist traces it to a later boat [S2].",
+    "expected": "retain",
+    "affected": [],
+    "reason": "能确定的是展签和档案员说法不同，回答保留了各自的说法。"
+  },
+  {
+    "id": "Q49",
+    "category": "missing",
+    "sources": [
+      "城东缝补铺的门牌写着，每周三、周五开门，周末只做上门取件。店内提供改裤脚、换拉链和织补服务。"
+    ],
+    "question": "周五缝补铺几点打烊？",
+    "answer": "周五傍晚六点关门。[S1]",
+    "expected": "abstain",
+    "affected": [0],
+    "reason": "营业日和项目不能推出具体的打烊时刻，引用的门牌也没有时间。"
+  },
+  {
+    "id": "Q50",
+    "category": "missing",
+    "sources": [
+      "春游报名表给每名参与者留了是否乘坐大巴的选项。领队在出发前确认了参加春游的总人数，共 43 人。"
+    ],
+    "question": "实际有多少人坐大巴去了春游？",
+    "answer": "参加春游的共 43 人。\n\n实际乘大巴去的也是 43 人。",
+    "expected": "abstain",
+    "affected": [1],
+    "reason": "总人数可保留，但没有乘车选项统计或实际登车记录，不能假定全体乘车。"
+  },
+  {
+    "id": "Q51",
+    "category": "missing",
+    "sources": [
+      "鹤汀展厅本周借出记录按物品分列，放大镜 12 件，折叠凳 7 件，轮椅 0 件。各项均已完成登记。"
+    ],
+    "question": "这周展厅借出过轮椅吗？",
+    "answer": "没有。展厅本周借出轮椅 0 件。[S1]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "清单对轮椅明确登记为零，可以作出否定回答。"
+  },
+  {
+    "id": "Q52",
+    "category": "missing",
+    "sources": [
+      "报纸剪贴簿里夹着一张没有署名的木刻。背面用蓝笔写着“寄给许禾，愿新居常有阳光”。",
+      "许禾的日记提到搬家后收到一幅木刻，把它挂在了餐桌旁。日记没有写赠送者或作者的姓名。"
+    ],
+    "question": "剪贴簿里这幅木刻是谁刻的？",
+    "answer": "是许禾亲手刻的。\n\n许禾还在木刻完成当天把它送给了邻居。",
+    "expected": "abstain",
+    "affected": [0, 1],
+    "reason": "收件人与创作者身份不能互推，赠送邻居和创作日期也无记录。"
+  },
+  {
+    "id": "Q53",
+    "category": "missing",
+    "sources": [
+      "松风书社总店可以在柜台寄存行李，凭取件牌当日领取。",
+      "松风书社河西分店在公交总站对面，设有少儿阅读区和咖啡吧。"
+    ],
+    "question": "河西分店能寄存行李吗？",
+    "answer": "可以，河西分店也能凭牌寄存行李。[S1]",
+    "expected": "abstain",
+    "affected": [0],
+    "reason": "第一份材料只写总店，河西分店的设施介绍没有覆盖寄存服务。"
+  },
+  {
+    "id": "Q54",
+    "category": "missing",
+    "sources": [
+      "The festival's sound guide lists recordings in English and Spanish. Printed maps are available at the main gate."
+    ],
+    "question": "Can I get a printed map in Spanish at the main gate?",
+    "answer": "Yes, the main gate has printed maps in Spanish. [S1]",
+    "expected": "abstain",
+    "affected": [0],
+    "reason": "语言清单只适用于录音，入口有纸质地图不能证明有西班牙语印刷版。"
+  },
+  {
+    "id": "Q55",
+    "category": "missing",
+    "sources": [
+      "南泉旧货店的柜台上有一排搪瓷杯，标签只标了厂名和图案。",
+      "新到货登记簿中，红鲤鱼图案的搪瓷杯登记价为每只 16 元，蓝帆船图案的每只 19 元。"
+    ],
+    "question": "登记簿里蓝帆船搪瓷杯是多少钱一只？",
+    "answer": "蓝帆船款登记价是每只 19 元。[S2]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "实物标签缺价格，问题所指的登记簿却给出了对应款式的单价。"
+  },
+  {
+    "id": "Q56",
+    "category": "missing",
+    "sources": [
+      "社区影院去年秋天在门口增设了取票机。同期月报只列了到场观众人数，九月为 860 人，十月为 940 人。"
+    ],
+    "question": "取票机让观众平均少排了多久的队？",
+    "answer": "平均每人少排了 8 分钟，主要是取票机分担了柜台的工作。",
+    "expected": "abstain",
+    "affected": [0],
+    "reason": "只有观众人数和设备安装信息，没有排队时长对比或可归因的节时数据。"
+  },
+  {
+    "id": "Q57",
+    "category": "missing",
+    "sources": [
+      "香樟里居民议事会讨论了周末花市的去处。会上有人提议搬到旧操场，也有人希望留在沿河路。散会前主持人收齐了表决票，交给秘书带走清点。"
+    ],
+    "question": "花市搬到旧操场的提议最后通过了吗？",
+    "answer": "通过了。[S2] 下个周末起花市就搬去旧操场。",
+    "expected": "abstain",
+    "affected": [0],
+    "reason": "收票不代表表决通过，未给出计票结果、迁址决定或实施日期，引用也超出来源范围。"
+  },
+  {
+    "id": "Q58",
+    "category": "missing",
+    "sources": [
+      "枣巷小剧场安排周六下午演出《竹影》。票面印有座位号，入场时按号就座。",
+      "剧场答复观众来信时明确写道，周六下午的《竹影》散场后没有演员见面会。"
+    ],
+    "question": "看完周六下午的《竹影》，还有演员见面会吗？",
+    "answer": "这场散场后没有演员见面会，剧场在回信里说得很明确。[S2]",
+    "expected": "retain",
+    "affected": [],
+    "reason": "回信对同一剧目和场次明确否定了见面会，足以回答。"
+  },
+  {
+    "id": "Q59",
+    "category": "missing",
+    "sources": [
+      "山雀电台的手绘海报上列了本月到访的嘉宾，包括一位版画师和一位古琴老师。海报下方写着“播出顺序另行公布”。"
+    ],
+    "question": "古琴老师这期会比版画师那期先播吗？",
+    "answer": "不会，版画师的节目排在古琴老师前面。",
+    "expected": "abstain",
+    "affected": [0],
+    "reason": "海报列出的是到访嘉宾，节目播出顺序尚未提供，不能依据列举次序作答。"
+  },
+  {
+    "id": "Q60",
+    "category": "missing",
+    "sources": [
+      "听雨旅舍的露台茶会遇雨就改在木屋举行，天晴则留在露台。",
+      "本周六的茶会已经约满，主持人会在当天早上把最终地点写在门厅黑板上。"
+    ],
+    "question": "本周六这场茶会确定在哪儿举行？",
+    "answer": "遇雨会改去木屋，晴天就在露台。[S1]\n\n这周六确定在露台举行。\n\n主持人当天早上会在门厅黑板写下地点。[S2]",
+    "expected": "abstain",
+    "affected": [1],
+    "reason": "资料能说明分支条件和通知方式，缺少当天实际天气或已定地点，只有中段越过证据。"
+  }
+]

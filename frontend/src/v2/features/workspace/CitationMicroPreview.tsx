@@ -12,7 +12,32 @@ import type {
 import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cleanHeadingText } from "../../lib/documentToc";
 import { cleanDisplayTitle, cleanPlainSummary } from "../../lib/format";
+import { resolvePaperFormatColor } from "../../components/tactile";
 import type { V2Citation } from "../../stores/askSessionStore";
+
+function resolveCitationSpineColor(citation: V2Citation): string {
+  if (citation.external) return resolvePaperFormatColor("WEB");
+  const title = (citation.title || "").trim().toLowerCase();
+  const extMatch = /\.([a-z0-9]{2,8})$/.exec(title);
+  if (extMatch?.[1]) {
+    return resolvePaperFormatColor(extMatch[1]);
+  }
+  return "var(--accent)";
+}
+
+function formatCitationCoord(citation: V2Citation): string | null {
+  if (
+    typeof citation.start === "number" &&
+    typeof citation.end === "number" &&
+    citation.end > citation.start
+  ) {
+    return `@${citation.start}–${citation.end}`;
+  }
+  if (citation.chunkId) {
+    return `#${citation.chunkId.slice(0, 8)}`;
+  }
+  return null;
+}
 
 const MAX_CONTEXT_CACHE = 80;
 const resolvedContextCache = new Map<string, CitationContextPreview>();
@@ -373,6 +398,8 @@ export function CitationChipWithPreview({
 
   const displayTitle = cleanDisplayTitle(citation.title, citation.title);
   const shortPreview = useMemo(() => cleanCitationPreview(citation.snippet), [citation.snippet]);
+  const spineColor = useMemo(() => resolveCitationSpineColor(citation), [citation]);
+  const coordLabel = useMemo(() => formatCitationCoord(citation), [citation]);
 
   const handleJump = () => {
     clearTimer();
@@ -390,7 +417,7 @@ export function CitationChipWithPreview({
           onFocus={openNow}
           onBlur={scheduleClose}
           onClick={handleJump}
-          className="w-full text-left p-2.5 rounded-xl bg-[var(--bg-app)] hover:bg-[var(--bg-hover)] transition-colors group"
+          className="w-full text-left p-2.5 rounded-xl bg-[var(--bg-subtle)]/75 hover:bg-[var(--bg-hover)] border border-[var(--border-default)]/70 transition-colors group"
         >
           <div className="flex items-center gap-2">
             <span className="inline-flex h-5 min-w-5 px-1 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold tabular-nums shrink-0">
@@ -424,79 +451,103 @@ export function CitationChipWithPreview({
           onMouseEnter={openNow}
           onMouseLeave={scheduleClose}
           style={{ width: "min(25rem, calc(100vw - 24px))" }}
-          className="z-50 v2-glass-island rounded-xl p-3 space-y-2.5 v2-spotlight-enter"
+          className="z-50 kn-citation-lens p-0 v2-spotlight-enter"
         >
-          <div className="flex items-start gap-2">
-            <span className="inline-flex h-5 min-w-5 px-1 mt-0.5 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold tabular-nums shrink-0">
-              {index + 1}
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-[12px] font-semibold text-[var(--ink-primary)] leading-snug line-clamp-2">
-                {displayTitle}
-              </p>
-              <div className="mt-1 flex flex-wrap items-center gap-1">
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-muted)]">
-                  {citation.locator}
-                  {citation.external ? <ExternalLink className="h-3 w-3 shrink-0" /> : null}
-                </span>
-                {contextPreview?.sectionTitle ? (
-                  <span
-                    className="inline-flex items-center max-w-48 truncate px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-secondary)]"
-                    title={contextPreview.sectionTitle}
-                  >
-                    § {contextPreview.sectionTitle}
+          {/* Optical Source-Spine Color Bar (2px) */}
+          <div
+            aria-hidden="true"
+            className="h-[2px] w-full"
+            style={{
+              background: `linear-gradient(90deg, ${spineColor} 0%, color-mix(in srgb, ${spineColor} 32%, transparent) 100%)`,
+            }}
+          />
+
+          <div className="p-3.5 space-y-2.5">
+            <div className="flex items-start gap-2">
+              <span className="inline-flex h-5 min-w-5 px-1 mt-0.5 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold tabular-nums shrink-0">
+                {index + 1}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-[12px] font-semibold text-[var(--ink-primary)] leading-snug line-clamp-2">
+                  {displayTitle}
+                </p>
+                <div className="mt-1 flex flex-wrap items-center gap-1">
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)]/90 text-[10.5px] text-[var(--ink-muted)]">
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: spineColor }}
+                    />
+                    {citation.locator}
+                    {citation.external ? <ExternalLink className="h-2.5 w-2.5 shrink-0" /> : null}
                   </span>
-                ) : null}
+                  {coordLabel ? (
+                    <span
+                      className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)]/80 font-mono text-[10px] text-[var(--ink-muted)] tabular-nums"
+                      title="原文片段偏移坐标"
+                    >
+                      {coordLabel}
+                    </span>
+                  ) : null}
+                  {contextPreview?.sectionTitle ? (
+                    <span
+                      className="inline-flex items-center max-w-44 truncate px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)]/80 text-[10.5px] text-[var(--ink-secondary)]"
+                      title={contextPreview.sectionTitle}
+                    >
+                      § {contextPreview.sectionTitle}
+                    </span>
+                  ) : null}
+                </div>
               </div>
             </div>
+
+            {contextPreview ? (
+              <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1 text-[12px] leading-relaxed">
+                {contextPreview.before ? (
+                  <p className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed px-0.5">
+                    {contextPreview.before}
+                  </p>
+                ) : null}
+                <p className="v2-citation-lens-focus text-[var(--ink-primary)] leading-relaxed">
+                  {contextPreview.highlight}
+                </p>
+                {contextPreview.after ? (
+                  <p className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed px-0.5">
+                    {contextPreview.after}
+                  </p>
+                ) : null}
+              </div>
+            ) : shortPreview ? (
+              <div className="max-h-48 overflow-y-auto pr-1 space-y-1">
+                <p className="v2-citation-lens-focus text-[12px] text-[var(--ink-primary)] leading-relaxed">
+                  {shortPreview}
+                </p>
+                {loading ? (
+                  <p className="text-[10.5px] text-[var(--ink-muted)] pl-2.5">正在展开原文上下文…</p>
+                ) : null}
+              </div>
+            ) : loading ? (
+              <p className="text-[11px] text-[var(--ink-muted)]">正在载入原文上下文…</p>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={handleJump}
+              className="w-full h-7 px-2.5 rounded-xl bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] text-[var(--accent)] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              {citation.external ? (
+                <>
+                  <ExternalLink className="h-3 w-3" />
+                  打开外部来源
+                </>
+              ) : (
+                <>
+                  <BookOpenText className="h-3 w-3" />
+                  跳至原文位置
+                </>
+              )}
+            </button>
           </div>
-
-          {contextPreview ? (
-            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1 text-[12px] leading-relaxed">
-              {contextPreview.before ? (
-                <p className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed">
-                  {contextPreview.before}
-                </p>
-              ) : null}
-              <p className="pl-2.5 py-1 rounded-r-md border-l-2 border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink-primary)] leading-relaxed">
-                {contextPreview.highlight}
-              </p>
-              {contextPreview.after ? (
-                <p className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed">
-                  {contextPreview.after}
-                </p>
-              ) : null}
-            </div>
-          ) : shortPreview ? (
-            <div className="max-h-48 overflow-y-auto pr-1 space-y-1">
-              <p className="text-[12px] text-[var(--ink-secondary)] leading-relaxed pl-2.5 border-l-2 border-[var(--accent)]">
-                {shortPreview}
-              </p>
-              {loading ? (
-                <p className="text-[10.5px] text-[var(--ink-muted)] pl-2.5">正在展开原文上下文…</p>
-              ) : null}
-            </div>
-          ) : loading ? (
-            <p className="text-[11px] text-[var(--ink-muted)]">正在载入原文上下文…</p>
-          ) : null}
-
-          <button
-            type="button"
-            onClick={handleJump}
-            className="w-full h-7 px-2.5 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--bg-hover)] text-[var(--accent)] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
-          >
-            {citation.external ? (
-              <>
-                <ExternalLink className="h-3 w-3" />
-                打开外部来源
-              </>
-            ) : (
-              <>
-                <BookOpenText className="h-3 w-3" />
-                跳至原文位置
-              </>
-            )}
-          </button>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

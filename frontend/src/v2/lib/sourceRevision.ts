@@ -110,6 +110,20 @@ export function readerIndexState(state: SourceIndexStatus) {
   }
   const semantic = state.semantic_available === true;
   const retained = state.status !== "ready";
+  if (!semantic && state.semantic_status === "needs_rebuild") {
+    return {
+      label: "语义索引需重建",
+      description: "全文检索仍可用。当前模型与已存向量不匹配，需为此版本重建语义索引。",
+      complete: false,
+    };
+  }
+  if (!semantic && state.semantic_status === "pending") {
+    return {
+      label: "全文可检索",
+      description: "全文检索已可用。语义索引尚待核验，首次使用本地向量模型后可再查看。",
+      complete: false,
+    };
+  }
   return {
     label: retained ? "沿用同版索引" : semantic ? "索引可用" : "全文可检索",
     description: [

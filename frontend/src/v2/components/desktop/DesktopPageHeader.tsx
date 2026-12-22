@@ -21,6 +21,10 @@ export type DesktopPageHeaderProps = {
   center?: ReactNode;
   actions?: ReactNode;
   borderless?: boolean;
+  /** Only top-level window headers apply `--win-controls-inset-left/right` (default: true). */
+  topLevel?: boolean;
+  /** Activates Tahoe subtle frosted edge & hairline when underlying content scrolls beneath (default: false). */
+  scrolled?: boolean;
   className?: string;
   onTitleCommit?: (nextTitle: string) => Promise<void> | void;
 };
@@ -38,9 +42,11 @@ function readHistoryIndex(): number {
 }
 
 /**
- * Unified 44px frameless desktop page header with automatic window-control
- * safe-area insets (`--win-controls-inset-left` / `--win-controls-inset-right`),
- * safe history-stack back navigation, breadcrumbs, and detached-window return action.
+ * Apple macOS Tahoe 26 single-row unified desktop toolbar:
+ * - Seamlessly merges into the calm paper canvas by default (zero muddy glass-on-glass,
+ *   letting inner `AnimatedTabs`, `.v2-toolbar-group` capsules, and `LiquidTeardropMenu` stay crystal clear).
+ * - Activates a gentle frosted edge + hairline only when `scrolled` is true.
+ * - Applies window-control safe-area insets exclusively when `topLevel` is true.
  */
 export function DesktopPageHeader({
   title,
@@ -51,6 +57,8 @@ export function DesktopPageHeader({
   center,
   actions,
   borderless = false,
+  topLevel = true,
+  scrolled = false,
   className,
   onTitleCommit,
 }: DesktopPageHeaderProps) {
@@ -118,22 +126,74 @@ export function DesktopPageHeader({
     hasBreadcrumbs &&
     (Boolean(lastBreadcrumb?.to) || (Boolean(title) && lastBreadcrumb?.label !== title));
 
+  const titleEditor = (
+    <input
+      value={titleDraft}
+      disabled={savingTitle}
+      autoFocus
+      aria-label="修改标题"
+      maxLength={240}
+      onChange={(e) => setTitleDraft(e.target.value)}
+      onBlur={() => void commitTitleEdit()}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void commitTitleEdit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          setTitleDraft(title);
+          setEditingTitle(false);
+        }
+      }}
+      onDoubleClick={(e) => e.stopPropagation()}
+      className="h-7 px-2 rounded-md border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--ink-primary)] focus:outline-none min-w-36 max-w-80"
+    />
+  );
+
+  const renderEditableHeading = (label: string, isBreadcrumbLeaf: boolean) => (
+    <h1
+      aria-current={isBreadcrumbLeaf ? "page" : undefined}
+      title={onTitleCommit ? "双击修改标题" : undefined}
+      onDoubleClick={(e) => {
+        if (!onTitleCommit) return;
+        e.stopPropagation();
+        beginTitleEdit();
+      }}
+      className={cn(
+        "text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate",
+        onTitleCommit && "cursor-text rounded px-1 -mx-1 hover:bg-[var(--bg-hover)] transition-colors",
+      )}
+    >
+      {label}
+    </h1>
+  );
+
   return (
     <header
-      data-tauri-drag-region=""
+      data-tauri-drag-region={topLevel ? "" : undefined}
       data-page-header="true"
+      data-scrolled={scrolled ? "true" : undefined}
       onDoubleClick={(event) => {
-        if (event.target === event.currentTarget && isTauriDesktop()) {
+        if (topLevel && event.target === event.currentTarget && isTauriDesktop()) {
           void desktopBridge.window.toggleMaximize();
         }
       }}
       style={{
-        paddingLeft: "max(1.25rem, var(--win-controls-inset-left, 0px))",
-        paddingRight: "max(1.25rem, var(--win-controls-inset-right, 0px))",
+        ...(topLevel
+          ? {
+              paddingLeft: "max(1.25rem, var(--win-controls-inset-left, 0px))",
+              paddingRight: "max(1.25rem, var(--win-controls-inset-right, 0px))",
+            }
+          : undefined),
+        backgroundColor: scrolled
+          ? "color-mix(in srgb, var(--bg-surface) 84%, transparent)"
+          : undefined,
       }}
       className={cn(
-        "v2-header-safe h-11 shrink-0 flex items-center justify-between gap-3 bg-[var(--bg-surface)] select-none",
-        !borderless && "border-b border-[var(--border-default)]",
+        "relative z-30 h-12 shrink-0 flex items-center justify-between gap-3 bg-transparent select-none overflow-visible transition-colors",
+        topLevel ? "v2-header-safe" : "px-5",
+        scrolled && "v2-backdrop-blur",
+        scrolled && !borderless && "border-b border-[var(--border-default)]",
         className,
       )}
     >
@@ -145,7 +205,7 @@ export function DesktopPageHeader({
             onClick={handleBack}
             title="返回"
             aria-label="返回"
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors v2-pressable shrink-0"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors v2-pressable shrink-0"
           >
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -175,45 +235,7 @@ export function DesktopPageHeader({
                         {segment.label}
                       </Link>
                     ) : isCurrentLeaf ? (
-                      editingTitle ? (
-                        <input
-                          value={titleDraft}
-                          disabled={savingTitle}
-                          autoFocus
-                          aria-label="修改标题"
-                          maxLength={240}
-                          onChange={(e) => setTitleDraft(e.target.value)}
-                          onBlur={() => void commitTitleEdit()}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void commitTitleEdit();
-                            } else if (e.key === "Escape") {
-                              e.preventDefault();
-                              setTitleDraft(title);
-                              setEditingTitle(false);
-                            }
-                          }}
-                          onDoubleClick={(e) => e.stopPropagation()}
-                          className="h-7 px-2 rounded-md border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--ink-primary)] focus:outline-none min-w-36 max-w-80"
-                        />
-                      ) : (
-                        <h1
-                          aria-current="page"
-                          title={onTitleCommit ? "双击修改标题" : undefined}
-                          onDoubleClick={(e) => {
-                            if (!onTitleCommit) return;
-                            e.stopPropagation();
-                            beginTitleEdit();
-                          }}
-                          className={cn(
-                            "text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate",
-                            onTitleCommit && "cursor-text rounded px-1 -mx-1 hover:bg-[var(--bg-hover)] transition-colors",
-                          )}
-                        >
-                          {segment.label}
-                        </h1>
-                      )
+                      editingTitle ? titleEditor : renderEditableHeading(segment.label, true)
                     ) : (
                       <span className="text-xs text-[var(--ink-secondary)] truncate max-w-36">
                         {segment.label}
@@ -238,42 +260,9 @@ export function DesktopPageHeader({
               ) : null}
             </nav>
           ) : editingTitle ? (
-            <input
-              value={titleDraft}
-              disabled={savingTitle}
-              autoFocus
-              aria-label="修改标题"
-              maxLength={240}
-              onChange={(e) => setTitleDraft(e.target.value)}
-              onBlur={() => void commitTitleEdit()}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void commitTitleEdit();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  setTitleDraft(title);
-                  setEditingTitle(false);
-                }
-              }}
-              onDoubleClick={(e) => e.stopPropagation()}
-              className="h-7 px-2 rounded-md border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--ink-primary)] focus:outline-none min-w-36 max-w-80"
-            />
+            titleEditor
           ) : (
-            <h1
-              title={onTitleCommit ? "双击修改标题" : undefined}
-              onDoubleClick={(e) => {
-                if (!onTitleCommit) return;
-                e.stopPropagation();
-                beginTitleEdit();
-              }}
-              className={cn(
-                "text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate",
-                onTitleCommit && "cursor-text rounded px-1 -mx-1 hover:bg-[var(--bg-hover)] transition-colors",
-              )}
-            >
-              {title}
-            </h1>
+            renderEditableHeading(title, false)
           )}
 
           {subtitle ? (

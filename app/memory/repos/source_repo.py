@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.config import config
-from app.memory.database import get_connection
+from app.memory.database import get_connection, upsert_workspace_fts, workspace_fts_available
 from app.memory.repos import source_index_repo
 
 logger = logging.getLogger(__name__)
@@ -43,7 +43,8 @@ _ORIGINAL_JOIN = """
 
 def _read_version(conn, version_id: str) -> dict | None:
     row = conn.execute(
-        f"SELECT v.*, {_ORIGINAL_COLUMNS} FROM source_versions v {_ORIGINAL_JOIN} WHERE v.id = ?",
+        f"""SELECT v.*, {_ORIGINAL_COLUMNS} FROM source_versions v {_ORIGINAL_JOIN}
+            JOIN source_documents owner ON owner.id = v.source_id AND owner.deleted_at IS NULL WHERE v.id = ?""",
         (version_id,),
     ).fetchone()
     return _version(dict(row)) if row else None
@@ -172,6 +173,10 @@ def create_version(
             from app.memory.repos.generation_write_guard import assert_generation_core_write
 
             assert_generation_core_write(conn, job=persisted_job)
+        if not conn.execute(
+            "SELECT 1 FROM source_documents WHERE id = ? AND deleted_at IS NULL", (source_id,),
+        ).fetchone():
+            raise ValueError("资料不存在或已删除，无法写入新版本")
         existing = conn.execute(
             "SELECT * FROM source_versions WHERE source_id = ? AND content_hash = ? AND version_kind = 'original'",
             (source_id, content_hash),
@@ -537,7 +542,10 @@ def get_library_overview() -> dict:
             conn.execute("SELECT COUNT(*) FROM standalone_notes WHERE deleted_at IS NULL").fetchone()[0]
         )
         annotations = int(
-            conn.execute("SELECT COUNT(*) FROM source_annotations WHERE deleted_at IS NULL").fetchone()[0]
+            conn.execute(
+                """SELECT COUNT(*) FROM source_annotations a JOIN source_documents d ON d.id = a.source_id
+                   WHERE a.deleted_at IS NULL AND d.deleted_at IS NULL"""
+            ).fetchone()[0]
         )
         graphs = int(
             conn.execute("SELECT COUNT(*) FROM knowledge_graphs WHERE archived_at IS NULL").fetchone()[0]
@@ -560,7 +568,8 @@ def archive_source(source_id: str) -> bool:
     conn = get_connection()
     try:
         cursor = conn.execute(
-            "UPDATE source_documents SET archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?",
+            """UPDATE source_documents SET archived_at = COALESCE(archived_at, ?), updated_at = ?
+               WHERE id = ? AND deleted_at IS NULL""",
             (datetime.now().isoformat(), datetime.now().isoformat(), source_id),
         )
         conn.commit()
@@ -608,16 +617,41 @@ def _list_inactive_sources(*, deleted: bool, limit: int) -> list[dict]:
         conn.close()
 
 
-def restore_archived_source(source_id: str) -> bool:
-    """Restore only if currently archived (used by /trash restore)."""
+def trash_source(source_id: str) -> bool:
     conn = get_connection()
     try:
-        cursor = conn.execute(
-            "UPDATE source_documents SET archived_at = NULL, deleted_at = NULL WHERE id = ? AND archived_at IS NOT NULL",
-            (source_id,),
-        )
+        changed = conn.execute(
+            """UPDATE source_documents SET archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP),
+                      deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND deleted_at IS NULL""", (source_id,),
+        ).rowcount
+        if changed and workspace_fts_available(conn):
+            conn.execute(
+                """DELETE FROM workspace_search_fts WHERE entity_type = 'annotation'
+                   AND entity_id IN (SELECT id FROM source_annotations WHERE source_id = ?)""", (source_id,),
+            )
         conn.commit()
-        return cursor.rowcount > 0
+        return bool(changed)
+    finally:
+        conn.close()
+
+
+def restore_archived_source(source_id: str) -> bool:
+    """Legacy repository name for the trash action. Archives use restore_source."""
+    conn = get_connection()
+    try:
+        changed = conn.execute(
+            """UPDATE source_documents SET archived_at = NULL, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND deleted_at IS NOT NULL""", (source_id,),
+        ).rowcount
+        if changed:
+            for row in conn.execute(
+                "SELECT id, quote, note FROM source_annotations WHERE source_id = ? AND deleted_at IS NULL",
+                (source_id,),
+            ):
+                upsert_workspace_fts(conn, "annotation", row["id"], row["quote"], row["note"])
+        conn.commit()
+        return bool(changed)
     finally:
         conn.close()
 
@@ -695,7 +729,10 @@ def delete_source_version(version_id: str) -> bool:
         ).fetchone():
             return False
         candidate_keys = {str(row["object_key"])} if row["object_key"] else set()
-        source_index_repo.delete_fts_for_versions(conn, [version_id])
+        _clear_version_references(conn, [version_id])
+        conn.execute(
+            "UPDATE source_documents SET current_version_id = NULL WHERE current_version_id = ?", (version_id,),
+        )
         cursor = conn.execute(
             "DELETE FROM source_versions WHERE id = ?",
             (version_id,),
@@ -716,111 +753,99 @@ def delete_source_version(version_id: str) -> bool:
     return deleted
 
 
-def purge_archived_source(source_id: str) -> bool:
-    """Permanently delete an explicitly deleted source, its FTS5 index rows, and unreferenced originals."""
-    orphan_keys: set[str] = set()
-    conn = get_connection()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            "SELECT id FROM source_documents WHERE id = ? AND archived_at IS NOT NULL AND deleted_at IS NOT NULL",
-            (source_id,),
-        ).fetchone()
-        if not row:
-            conn.commit()
-            return False
-        version_rows = conn.execute(
-            "SELECT id, object_key FROM source_versions WHERE source_id = ?",
-            (source_id,),
-        ).fetchall()
-        version_ids = [str(item["id"]) for item in version_rows]
-        candidate_keys = {
-            str(item["object_key"])
-            for item in version_rows
-            if item["object_key"]
-        }
+def _clear_version_references(conn, version_ids: list[str], *, source_id: str | None = None) -> None:
+    # Collect identities before FK cascades. FTS and polymorphic links have no foreign keys.
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS purged_versions(id TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM temp.purged_versions")
+    conn.executemany("INSERT INTO temp.purged_versions VALUES (?)", ((v,) for v in version_ids))
+    source_index_repo.delete_fts_for_versions(conn, version_ids)
+    annotation_ids = """SELECT id FROM source_annotations
+                        WHERE source_version_id IN (SELECT id FROM temp.purged_versions) OR source_id = ?"""
+    if workspace_fts_available(conn):
         conn.execute(
-            "DELETE FROM space_items WHERE item_type = 'source' AND item_id = ?",
+            f"DELETE FROM workspace_search_fts WHERE entity_type = 'annotation' AND entity_id IN ({annotation_ids})",
             (source_id,),
         )
+    conn.execute(
+        f"DELETE FROM space_items WHERE item_type = 'annotation' AND item_id IN ({annotation_ids})", (source_id,),
+    )
+    for side in ("from", "to"):
         conn.execute(
-            "DELETE FROM note_links WHERE (from_type = 'source' AND from_id = ?) OR (to_type = 'source' AND to_id = ?)",
-            (source_id, source_id),
-        )
-        source_index_repo.delete_fts_for_versions(conn, version_ids)
-        cursor = conn.execute(
-            "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL AND deleted_at IS NOT NULL",
+            f"DELETE FROM note_links WHERE {side}_type = 'annotation' AND {side}_id IN ({annotation_ids})",
             (source_id,),
         )
-        if cursor.rowcount > 0 and candidate_keys:
-            orphan_keys = _collect_unreferenced_object_keys(conn, candidate_keys)
-        conn.commit()
-        deleted = cursor.rowcount > 0
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    finally:
-        conn.close()
 
-    if deleted and orphan_keys:
-        _delete_orphan_source_objects(orphan_keys)
-    return deleted
+    # Preserve user outlines, nodes, overlays and notes. Remove source replicas, including
+    # chapters created before the introduction of explicit version bindings.
+    graph_ids = conn.execute(
+        """WITH RECURSIVE affected(id) AS (
+               SELECT id FROM knowledge_graphs WHERE source_id = ?
+                  OR source_version_id IN (SELECT id FROM temp.purged_versions)
+                  OR id IN (SELECT graph_id FROM graph_source_spans
+                            WHERE source_version_id IN (SELECT id FROM temp.purged_versions))
+               UNION
+               SELECT g.id FROM knowledge_graphs g JOIN affected a ON a.id = g.parent_graph_id
+               WHERE g.source_id IS NULL AND g.source_version_id IS NULL AND g.source_type = 'long_text'
+           ) SELECT id FROM affected""", (source_id,),
+    ).fetchall()
+    from app.memory.repos.generation_job_repo import redact_source_jobs
+
+    redact_source_jobs(
+        conn, source_id=source_id, version_ids=version_ids, graph_ids=[row["id"] for row in graph_ids],
+    )
+    for row in graph_ids:
+        key = (row["id"],)
+        conn.execute("DELETE FROM content_chunks WHERE graph_id = ?", key)
+        conn.execute("DELETE FROM graph_source_spans WHERE graph_id = ?", key)
+        conn.execute("UPDATE graph_content_contracts SET sources = '[]' WHERE graph_id = ?", key)
+        conn.execute(
+            """UPDATE knowledge_graphs SET source_id = NULL, source_version_id = NULL,
+                      markdown_outline = CASE WHEN source_type = 'vault' AND markdown_outline = raw_content
+                                              THEN '' ELSE markdown_outline END,
+                      raw_content = '', source_name = '', source_detached_at = CURRENT_TIMESTAMP,
+                      updated_at = CURRENT_TIMESTAMP WHERE id = ?""", key,
+        )
 
 
-def purge_expired_archived_sources(cutoff_iso: str) -> int:
-    orphan_keys: set[str] = set()
+def purge_deleted_sources(*, source_id: str | None = None, before: str | None = None) -> int:
+    """Use one writer snapshot for eligibility, dependent rows and final deletion."""
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
-            """SELECT id FROM source_documents
-               WHERE archived_at IS NOT NULL AND deleted_at IS NOT NULL
-                 AND datetime(deleted_at) < datetime(?)""",
-            (cutoff_iso,),
+            """SELECT id FROM source_documents WHERE deleted_at IS NOT NULL
+               AND (? IS NULL OR id = ?) AND (? IS NULL OR datetime(deleted_at) < datetime(?))""",
+            (source_id, source_id, before, before),
         ).fetchall()
-        ids = [str(row["id"]) for row in rows]
-        if not ids:
-            conn.commit()
-            return 0
-        all_version_ids: list[str] = []
         candidate_keys: set[str] = set()
-        for sid in ids:
-            version_rows = conn.execute(
-                "SELECT id, object_key FROM source_versions WHERE source_id = ?",
-                (sid,),
+        for row in rows:
+            sid = row["id"]
+            versions = conn.execute(
+                "SELECT id, object_key FROM source_versions WHERE source_id = ?", (sid,),
             ).fetchall()
-            for item in version_rows:
-                all_version_ids.append(str(item["id"]))
-                if item["object_key"]:
-                    candidate_keys.add(str(item["object_key"]))
-        source_index_repo.delete_fts_for_versions(conn, all_version_ids)
-        for sid in ids:
+            candidate_keys.update(v["object_key"] for v in versions if v["object_key"])
+            _clear_version_references(conn, [v["id"] for v in versions], source_id=sid)
+            conn.execute("DELETE FROM space_items WHERE item_type = 'source' AND item_id = ?", (sid,))
             conn.execute(
-                "DELETE FROM space_items WHERE item_type = 'source' AND item_id = ?",
-                (sid,),
+                """DELETE FROM note_links WHERE (from_type = 'source' AND from_id = ?)
+                   OR (to_type = 'source' AND to_id = ?)""", (sid, sid),
             )
-            conn.execute(
-                "DELETE FROM note_links WHERE (from_type = 'source' AND from_id = ?) OR (to_type = 'source' AND to_id = ?)",
-                (sid, sid),
-            )
-            conn.execute(
-                "DELETE FROM source_documents WHERE id = ? AND archived_at IS NOT NULL AND deleted_at IS NOT NULL",
-                (sid,),
-            )
-        if candidate_keys:
-            orphan_keys = _collect_unreferenced_object_keys(conn, candidate_keys)
+            conn.execute("DELETE FROM source_documents WHERE id = ? AND deleted_at IS NOT NULL", (sid,))
+        orphan_keys = _collect_unreferenced_object_keys(conn, candidate_keys)
         conn.commit()
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
     finally:
         conn.close()
-
     if orphan_keys:
         _delete_orphan_source_objects(orphan_keys)
-    return len(ids)
+    return len(rows)
+
+
+def purge_archived_source(source_id: str) -> bool:
+    return bool(purge_deleted_sources(source_id=source_id))
+
+
+def purge_expired_archived_sources(cutoff_iso: str) -> int:
+    return purge_deleted_sources(before=cutoff_iso)
 
 
 def update_source_title(source_id: str, title: str) -> dict | None:
@@ -831,7 +856,7 @@ def update_source_title(source_id: str, title: str) -> dict | None:
     try:
         now = datetime.now().isoformat()
         cursor = conn.execute(
-            "UPDATE source_documents SET title = ?, updated_at = ? WHERE id = ?",
+            "UPDATE source_documents SET title = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
             (clean[:240], now, source_id),
         )
         conn.commit()
@@ -847,7 +872,9 @@ def get_source(source_id: str) -> dict | None:
     conn = get_connection()
     try:
         conn.execute("BEGIN")
-        row = conn.execute("SELECT * FROM source_documents WHERE id = ?", (source_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM source_documents WHERE id = ? AND deleted_at IS NULL", (source_id,),
+        ).fetchone()
         if not row:
             return None
         source = _source(dict(row))

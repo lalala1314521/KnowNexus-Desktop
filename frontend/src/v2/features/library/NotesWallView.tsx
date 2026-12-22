@@ -1,10 +1,14 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowUpRight,
+  ChevronLeft,
   FolderTree,
+  Layers,
+  LayoutGrid,
   Link2,
   PenLine,
+  Pin,
   Plus,
   Sparkles,
   StickyNote,
@@ -14,10 +18,17 @@ import {
 } from "lucide-react";
 import type { SourceSummary } from "../../../types";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
+import {
+  GlassNoteDeck,
+  LiquidGlassDock,
+  formatHumanRelativeTime,
+  resolvePaperFormatColor,
+} from "../../components/tactile";
 import { Button } from "../../components/ui/Button";
 import { CompactSelect, type SelectOption } from "../../components/ui/Select";
+import { AnimatedTabs } from "../../components/ui/Tabs";
 import { cn } from "../../lib/cn";
-import { cleanDisplayTitle, cleanPlainSummary, formatShortDate } from "../../lib/format";
+import { cleanDisplayTitle, cleanPlainSummary, resolveSourceFormat } from "../../lib/format";
 import { useFlipList } from "../../lib/motion";
 import {
   extractNoteTags,
@@ -76,6 +87,37 @@ type UnifiedNoteCard =
 
 type NoteColorFilter = HighlightColor | "all";
 type NoteSortMode = "updated" | "pinned";
+type WallLayoutMode = "cards" | "decks";
+type DeckGroupBy = "source" | "tag";
+
+type NoteDeckGroup = {
+  key: string;
+  label: string;
+  tone: string;
+  cards: UnifiedNoteCard[];
+  previewLines: string[];
+  subtitle: string;
+  isFallback: boolean;
+  latestUpdatedAt: string;
+};
+
+const DECK_TAG_PALETTE = [
+  "#2563eb",
+  "#0d9488",
+  "#d97706",
+  "#7c3aed",
+  "#cf4b3f",
+  "#0284c7",
+] as const;
+
+function pickDeckTagTone(seed: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return DECK_TAG_PALETTE[(hash >>> 0) % DECK_TAG_PALETTE.length];
+}
 
 const STYLE_LABELS: Record<string, string> = {
   highlight: "荧光高亮",
@@ -184,8 +226,15 @@ export function NotesWallView({
   const [composerColor, setComposerColor] = useState<HighlightColor>("sky");
   const [composerExpanded, setComposerExpanded] = useState(false);
 
-  // Serendipity index
-  const [serendipityIdx, setSerendipityIdx] = useState(0);
+  // Card wall layout mode (flat cards vs frosted index note decks)
+  const [wallLayout, setWallLayout] = useState<WallLayoutMode>("cards");
+  const [deckGroupBy, setDeckGroupBy] = useState<DeckGroupBy>("source");
+  const [openDeckKey, setOpenDeckKey] = useState<string | null>(null);
+
+  // Serendipity history trail & optical dock magnetic pulse counter
+  const [serendipityTrail, setSerendipityTrail] = useState<string[]>([]);
+  const [serendipityPos, setSerendipityPos] = useState(0);
+  const [dockPulseNonce, setDockPulseNonce] = useState(0);
 
   const sourceById = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
 
@@ -285,7 +334,110 @@ export function NotesWallView({
     [sources],
   );
 
-  const flipKeys = useMemo(() => filtered.map((card) => card.id), [filtered]);
+  const noteDecks = useMemo<NoteDeckGroup[]>(() => {
+    const buckets = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        tone: string;
+        cards: UnifiedNoteCard[];
+        isFallback: boolean;
+        latestUpdatedAt: string;
+      }
+    >();
+
+    const pushToBucket = (
+      key: string,
+      label: string,
+      tone: string,
+      card: UnifiedNoteCard,
+      isFallback: boolean,
+    ) => {
+      const existing = buckets.get(key);
+      if (existing) {
+        existing.cards.push(card);
+        if (card.updatedAt > existing.latestUpdatedAt) {
+          existing.latestUpdatedAt = card.updatedAt;
+        }
+      } else {
+        buckets.set(key, {
+          key,
+          label,
+          tone,
+          cards: [card],
+          isFallback,
+          latestUpdatedAt: card.updatedAt,
+        });
+      }
+    };
+
+    for (const card of filtered) {
+      if (deckGroupBy === "source") {
+        const boundSourceId =
+          card.kind === "annotation" ? card.raw.sourceId : card.raw.sourceId || "";
+        if (boundSourceId) {
+          const src = sourceById.get(boundSourceId);
+          const tone = src
+            ? resolvePaperFormatColor(resolveSourceFormat(src))
+            : "#3b82f6";
+          pushToBucket(`src:${boundSourceId}`, card.sourceTitle, tone, card, false);
+        } else {
+          pushToBucket("standalone:root", "独立随记", "#3b82f6", card, true);
+        }
+      } else {
+        const topTags = Array.from(
+          new Set(
+            card.tags
+              .map((t) => normalizeTagPath(t).split("/")[0])
+              .filter(Boolean),
+          ),
+        );
+        if (topTags.length === 0) {
+          pushToBucket("tag:__untagged__", "独立随记", "#64748b", card, true);
+        } else {
+          for (const rootTag of topTags) {
+            pushToBucket(
+              `tag:${rootTag}`,
+              `#${rootTag}`,
+              pickDeckTagTone(rootTag),
+              card,
+              false,
+            );
+          }
+        }
+      }
+    }
+
+    return Array.from(buckets.values())
+      .map((bucket): NoteDeckGroup => ({
+        ...bucket,
+        previewLines: bucket.cards.slice(0, 3).map(
+          (c) =>
+            cleanPlainSummary(c.primaryText, 64) ||
+            cleanPlainSummary(c.secondaryText, 64) ||
+            "空白随记",
+        ),
+        subtitle: `最近更新 · ${formatHumanRelativeTime(bucket.latestUpdatedAt)}`,
+      }))
+      .sort((a, b) => {
+        if (a.isFallback !== b.isFallback) return a.isFallback ? 1 : -1;
+        if (b.cards.length !== a.cards.length) return b.cards.length - a.cards.length;
+        return b.latestUpdatedAt.localeCompare(a.latestUpdatedAt);
+      });
+  }, [filtered, deckGroupBy, sourceById]);
+
+  const activeDeck = useMemo(
+    () => (openDeckKey ? noteDecks.find((d) => d.key === openDeckKey) ?? null : null),
+    [noteDecks, openDeckKey],
+  );
+
+  const visibleWallCards = useMemo(
+    () => (wallLayout === "decks" && activeDeck ? activeDeck.cards : filtered),
+    [wallLayout, activeDeck, filtered],
+  );
+
+  const flipKeys = useMemo(() => visibleWallCards.map((card) => card.id), [visibleWallCards]);
   const getCardFlipRef = useFlipList<HTMLElement>(flipKeys);
 
   const openAnnotationInDoc = (hl: DocumentAnnotation) => {
@@ -336,6 +488,102 @@ export function NotesWallView({
   const allTagLists = useMemo(() => allCards.map((c) => c.tags), [allCards]);
 
   const cardById = useMemo(() => new Map(allCards.map((c) => [c.id, c])), [allCards]);
+
+  const serendipityCurrent = useMemo(() => {
+    if (allCards.length === 0) return null;
+    const id = serendipityTrail[serendipityPos];
+    return (id ? cardById.get(id) : undefined) ?? allCards[0] ?? null;
+  }, [allCards, cardById, serendipityTrail, serendipityPos]);
+
+  const serendipityCurrentIdx = useMemo(() => {
+    if (!serendipityCurrent) return 0;
+    const idx = allCards.findIndex((c) => c.id === serendipityCurrent.id);
+    return idx >= 0 ? idx : 0;
+  }, [allCards, serendipityCurrent]);
+
+  const prevSerendipityPos = useMemo(() => {
+    for (let i = serendipityPos - 1; i >= 0; i -= 1) {
+      if (cardById.has(serendipityTrail[i])) return i;
+    }
+    return -1;
+  }, [serendipityPos, serendipityTrail, cardById]);
+
+  const handleSerendipityNext = useCallback(() => {
+    setDockPulseNonce((n) => n + 1);
+    if (!serendipityCurrent || allCards.length <= 1) return;
+
+    const baseTrail =
+      serendipityTrail.length > 0 && serendipityTrail[serendipityPos] === serendipityCurrent.id
+        ? serendipityTrail.slice(0, serendipityPos + 1)
+        : [serendipityCurrent.id];
+
+    const visited = new Set(baseTrail);
+    const unvisited = allCards.filter(
+      (c) => c.id !== serendipityCurrent.id && !visited.has(c.id),
+    );
+    const pool =
+      unvisited.length > 0
+        ? unvisited
+        : allCards.filter((c) => c.id !== serendipityCurrent.id);
+    if (pool.length === 0) return;
+
+    const picked = pool[Math.floor(Math.random() * pool.length)] ?? pool[0];
+    const nextTrail = [...baseTrail, picked.id].slice(-60);
+    setSerendipityTrail(nextTrail);
+    setSerendipityPos(nextTrail.length - 1);
+  }, [allCards, serendipityCurrent, serendipityTrail, serendipityPos]);
+
+  const handleSerendipityPrev = useCallback(() => {
+    if (prevSerendipityPos < 0) return;
+    setSerendipityPos(prevSerendipityPos);
+  }, [prevSerendipityPos]);
+
+  const handleToggleSerendipityPin = useCallback(() => {
+    if (!serendipityCurrent) return;
+    const nextPinned = !serendipityCurrent.pinned;
+    if (serendipityCurrent.kind === "annotation") {
+      setAnnotationPinned(serendipityCurrent.id, nextPinned);
+    } else {
+      updateStandaloneNote(serendipityCurrent.id, { pinned: nextPinned });
+    }
+    pushToast({
+      kind: "success",
+      title: nextPinned ? "已置顶收藏" : "已取消置顶收藏",
+    });
+  }, [serendipityCurrent, setAnnotationPinned, updateStandaloneNote, pushToast]);
+
+  useEffect(() => {
+    if (mode !== "serendipity" || tagOrganizerCardId || allCards.length === 0) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const isInteractiveFocus = Boolean(
+        target?.closest('button, a, [role="button"], [role="menuitem"], [tabindex="0"]'),
+      );
+      if (event.key === " ") {
+        if (isInteractiveFocus) return;
+        event.preventDefault();
+        handleSerendipityNext();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        handleSerendipityNext();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        handleSerendipityPrev();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mode, tagOrganizerCardId, allCards.length, handleSerendipityNext, handleSerendipityPrev]);
 
   const addTagToCard = useCallback(
     (card: UnifiedNoteCard, rawPath: string) => {
@@ -460,7 +708,7 @@ export function NotesWallView({
 
   // Serendipity Focus Mode
   if (mode === "serendipity") {
-    if (allCards.length === 0) {
+    if (allCards.length === 0 || !serendipityCurrent) {
       return (
         <div className="v2-serendipity-stage">
           <div className="v2-serendipity-card text-center space-y-3">
@@ -479,7 +727,7 @@ export function NotesWallView({
       );
     }
 
-    const current = allCards[serendipityIdx % allCards.length];
+    const current = serendipityCurrent;
     const colorInfo =
       HIGHLIGHT_COLORS.find((c) => c.id === current.color) ?? HIGHLIGHT_COLORS[0];
     const standaloneTitle =
@@ -514,7 +762,10 @@ export function NotesWallView({
         </div>
 
         {/* Clean Center Memory Card */}
-        <div className="v2-serendipity-card space-y-4">
+        <div
+          onContextMenu={(e) => openCardContextMenu(e, current)}
+          className="v2-serendipity-card space-y-4"
+        >
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
             <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)] min-w-0">
               <span
@@ -525,13 +776,12 @@ export function NotesWallView({
             </span>
             <span className="tabular-nums inline-flex items-center gap-2 shrink-0">
               {current.pinned ? (
-                <span className="px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium">
-                  已留存
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium">
+                  <Pin className="h-2.5 w-2.5" />
+                  已收藏
                 </span>
               ) : null}
-              <span>
-                {(serendipityIdx % allCards.length) + 1} / {allCards.length}
-              </span>
+              <span>{formatHumanRelativeTime(current.updatedAt)}</span>
             </span>
           </div>
 
@@ -566,29 +816,10 @@ export function NotesWallView({
           ) : null}
 
           <div className="pt-1 flex flex-wrap items-center justify-center gap-4 text-xs text-[var(--ink-muted)]">
-            {current.kind === "annotation" ? (
-              <button
-                type="button"
-                onClick={() => openAnnotationInDoc(current.raw)}
-                className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline font-medium"
-              >
-                <ArrowUpRight className="h-3.5 w-3.5" />
-                回到原文定位
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => navigate(`/notes?id=${encodeURIComponent(current.id)}`)}
-                className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline font-medium"
-              >
-                <PenLine className="h-3.5 w-3.5" />
-                在笔记库中编辑
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setTagOrganizerCardId(current.id)}
-              className="inline-flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
+              className="inline-flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
             >
               <FolderTree className="h-3.5 w-3.5" />
               多级标签分类
@@ -600,7 +831,7 @@ export function NotesWallView({
                   `/ask?question=${encodeURIComponent(`请结合我的资料库延伸解读这段笔记：\n\n> ${cleanPlainSummary(current.primaryText, 260)}`)}`,
                 )
               }
-              className="inline-flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
+              className="inline-flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
             >
               <Sparkles className="h-3.5 w-3.5" />
               伴读延伸
@@ -608,35 +839,79 @@ export function NotesWallView({
           </div>
         </div>
 
-        {/* Restrained Action Pills (放回 / 留存) */}
-        <div className="relative z-10 mt-7 flex items-center gap-4">
-          <button
-            type="button"
-            onClick={() => setSerendipityIdx((n) => (n + 1) % allCards.length)}
-            className="v2-serendipity-orb v2-pressable text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-          >
-            放回
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (current.kind === "annotation") {
-                setAnnotationPinned(current.id, true);
-              } else {
-                updateStandaloneNote(current.id, { pinned: true });
-              }
-              pushToast({
-                kind: "success",
-                title: current.pinned
-                  ? "已在置顶收藏中保留，切换下一条"
-                  : "已留存至置顶收藏，切换下一条",
-              });
-              setSerendipityIdx((n) => (n + 1) % allCards.length);
+        {/* Single-Instance Optical Liquid Glass Magnetic Dock */}
+        <div className="relative z-10 mt-6 flex flex-col items-center gap-2">
+          <LiquidGlassDock
+            opticalLens
+            pulseNonce={dockPulseNonce}
+            ariaLabel="随机重温控制"
+            companion={{
+              icon: <Sparkles className="h-4 w-4 text-[var(--accent)]" />,
+              label: "随机换一张（空格 / →）",
+              onClick: handleSerendipityNext,
+              disabled: allCards.length <= 1,
             }}
-            className="v2-serendipity-orb v2-pressable text-[var(--ink-primary)] font-semibold"
           >
-            {current.pinned ? "已留存" : "留存"}
-          </button>
+            <button
+              type="button"
+              onClick={handleSerendipityPrev}
+              disabled={prevSerendipityPos < 0}
+              title="返回上一张（←）"
+              className="kn-liquid-btn"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>上一张</span>
+            </button>
+
+            <span className="kn-liquid-divider" aria-hidden="true" />
+
+            <span
+              className="px-2 text-xs font-medium tabular-nums text-[var(--ink-secondary)]"
+              aria-label={`当前第 ${serendipityCurrentIdx + 1} 条，共 ${allCards.length} 条`}
+            >
+              {serendipityCurrentIdx + 1} / {allCards.length}
+            </span>
+
+            <span className="kn-liquid-divider" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => {
+                if (current.kind === "annotation") {
+                  openAnnotationInDoc(current.raw);
+                } else {
+                  navigate(`/notes?id=${encodeURIComponent(current.id)}`);
+                }
+              }}
+              title={current.kind === "annotation" ? "打开原文定位" : "在笔记库打开详情"}
+              className="kn-liquid-btn"
+            >
+              {current.kind === "annotation" ? (
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              ) : (
+                <PenLine className="h-3.5 w-3.5" />
+              )}
+              <span>{current.kind === "annotation" ? "打开原文" : "打开详情"}</span>
+            </button>
+
+            <span className="kn-liquid-divider" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={handleToggleSerendipityPin}
+              data-active={current.pinned ? "true" : "false"}
+              aria-pressed={current.pinned}
+              title={current.pinned ? "取消置顶收藏" : "置顶收藏"}
+              className="kn-liquid-btn"
+            >
+              <Pin className="h-3.5 w-3.5" />
+              <span>{current.pinned ? "已收藏" : "置顶收藏"}</span>
+            </button>
+          </LiquidGlassDock>
+
+          <p className="text-[11px] text-[var(--ink-muted)] select-none">
+            ← 上一张 · 空格 / → 随机换一张
+          </p>
         </div>
 
         <NoteTagOrganizerDialog
@@ -739,45 +1014,95 @@ export function NotesWallView({
         ) : null}
       </form>
 
-      {/* Restrained Filter & Sort Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-            共 {filtered.length} / {allCards.length} 条
-          </span>
-          <CompactSelect<NoteColorFilter>
-            value={colorFilter}
-            onValueChange={setColorFilter}
-            options={COLOR_FILTER_OPTIONS}
-            ariaLabel="按颜色筛选随记"
-            className="h-7 w-28 text-xs"
-          />
-          <CompactSelect<NoteSortMode>
-            value={sortMode}
-            onValueChange={setSortMode}
-            options={SORT_OPTIONS}
-            ariaLabel="随记排序方式"
-            className="h-7 w-28 text-xs"
-          />
-          <button
-            type="button"
-            aria-pressed={linkedOnly}
-            onClick={() => setLinkedOnly((v) => !v)}
-            className={cn(
-              "inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border text-xs transition-colors",
-              linkedOnly
-                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]",
-            )}
-          >
-            <Link2 className="h-3 w-3" />
-            已连线
-          </button>
+      {/* Restrained Filter, Sort & Deck Layout Bar */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+              共 {filtered.length} / {allCards.length} 条
+            </span>
+            <CompactSelect<NoteColorFilter>
+              value={colorFilter}
+              onValueChange={setColorFilter}
+              options={COLOR_FILTER_OPTIONS}
+              ariaLabel="按颜色筛选随记"
+              className="h-7 w-28 text-xs"
+            />
+            <CompactSelect<NoteSortMode>
+              value={sortMode}
+              onValueChange={setSortMode}
+              options={SORT_OPTIONS}
+              ariaLabel="随记排序方式"
+              className="h-7 w-28 text-xs"
+            />
+            <button
+              type="button"
+              aria-pressed={linkedOnly}
+              onClick={() => setLinkedOnly((v) => !v)}
+              className={cn(
+                "inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border text-xs transition-colors",
+                linkedOnly
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                  : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]",
+              )}
+            >
+              <Link2 className="h-3 w-3" />
+              已连线
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {wallLayout === "decks" ? (
+              <div
+                role="group"
+                aria-label="卡叠聚合维度"
+                className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)] text-xs"
+              >
+                {(
+                  [
+                    { id: "source", label: "按来源" },
+                    { id: "tag", label: "按标签" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={deckGroupBy === opt.id}
+                    onClick={() => {
+                      setDeckGroupBy(opt.id);
+                      setOpenDeckKey(null);
+                    }}
+                    className={cn(
+                      "h-6 px-2.5 rounded-md font-medium transition-colors",
+                      deckGroupBy === opt.id
+                        ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            <AnimatedTabs<WallLayoutMode>
+              value={wallLayout}
+              onValueChange={(next) => {
+                setWallLayout(next);
+                setOpenDeckKey(null);
+              }}
+              ariaLabel="切换平铺卡片与索引卡叠"
+              items={[
+                { value: "cards", label: "平铺卡片", icon: <LayoutGrid className="h-3 w-3" /> },
+                { value: "decks", label: "索引卡叠", icon: <Layers className="h-3 w-3" /> },
+              ]}
+            />
+          </div>
         </div>
 
         {allTags.length > 0 ? (
           <div className="flex flex-wrap items-center gap-1.5">
-            <Tag className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+            <Tag className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
             {allTags.map(([tag, count]) => (
               <button
                 key={tag}
@@ -807,9 +1132,9 @@ export function NotesWallView({
         ) : null}
       </div>
 
-      {/* Content-First Notes Stream with FLIP smooth reflow */}
+      {/* Content-First Notes Stream or Frosted Index Note Decks */}
       {filtered.length === 0 ? (
-        <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] p-10 text-center space-y-2">
+        <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-app)] p-10 text-center space-y-2">
           <p className="text-sm font-medium text-[var(--ink-primary)]">
             {allCards.length === 0 ? "随记墙还是空的" : "当前筛选条件下没有匹配的随记"}
           </p>
@@ -819,145 +1144,218 @@ export function NotesWallView({
               : "尝试清空颜色、标签或关键词筛选条件。"}
           </p>
         </div>
+      ) : wallLayout === "decks" && !openDeckKey ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 pt-1">
+          {noteDecks.map((deck) => (
+            <GlassNoteDeck
+              key={deck.key}
+              label={deck.label}
+              count={deck.cards.length}
+              previewLines={deck.previewLines}
+              tone={deck.tone}
+              subtitle={deck.subtitle}
+              onClick={() => setOpenDeckKey(deck.key)}
+            />
+          ))}
+        </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filtered.map((card) => {
-            const colorInfo =
-              HIGHLIGHT_COLORS.find((c) => c.id === card.color) ?? HIGHLIGHT_COLORS[0];
-            return (
-              <article
-                key={card.id}
-                ref={getCardFlipRef(card.id)}
-                onContextMenu={(e) => openCardContextMenu(e, card)}
-                className="v2-content-card group p-4 flex flex-col justify-between gap-3"
-              >
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)]">
+        <div className="space-y-4">
+          {wallLayout === "decks" && openDeckKey ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)]/75">
+              <nav aria-label="索引卡叠路径" className="flex items-center gap-1.5 text-xs min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setOpenDeckKey(null)}
+                  className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors shrink-0"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>全部卡叠</span>
+                </button>
+                <span className="text-[var(--ink-muted)]">/</span>
+                {activeDeck ? (
+                  <>
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink-primary)] truncate">
                       <span
                         className="h-2 w-2 rounded-full shrink-0"
-                        style={{ backgroundColor: colorInfo.swatch }}
+                        style={{ backgroundColor: activeDeck.tone }}
                       />
-                      <span>{card.styleLabel}</span>
-                      {card.pinned ? (
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)]">
-                          置顶
-                        </span>
-                      ) : null}
+                      <span className="truncate">{activeDeck.label}</span>
                     </span>
-                    <div className="flex items-center gap-1.5">
-                      {card.linkCount > 0 ? (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] tabular-nums">
-                          <Link2 className="h-3 w-3" />
-                          {card.linkCount}
+                    <span className="text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
+                      ({activeDeck.cards.length} 条)
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-[var(--ink-muted)]">空卡叠</span>
+                )}
+              </nav>
+              <button
+                type="button"
+                onClick={() => setOpenDeckKey(null)}
+                className="text-xs font-medium text-[var(--accent)] hover:underline shrink-0"
+              >
+                返回全部卡叠
+              </button>
+            </div>
+          ) : null}
+
+          {wallLayout === "decks" && openDeckKey && !activeDeck ? (
+            <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-app)] p-8 text-center space-y-2.5">
+              <p className="text-sm font-medium text-[var(--ink-primary)]">
+                该卡叠在当前筛选条件下已无条目
+              </p>
+              <Button size="sm" variant="secondary" onClick={() => setOpenDeckKey(null)}>
+                返回全部卡叠
+              </Button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {visibleWallCards.map((card) => {
+                const colorInfo =
+                  HIGHLIGHT_COLORS.find((c) => c.id === card.color) ?? HIGHLIGHT_COLORS[0];
+                return (
+                  <article
+                    key={card.id}
+                    ref={getCardFlipRef(card.id)}
+                    onContextMenu={(e) => openCardContextMenu(e, card)}
+                    className="v2-content-card relative overflow-hidden !rounded-2xl group p-4 pl-5 flex flex-col justify-between gap-3.5"
+                  >
+                    {/* Delicate translucent left fluorescent filament */}
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute left-0 top-3.5 bottom-3.5 w-[3px] rounded-r-full opacity-75 group-hover:opacity-100 transition-opacity duration-200"
+                      style={{
+                        backgroundColor: colorInfo.swatch,
+                        boxShadow: `0 0 10px ${colorInfo.swatch}45`,
+                      }}
+                    />
+
+                    <div className="space-y-2.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)] min-w-0">
+                          <span className="truncate">{card.styleLabel}</span>
+                          {card.pinned ? (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium shrink-0">
+                              <Pin className="h-2.5 w-2.5" />
+                              置顶
+                            </span>
+                          ) : null}
                         </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {card.linkCount > 0 ? (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] tabular-nums">
+                              <Link2 className="h-2.5 w-2.5" />
+                              {card.linkCount}
+                            </span>
+                          ) : null}
+                          <button
+                            type="button"
+                            aria-label="删除随记"
+                            onClick={() => {
+                              if (card.kind === "annotation") {
+                                void deleteAnnotationWithUndo({
+                                  id: card.id,
+                                  sourceId: card.raw.sourceId,
+                                  versionId: card.raw.versionId,
+                                });
+                              } else {
+                                void deleteNoteWithUndo({
+                                  id: card.id,
+                                  title: cleanPlainSummary(card.primaryText, 40),
+                                });
+                              }
+                            }}
+                            className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition-all"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="text-[13.5px] leading-[1.65] text-[var(--ink-primary)] line-clamp-5">
+                        {renderInlineRichText(
+                          cleanPlainSummary(card.primaryText),
+                          handleEmbedClick,
+                          applyTagFilter,
+                        )}
+                      </p>
+
+                      {card.secondaryText ? (
+                        <p className="text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-4">
+                          {renderInlineRichText(
+                            cleanPlainSummary(card.secondaryText),
+                            handleEmbedClick,
+                            applyTagFilter,
+                          )}
+                        </p>
                       ) : null}
-                      <button
-                        type="button"
-                        aria-label="删除随记"
-                        onClick={() => {
-                          if (card.kind === "annotation") {
-                            void deleteAnnotationWithUndo({
-                              id: card.id,
-                              sourceId: card.raw.sourceId,
-                              versionId: card.raw.versionId,
-                            });
-                          } else {
-                            void deleteNoteWithUndo({
-                              id: card.id,
-                              title: cleanPlainSummary(card.primaryText, 40),
-                            });
-                          }
-                        }}
-                        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
                     </div>
-                  </div>
 
-                  <p className="pl-3 border-l-2 border-[var(--border-strong)] text-sm leading-relaxed text-[var(--ink-primary)] line-clamp-5">
-                    {renderInlineRichText(
-                      cleanPlainSummary(card.primaryText),
-                      handleEmbedClick,
-                      applyTagFilter,
-                    )}
-                  </p>
-
-                  {card.secondaryText ? (
-                    <p className="text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-4">
-                      {renderInlineRichText(
-                        cleanPlainSummary(card.secondaryText),
-                        handleEmbedClick,
-                        applyTagFilter,
-                      )}
-                    </p>
-                  ) : null}
-                </div>
-
-                <div className="pt-2 flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
-                  <span className="truncate tabular-nums">
-                    {card.sourceTitle} · {formatShortDate(card.updatedAt)}
-                  </span>
-                  <div className="shrink-0 inline-flex items-center gap-2">
-                    {(() => {
-                      const conceptEmbed = parseNoteTokens(
-                        `${card.primaryText} ${card.secondaryText}`,
-                      ).find((t) => t.type === "embed" && t.embed.kind === "concept");
-                      const targetUrl =
-                        conceptEmbed && conceptEmbed.type === "embed"
-                          ? `/galaxy?concept=${encodeURIComponent(conceptEmbed.embed.id)}`
-                          : "/galaxy";
-                      return (
-                        <button
-                          type="button"
-                          onClick={() => navigate(targetUrl)}
-                          title="在概念星图中查看关联概念"
-                          className="inline-flex items-center gap-0.5 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
-                        >
-                          星图
-                        </button>
-                      );
-                    })()}
-                    {card.kind === "annotation" ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            navigate(`/sources?highlight=${encodeURIComponent(card.raw.sourceId)}`)
-                          }
-                          title="在书架中高亮对应资料"
-                          className="inline-flex items-center gap-0.5 text-[var(--ink-secondary)] hover:text-[var(--accent)]"
-                        >
-                          书架
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openAnnotationInDoc(card.raw)}
-                          className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
-                        >
-                          原文
-                          <ArrowUpRight className="h-3 w-3" />
-                        </button>
-                      </>
-                    ) : card.raw.sourceId ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          navigate(`/sources?highlight=${encodeURIComponent(card.raw.sourceId!)}`)
-                        }
-                        title="在书架中高亮关联资料"
-                        className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
-                      >
-                        书架
-                        <ArrowUpRight className="h-3 w-3" />
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-              </article>
-            );
-          })}
+                    <div className="pt-2.5 border-t border-[var(--border-default)]/80 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                      <span className="truncate tabular-nums">
+                        {card.sourceTitle} · {formatHumanRelativeTime(card.updatedAt)}
+                      </span>
+                      <div className="shrink-0 inline-flex items-center gap-2">
+                        {(() => {
+                          const conceptEmbed = parseNoteTokens(
+                            `${card.primaryText} ${card.secondaryText}`,
+                          ).find((t) => t.type === "embed" && t.embed.kind === "concept");
+                          const targetUrl =
+                            conceptEmbed && conceptEmbed.type === "embed"
+                              ? `/galaxy?concept=${encodeURIComponent(conceptEmbed.embed.id)}`
+                              : "/galaxy";
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => navigate(targetUrl)}
+                              title="在概念星图中查看关联概念"
+                              className="inline-flex items-center gap-0.5 text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
+                            >
+                              星图
+                            </button>
+                          );
+                        })()}
+                        {card.kind === "annotation" ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                navigate(`/sources?highlight=${encodeURIComponent(card.raw.sourceId)}`)
+                              }
+                              title="在书架中高亮对应资料"
+                              className="inline-flex items-center gap-0.5 text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
+                            >
+                              书架
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openAnnotationInDoc(card.raw)}
+                              className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
+                            >
+                              原文
+                              <ArrowUpRight className="h-3 w-3" />
+                            </button>
+                          </>
+                        ) : card.raw.sourceId ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate(`/sources?highlight=${encodeURIComponent(card.raw.sourceId!)}`)
+                            }
+                            title="在书架中高亮关联资料"
+                            className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
+                          >
+                            书架
+                            <ArrowUpRight className="h-3 w-3" />
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

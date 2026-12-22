@@ -2,20 +2,25 @@
 
 import asyncio
 import json
-import re
 import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
 
 from app.config import config
-from app.services.token_budget import BudgetExceeded, check_messages, model_budget, reject_truncated
 from app.logging_config import get_logger
+from app.services.token_budget import (
+    BudgetExceeded, check_messages, estimate_text_tokens, message_text, model_budget, reject_truncated,
+)
 
 logger = get_logger("services.llm")
 
 _llm_semaphore = threading.Semaphore(config.LLM_MAX_CONCURRENCY)
 _last_llm_error_local = threading.local()
+_GENERATION_CONTEXTS = frozenset({
+    "structured", "graph_gen", "graph_generation", "contract_graph", "react_agent",
+    "relation_claims", "relation_audit", "g02_frozen_eval", "knowledge_path",
+})
 
 
 def clear_last_llm_error() -> None:
@@ -264,9 +269,8 @@ def get_fast_llm():
 
 
 def estimate_tokens(*texts: str) -> int:
-    """粗粒度 token 估算：中文约 1.5 字符/token。"""
-    total = sum(len(t or "") for t in texts)
-    return max(1, round(total / 1.5))
+    """未绑定模型的文本采用与请求准入一致的保守估算。"""
+    return estimate_text_tokens(*texts)
 
 
 @contextmanager
@@ -287,11 +291,6 @@ def llm_concurrency(check_active: Callable[[], None] | None = None):
 
 def invoke_safe(llm, messages, *, context: str = ""):
     """在并发闸门内调用 LLM 并打日志。返回 AIMessage 对象。"""
-    prompt_text = " ".join(
-        getattr(m, "content", "") or ""
-        for m in (messages if isinstance(messages, (list, tuple)) else [messages])
-    )
-    logger.info("llm.invoke context=%s ~%dtok", context or "-", estimate_tokens(prompt_text))
     from app.services.jobs import current_job, ensure_job_active, report_job_progress
 
     _ctx_labels = {
@@ -310,6 +309,14 @@ def invoke_safe(llm, messages, *, context: str = ""):
             record_model_call_started,
         )
 
+        # Admission must finish before counting an actual provider request.
+        if context in _GENERATION_CONTEXTS or context == "ask":
+            prompt_tokens = check_messages(llm, messages)
+        else:
+            items = messages if isinstance(messages, (list, tuple)) else [messages]
+            prompt_tokens = model_budget(llm).cost(*(message_text(item) for item in items))
+        logger.info("llm.invoke context=%s ~%dtok", context or "-", prompt_tokens)
+
         job = current_job()
         if job is not None:
             report_job_progress(stage_hint, progress_step=2, job=job)
@@ -318,10 +325,8 @@ def invoke_safe(llm, messages, *, context: str = ""):
         response = None
         error = None
         try:
-            if context in {"structured", "graph_gen", "ask", "relation_claims", "relation_audit"}:
-                check_messages(llm, messages)
             response = llm.invoke(messages)
-            if context in {"structured", "graph_gen", "relation_claims", "relation_audit"}:
+            if context in _GENERATION_CONTEXTS:
                 reject_truncated(response)
             return response
         except BaseException as exc:
@@ -373,16 +378,12 @@ def invoke_cancellable(
     async client here gives the job's cancellation flag a chance to cancel the
     underlying HTTP operation instead of waiting for its full provider timeout.
     """
-    check_messages(llm, messages)
+    prompt_tokens = check_messages(llm, messages)
     async_invoke = getattr(llm, "ainvoke", None)
     if not callable(async_invoke):
         raise TypeError("可取消问答要求模型实现 ainvoke")
 
-    prompt_text = " ".join(
-        getattr(message, "content", "") or ""
-        for message in (messages if isinstance(messages, (list, tuple)) else [messages])
-    )
-    logger.info("llm.ainvoke context=%s ~%dtok", context or "-", estimate_tokens(prompt_text))
+    logger.info("llm.ainvoke context=%s ~%dtok", context or "-", prompt_tokens)
 
     async def run() -> object:
         task = asyncio.create_task(async_invoke(messages))
@@ -399,31 +400,69 @@ def invoke_cancellable(
             raise
 
     with llm_concurrency(check_active=check_active):
-        return asyncio.run(run())
+        response = asyncio.run(run())
+        if context in _GENERATION_CONTEXTS:
+            reject_truncated(response)
+        return response
+
+
+def _valid_selection(key: str, value: object) -> bool:
+    """Check whole selector arrays before their callers resolve IDs and evidence."""
+    if key == "ids" and type(value) is int:
+        return True  # Single row shorthand supported by evidence_selection.
+    if key == "order" and isinstance(value, str):
+        return bool(value.strip())  # hierarchical_reduce also accepts "P1 P2".
+    if not isinstance(value, list):
+        return False
+    for item in value:
+        if key == "ids" and isinstance(item, list) and len(item) == 1:
+            item = item[0]
+        if key in ("ids", "order") and type(item) is int:
+            continue
+        if not isinstance(item, str) or not item.strip():
+            return False
+    return True
+
+
+def _parse_structured(text: str, array_key: str | None = None) -> dict | None:
+    """Consume the entire response. Never promote a nested object from a broken envelope."""
+    raw = (text or "").strip()
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = raw[3:-3].strip()
+        if raw[:4].lower() == "json":
+            raw = raw[4:].strip()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        if not raw.startswith("["):
+            return None
+        label, end, rest = raw.partition("]")
+        try:
+            # A label like [说明] fails at the first item. A real JSON array
+            # followed by another value fails later and must stay invalid.
+            if exc.pos == 1 and end and label[1:].isalpha() and rest.lstrip().startswith("{"):
+                parsed = json.loads(rest)
+            elif array_key == "quotes" and "\n" in raw:
+                rows = [json.loads(line) for line in raw.split("\n")]
+                if not all(isinstance(row, list) and len(row) == 1 for row in rows):
+                    return None
+                parsed = [row[0] for row in rows]
+            else:
+                return None
+        except json.JSONDecodeError:
+            return None
+    if isinstance(parsed, list) and array_key:
+        parsed = {array_key: parsed}
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("quotes", "ids", "order"):
+        if key in parsed and not _valid_selection(key, parsed[key]):
+            return None
+    return parsed
 
 
 def _extract_json_object(text: str) -> dict | None:
-    text = (text or "").strip()
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except Exception:
-        pass
-    for pattern in (
-        r"```(?:json)?\s*\n(\{.*?\})\s*```",
-        r"(\{.*\})",
-    ):
-        match = re.search(pattern, text, re.DOTALL)
-        if not match:
-            continue
-        try:
-            parsed = json.loads(match.group(1))
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            continue
-    return None
+    return _parse_structured(text)
 
 
 def invoke_structured(
@@ -443,20 +482,10 @@ def invoke_structured(
             current = get_llm()
         try:
             response = invoke_safe(current, [HumanMessage(content=prompt)], context="structured")
-            text = response.content if hasattr(response, "content") else str(response)
-            if array_key and isinstance(text, str):
-                raw = text.strip()
-                if raw.startswith("```") and raw.endswith("```"):
-                    raw = raw[3:-3].strip().removeprefix("json").strip()
-                if raw.startswith("["):
-                    parsed = json.loads(raw)
-                    if isinstance(parsed, list):
-                        return {array_key: parsed}
-            data = _extract_json_object(text)
+            data = _parse_structured(message_text(response), array_key)
             if data is not None:
                 return data
-            if text:
-                record_last_llm_error(f"模型未返回有效 JSON（返回片段：{text[:120]!r}）")
+            record_last_llm_error("模型未返回符合约定的完整 JSON")
         except (JobCancelled, JobTimeout, BudgetExceeded):
             raise
         except Exception as exc:

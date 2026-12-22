@@ -28,7 +28,6 @@ import {
   type OnConnectStart,
   type OnSelectionChangeParams,
 } from "@xyflow/react";
-import "@xyflow/react/dist/style.css";
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -367,23 +366,22 @@ function ZoomDock({
 
   return (
     <div className="v2-board-zoom-dock">
-      <div className="v2-glass-bar v2-board-zoom-bar">
+      <div data-glass-container="true" className="v2-glass-bar v2-board-zoom-bar">
         <Popover>
-          <SimpleTooltip label="画布纸面与氛围" side="top">
-            <PopoverTrigger asChild>
-              <button
-                type="button"
-                aria-label="切换画布背景风格"
-                className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors"
-              >
-                <Palette className="h-3.5 w-3.5" />
-              </button>
-            </PopoverTrigger>
-          </SimpleTooltip>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              title="画布纸面与氛围"
+              aria-label="切换画布背景风格"
+              className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors"
+            >
+              <Palette className="h-3.5 w-3.5" />
+            </button>
+          </PopoverTrigger>
           <PopoverContent align="end" side="top" sideOffset={10} className="w-56 p-3 space-y-2.5 rounded-2xl">
             <div className="space-y-1.5">
-              <p className="text-[11px] font-medium text-[var(--ink-muted)]">画布底纹</p>
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+              <p className="text-xs font-medium text-[var(--ink-muted)]">画布底纹</p>
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--glass-nested-bg)]">
                 {(
                   [
                     { id: "dots", label: "点阵" },
@@ -1598,6 +1596,17 @@ function RelationGraphCanvasInner({
   ]);
 
   const [rfNodesState, setRfNodesState] = useState<Node[]>(baseRfNodes);
+
+  const effectiveRfNodes = useMemo(
+    () =>
+      spacePanning
+        ? rfNodesState.map((n) => ({
+            ...n,
+            style: { ...n.style, pointerEvents: "none" as const },
+          }))
+        : rfNodesState,
+    [spacePanning, rfNodesState],
+  );
 
   useEffect(() => {
     setRfNodesState((prev) => {
@@ -3234,7 +3243,7 @@ function RelationGraphCanvasInner({
           if (spaceGrabbing) setSpaceGrabbing(false);
         }}
         className={cn(
-          "relative h-full w-full bg-[var(--bg-app)]",
+          "relative h-full w-full v2-board-stage",
           canvasTint === "warm" && "v2-board-tint-warm",
           canvasTint === "mist" && "v2-board-tint-mist",
           canvasTint === "sage" && "v2-board-tint-sage",
@@ -3261,8 +3270,9 @@ function RelationGraphCanvasInner({
         {focusMode ? (
           <button
             type="button"
+            data-glass-container="true"
             onClick={() => setFocusMode(false)}
-            className="v2-glass-bar v2-board-focus-exit text-[var(--ink-primary)] hover:text-[var(--accent)]"
+            className="v2-glass-bar v2-board-focus-exit absolute text-[var(--ink-primary)] hover:text-[var(--accent)]"
           >
             <Minimize2 className="h-3.5 w-3.5" />
             退出演示 (P / Esc)
@@ -3272,8 +3282,9 @@ function RelationGraphCanvasInner({
         {/* Top Compact Clue Preset Bar + View Density + Concept Tray + Tag Filter */}
         {!focusMode ? (
           <div
+            data-glass-container="true"
             className={cn(
-              "v2-glass-bar v2-board-clue-bar",
+              "v2-glass-bar v2-board-clue-bar absolute",
               isNarrowCanvas && "flex-nowrap whitespace-nowrap",
             )}
           >
@@ -3375,7 +3386,8 @@ function RelationGraphCanvasInner({
           <div
             role="toolbar"
             aria-label="自由手绘涂鸦工具条"
-            className="v2-glass-surface v2-board-drawing-bar v2-popover-content"
+            data-glass-container="true"
+            className="v2-glass-surface v2-board-drawing-bar v2-popover-content absolute"
           >
             {(
               [
@@ -3476,7 +3488,8 @@ function RelationGraphCanvasInner({
           <div
             role="search"
             aria-label="白板内搜索"
-            className="v2-glass-surface v2-board-search-pill v2-popover-content"
+            data-glass-container="true"
+            className="v2-glass-surface v2-board-search-pill v2-popover-content absolute"
           >
             <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
             <input
@@ -3569,7 +3582,8 @@ function RelationGraphCanvasInner({
           <div
             role="region"
             aria-label="编辑连线属性"
-            className="v2-glass-surface v2-edge-inspector-pill v2-popover-content"
+            data-glass-container="true"
+            className="v2-glass-surface v2-edge-inspector-pill v2-popover-content absolute"
           >
             <input
               value={selectedCustomEdge.label}
@@ -3834,7 +3848,11 @@ function RelationGraphCanvasInner({
 
         {/* Right-Edge Minimalist Section TOC Dots */}
         {!focusMode && !conceptTrayOpen && tocSections.length > 0 ? (
-          <nav aria-label="白板分区大纲" className="v2-glass-bar v2-board-section-toc">
+          <nav
+            aria-label="白板分区大纲"
+            data-glass-container="true"
+            className="v2-glass-bar v2-board-section-toc absolute"
+          >
             {tocSections.map((sec) => (
               <SimpleTooltip key={sec.id} label={sec.title} side="left">
                 <button
@@ -3853,34 +3871,35 @@ function RelationGraphCanvasInner({
 
         {/* Ultra-Compact Bottom-Left Studio Pill: Single Color-Dot Popover + Snap + Drawing Indicator */}
         {!focusMode ? (
-          <div aria-label="画布快捷偏好" className="v2-glass-bar v2-board-bottom-left-bar">
+          <div
+            aria-label="画布快捷偏好"
+            data-glass-container="true"
+            className="v2-glass-bar v2-board-bottom-left-bar absolute"
+          >
             <Popover>
-              <SimpleTooltip
-                label={`新建卡片默认色：${currentDefaultPalette.label}（点击切换）`}
-                side="top"
-              >
-                <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label="切换新建卡片默认配色"
-                    className="h-5 w-5 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-hover)] transition-colors"
-                  >
-                    <span
-                      className="h-3.5 w-3.5 rounded-full border border-black/20 shadow-xs"
-                      style={{
-                        backgroundColor: isDark
-                          ? currentDefaultPalette.border
-                          : currentDefaultPalette.lightBg,
-                      }}
-                    />
-                  </button>
-                </PopoverTrigger>
-              </SimpleTooltip>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  title={`新建卡片默认色：${currentDefaultPalette.label}（点击切换）`}
+                  aria-label="切换新建卡片默认配色"
+                  className="h-5 w-5 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-hover)] transition-colors"
+                >
+                  <span
+                    className="h-3.5 w-3.5 rounded-full border border-black/20 shadow-xs"
+                    style={{
+                      backgroundColor: isDark
+                        ? currentDefaultPalette.border
+                        : currentDefaultPalette.lightBg,
+                    }}
+                  />
+                </button>
+              </PopoverTrigger>
               <PopoverContent
                 align="start"
                 side="top"
                 sideOffset={10}
-                className="w-auto p-2 rounded-2xl"
+                style={{ padding: 8 }}
+                className="w-auto rounded-2xl"
               >
                 <p className="text-[10px] font-medium text-[var(--ink-muted)] px-1 pb-1.5">
                   新建卡片默认配色
@@ -3954,7 +3973,8 @@ function RelationGraphCanvasInner({
           <div
             role="toolbar"
             aria-label="多选编排工具条"
-            className="v2-glass-bar v2-board-selection-bar"
+            data-glass-container="true"
+            className="v2-glass-bar v2-board-selection-bar absolute"
           >
             <span className="px-2 text-xs font-medium text-[var(--ink-primary)] tabular-nums">
               已选 {selectedIds.size} 项
@@ -4179,7 +4199,7 @@ function RelationGraphCanvasInner({
         ) : null}
 
         <ReactFlow
-          nodes={rfNodesState}
+          nodes={effectiveRfNodes}
           edges={rfEdges}
           nodeTypes={NODE_TYPES}
           fitView
@@ -4244,9 +4264,9 @@ function RelationGraphCanvasInner({
                 marginRight: 14,
                 background: "var(--bg-surface)",
                 border: "1px solid var(--border-default)",
-                borderRadius: 12,
+                borderRadius: 16,
               }}
-              maskColor={isDark ? "rgba(15, 23, 42, 0.55)" : "rgba(241, 245, 249, 0.65)"}
+              maskColor={isDark ? "rgba(10, 11, 14, 0.58)" : "rgba(236, 239, 244, 0.65)"}
             />
           ) : null}
           {!focusMode ? (

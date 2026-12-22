@@ -457,7 +457,10 @@ class SourceIndexApiTests(unittest.TestCase):
         empty_answer = empty_scope.json()["data"]
         self.assertFalse(empty_answer["has_sources"])
         self.assertEqual(empty_answer["sources"], [])
-        self.assertNotIn("e2elocatorcitrine417", model_contexts[1])
+        # An explicit empty scope must not reach a provider, even with a matching query.
+        self.assertEqual(len(model_contexts), 1)
+        self.assertEqual(empty_answer["context_usage"]["evidence_gate"], "empty")
+        self.assertEqual(empty_answer["context_usage"]["total_tokens"], 0)
 
     def test_version_body_or_parse_change_invalidates_index_but_metadata_change_does_not(self):
         original = "unicode locator 😀 before exact-source-slice orchid-524。"

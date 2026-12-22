@@ -1,122 +1,4 @@
-/* Adaptive 27" Bento Report Dashboard Styles (code-split with ReportPage) */
-
-.v2-report-kpis {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-}
-
-@media (min-width: 640px) {
-  .v2-report-kpis {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (min-width: 1024px) {
-  .v2-report-kpis {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
-}
-
-.v2-report-bento {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1.25rem;
-  align-items: stretch;
-}
-
-@media (min-width: 1280px) {
-  .v2-report-bento {
-    grid-template-columns: repeat(12, minmax(0, 1fr));
-  }
-  .v2-report-bento-main {
-    grid-column: span 7 / span 7;
-  }
-  .v2-report-bento-side {
-    grid-column: span 5 / span 5;
-  }
-}
-
-.v2-report-bottom {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1.25rem;
-}
-
-@media (min-width: 768px) {
-  .v2-report-bottom {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .v2-report-milestones {
-    grid-column: span 2 / span 2;
-  }
-}
-
-@media (min-width: 1280px) {
-  .v2-report-bottom {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-  .v2-report-milestones {
-    grid-column: span 1 / span 1;
-  }
-}
-
-.v2-report-milestone-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.5rem;
-}
-
-@media (min-width: 640px) {
-  .v2-report-milestone-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (min-width: 1280px) {
-  .v2-report-milestone-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.v2-heatmap-scroll {
-  width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
-  padding: 6px 4px 8px;
-  scrollbar-width: thin;
-}
-
-.v2-heatmap-frame {
-  display: grid;
-  grid-template-columns: 20px minmax(0, 1fr);
-  gap: 6px;
-  align-items: start;
-  min-width: 340px;
-}
-
-.v2-heatmap-months {
-  grid-column: 2;
-  display: grid;
-  gap: 6px;
-  font-size: 10px;
-  line-height: 14px;
-  color: var(--ink-muted);
-  user-select: none;
-  margin-bottom: 2px;
-}
-
-.v2-heatmap-weekdays {
-  display: grid;
-  grid-template-rows: repeat(7, minmax(14px, 1fr));
-  gap: 6px;
-  font-size: 10px;
-  color: var(--ink-muted);
-  user-select: none;
-  align-items: center;
-  justify-items: end;
-  padding-right: 2px;
-}
+/* Apple macOS Tahoe 26 Calm Paper Report Dashboard Styles (code-split with ReportPage) */
 
 @keyframes v2-capsule-pop {
   0% {
@@ -130,84 +12,6 @@
   }
 }
 
-.v2-report-cell {
-  position: relative;
-  aspect-ratio: 1 / 1;
-  width: 100%;
-  max-height: 24px;
-  border-radius: 5px;
-  transition:
-    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 160ms ease;
-}
-
-.v2-report-cell:hover {
-  transform: scale(1.08);
-  z-index: 2;
-  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.18);
-}
-
-.v2-report-cell[data-active="true"] {
-  z-index: 3;
-  box-shadow:
-    0 0 0 2px var(--bg-surface),
-    0 0 0 4px var(--warm);
-}
-
-.v2-report-cell[data-pop="true"] {
-  animation: v2-capsule-pop 340ms cubic-bezier(0.22, 1.15, 0.36, 1);
-}
-
-.v2-report-cell[data-peak="true"]::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background-color: #fbbf24;
-  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.85);
-  pointer-events: none;
-}
-
-.v2-report-cell[data-today="true"]::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  border: 1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent);
-  pointer-events: none;
-}
-
-.v2-heatmap-mood-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 28px;
-  padding: 4px 10px;
-  border-radius: 10px;
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  font-size: 11px;
-  color: var(--ink-secondary);
-}
-
-.v2-report-chip-label {
-  max-width: 176px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.v2-report-chart {
-  width: 100%;
-  height: 224px;
-  user-select: none;
-}
-
-/* Interactive Watercolor Ex-Libris Stamp Cards */
 @keyframes v2-stamp-impact {
   0% {
     opacity: 0.4;
@@ -222,7 +26,7 @@
   }
   100% {
     opacity: 1;
-    transform: scale(1) rotate(-6deg);
+    transform: scale(1) rotate(-3deg);
   }
 }
 
@@ -237,65 +41,297 @@
   }
 }
 
-.v2-exlibris-card {
-  position: relative;
-  overflow: hidden;
-  border-radius: 14px;
-  padding: 11px 13px;
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-surface);
-  transform-style: preserve-3d;
-  transition:
-    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 180ms ease,
-    box-shadow 240ms cubic-bezier(0.22, 1, 0.36, 1);
-}
+@layer components {
+  /* Tier 1 Calm Paper Section Card (tonal step on --bg-surface canvas, zero heavy shadow box) */
+  .v2-report-card {
+    background-color: var(--bg-subtle);
+    border-radius: var(--r-panel);
+    border: 1px solid var(--border-default);
+  }
 
-.v2-exlibris-card:hover {
-  transform: perspective(700px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg)) translateY(-2px);
-  border-color: var(--border-strong);
-  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.08);
-}
+  /* High-contrast recessed trough for nested AnimatedTabs inside report cards */
+  .v2-report-card .kn-seg-track[data-glass-nested="true"] {
+    background-color: var(--glass-track);
+    box-shadow: inset 0 0 0 1px var(--border-default);
+  }
 
-.v2-exlibris-card[data-unlocked="true"] {
-  background:
-    radial-gradient(circle at 92% 18%, rgba(217, 107, 56, 0.14), transparent 52%),
-    radial-gradient(circle at 10% 88%, rgba(37, 99, 235, 0.07), transparent 48%),
-    var(--bg-surface);
-  border-color: rgba(217, 107, 56, 0.24);
-}
+  [data-theme="dark"] .v2-report-card .kn-seg-track[data-glass-nested="true"] {
+    background-color: rgba(10, 11, 14, 0.48);
+    box-shadow: inset 0 0 0 1px var(--border-default);
+  }
 
-.v2-exlibris-seal {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px 7px;
-  border-radius: 5px;
-  border: 1.5px solid #c2410c;
-  color: #c2410c;
-  background-color: rgba(194, 65, 12, 0.08);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  transform: rotate(-6deg);
-}
+  .v2-report-kpis {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+  }
 
-[data-theme="dark"] .v2-exlibris-seal {
-  border-color: #fb923c;
-  color: #fb923c;
-  background-color: rgba(251, 146, 60, 0.12);
-}
+  @media (min-width: 640px) {
+    .v2-report-kpis {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
 
-.v2-exlibris-seal[data-stamping="true"] {
-  animation: v2-stamp-impact 460ms cubic-bezier(0.22, 1.12, 0.36, 1) both;
-}
+  @media (min-width: 1024px) {
+    .v2-report-kpis {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+    }
+  }
 
-.v2-exlibris-bloom {
-  position: absolute;
-  inset: -6px;
-  border-radius: 999px;
-  background: radial-gradient(circle, rgba(217, 107, 56, 0.42), rgba(217, 107, 56, 0) 70%);
-  pointer-events: none;
-  animation: v2-stamp-bloom 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  .v2-report-bento {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+    align-items: stretch;
+  }
+
+  @media (min-width: 1280px) {
+    .v2-report-bento {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+    }
+    .v2-report-bento-main {
+      grid-column: span 7 / span 7;
+    }
+    .v2-report-bento-side {
+      grid-column: span 5 / span 5;
+    }
+  }
+
+  .v2-report-bottom {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+  }
+
+  @media (min-width: 768px) {
+    .v2-report-bottom {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .v2-report-milestones {
+      grid-column: span 2 / span 2;
+    }
+  }
+
+  @media (min-width: 1280px) {
+    .v2-report-bottom {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .v2-report-milestones {
+      grid-column: span 1 / span 1;
+    }
+  }
+
+  .v2-report-milestone-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+
+  @media (min-width: 640px) {
+    .v2-report-milestone-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (min-width: 1280px) {
+    .v2-report-milestone-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .v2-heatmap-scroll {
+    width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 6px 4px 8px;
+    scrollbar-width: thin;
+  }
+
+  .v2-heatmap-frame {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr);
+    gap: 6px;
+    align-items: start;
+    min-width: 340px;
+  }
+
+  .v2-heatmap-months {
+    grid-column: 2;
+    display: grid;
+    gap: 6px;
+    font-size: 10px;
+    line-height: 14px;
+    color: var(--ink-muted);
+    user-select: none;
+    margin-bottom: 2px;
+  }
+
+  .v2-heatmap-weekdays {
+    display: grid;
+    grid-template-rows: repeat(7, minmax(14px, 1fr));
+    gap: 6px;
+    font-size: 10px;
+    color: var(--ink-muted);
+    user-select: none;
+    align-items: center;
+    justify-items: end;
+    padding-right: 2px;
+  }
+
+  .v2-report-cell {
+    position: relative;
+    aspect-ratio: 1 / 1;
+    width: 100%;
+    max-height: 24px;
+    border-radius: 5px;
+    box-shadow: inset 0 0 0 1px var(--border-default);
+    transition:
+      transform 160ms var(--ease-out-crisp),
+      box-shadow 160ms ease;
+  }
+
+  .v2-report-cell:hover {
+    transform: scale(1.08);
+    z-index: 2;
+    box-shadow: 0 3px 10px rgba(37, 99, 235, 0.18);
+  }
+
+  [data-theme="dark"] .v2-report-cell:hover {
+    box-shadow: 0 4px 12px rgba(76, 141, 255, 0.34);
+  }
+
+  .v2-report-cell[data-active="true"] {
+    z-index: 3;
+    box-shadow:
+      0 0 0 2px var(--bg-subtle),
+      0 0 0 4px var(--warm);
+  }
+
+  .v2-report-cell[data-pop="true"] {
+    animation: v2-capsule-pop 340ms cubic-bezier(0.22, 1.15, 0.36, 1);
+  }
+
+  .v2-report-cell[data-peak="true"]::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 5px;
+    height: 5px;
+    border-radius: var(--r-pill);
+    background-color: #fbbf24;
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.85);
+    pointer-events: none;
+  }
+
+  .v2-report-cell[data-today="true"]::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    border: 1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+    pointer-events: none;
+  }
+
+  .v2-heatmap-mood-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 32px;
+    padding: 6px 12px;
+    border-radius: var(--r-control);
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    font-size: 11px;
+    color: var(--ink-secondary);
+  }
+
+  .v2-report-chip-label {
+    max-width: 176px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .v2-report-chart {
+    width: 100%;
+    height: 224px;
+    user-select: none;
+  }
+
+  /* Concentric Calm Paper Ex-Libris Cards (--r-control nested inside --r-panel) */
+  .v2-exlibris-card {
+    position: relative;
+    overflow: hidden;
+    border-radius: var(--r-control);
+    padding: 11px 13px;
+    border: 1px solid var(--border-default);
+    background-color: var(--bg-surface);
+    transform-style: preserve-3d;
+    transition:
+      transform 240ms var(--ease-out-crisp),
+      border-color var(--motion-fast) ease,
+      box-shadow 240ms var(--ease-out-crisp);
+  }
+
+  .v2-exlibris-card:hover {
+    transform: perspective(700px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg)) translateY(-2px);
+    border-color: var(--border-strong);
+    box-shadow: 0 10px 24px -12px rgba(17, 20, 26, 0.14);
+  }
+
+  .v2-exlibris-card[data-unlocked="true"] {
+    background:
+      radial-gradient(circle at 92% 16%, rgba(212, 92, 62, 0.09), transparent 50%),
+      radial-gradient(circle at 10% 88%, rgba(37, 99, 235, 0.045), transparent 48%),
+      var(--bg-surface);
+    border-color: rgba(196, 82, 54, 0.2);
+  }
+
+  [data-theme="dark"] .v2-exlibris-card:hover {
+    box-shadow: 0 12px 26px -12px rgba(0, 0, 0, 0.48);
+  }
+
+  [data-theme="dark"] .v2-exlibris-card[data-unlocked="true"] {
+    background:
+      radial-gradient(circle at 92% 16%, rgba(242, 128, 96, 0.13), transparent 52%),
+      radial-gradient(circle at 10% 88%, rgba(76, 141, 255, 0.08), transparent 48%),
+      var(--bg-surface);
+    border-color: rgba(242, 128, 96, 0.24);
+  }
+
+  /* Calm Paper Date Chip (zero double-glass blur or heavy shadow) */
+  .v2-exlibris-date-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--r-pill);
+    background-color: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+    border: 1px solid var(--border-default);
+    color: var(--ink-secondary);
+    font-size: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.06em;
+  }
+
+  [data-theme="dark"] .v2-exlibris-date-pill {
+    background-color: color-mix(in srgb, var(--bg-surface) 84%, transparent);
+    border-color: var(--border-strong);
+  }
+
+  /* Stamp replay animation hook paired with canonical `.kn-exlibris-seal` from tactile-optical.css */
+  .v2-report-stamp[data-stamping="true"] {
+    animation: v2-stamp-impact 460ms cubic-bezier(0.22, 1.12, 0.36, 1) both;
+  }
+
+  .v2-exlibris-bloom {
+    position: absolute;
+    inset: -6px;
+    border-radius: var(--r-pill);
+    background: radial-gradient(circle, rgba(217, 107, 56, 0.42), rgba(217, 107, 56, 0) 70%);
+    pointer-events: none;
+    animation: v2-stamp-bloom 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
 }

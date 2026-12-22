@@ -49,7 +49,7 @@ export function InPageFindBar({
       role="search"
       aria-label="页内查找"
       className={cn(
-        "v2-glass-surface absolute top-3 right-5 z-30 flex items-center gap-1.5 h-9 px-2.5 rounded-xl border border-[var(--border-strong)] v2-spotlight-enter",
+        "v2-glass-surface absolute top-3 right-5 z-30 flex items-center gap-1.5 h-9 px-3 rounded-full v2-spotlight-enter",
         className,
       )}
     >
@@ -88,7 +88,7 @@ export function InPageFindBar({
         aria-label="上一处匹配"
         title="上一处 (Shift+Enter)"
         onClick={onPrev}
-        className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
+        className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
       >
         <ChevronUp className="h-3.5 w-3.5" />
       </button>
@@ -98,7 +98,7 @@ export function InPageFindBar({
         aria-label="下一处匹配"
         title="下一处 (Enter)"
         onClick={onNext}
-        className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
+        className="h-6 w-6 inline-flex items-center justify-center rounded-full text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
       >
         <ChevronDown className="h-3.5 w-3.5" />
       </button>

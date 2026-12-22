@@ -647,7 +647,8 @@ class GenerationCacheTest(unittest.TestCase):
     def test_parallel_longtext_workers_receive_independent_job_contexts(self):
         job = {"status": "running", "cancel_requested": False, "commit_started": False}
 
-        def capture_context(text, *, llm=None):
+        def capture_context(text, *, llm=None, multi_window):
+            self.assertTrue(multi_window)
             return ([{"text": text, "job": current_job()}], [], "", [])
 
         with job_context(job), patch.object(longtext, "_extract_chunk_payload", side_effect=capture_context):
@@ -687,8 +688,9 @@ class GenerationCacheTest(unittest.TestCase):
                 future.add_done_callback(completed)
                 return future
 
-        def blocking_extract(text, *, llm=None):
+        def blocking_extract(text, *, llm=None, multi_window):
             nonlocal started_count
+            self.assertTrue(multi_window)
             with start_lock:
                 started_count += 1
                 if started_count == 4:

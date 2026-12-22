@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  computeNextSearchOffset,
+  computeRemainingSearchCount,
+  countSearchResponseItems,
   highlightCleanSnippet,
+  mergeSearchPages,
   normalizeSearchTypes,
   searchItemHref,
   sliceSnippetRanges,
@@ -87,4 +91,110 @@ test("highlightCleanSnippet strips raw Markdown noise while preserving matched h
   const joined = segs.map((s) => s.text).join("");
   assert.doesNotMatch(joined, /#|!\[|https?:\/\/|\*\*/);
   assert.ok(segs.some((s) => s.highlighted && s.text.toLowerCase() === "spring"));
+});
+
+test("cleanPlainSummary strips truncated percent-encoded URLs, trailing hashes, callouts, escapes, and duplicate sentences", () => {
+  const truncatedUrlSnippet =
+    "BB%8B%E7%BB%8D%E4%B8%80%E4%B8%8B) Spring AOP 核心机制说明 [!NOTE] 使用 get\\_tuple 解析参数 ###";
+  const cleaned = cleanPlainSummary(truncatedUrlSnippet, 220);
+  assert.equal(cleaned.includes("BB%8B"), false);
+  assert.equal(cleaned.includes("%E7%BB"), false);
+  assert.equal(cleaned.includes("[!NOTE]"), false);
+  assert.equal(cleaned.includes("###"), false);
+  assert.equal(cleaned.includes("get\\_tuple"), false);
+  assert.ok(cleaned.startsWith("Spring AOP 核心机制说明"));
+  assert.ok(cleaned.includes("get_tuple"));
+
+  // Truncated CDN asset tail + trailing hashes without space + C# preserved
+  const assetAndHash = "cdn.xiaolincoding.com//pic/arch.png) C# 性能提升 100% 核心说明###";
+  const cleanedAsset = cleanPlainSummary(assetAndHash);
+  assert.equal(cleanedAsset.includes("cdn.xiaolincoding.com"), false);
+  assert.equal(cleanedAsset.includes(".png)"), false);
+  assert.equal(cleanedAsset.includes("###"), false);
+  assert.equal(cleanedAsset, "C# 性能提升 100% 核心说明");
+
+  // Adjacent duplicate sentences and space-separated repeated heading phrases are collapsed
+  assert.equal(
+    cleanPlainSummary("依赖注入了解吗？依赖注入了解吗？ 在传统编程中通过构造器注入。在传统编程中通过构造器注入。"),
+    "依赖注入了解吗？ 在传统编程中通过构造器注入。",
+  );
+  assert.equal(
+    cleanPlainSummary("Spring AOP 核心原理 Spring AOP 核心原理 详细介绍"),
+    "Spring AOP 核心原理 详细介绍",
+  );
+
+  // highlightCleanSnippet preserves highlights accurately on noisy snippets
+  const segs = highlightCleanSnippet(
+    cleanPlainSummary(truncatedUrlSnippet, 220),
+    truncatedUrlSnippet,
+    [[34, 44]],
+    "Spring AOP",
+    cleanPlainSummary,
+  );
+  const joined = segs.map((s) => s.text).join("");
+  assert.doesNotMatch(joined, /BB%8B|\[!NOTE\]|###|get\\_tuple/);
+  assert.ok(segs.some((s) => s.highlighted && s.text.toLowerCase() === "spring aop"));
+});
+
+test("search pagination helpers compute next offsets, remaining counts, and deduplicated merged pages", () => {
+  const makeItem = (id) => ({
+    id,
+    title: `资料 ${id}`,
+    subtitle: "MD",
+    score: 1,
+    updated_at: null,
+    snippets: [],
+  });
+
+  const page1 = {
+    query: "Spring",
+    took_ms: 14,
+    total: 29,
+    counts: { source: 25, note: 4, annotation: 0, graph: 0, space: 0 },
+    degraded: false,
+    scan_mode: "fts",
+    indexing_count: 0,
+    groups: [
+      { type: "source", items: Array.from({ length: 16 }, (_, i) => makeItem(`s${i}`)) },
+      { type: "note", items: Array.from({ length: 4 }, (_, i) => makeItem(`n${i}`)) },
+    ],
+  };
+
+  assert.equal(countSearchResponseItems(page1), 20);
+  assert.equal(computeNextSearchOffset(page1, 0), 20);
+  assert.equal(computeRemainingSearchCount(page1.total, 20), 9);
+
+  // Page 2 includes 1 overlapping id (s15) to verify deduplication + remaining 9 items
+  const page2 = {
+    query: "Spring",
+    took_ms: 9,
+    total: 29,
+    counts: { source: 25, note: 4, annotation: 0, graph: 0, space: 0 },
+    degraded: false,
+    scan_mode: "fts",
+    indexing_count: 0,
+    groups: [
+      {
+        type: "source",
+        items: [makeItem("s15"), ...Array.from({ length: 9 }, (_, i) => makeItem(`s${16 + i}`))],
+      },
+      { type: "note", items: [] },
+    ],
+  };
+
+  assert.equal(computeNextSearchOffset(page2, 20), undefined);
+  assert.equal(computeNextSearchOffset({ ...page2, groups: [{ type: "source", items: [] }] }, 20), undefined);
+
+  const merged = mergeSearchPages([page1, page2]);
+  assert.ok(merged);
+  assert.equal(merged.total, 29);
+  assert.equal(merged.took_ms, 14);
+  assert.deepEqual(
+    merged.groups.map((g) => [g.type, g.items.length]),
+    [
+      ["source", 25],
+      ["note", 4],
+    ],
+  );
+  assert.equal(computeRemainingSearchCount(merged.total, countSearchResponseItems(merged)), 0);
 });

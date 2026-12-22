@@ -130,7 +130,7 @@ export function DesktopContextMenu() {
       ref={menuRef}
       role="menu"
       aria-label={header || "上下文菜单"}
-      className="v2-glass-surface v2-context-menu fixed z-50 rounded-xl p-1 select-none"
+      className="v2-glass-surface v2-context-menu fixed z-50 rounded-2xl p-1.5 select-none"
       style={menuStyle}
     >
       {header ? (
@@ -152,7 +152,7 @@ export function DesktopContextMenu() {
               item.onSelect?.();
             }}
             className={cn(
-              "w-full flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg text-xs transition-colors text-left disabled:opacity-40 focus:outline-none focus:bg-[var(--bg-hover)]",
+              "w-full flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl text-xs transition-colors text-left disabled:opacity-40 focus:outline-none focus:bg-[var(--bg-hover)]",
               item.danger
                 ? "text-[var(--danger)] hover:bg-[var(--danger-soft)] focus:bg-[var(--danger-soft)]"
                 : "text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",

@@ -133,15 +133,64 @@ def compare(paths, samples):
     print(json.dumps({"model": models.pop(), "before": runs[0], "after": runs[1]}, ensure_ascii=False))
 
 
+def replay_coverage(path: Path, samples):
+    """Change only extractive supplements. This does not regenerate an outline."""
+    from app.services.evidence_selection import coverage_points
+
+    by_id = {sample["id"]: sample for sample in samples}
+    results = {}
+    models = set()
+    for line in path.read_text(encoding="utf8").splitlines():
+        row = json.loads(line)
+        name = row["id"]
+        sample = by_id[name]
+        source = sample["source_text"]
+        if name in results or hashlib.sha256(source.encode()).hexdigest() != row["source_sha256"]:
+            raise ValueError(f"duplicate or mismatched source: {name}")
+        if row["report"].get("error") or row["report"].get("incomplete_chunks"):
+            raise ValueError(f"incomplete extraction: {name}")
+        models.update(c["model"] for c in row["calls"])
+        direct, previous = [], []
+        for point in row["contract"]["key_points"]:
+            target = previous if "补充主线" in point.get("importance_reason", "") else direct
+            for e in point["evidence"]:
+                if not 0 <= e["start"] < e["end"] <= len(source) or source[e["start"]:e["end"]] != e["quote"]:
+                    raise ValueError(f"invalid evidence: {name}")
+            target.append(point)
+        if len(previous) != row["report"]["extraction_recovery"]["supplemented"]:
+            raise ValueError(f"ambiguous supplement count: {name}")
+        spans = [e for p in direct for e in p["evidence"]]
+        current = [{"evidence": p["spans"]} for p in coverage_points(source, spans)]
+
+        def score(points):
+            return measure(sample, {"knowledge_contract": {"key_points": points}, "markdown": ""})["gold_hits"]
+
+        old, new = score(direct + previous), score(direct + current)
+        results[name] = {
+            "anchors": len(old), "direct": sum(score(direct)), "before": sum(old), "after": sum(new),
+            "gained": sum(b and not a for a, b in zip(old, new)),
+            "lost": sum(a and not b for a, b in zip(old, new)),
+            "old_count": len(previous), "new_count": len(current),
+            "old_chars": sum(len(e["quote"]) for p in previous for e in p["evidence"]),
+            "new_chars": sum(len(e["quote"]) for p in current for e in p["evidence"]),
+        }
+    if set(results) != set(by_id) or len(models) != 1:
+        raise ValueError("expected one complete run of one model")
+    totals = {k: sum(row[k] for row in results.values()) for k in next(iter(results.values()))}
+    print(json.dumps({"model": models.pop(), "samples": results, "total": totals}, ensure_ascii=False))
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--port", type=int, default=18943)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output", type=Path)
+    mode.add_argument("--replay-coverage", type=Path, help="re-evaluate supplements for complete documents")
     mode.add_argument("--compare", type=Path, nargs=2, metavar=("BEFORE", "AFTER"))
     parser.add_argument("--samples", nargs="+")
     groups = parser.add_mutually_exclusive_group()
+    groups.add_argument("--chinese-prose", type=Path, help="folder created by chinese_prose_cases.py")
     groups.add_argument("--natural", type=Path, help="folder containing pg11.txt and pg1661.txt")
     groups.add_argument("--independent", action="store_true", help="new holdouts plus the original long control")
     args = parser.parse_args()
@@ -151,6 +200,10 @@ def run():
         from independent_quality_cases import generation_samples
 
         samples = [long_fixture(), *generation_samples()]
+    if args.chinese_prose:
+        from chinese_prose_cases import documents
+
+        samples = documents(args.chinese_prose)
     if args.natural:
         from natural_document_cases import documents
 
@@ -164,6 +217,8 @@ def run():
                           HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", LLM_MAX_CONCURRENCY="1",
                           SINGLE_LLM_CHUNK_LIMIT="6000", LLM_CONTEXT_WINDOW="16384",
                           LLM_OUTPUT_TOKENS="2048")
+        if args.replay_coverage:
+            return replay_coverage(args.replay_coverage, samples)
         from app.services.longtext import map_reduce
 
         with args.output.open("x", encoding="utf8") as out:

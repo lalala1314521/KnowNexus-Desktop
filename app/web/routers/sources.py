@@ -109,6 +109,14 @@ def get_related_sources(source_id: str, limit: int = Query(6, ge=1, le=12)):
     return ok(find_related_sources(source_id, limit=limit))
 
 
+@router.delete("/sources/{source_id}")
+def delete_source(source_id: str):
+    init_db()
+    if not source_repo.trash_source(source_id):
+        raise ApiError("资料不存在或已删除", status=404)
+    return ok({"id": source_id, "deleted": True})
+
+
 @router.post("/sources/{source_id}/archive")
 def archive_source(source_id: str):
     init_db()

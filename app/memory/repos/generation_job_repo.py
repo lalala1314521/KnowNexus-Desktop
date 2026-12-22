@@ -13,6 +13,7 @@ from typing import Any
 
 from app.config import config
 from app.memory.database import get_connection
+from app.memory.generation_runtime import confirmed_exit
 
 PAYLOAD_RETENTION_SECONDS = 24 * 60 * 60
 TERMINAL_RETENTION_SECONDS = 7 * 24 * 60 * 60
@@ -88,12 +89,12 @@ def _finish_expired(
     row: sqlite3.Row,
     now: float,
     runtime_id: str,
-) -> None:
-    """Recognize an expired lease without replaying work or deleting its result."""
+) -> bool:
+    """Resolve a timed-out or abandoned attempt under the caller's write lock."""
 
     status = str(row["status"])
     if status not in {"queued", "running"}:
-        return
+        return False
     expired_queue_deadline = (
         status == "queued"
         and row["deadline_at"] is not None
@@ -105,7 +106,9 @@ def _finish_expired(
         and float(row["lease_expires_at"]) <= now
     )
     if not expired_queue_deadline and not expired_lease:
-        return
+        owner = str(row["runtime_id"] or "")
+        if owner == runtime_id or not confirmed_exit(owner):
+            return False
 
     mapped = conn.execute(
         "SELECT graph_id FROM generation_job_graphs WHERE job_id = ?",
@@ -129,7 +132,7 @@ def _finish_expired(
             "任务在排队等待期间超过允许处理时间，系统不会自动重排",
             1,
         )
-    elif bool(row["cancel_requested"]) and not bool(row["commit_started"]):
+    elif bool(row["cancel_requested"]) and (not bool(row["commit_started"]) or core_saved):
         next_status, error_code, error, retryable = (
             "cancelled",
             "cancelled",
@@ -150,6 +153,13 @@ def _finish_expired(
             "保存阶段中断，当前无法确认脉络是否已写入；为避免重复建图，此任务不可重试，请先核对保存结果。",
             0,
         )
+    elif core_saved:
+        next_status, error_code, error, retryable = (
+            "interrupted",
+            "interrupted",
+            "核心图谱已保存，后处理进程中断，请核验后继续。",
+            0,
+        )
     else:
         next_status, error_code, error, retryable = (
             "interrupted",
@@ -159,7 +169,7 @@ def _finish_expired(
         )
 
     result = None
-    stage = "进程中断"
+    stage = {"timeout": "已超时", "cancelled": "已取消"}.get(next_status, "进程中断")
     if graph_id:
         result = _json_dumps(
             {
@@ -175,7 +185,7 @@ def _finish_expired(
         retryable = 0
     elif error_code == "commit_uncertain":
         stage = "保存状态待核对"
-    conn.execute(
+    changed = conn.execute(
         """UPDATE generation_jobs
            SET status = ?, stage = ?, result_json = COALESCE(?, result_json),
                error = ?, error_code = ?, retryable = ?, owner_token = NULL,
@@ -194,14 +204,37 @@ def _finish_expired(
             now + TERMINAL_RETENTION_SECONDS,
             row["job_id"],
         ),
-    )
+    ).rowcount
+    return changed == 1
+
+
+def recover_interrupted_jobs(*, runtime_id: str, path: str | None = None) -> int:
+    """Reconcile active jobs at startup without loading payloads or scheduling work."""
+    conn = _connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        rows = conn.execute(
+            """SELECT job_id, status, runtime_id, deadline_at, lease_expires_at,
+                      commit_started, save_completed, persisted_graph_id, cancel_requested
+               FROM generation_jobs WHERE status IN ('queued', 'running')"""
+        ).fetchall()
+        recovered = sum(_finish_expired(conn, row, now, runtime_id) for row in rows)
+        conn.commit()
+        return recovered
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _cleanup_expired(conn: sqlite3.Connection, now: float) -> None:
     # Payloads are retained long enough for an explicit retry, then redacted only
     # from non-running records. Results remain available for the full terminal TTL.
     conn.execute(
-        """UPDATE generation_jobs SET payload_json = '{}', updated_at = ?
+        """UPDATE generation_jobs SET payload_json = '{}', updated_at = ?,
+                  title = CASE WHEN kind = 'graph_generation' THEN '' ELSE title END
            WHERE status NOT IN ('queued', 'running')
              AND payload_expires_at <= ? AND payload_json <> '{}'""",
         (now, now),
@@ -212,6 +245,89 @@ def _cleanup_expired(conn: sqlite3.Connection, now: float) -> None:
              AND terminal_expires_at IS NOT NULL AND terminal_expires_at <= ?""",
         (now,),
     )
+
+
+def redact_source_jobs(
+    conn: sqlite3.Connection, *, source_id: str | None, version_ids: list[str], graph_ids: list[str],
+) -> None:
+    """Remove request copies and fence live workers inside the caller's purge transaction.
+
+    Retries clone the request. Walk both directions because an inline request
+    may only acquire a graph identity on a later successful attempt. UNION
+    terminates even for a malformed legacy cycle. Never match by body or title.
+    """
+    versions = [value for value in version_ids if value]
+    graphs = [value for value in graph_ids if value]
+    if not source_id and not versions and not graphs:
+        return
+    matches = conn.execute(
+        """WITH RECURSIVE
+             graphs(id) AS (SELECT value FROM json_each(:graphs)),
+             related(job_id) AS (
+                SELECT job_id FROM generation_jobs
+                 WHERE kind = 'graph_generation' AND (
+                    persisted_graph_id IN (SELECT id FROM graphs)
+                    OR job_id IN (SELECT job_id FROM generation_job_graphs
+                                   WHERE graph_id IN (SELECT id FROM graphs))
+                    OR CASE WHEN json_valid(payload_json) THEN
+                       json_extract(payload_json, '$.source_id') = :source
+                       OR json_extract(payload_json, '$.source_version_id') IN (SELECT value FROM json_each(:versions))
+                    END
+                 )
+                UNION
+                SELECT j.job_id FROM generation_jobs j JOIN related r ON j.retry_of = r.job_id
+                 WHERE j.kind = 'graph_generation'
+                UNION
+                SELECT p.job_id FROM related r JOIN generation_jobs j ON j.job_id = r.job_id
+                  JOIN generation_jobs p ON p.job_id = j.retry_of WHERE p.kind = 'graph_generation'
+             )
+           SELECT job_id, status, commit_started, persisted_graph_id
+           FROM generation_jobs WHERE job_id IN (SELECT job_id FROM related)""",
+        {"source": source_id or None, "versions": _json_dumps(versions), "graphs": _json_dumps(graphs)},
+    ).fetchall()
+    now = time.time()
+    for job_id, status, committing, graph_id in matches:
+        if status in {"queued", "running"}:
+            # Clearing the lease and owner in the same transaction prevents a
+            # worker holding the old payload in memory from saving it again.
+            uncertain = committing and not graph_id
+            conn.execute(
+                """UPDATE generation_jobs SET status = ?, stage = ?, error_code = ?, error = ?,
+                       owner_token = NULL, lease_expires_at = NULL, finished_at = ?, terminal_expires_at = ?
+                   WHERE job_id = ?""",
+                (
+                    "error" if uncertain else "cancelled",
+                    "保存状态待核对" if uncertain else "来源已删除",
+                    "commit_uncertain" if uncertain else "source_deleted",
+                    "来源已删除，保存状态需人工核对" if uncertain else "来源已删除，任务已停止",
+                    now, now + TERMINAL_RETENTION_SECONDS, job_id,
+                ),
+            )
+        conn.execute(
+            """UPDATE generation_jobs SET payload_json = '{}', title = '', retryable = 0,
+                   updated_at = ? WHERE job_id = ?""",
+            (now, job_id),
+        )
+
+
+def _source_unavailable(conn: sqlite3.Connection, kind: str, payload: Any) -> bool:
+    """Check explicit references under the same writer lock as queue admission."""
+    if kind != "graph_generation" or not isinstance(payload, dict):
+        return False
+    source_id, version_id = payload.get("source_id"), payload.get("source_version_id")
+    if not source_id and not version_id:
+        return False
+    if any(item and not isinstance(item, str) for item in (source_id, version_id)):
+        return True
+    if version_id:
+        return conn.execute(
+            """SELECT 1 FROM source_versions v JOIN source_documents d ON d.id = v.source_id
+               WHERE v.id = ? AND d.deleted_at IS NULL AND (? IS NULL OR d.id = ?)""",
+            (version_id, source_id or None, source_id),
+        ).fetchone() is None
+    return conn.execute(
+        "SELECT 1 FROM source_documents WHERE id = ? AND deleted_at IS NULL", (source_id,),
+    ).fetchone() is None
 
 
 def create_job(
@@ -233,6 +349,8 @@ def create_job(
     conn = _connect(path)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if _source_unavailable(conn, kind, payload):
+            raise ValueError("资料或版本已删除或不匹配，无法加入生成队列")
         _cleanup_expired(conn, now)
         conn.execute(
             """INSERT INTO generation_jobs (
@@ -587,6 +705,17 @@ def claim_job(
             )
             conn.commit()
             return None
+        payload = _json_loads(row["payload_json"], {})
+        if not row["commit_started"] and _source_unavailable(conn, row["kind"], payload):
+            conn.execute(
+                """UPDATE generation_jobs SET status = 'error', stage = '来源不可用',
+                       error = '资料或版本已不可用，请恢复资料后重试', error_code = 'source_unavailable',
+                       finished_at = ?, updated_at = ?, terminal_expires_at = ?
+                   WHERE job_id = ? AND status = 'queued'""",
+                (now, now, now + TERMINAL_RETENTION_SECONDS, job_id),
+            )
+            conn.commit()
+            return None
         lease_seconds = max(float(row["timeout_seconds"] or 300.0), 30.0) + DEFAULT_LEASE_GRACE_SECONDS
         changed = conn.execute(
             """UPDATE generation_jobs SET status = 'running', stage = '处理中',
@@ -614,7 +743,7 @@ def claim_job(
             (job_id,),
         ).fetchone()
         mapping_graph_id = str(mapping["graph_id"]) if mapping else None
-        result["payload"] = _json_loads(row["payload_json"], {})
+        result["payload"] = payload
         result["owner_token"] = owner_token
         result["attempt_mode"] = str(attempt_row["mode"]) if attempt_row else "generate"
         result["request_id"] = str(attempt_row["request_id"]) if attempt_row and attempt_row["request_id"] else None
@@ -661,7 +790,8 @@ def get_job(job_id: str, *, runtime_id: str, path: str | None = None) -> dict[st
         ).fetchone()
         manifest = _json_loads(core_row["manifest_json"], {}) if core_row else None
         mapping = conn.execute(
-            "SELECT graph_id FROM generation_job_graphs WHERE job_id = ?",
+            """SELECT m.graph_id, g.source_detached_at FROM generation_job_graphs m
+               JOIN knowledge_graphs g ON g.id = m.graph_id WHERE m.job_id = ?""",
             (job_id,),
         ).fetchone()
         mapped_graph_id = str(mapping["graph_id"]) if mapping else None
@@ -744,6 +874,7 @@ def get_job(job_id: str, *, runtime_id: str, path: str | None = None) -> dict[st
             planned_done = bool(plan_statuses) and all(state == "done" for state in plan_statuses)
         result["resumable"] = bool(
             result["core_saved"]
+            and mapping["source_detached_at"] is None
             and not phase_status_unavailable
             and plan is not None
             and not phase_needs_review
@@ -754,6 +885,8 @@ def get_job(job_id: str, *, runtime_id: str, path: str | None = None) -> dict[st
                 or (isinstance(result.get("result"), dict) and result["result"].get("complete") is False)
             )
         )
+        if mapping and mapping["source_detached_at"] is not None and isinstance(result["result"], dict):
+            result["result"].update(resumable=False, retryable=False)
         return result
     except Exception:
         conn.rollback()
@@ -948,9 +1081,16 @@ def begin_commit(
     stage: str = "正在保存脉络",
     path: str | None = None,
 ) -> bool:
-    now = time.time()
     conn = _connect(path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT kind, payload_json FROM generation_jobs WHERE job_id = ?", (job_id,),
+        ).fetchone()
+        if row is None or _source_unavailable(conn, row["kind"], _json_loads(row["payload_json"], {})):
+            conn.rollback()
+            return False
+        now = time.time()
         cur = conn.execute(
             """UPDATE generation_jobs SET commit_started = 1, stage = ?,
                    progress = MAX(progress, 90), updated_at = ?,
@@ -1209,6 +1349,11 @@ def create_retry(
         if source is None:
             conn.rollback()
             return None, False, "任务不存在或已超过保留期限"
+        if (not source["retryable"] and source["payload_json"] == "{}") or _source_unavailable(
+            conn, source["kind"], _json_loads(source["payload_json"], {}),
+        ):
+            conn.rollback()
+            return None, False, "资料或任务输入已不可用，无法重试"
         existing = conn.execute("SELECT job_id FROM generation_jobs WHERE retry_of = ?", (job_id,)).fetchone()
         if existing:
             conn.commit()
@@ -1402,6 +1547,8 @@ def retry_rejection_reason(job_id: str, *, path: str | None = None) -> str | Non
             return str(row["error"] or "保存阶段已开始，当前任务不可安全重试")
         if float(row["payload_expires_at"] or 0) <= now or row["payload_json"] == "{}":
             return "任务输入已过期，请重新提交生成请求"
+        if _source_unavailable(conn, row["kind"], _json_loads(row["payload_json"], {})):
+            return "资料或版本已不可用，请恢复资料后重试"
         return None
     finally:
         conn.close()

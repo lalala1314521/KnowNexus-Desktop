@@ -1,4 +1,7 @@
-import type { SearchGroup, SearchItem, SearchSnippet } from "../../../types";
+import type { SearchGroup, SearchItem, SearchResponse, SearchSnippet } from "../../../types";
+
+export const SEARCH_PAGE_SIZE = 20;
+export const SEARCH_MAX_OFFSET = 1000;
 
 export type SearchType = SearchGroup["type"];
 
@@ -233,4 +236,96 @@ export function highlightCleanSnippet(
     return [{ text: cleaned, highlighted: false }];
   }
   return sliceSnippetRanges(cleaned, matchedRanges);
+}
+
+/** Count total items returned across all groups in a single search response page. */
+export function countSearchResponseItems(response: SearchResponse | undefined): number {
+  if (!response?.groups) return 0;
+  let count = 0;
+  for (const group of response.groups) {
+    count += group.items.length;
+  }
+  return count;
+}
+
+/**
+ * Compute the next pagination offset for `useInfiniteQuery`.
+ * Stops cleanly when the last page is empty, all reported hits have been fetched,
+ * or the backend offset cap (`SEARCH_MAX_OFFSET`) would be exceeded.
+ */
+export function computeNextSearchOffset(
+  lastPage: SearchResponse | undefined,
+  lastPageOffset: number,
+  maxOffset = SEARCH_MAX_OFFSET,
+): number | undefined {
+  if (!lastPage) return undefined;
+  const pageCount = countSearchResponseItems(lastPage);
+  if (pageCount <= 0) return undefined;
+  const nextOffset = Math.max(0, Math.floor(lastPageOffset)) + pageCount;
+  if (nextOffset >= lastPage.total || nextOffset > maxOffset) {
+    return undefined;
+  }
+  return nextOffset;
+}
+
+/** Remaining unloaded hits for UI display ("剩余 N 条"). */
+export function computeRemainingSearchCount(total: number, loadedCount: number): number {
+  if (!Number.isFinite(total) || !Number.isFinite(loadedCount)) return 0;
+  return Math.max(0, Math.floor(total) - Math.max(0, Math.floor(loadedCount)));
+}
+
+/**
+ * Merge paginated `SearchResponse` slices into a single response object while
+ * preserving canonical group order and deduplicating items by `(type, id)`.
+ */
+export function mergeSearchPages(
+  pages: ReadonlyArray<SearchResponse> | undefined,
+): SearchResponse | undefined {
+  if (!pages || pages.length === 0) return undefined;
+  if (pages.length === 1) return pages[0];
+
+  const latest = pages[pages.length - 1];
+  const groupOrder: SearchType[] = [];
+  const itemsByType = new Map<SearchType, SearchItem[]>();
+  const seenIdsByType = new Map<SearchType, Set<string>>();
+
+  for (const page of pages) {
+    for (const group of page.groups) {
+      let bucket = itemsByType.get(group.type);
+      let seen = seenIdsByType.get(group.type);
+      if (!bucket || !seen) {
+        bucket = [];
+        seen = new Set<string>();
+        itemsByType.set(group.type, bucket);
+        seenIdsByType.set(group.type, seen);
+        groupOrder.push(group.type);
+      }
+      for (const item of group.items) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        bucket.push(item);
+      }
+    }
+  }
+
+  const orderedTypes = SEARCH_TYPE_ORDER.filter((type) => itemsByType.has(type));
+  for (const type of groupOrder) {
+    if (!orderedTypes.includes(type)) orderedTypes.push(type);
+  }
+
+  const mergedGroups: SearchGroup[] = orderedTypes.map((type) => ({
+    type,
+    items: itemsByType.get(type) ?? [],
+  }));
+
+  return {
+    query: latest.query,
+    took_ms: pages[0].took_ms,
+    total: latest.total,
+    counts: latest.counts,
+    degraded: pages.some((page) => page.degraded),
+    scan_mode: latest.scan_mode,
+    indexing_count: latest.indexing_count,
+    groups: mergedGroups,
+  };
 }

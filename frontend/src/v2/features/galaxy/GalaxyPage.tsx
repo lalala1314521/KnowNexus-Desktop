@@ -3,7 +3,6 @@ import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   ArrowRight,
-  ChevronDown,
   ChevronUp,
   Crosshair,
   ExternalLink,
@@ -11,6 +10,7 @@ import {
   Loader2,
   Maximize2,
   Minus,
+  MoreHorizontal,
   Network,
   Pause,
   Play,
@@ -19,6 +19,7 @@ import {
   RotateCcw,
   Route as RouteIcon,
   Search,
+  SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
@@ -26,16 +27,32 @@ import { api } from "../../../api";
 import type { Concept } from "../../../types";
 import { useConceptDetailQuery, useGalaxyQuery, useSourcesQuery } from "../../api/queries";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
+import { LiquidGlassDock } from "../../components/tactile";
 import { Badge, type BadgeVariant } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "../../components/ui/DropdownMenu";
 import { GalaxyEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { CompactSelect } from "../../components/ui/Select";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
+import { cleanKnowledgeNodePreview } from "../../lib/boardOverlayUtils";
 import { cn } from "../../lib/cn";
-import { errorMessage, extractSourceDisplayMeta, formatShortDate, relationTypeLabel } from "../../lib/format";
+import {
+  cleanPlainSummary,
+  errorMessage,
+  extractSourceDisplayMeta,
+  formatShortDate,
+  relationTypeLabel,
+} from "../../lib/format";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import { extractObjectEmbeds } from "../../lib/noteSyntax";
 import { useBoardStore } from "../../stores/boardStore";
@@ -48,6 +65,56 @@ import {
   type ConceptInsightTier,
   type GalaxyCanvasHandle,
 } from "./GalaxySigmaCanvas";
+
+type ConceptWithOptionalSources = Concept & {
+  source_count?: number | null;
+  sources?: ReadonlyArray<unknown> | null;
+  source_ids?: ReadonlyArray<string> | null;
+};
+
+function resolveConceptSourceCount(concept: Concept): number | null {
+  const extended = concept as ConceptWithOptionalSources;
+  if (typeof extended.source_count === "number" && Number.isFinite(extended.source_count)) {
+    return extended.source_count;
+  }
+  if (Array.isArray(extended.source_ids)) {
+    return new Set(extended.source_ids.filter(Boolean)).size;
+  }
+  if (Array.isArray(extended.sources)) {
+    return extended.sources.length;
+  }
+  return null;
+}
+
+function cleanConceptCopy(raw?: string | null): string {
+  if (!raw) return "";
+  const cleaned = cleanKnowledgeNodePreview(cleanPlainSummary(raw));
+  if (!cleaned) return "";
+  return cleaned
+    .replace(/(?:关系)?命题\s*claim-[\w-]+[^。；;]*[。；;\s]*/giu, "")
+    .replace(/\bclaim-\d+\b/giu, "")
+    .replace(/^[\s;；，,。:：·-]+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function buildConceptFallbackSubtitle(input: {
+  communityLabel?: string | null;
+  canonicalLabel: string;
+  degree: number;
+  sourceCount: number | null;
+}): string {
+  const parts: string[] = [];
+  const label = (input.communityLabel || "").trim();
+  if (label && label.toLowerCase() !== input.canonicalLabel.trim().toLowerCase()) {
+    parts.push(label);
+  }
+  if (input.sourceCount != null && input.sourceCount >= 2) {
+    parts.push(`跨 ${input.sourceCount} 篇资料`);
+  }
+  parts.push(input.degree > 0 ? `关联 ${input.degree} 个概念` : "待建立概念关联");
+  return parts.join(" · ");
+}
 
 interface ConceptInsightPresentation {
   tier: ConceptInsightTier;
@@ -71,7 +138,8 @@ function describeConceptInsight(input: {
 }): ConceptInsightPresentation {
   const { mentionCount, sourceCount, degree, noteCiteCount, inCuratedBoard } = input;
   const isSettled = noteCiteCount > 0 || inCuratedBoard;
-  const isCrossSourceHub = (sourceCount ?? mentionCount) >= 2 || degree >= 3;
+  const isConfirmedCrossSource = sourceCount !== null && sourceCount >= 2;
+  const isHighDegree = degree >= 3;
 
   if (isSettled) {
     const hintText =
@@ -94,18 +162,36 @@ function describeConceptInsight(input: {
     };
   }
 
-  if (isCrossSourceHub) {
+  if (isConfirmedCrossSource) {
     return {
       tier: "hub",
-      badgeLabel: "跨资料枢纽·待整理",
-      shortLabel: "待整理",
-      badgeVariant: "warning",
+      badgeLabel: "跨资料枢纽",
+      shortLabel: "跨资料",
+      badgeVariant: "warm",
       mentionCount,
       sourceCount,
       degree,
       noteCiteCount,
       inCuratedBoard,
-      hintText: "跨多处脉络高频出现，建议通过随记双链或线索白板系统沉淀。",
+      hintText: `已在 ${sourceCount} 篇资料中交汇出现，建议通过随记双链或线索白板系统沉淀。`,
+    };
+  }
+
+  if (isHighDegree) {
+    return {
+      tier: "collected",
+      badgeLabel: "高频关联概念",
+      shortLabel: "高频关联",
+      badgeVariant: "neutral",
+      mentionCount,
+      sourceCount,
+      degree,
+      noteCiteCount,
+      inCuratedBoard,
+      hintText:
+        sourceCount === 1
+          ? "在当前资料中与多个概念高频关联，可结合随记双链或白板进一步梳理。"
+          : "在星图中与多个概念高频关联，可点击查看具体出处或结合伴读梳理脉络。",
     };
   }
 
@@ -149,7 +235,8 @@ export default function GalaxyPage() {
   const [timelapseScrubbing, setTimelapseScrubbing] = useState(false);
   const [query, setQuery] = useState("");
   const [viewMode, setViewMode] = useState<"canvas" | "list">("canvas");
-  const [legendExpanded, setLegendExpanded] = useState(true);
+  const [listScrolled, setListScrolled] = useState(false);
+  const [legendExpanded, setLegendExpanded] = useState(false);
   const [communities, setCommunities] = useState<CommunitySummary[]>([]);
   const [conceptCommunityMap, setConceptCommunityMap] = useState<
     Record<string, { id: string; label: string; color: string }>
@@ -243,7 +330,7 @@ export default function GalaxyPage() {
     for (const c of concepts) {
       const info = describeConceptInsight({
         mentionCount: c.mention_count ?? 1,
-        sourceCount: null,
+        sourceCount: resolveConceptSourceCount(c),
         degree: degreeByConceptId.get(c.id) ?? 0,
         noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
         inCuratedBoard:
@@ -362,7 +449,7 @@ export default function GalaxyPage() {
     const distinctSources =
       mentions.length > 0
         ? new Set(mentions.map((m) => m.source_id || m.graph_id)).size
-        : null;
+        : resolveConceptSourceCount(selectedConcept);
     const inCuratedBoard =
       boardCitedConceptIds.has(selectedConcept.id) ||
       Boolean(selectedConcept.source_graph_id && curatedGraphIds.has(selectedConcept.source_graph_id)) ||
@@ -400,7 +487,7 @@ export default function GalaxyPage() {
       if (!needle) return true;
       return (
         c.canonical_label.toLowerCase().includes(needle) ||
-        (c.summary || c.description || "").toLowerCase().includes(needle)
+        cleanConceptCopy(c.summary || c.description).toLowerCase().includes(needle)
       );
     });
   }, [concepts, conceptCommunityMap, connectedConceptIds, domainFilter, effectiveHideIsolated, query]);
@@ -486,6 +573,7 @@ export default function GalaxyPage() {
       <div className="flex flex-col h-full min-h-0 overflow-hidden bg-[var(--bg-app)]">
         <DesktopPageHeader
           title="概念星图"
+          scrolled={viewMode === "list" && listScrolled}
           subtitle={
             concepts.length > 0
               ? effectiveHideIsolated
@@ -509,26 +597,6 @@ export default function GalaxyPage() {
           actions={
             concepts.length > 0 ? (
               <>
-                {connectedCount > 0 && isolatedCount > 0 ? (
-                  <Button
-                    size="sm"
-                    variant={effectiveHideIsolated ? "secondary" : "ghost"}
-                    onClick={() => {
-                      setHideIsolated((prev) => {
-                        const next = !prev;
-                        if (next && domainFilter.startsWith("isolated-")) {
-                          setDomainFilter("all");
-                        }
-                        return next;
-                      });
-                    }}
-                  >
-                    <Network className="h-3.5 w-3.5" />
-                    {effectiveHideIsolated
-                      ? `显示待连线 (+${isolatedCount})`
-                      : "仅看关联网络"}
-                  </Button>
-                ) : null}
                 <Popover open={pathOpen} onOpenChange={setPathOpen}>
                   <PopoverTrigger asChild>
                     <Button
@@ -639,6 +707,81 @@ export default function GalaxyPage() {
                     生长回放
                   </Button>
                 ) : null}
+
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      aria-label="更多星图选项"
+                      title="更多星图选项"
+                      className="relative"
+                    >
+                      <MoreHorizontal className="h-4 w-4" />
+                      {effectiveHideIsolated ? (
+                        <span
+                          aria-hidden="true"
+                          className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
+                        />
+                      ) : null}
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-52">
+                    <DropdownMenuLabel>视图与筛选</DropdownMenuLabel>
+                    {connectedCount > 0 && isolatedCount > 0 ? (
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          setHideIsolated((prev) => {
+                            const next = !prev;
+                            if (next && domainFilter.startsWith("isolated-")) {
+                              setDomainFilter("all");
+                            }
+                            return next;
+                          });
+                        }}
+                      >
+                        <Network className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                        <span>
+                          {effectiveHideIsolated
+                            ? `显示待连线 (+${isolatedCount})`
+                            : "仅看关联网络"}
+                        </span>
+                      </DropdownMenuItem>
+                    ) : null}
+                    {viewMode === "canvas" ? (
+                      <DropdownMenuItem onSelect={() => setLegendExpanded((v) => !v)}>
+                        <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0" />
+                        <span>{legendExpanded ? "收起星域图例" : "展开星域图例与筛选"}</span>
+                      </DropdownMenuItem>
+                    ) : null}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>数据维护</DropdownMenuLabel>
+                    <DropdownMenuItem
+                      disabled={refreshingDomains}
+                      onSelect={() => void handleRefreshDomains()}
+                    >
+                      <Sparkles
+                        className={cn(
+                          "h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0",
+                          refreshingDomains && "animate-spin",
+                        )}
+                      />
+                      <span>刷新领域聚类</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={isFetching}
+                      onSelect={() => void refetch()}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          "h-3.5 w-3.5 text-[var(--ink-secondary)] shrink-0",
+                          isFetching && "animate-spin",
+                        )}
+                      />
+                      <span>重新加载星图</span>
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </>
             ) : undefined
           }
@@ -730,123 +873,167 @@ export default function GalaxyPage() {
                 />
               </div>
             ) : viewMode === "list" ? (
-              <div className="h-full overflow-y-auto py-6 px-4 sm:px-8 max-w-4xl mx-auto space-y-3">
-            <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
-              <label className="relative flex-1 min-w-44">
-                <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="筛选列表中的概念或摘要…"
-                  aria-label="筛选星图概念列表"
-                  className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-                {query ? (
-                  <button
-                    type="button"
-                    aria-label="清空搜索"
-                    onClick={() => setQuery("")}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                ) : null}
-              </label>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {communities.length > 0 ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setDomainFilter("all")}
-                      className={cn(
-                        "px-2.5 py-1 rounded-full text-xs border transition-colors",
-                        domainFilter === "all"
-                          ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-surface)] font-medium"
-                          : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                      )}
-                    >
-                      全部 {concepts.length}
-                    </button>
-                    {communities.slice(0, 6).map((comm) => {
-                      const active = domainFilter === comm.id;
-                      return (
+              <div
+                className="h-full overflow-y-auto"
+                onScroll={(ev) => {
+                  const next = ev.currentTarget.scrollTop > 8;
+                  setListScrolled((prev) => (prev === next ? prev : next));
+                }}
+              >
+                <div className="max-w-6xl mx-auto py-6 px-4 sm:px-8 space-y-4">
+                  <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
+                    <label className="relative flex-1 min-w-44">
+                      <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder="筛选列表中的概念或摘要…"
+                        aria-label="筛选星图概念列表"
+                        className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                      {query ? (
                         <button
-                          key={comm.id}
                           type="button"
-                          onClick={() => setDomainFilter(active ? "all" : comm.id)}
-                          className={cn(
-                            "inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs border transition-colors max-w-36",
-                            active
-                              ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
-                              : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                          )}
+                          aria-label="清空搜索"
+                          onClick={() => setQuery("")}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                         >
-                          <i
-                            className="h-2 w-2 rounded-full shrink-0"
-                            style={{ backgroundColor: comm.color }}
-                          />
-                          <span className="truncate">{comm.label}</span>
+                          <X className="h-3 w-3" />
                         </button>
-                      );
-                    })}
-                  </>
-                ) : null}
-                <span className="text-xs text-[var(--ink-muted)] tabular-nums pl-1">
-                  共 {filteredConcepts.length} 项
-                </span>
-              </div>
-            </div>
+                      ) : null}
+                    </label>
 
-            <div className="v2-paper-card rounded-2xl divide-y divide-[var(--border-default)] overflow-hidden">
-              {filteredConcepts.length === 0 ? (
-                <div className="px-5 py-10 text-center text-xs text-[var(--ink-muted)]">
-                  没有匹配当前筛选条件的概念，可清空搜索或切回「全部」。
-                </div>
-              ) : (
-                filteredConcepts.map((c) => {
-                  const active = c.id === selectedId;
-                  const insight = describeConceptInsight({
-                    mentionCount: c.mention_count ?? 1,
-                    sourceCount: null,
-                    degree: degreeByConceptId.get(c.id) ?? 0,
-                    noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
-                    inCuratedBoard:
-                      boardCitedConceptIds.has(c.id) ||
-                      Boolean(c.source_graph_id && curatedGraphIds.has(c.source_graph_id)),
-                  });
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => selectConcept(c)}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {communities.length > 0 ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setDomainFilter("all")}
+                            className={cn(
+                              "px-2.5 py-1 rounded-full text-xs border transition-colors",
+                              domainFilter === "all"
+                                ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-surface)] font-medium"
+                                : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                            )}
+                          >
+                            全部 {concepts.length}
+                          </button>
+                          {communities.slice(0, 6).map((comm) => {
+                            const active = domainFilter === comm.id;
+                            return (
+                              <button
+                                key={comm.id}
+                                type="button"
+                                onClick={() => setDomainFilter(active ? "all" : comm.id)}
+                                className={cn(
+                                  "inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs border transition-colors max-w-36",
+                                  active
+                                    ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
+                                    : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                                )}
+                              >
+                                <i
+                                  className="h-2 w-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: comm.color }}
+                                />
+                                <span className="truncate">{comm.label}</span>
+                              </button>
+                            );
+                          })}
+                        </>
+                      ) : null}
+                      <span className="text-xs text-[var(--ink-muted)] tabular-nums pl-1">
+                        共 {filteredConcepts.length} 项
+                      </span>
+                    </div>
+                  </div>
+
+                  {filteredConcepts.length === 0 ? (
+                    <div className="v2-paper-card rounded-2xl px-5 py-10 text-center text-xs text-[var(--ink-muted)]">
+                      没有匹配当前筛选条件的概念，可清空搜索或切回「全部」。
+                    </div>
+                  ) : (
+                    <div
                       className={cn(
-                        "w-full text-left px-5 py-3 flex items-center justify-between gap-3 transition-colors",
-                        active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-subtle)]",
+                        "grid grid-cols-1 gap-2.5",
+                        selectedConcept ? "2xl:grid-cols-2" : "lg:grid-cols-2",
                       )}
                     >
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
-                          {c.canonical_label}
-                        </p>
-                        {c.summary || c.description ? (
-                          <p className="mt-0.5 text-xs text-[var(--ink-secondary)] line-clamp-1">
-                            {c.summary || c.description}
-                          </p>
-                        ) : null}
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <Badge variant={insight.badgeVariant}>{insight.badgeLabel}</Badge>
-                        <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-                          {insight.degree} 连线 · {insight.mentionCount} 次出现
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
+                      {filteredConcepts.map((c) => {
+                        const active = c.id === selectedId;
+                        const degree = degreeByConceptId.get(c.id) ?? 0;
+                        const sourceCount = resolveConceptSourceCount(c);
+                        const community = conceptCommunityMap[c.id];
+                        const communityLabel =
+                          community?.label ||
+                          c.source_graph_title ||
+                          (c.domain_id ? domainNameById.get(c.domain_id) : undefined) ||
+                          null;
+                        const insight = describeConceptInsight({
+                          mentionCount: c.mention_count ?? 1,
+                          sourceCount,
+                          degree,
+                          noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
+                          inCuratedBoard:
+                            boardCitedConceptIds.has(c.id) ||
+                            Boolean(c.source_graph_id && curatedGraphIds.has(c.source_graph_id)),
+                        });
+                        const cleanedSummary = cleanConceptCopy(c.summary || c.description);
+                        const subtitle =
+                          cleanedSummary ||
+                          buildConceptFallbackSubtitle({
+                            communityLabel,
+                            canonicalLabel: c.canonical_label,
+                            degree,
+                            sourceCount,
+                          });
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => selectConcept(c)}
+                            className={cn(
+                              "v2-paper-card w-full text-left rounded-xl px-4 py-3.5 flex flex-col justify-between gap-2 transition-colors border",
+                              active
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                : "border-[var(--border-default)] hover:bg-[var(--bg-subtle)]",
+                            )}
+                          >
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="min-w-0 flex items-center gap-2">
+                                {community ? (
+                                  <i
+                                    aria-hidden="true"
+                                    className="h-2 w-2 rotate-45 shrink-0"
+                                    style={{ backgroundColor: community.color }}
+                                  />
+                                ) : null}
+                                <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
+                                  {c.canonical_label}
+                                </p>
+                              </div>
+                              <Badge variant={insight.badgeVariant} className="shrink-0">
+                                {insight.badgeLabel}
+                              </Badge>
+                            </div>
+                            <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
+                              {subtitle}
+                            </p>
+                            <div className="flex items-center justify-between gap-2 pt-0.5 text-xs text-[var(--ink-muted)]">
+                              <span className="truncate">
+                                {cleanedSummary && communityLabel ? communityLabel : "\u00A0"}
+                              </span>
+                              <span className="tabular-nums shrink-0">
+                                {insight.degree} 连线 · {insight.mentionCount} 次出现
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
         ) : (
           <GalaxySigmaCanvas
             ref={canvasRef}
@@ -869,64 +1056,137 @@ export default function GalaxyPage() {
           />
         )}
 
-        {/* Top-Right Floating Editorial Observatory Legend & Search Card (Canvas Mode Only) */}
+        {/* Top-Right Compact Optical Observatory Search & On-Demand Legend (Canvas Mode Only) */}
         {concepts.length > 0 && viewMode === "canvas" ? (
           <aside
             aria-label="星图图例与搜索"
-            className="absolute top-3 right-3 z-10 w-64 sm:w-72 v2-glass-bar rounded-2xl text-[var(--ink-primary)] overflow-hidden"
+            className={cn(
+              "absolute top-3.5 right-3.5 z-10 text-[var(--ink-primary)] transition-[width] duration-200",
+              legendExpanded ? "w-64 sm:w-72" : "w-56 sm:w-64",
+            )}
             style={{
               maxWidth: "calc(100vw - 1.75rem)",
             }}
           >
-            {/* Editorial Legend Header */}
-            <div className="px-3.5 py-2.5 flex items-center justify-between border-b border-[var(--border-default)]">
-              <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
-                星图概览
-              </span>
-              <div className="flex items-center gap-0.5">
-                <SimpleTooltip label="刷新领域聚类" side="bottom">
-                  <button
-                    type="button"
-                    aria-label="刷新领域聚类"
-                    disabled={refreshingDomains}
-                    onClick={() => void handleRefreshDomains()}
-                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    <Sparkles className={cn("h-3.5 w-3.5", refreshingDomains && "animate-spin")} />
-                  </button>
-                </SimpleTooltip>
-                <SimpleTooltip label="重新加载" side="bottom">
-                  <button
-                    type="button"
-                    aria-label="重新加载星图"
-                    disabled={isFetching}
-                    onClick={() => void refetch()}
-                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
-                  </button>
-                </SimpleTooltip>
-                <SimpleTooltip label={legendExpanded ? "折叠图例" : "展开图例"} side="bottom">
-                  <button
-                    type="button"
-                    aria-label={legendExpanded ? "折叠图例" : "展开图例"}
-                    onClick={() => setLegendExpanded((v) => !v)}
-                    className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    {legendExpanded ? (
-                      <ChevronUp className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                </SimpleTooltip>
-              </div>
+            {/* Always-Ready Frosted Search & Filter Trigger Pill */}
+            <div
+              data-glass-container="true"
+              className="v2-glass-bar rounded-full w-full h-9 px-2.5 flex items-center gap-1.5"
+            >
+              <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索概念节点…"
+                aria-label="搜索星图概念"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              />
+              {query ? (
+                <button
+                  type="button"
+                  aria-label="清空搜索"
+                  onClick={() => setQuery("")}
+                  className="kn-liquid-btn h-6 w-6 p-0 shrink-0"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              ) : null}
+              <span className="kn-liquid-divider h-4" aria-hidden="true" />
+              <SimpleTooltip label={legendExpanded ? "收起星域图例与筛选" : "展开星域图例与筛选"} side="bottom">
+                <button
+                  type="button"
+                  aria-label={legendExpanded ? "折叠图例" : "展开图例"}
+                  aria-expanded={legendExpanded}
+                  data-active={
+                    legendExpanded ||
+                    domainFilter !== "all" ||
+                    edgeKindFilter !== "all" ||
+                    effectiveHideIsolated
+                      ? "true"
+                      : "false"
+                  }
+                  onClick={() => setLegendExpanded((v) => !v)}
+                  className="kn-liquid-btn h-7 w-7 p-0 relative shrink-0"
+                >
+                  {legendExpanded ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                  )}
+                  {!legendExpanded &&
+                  (domainFilter !== "all" || edgeKindFilter !== "all" || effectiveHideIsolated) ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
+                    />
+                  ) : null}
+                </button>
+              </SimpleTooltip>
             </div>
 
+            {/* Instant Search Dropdown (Works even while legend stays collapsed) */}
+            {searchMatches.length > 0 ? (
+              <ul
+                data-glass-container="true"
+                className="mt-1.5 v2-glass-surface rounded-2xl divide-y divide-[var(--border-default)] max-h-44 overflow-y-auto p-1"
+              >
+                {searchMatches.map((c) => (
+                  <li key={c.id}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        selectConcept(c);
+                        setQuery("");
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] flex items-center justify-between gap-2 transition-colors"
+                    >
+                      <span className="truncate">{c.canonical_label}</span>
+                      <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
+                        {c.mention_count ?? 0}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+
+            {/* Collapsible Frosted Observatory Legend & Filters */}
             {legendExpanded ? (
-              <div className="p-3.5 space-y-3 text-xs">
+              <div
+                data-glass-container="true"
+                className="mt-2 v2-glass-surface rounded-2xl p-3.5 space-y-3 text-xs v2-spotlight-enter"
+              >
                 {/* Graph Summary */}
                 <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="reader-serif text-xs font-semibold text-[var(--ink-primary)]">
+                      星图概览
+                    </span>
+                    <div className="flex items-center gap-0.5">
+                      <SimpleTooltip label="刷新领域聚类" side="bottom">
+                        <button
+                          type="button"
+                          aria-label="刷新领域聚类"
+                          disabled={refreshingDomains}
+                          onClick={() => void handleRefreshDomains()}
+                          className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <Sparkles className={cn("h-3.5 w-3.5", refreshingDomains && "animate-spin")} />
+                        </button>
+                      </SimpleTooltip>
+                      <SimpleTooltip label="重新加载" side="bottom">
+                        <button
+                          type="button"
+                          aria-label="重新加载星图"
+                          disabled={isFetching}
+                          onClick={() => void refetch()}
+                          className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
+                        </button>
+                      </SimpleTooltip>
+                    </div>
+                  </div>
                   <p className="text-xs leading-relaxed text-[var(--ink-secondary)] tabular-nums">
                     共 <strong className="text-[var(--ink-primary)] font-semibold">{visibleConceptCount}</strong> 颗概念星辰、{" "}
                     <strong className="text-[var(--ink-primary)] font-semibold">{links.length}</strong> 条脉络连线与{" "}
@@ -961,31 +1221,19 @@ export default function GalaxyPage() {
                   <p className="text-xs font-medium text-[var(--ink-muted)]">
                     星域与状态图例
                   </p>
-                  <div className="flex items-start gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="mt-1 inline-block h-3 w-3 rotate-45 border-2 border-[var(--ink-primary)] bg-transparent shrink-0"
-                    />
-                    <div className="leading-snug space-y-1">
-                      <p className="font-medium text-[var(--ink-primary)]">概念</p>
-                      <p className="text-xs text-[var(--ink-muted)]">
-                        矿石色：领域 · 大小：连接度与出现频次
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2 pt-0.5 text-xs text-[var(--ink-secondary)]">
-                        <span className="inline-flex items-center gap-1">
-                          <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--warn)] inline-block" />
-                          跨资料枢纽
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--ok)] inline-block" />
-                          已沉淀
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <i className="h-2.5 w-2.5 rotate-45 border border-[var(--border-strong)] inline-block" />
-                          已收录
-                        </span>
-                      </div>
-                    </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                    <span className="inline-flex items-center gap-1">
+                      <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--warn)] inline-block" />
+                      跨资料枢纽
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <i className="h-2.5 w-2.5 rotate-45 border-2 border-[var(--ok)] inline-block" />
+                      已沉淀
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <i className="h-2.5 w-2.5 rotate-45 border border-[var(--border-strong)] inline-block" />
+                      已收录
+                    </span>
                   </div>
 
                   {communities.length > 0 ? (
@@ -1081,60 +1329,14 @@ export default function GalaxyPage() {
                     <span>A 与 B 关联 / 跨篇共现</span>
                   </button>
                 </div>
-
-                {/* Search Input */}
-                <div className="pt-2 border-t border-[var(--border-default)] space-y-1.5">
-                  <label className="relative block">
-                    <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      value={query}
-                      onChange={(e) => setQuery(e.target.value)}
-                      placeholder="搜索概念…"
-                      aria-label="搜索星图概念"
-                      className="w-full h-8 pl-8 pr-7 rounded-lg bg-[var(--bg-app)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-                    />
-                    {query ? (
-                      <button
-                        type="button"
-                        aria-label="清空搜索"
-                        onClick={() => setQuery("")}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    ) : null}
-                  </label>
-
-                  {searchMatches.length > 0 ? (
-                    <ul className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] divide-y divide-[var(--border-default)] max-h-40 overflow-y-auto">
-                      {searchMatches.map((c) => (
-                        <li key={c.id}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              selectConcept(c);
-                              setQuery("");
-                            }}
-                            className="w-full text-left px-2.5 py-1.5 text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] flex items-center justify-between gap-2"
-                          >
-                            <span className="truncate">{c.canonical_label}</span>
-                            <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
-                              {c.mention_count ?? 0}
-                            </span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </div>
               </div>
             ) : null}
           </aside>
         ) : null}
 
-        {/* Top-Center Active View Scope Indicator (Full Galaxy / Ego Neighborhood / Path / Timelapse) */}
+        {/* Top-Center Optical Lens Scope Capsule (Full Galaxy / Ego Neighborhood / Path / Timelapse) */}
         {concepts.length > 0 && viewMode === "canvas" ? (
-          <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-10 hidden sm:flex justify-center px-3">
+          <div className="pointer-events-none absolute top-3.5 left-1/2 -translate-x-1/2 z-10 hidden sm:flex justify-center px-3">
             {(() => {
               const activeDomainObj =
                 domainFilter !== "all" ? communities.find((c) => c.id === domainFilter) : null;
@@ -1155,8 +1357,9 @@ export default function GalaxyPage() {
               return (
                 <div
                   aria-label="星图当前视角"
+                  data-glass-container="true"
                   className={cn(
-                    "pointer-events-auto v2-glass-bar inline-flex items-center gap-2 h-8 px-3 rounded-full text-xs shadow-xs",
+                    "pointer-events-auto v2-glass-bar rounded-full inline-flex items-center h-8 px-3.5 gap-2 text-xs",
                     isNarrowed ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]",
                   )}
                 >
@@ -1173,21 +1376,24 @@ export default function GalaxyPage() {
                   />
                   <span className="max-w-64 truncate font-medium tabular-nums">{scopeLabel}</span>
                   {isNarrowed ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTimelapseActive(false);
-                        setTimelapsePlaying(false);
-                        setTimelapseScrubbing(false);
-                        setPathResult(null);
-                        selectConcept(null);
-                        setDomainFilter("all");
-                        canvasRef.current?.fit();
-                      }}
-                      className="pl-1.5 border-l border-[var(--border-default)] text-[11px] font-medium text-[var(--accent)] hover:underline shrink-0"
-                    >
-                      返回全库
-                    </button>
+                    <>
+                      <span className="kn-liquid-divider h-3.5" aria-hidden="true" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTimelapseActive(false);
+                          setTimelapsePlaying(false);
+                          setTimelapseScrubbing(false);
+                          setPathResult(null);
+                          selectConcept(null);
+                          setDomainFilter("all");
+                          canvasRef.current?.fit();
+                        }}
+                        className="text-xs font-semibold text-[var(--accent)] hover:underline shrink-0"
+                      >
+                        返回全库
+                      </button>
+                    </>
                   ) : null}
                 </div>
               );
@@ -1195,110 +1401,132 @@ export default function GalaxyPage() {
           </div>
         ) : null}
 
-        {/* Bottom-Center Cinematic Growth Replay Dock */}
+        {/* Bottom-Center Astronomical Lens Growth Replay Dock (LiquidGlassDock + Vernier Track) */}
         {timelapseActive && viewMode === "canvas" && chronologicalConcepts.length > 0 ? (
-          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-full max-w-md sm:max-w-xl px-3 pointer-events-none">
-            <div className="pointer-events-auto v2-glass-bar rounded-2xl px-4 py-3 space-y-2.5 shadow-lg v2-spotlight-enter">
-              {/* Cinematic Real-Time Subtitle */}
-              {latestLitConcept ? (
-                <div
-                  aria-live="polite"
-                  className="flex items-center justify-between gap-3 border-b border-[var(--border-default)] pb-2"
+          <div
+            style={{ maxWidth: "calc(100% - 2rem)" }}
+            className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2 v2-spotlight-enter"
+          >
+            {/* Slim Floating Real-Time Starlight Caption */}
+            {latestLitConcept ? (
+              <div
+                aria-live="polite"
+                data-glass-container="true"
+                className="pointer-events-auto v2-glass-bar rounded-full inline-flex items-center h-7 px-3 gap-2 text-xs max-w-full"
+              >
+                <Sparkles
+                  className={cn(
+                    "h-3 w-3 shrink-0",
+                    timelapsePlaying && "v2-star-twinkle",
+                  )}
+                  style={{ color: latestLitCommunity?.color ?? "var(--warm)" }}
+                />
+                <span className="font-medium text-[var(--warm)] shrink-0">
+                  {safeTimelapseStep >= chronologicalConcepts.length && !timelapsePlaying
+                    ? "星图已点亮"
+                    : "刚刚点亮"}
+                </span>
+                <SimpleTooltip
+                  label={`定位并查看「${latestLitConcept.canonical_label}」`}
+                  side="top"
                 >
-                  <div className="min-w-0 flex items-center gap-2">
-                    <Sparkles
-                      className={cn(
-                        "h-3.5 w-3.5 shrink-0",
-                        timelapsePlaying && "v2-star-twinkle",
-                      )}
-                      style={{ color: latestLitCommunity?.color ?? "var(--warm)" }}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTimelapseActive(false);
+                      setTimelapsePlaying(false);
+                      selectConcept(latestLitConcept);
+                    }}
+                    className="reader-serif text-xs font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)] truncate max-w-44 sm:max-w-60 transition-colors"
+                  >
+                    「{latestLitConcept.canonical_label}」
+                  </button>
+                </SimpleTooltip>
+                {latestLitCommunity ? (
+                  <span className="hidden sm:inline-flex items-center gap-1 text-xs text-[var(--ink-secondary)] shrink-0 max-w-28">
+                    <i
+                      className="h-1.5 w-1.5 rotate-45 shrink-0"
+                      style={{ backgroundColor: latestLitCommunity.color }}
                     />
-                    <div className="min-w-0 flex items-center gap-1.5">
-                      <span className="text-xs font-medium text-[var(--warm)] shrink-0">
-                        {safeTimelapseStep >= chronologicalConcepts.length && !timelapsePlaying
-                          ? "星图已点亮"
-                          : "刚刚点亮"}
-                      </span>
-                      <span className="text-xs text-[var(--ink-muted)] shrink-0" aria-hidden="true">
-                        ·
-                      </span>
-                      <SimpleTooltip
-                        label={`定位并查看「${latestLitConcept.canonical_label}」`}
-                        side="top"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setTimelapseActive(false);
-                            setTimelapsePlaying(false);
-                            selectConcept(latestLitConcept);
-                          }}
-                          className="reader-serif text-sm font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)] truncate transition-colors"
-                        >
-                          「{latestLitConcept.canonical_label}」
-                        </button>
-                      </SimpleTooltip>
-                      {latestLitCommunity ? (
-                        <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-xs text-[var(--ink-secondary)] shrink-0 max-w-32">
-                          <i
-                            className="h-1.5 w-1.5 rotate-45 shrink-0"
-                            style={{ backgroundColor: latestLitCommunity.color }}
-                          />
-                          <span className="truncate">{latestLitCommunity.label}</span>
-                        </span>
-                      ) : null}
-                      {(latestLitConcept as Concept & { created_at?: string }).created_at ? (
-                        <span className="hidden md:inline text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
-                          {formatShortDate((latestLitConcept as Concept & { created_at?: string }).created_at)}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                  <span className="text-xs font-medium text-[var(--ink-secondary)] tabular-nums shrink-0">
-                    {safeTimelapseStep} / {chronologicalConcepts.length} 颗星辰
+                    <span className="truncate">{latestLitCommunity.label}</span>
                   </span>
-                </div>
-              ) : null}
+                ) : null}
+                {(latestLitConcept as Concept & { created_at?: string }).created_at ? (
+                  <span className="hidden md:inline text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
+                    {formatShortDate((latestLitConcept as Concept & { created_at?: string }).created_at)}
+                  </span>
+                ) : null}
+                <span className="kn-liquid-divider h-3.5" aria-hidden="true" />
+                <span className="text-xs font-medium text-[var(--ink-secondary)] tabular-nums shrink-0">
+                  {safeTimelapseStep} / {chronologicalConcepts.length}
+                </span>
+              </div>
+            ) : null}
 
-              {/* Playback Transport, Speed, Auto-Follow & Timeline Scrubber */}
-              <div className="flex items-center gap-2">
+            {/* Single-Instance Optical Liquid Glass Dock with Precision Vernier Timeline */}
+            <LiquidGlassDock
+              ariaLabel="星图生长回放"
+              companion={{
+                icon: <X className="h-4 w-4" />,
+                label: "退出回放",
+                onClick: () => {
+                  setTimelapseActive(false);
+                  setTimelapsePlaying(false);
+                },
+              }}
+            >
+              <div
+                style={{ width: "min(520px, calc(100vw - 6.5rem))" }}
+                className="flex items-center gap-1.5 sm:gap-2 px-1"
+              >
                 <button
                   type="button"
                   aria-label={timelapsePlaying ? "暂停回放" : "继续回放"}
+                  data-primary="true"
                   onClick={() => {
                     if (!timelapsePlaying && safeTimelapseStep >= chronologicalConcepts.length) {
                       setTimelapseStep(1);
                     }
                     setTimelapsePlaying((v) => !v);
                   }}
-                  className="h-7 w-7 inline-flex items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)] shrink-0"
+                  className="kn-liquid-btn h-8 w-8 p-0 shrink-0"
                 >
                   {timelapsePlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
                 </button>
-                <input
-                  type="range"
-                  aria-label="星图生长时间轴"
-                  min={1}
-                  max={chronologicalConcepts.length}
-                  value={safeTimelapseStep}
-                  onPointerDown={() => setTimelapseScrubbing(true)}
-                  onPointerUp={() => setTimelapseScrubbing(false)}
-                  onPointerCancel={() => setTimelapseScrubbing(false)}
-                  onBlur={() => setTimelapseScrubbing(false)}
-                  onChange={(e) => {
-                    setTimelapsePlaying(false);
-                    setTimelapseStep(Number(e.target.value));
-                  }}
-                  className="flex-1 accent-[var(--accent)] cursor-pointer"
-                />
-                <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-default)] text-[11px] tabular-nums shrink-0">
+
+                <div className="kn-vernier-track flex-1 min-w-24">
+                  <input
+                    type="range"
+                    aria-label="星图生长时间轴"
+                    min={1}
+                    max={chronologicalConcepts.length}
+                    value={safeTimelapseStep}
+                    onPointerDown={() => setTimelapseScrubbing(true)}
+                    onPointerUp={() => setTimelapseScrubbing(false)}
+                    onPointerCancel={() => setTimelapseScrubbing(false)}
+                    onBlur={() => setTimelapseScrubbing(false)}
+                    onChange={(e) => {
+                      setTimelapsePlaying(false);
+                      setTimelapseStep(Number(e.target.value));
+                    }}
+                    className="w-full h-3 accent-[var(--accent)] cursor-pointer relative z-10"
+                  />
+                </div>
+
+                <span className="kn-liquid-divider" aria-hidden="true" />
+
+                <div
+                  role="group"
+                  aria-label="回放倍速"
+                  className="inline-flex items-center p-0.5 rounded-full bg-[var(--glass-nested-bg)] border border-[var(--border-default)] text-xs tabular-nums shrink-0"
+                >
                   {([0.5, 1, 2] as const).map((spd) => (
                     <button
                       key={spd}
                       type="button"
                       onClick={() => setTimelapseSpeed(spd)}
                       className={cn(
-                        "px-1.5 h-5 rounded-full transition-colors",
+                        "px-1.5 h-6 rounded-full transition-colors",
                         timelapseSpeed === spd
                           ? "bg-[var(--bg-surface)] text-[var(--accent)] font-semibold shadow-xs"
                           : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]",
@@ -1308,22 +1536,22 @@ export default function GalaxyPage() {
                     </button>
                   ))}
                 </div>
+
+                <span className="kn-liquid-divider hidden sm:block" aria-hidden="true" />
+
                 <SimpleTooltip label={timelapseAutoFollow ? "已开启镜头跟随点亮星辰" : "开启镜头自动跟随"} side="top">
                   <button
                     type="button"
                     aria-label="镜头跟随"
                     aria-pressed={timelapseAutoFollow}
+                    data-active={timelapseAutoFollow ? "true" : "false"}
                     onClick={() => setTimelapseAutoFollow((v) => !v)}
-                    className={cn(
-                      "v2-pressable p-1.5 rounded-full transition-colors",
-                      timelapseAutoFollow
-                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                    )}
+                    className="kn-liquid-btn h-8 w-8 p-0 shrink-0"
                   >
                     <Crosshair className="h-3.5 w-3.5" />
                   </button>
                 </SimpleTooltip>
+
                 <SimpleTooltip label="重新播放" side="top">
                   <button
                     type="button"
@@ -1332,64 +1560,52 @@ export default function GalaxyPage() {
                       setTimelapseStep(1);
                       setTimelapsePlaying(true);
                     }}
-                    className="v2-pressable p-1.5 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                    className="kn-liquid-btn h-8 w-8 p-0 shrink-0"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                   </button>
                 </SimpleTooltip>
-                <SimpleTooltip label="退出回放" side="top">
-                  <button
-                    type="button"
-                    aria-label="退出回放"
-                    onClick={() => {
-                      setTimelapseActive(false);
-                      setTimelapsePlaying(false);
-                    }}
-                    className="v2-pressable p-1.5 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </SimpleTooltip>
               </div>
-            </div>
+            </LiquidGlassDock>
           </div>
         ) : null}
 
-        {/* Bottom-Right Floating Camera Controls */}
+        {/* Bottom-Right Optical Lens Camera Controls */}
         {concepts.length > 0 && viewMode === "canvas" ? (
-          <div className="absolute bottom-4 right-4 z-10 v2-glass-bar flex items-center gap-0.5 p-1 rounded-full">
+          <div
+            aria-label="星图镜头缩放控制"
+            data-glass-container="true"
+            className="v2-glass-bar absolute bottom-4 right-4 z-10 rounded-full inline-flex items-center h-9 px-1.5 gap-0.5"
+          >
             <SimpleTooltip label="缩小星图" side="top">
-              <Button
-                size="icon"
-                variant="ghost"
+              <button
+                type="button"
                 aria-label="缩小星图"
                 onClick={() => canvasRef.current?.zoomOut()}
-                className="h-7 w-7"
+                className="kn-liquid-btn h-7 w-7 p-0"
               >
                 <Minus className="h-3.5 w-3.5" />
-              </Button>
+              </button>
             </SimpleTooltip>
             <SimpleTooltip label="放大星图" side="top">
-              <Button
-                size="icon"
-                variant="ghost"
+              <button
+                type="button"
                 aria-label="放大星图"
                 onClick={() => canvasRef.current?.zoomIn()}
-                className="h-7 w-7"
+                className="kn-liquid-btn h-7 w-7 p-0"
               >
                 <Plus className="h-3.5 w-3.5" />
-              </Button>
+              </button>
             </SimpleTooltip>
             <SimpleTooltip label="适配视野" side="top">
-              <Button
-                size="icon"
-                variant="ghost"
+              <button
+                type="button"
                 aria-label="适配视野"
                 onClick={() => canvasRef.current?.fit()}
-                className="h-7 w-7"
+                className="kn-liquid-btn h-7 w-7 p-0"
               >
                 <Maximize2 className="h-3.5 w-3.5" />
-              </Button>
+              </button>
             </SimpleTooltip>
           </div>
         ) : null}
@@ -1504,6 +1720,7 @@ export default function GalaxyPage() {
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-1.5">
                     <span className="pl-2 text-xs text-[var(--ink-secondary)]">星团聚焦范围</span>
                     <AnimatedTabs
+                      nested
                       value={String(egoDepth)}
                       onValueChange={(next) => setEgoDepth(Number(next) as 1 | 2)}
                       ariaLabel="星团聚焦范围"
@@ -1515,11 +1732,16 @@ export default function GalaxyPage() {
                   </div>
                 ) : null}
 
-                {selectedConcept.summary || selectedConcept.description ? (
-                  <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-                    {selectedConcept.summary || selectedConcept.description}
-                  </p>
-                ) : null}
+                {(() => {
+                  const cleanedDetailSummary = cleanConceptCopy(
+                    selectedConcept.summary || selectedConcept.description,
+                  );
+                  return cleanedDetailSummary ? (
+                    <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
+                      {cleanedDetailSummary}
+                    </p>
+                  ) : null;
+                })()}
 
                 {detailLoading ? (
                   <div className="py-4 flex items-center gap-2 text-xs text-[var(--ink-muted)]">
@@ -1544,11 +1766,14 @@ export default function GalaxyPage() {
                                   <span className="truncate">{m.graph_title}</span>
                                   <ExternalLink className="h-3 w-3 text-[var(--ink-muted)] shrink-0" />
                                 </div>
-                                {m.note ? (
-                                  <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2">
-                                    {m.note}
-                                  </p>
-                                ) : null}
+                                {(() => {
+                                  const cleanedMentionNote = cleanConceptCopy(m.note);
+                                  return cleanedMentionNote ? (
+                                    <p className="mt-1 text-xs text-[var(--ink-secondary)] line-clamp-2">
+                                      {cleanedMentionNote}
+                                    </p>
+                                  ) : null;
+                                })()}
                               </Link>
                             </li>
                           ))}

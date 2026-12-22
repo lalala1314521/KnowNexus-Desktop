@@ -40,6 +40,17 @@ class NaturalCoverageTests(unittest.TestCase):
         self.assertFalse(selection.coverage_points(self.body[:2000], []))
         self.assertFalse(selection.coverage_points("归档摘要。地区代码未发生变化。\n" * 400, []))
 
+    def test_uncovered_short_limit_keeps_its_premise_without_crossing_a_barrier(self):
+        first = "活动登记成功后可以领取入场凭证。仅限本人使用。"
+        text = first + "\n" + self.body
+        self.assertEqual(selection._coverage_rows(text, [])[0]["quote"], first)
+        cut = first.index("仅限")
+        rows = selection._coverage_rows(text, [(0, cut)])
+        self.assertEqual(rows[0]["quote"], "仅限本人使用。")
+        self.assertTrue(all(r["start"] >= cut for r in rows))
+        body = "仅限本人使用。\n~~~\n仅限管理部门留存。\n~~~\n" + self.body
+        self.assertFalse(any("管理部门" in r["quote"] for r in selection._coverage_rows(body, [])))
+
     def test_window_starting_in_code_keeps_prose_after_the_closing_fence(self):
         source = "引言文字。\n~~~txt\n不能把此示范当作事实。\n~~~\n成品只允许保存在冷库。"
         start = source.index("不能")
@@ -169,3 +180,81 @@ class CrossSourceTests(unittest.TestCase):
         gate = assess("如何理解？", delivered("客流从80人上升至100人。没有设置对照组。"))
         self.assertFalse(gate.review("如何理解？", "变化表明客流增加，但不能证明活动有效。"))
         self.assertFalse(gate.review("如何理解？", "可能是其他因素引起，而非活动直接导致。"))
+
+    def test_channel_and_guarantee_must_be_supported_by_the_same_statement(self):
+        question = "课程报名有哪些限制？"
+        source = "讲堂不接受现场报名。网上登记成功并不保证录取，仍需抽签。电话仅供咨询。"
+        gate = assess(question, delivered(source))
+        for claim in ("只能通过网上登记。", "网上登记是唯一渠道。", "登记成功就一定能录取。",
+                      "报名不接受现场办理。因此必须通过网络报名。"):
+            replacement = gate.review(question, claim)
+            self.assertIn("不接受现场报名", replacement)
+            self.assertNotIn(claim, replacement)
+        for supported in ("不接受现场报名。", "网上登记成功不代表一定录取。", "无法确定是否只能网上登记。"):
+            self.assertFalse(gate.review(question, supported))
+        self.assertFalse(assess(question, delivered("仅限线上报名。")).review(question, "只能线上报名。"))
+
+    def test_exclusive_calendar_requires_one_service_one_subject_no_exceptions(self):
+        question = "书屋什么时候提供导览，星期天可以吗？"
+        restriction = "书屋仅在工作日上午提供导览。"
+        gate = assess(question, delivered(restriction + "周日下午可借书。"))
+        self.assertEqual(gate.decision, "schedule")
+        self.assertIn("周日", gate.answer)
+        self.assertIn(restriction, gate.answer)
+        for text in ("书屋工作日上午提供导览。", "书屋并非仅在工作日上午提供导览。",
+                     "学校仅在工作日上午提供导览。", restriction + "周日有加场导览。",
+                     restriction + "节假日除外。", restriction + "另有补班安排。",
+                     "书屋仅在工作日上午提供借阅服务。"):
+            self.assertNotEqual(assess(question, delivered(text)).decision, "schedule", text)
+        self.assertNotEqual(assess(question, delivered(restriction, "周日休息。")).decision, "schedule")
+        self.assertNotEqual(assess("书屋星期天可以导览吗？费用多少？", delivered(restriction)).decision, "schedule")
+
+    def test_adjacent_subject_is_not_carried_across_sources_or_time_periods(self):
+        question = "青石展馆成人票价是多少？"
+        a = "青石展馆位于南路。该馆成人票价为40元。"
+        b = "青石展馆成人票价为60元。"
+        check = assess(question, delivered(a, b))
+        self.assertEqual(check.decision, "conflict")
+        self.assertIn(a.rstrip("。"), check.answer)
+        for other in ("青石展馆去年开放。该馆成人票价为40元。",
+                      "青石展馆与蓝山展馆合作。该馆成人票价为40元。",
+                      "青石展馆位于南路。北区开放。该馆成人票价为40元。"):
+            self.assertNotEqual(assess(question, delivered(other, b)).decision, "conflict")
+        self.assertNotEqual(assess(question, delivered("青石展馆位于南路。", "该馆成人票价为40元。", b)).decision, "conflict")
+
+    def test_temporal_sequence_is_not_causal_evidence(self):
+        gate = assess("请解释变化。", delivered("门店上线预约功能。此后客流增加。"))
+        for claim in ("上线预约功能导致客流增加。", "客流增加是因为上线预约功能。"):
+            self.assertIn("因果", gate.review("请解释变化。", claim))
+        for claim in ("上线预约功能后客流增加。", "上线预约功能可能导致客流增加。"):
+            self.assertFalse(gate.review("请解释变化。", claim))
+
+    def test_schedule_stream_has_no_provider_usage_or_refusal_message(self):
+        events, tokens = [], []
+        evidence = delivered("码头只在工作日下午办理退票。")
+        with (
+            patch.object(knowledge, "_resolve_ask_scope", return_value=([], None, "scope")),
+            patch.object(knowledge, "_active_model_descriptor", return_value=("local", "test")),
+            patch.object(knowledge, "build_knowledge_context_detailed", return_value=("", evidence, {})),
+            patch.object(knowledge, "ask_llm") as model,
+        ):
+            result = knowledge.answer_question("码头何时办理退票，周六可以吗？", web_fallback=False,
+                                               on_event=events.append, on_token=tokens.append)
+        model.assert_not_called()
+        self.assertEqual(tokens, [result["answer"]])
+        self.assertEqual(result["context_usage"]["total_tokens"], 0)
+        self.assertIn("周六", result["answer"])
+        self.assertTrue(any("核对常规服务时段" in event.get("text", "") for event in events))
+        self.assertFalse(any("证据不足" in event.get("text", "") for event in events))
+
+    def test_unmentioned_scope_is_not_a_feature_denial(self):
+        question = "可以搜索档案吗？"
+        source = "支持在当前档案中搜索。"
+        gate = assess(question, delivered(source))
+        for claim in ("不包含全局检索或跨档案搜索。", "还不支持批量导出。"):
+            self.assertIn("支持在当前档案中搜索", gate.review(question, claim))
+        for claim in ("资料未说明是否支持全局搜索。", "目前不能确认能否跨档案检索。", "支持档案内搜索。"):
+            self.assertFalse(gate.review(question, claim))
+        other = assess(question, delivered(source + "不支持批量导出，支持自动同步。"))
+        self.assertFalse(other.review(question, "暂不支持批量导出。"))
+        self.assertTrue(other.review(question, "不支持自动同步。"))

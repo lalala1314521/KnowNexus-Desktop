@@ -1,6 +1,9 @@
 """Structure-aware chunking and long-text tier estimation."""
 
+from collections.abc import Callable
+
 from app.config import config
+from app.services.token_budget import estimate_text_tokens
 from app.memory.source_structure import chapter_ranges, window_ranges
 
 
@@ -17,6 +20,7 @@ def chunk_content(
     content: str,
     max_chars: int | None = None,
     overlap_ratio: float | None = None,
+    *, fit: Callable[[str], int] | None = None,
 ) -> list[dict]:
     """Slice the original text directly. Overlap consumes part of each window."""
     size = config.SINGLE_LLM_CHUNK_LIMIT if max_chars is None else max_chars
@@ -26,7 +30,7 @@ def chunk_content(
     overlap = int(size * ratio)
     return [
         {"chunk_index": index, "text": content[start:end], "char_start": start, "char_end": end}
-        for index, (start, end) in enumerate(window_ranges(content, size, overlap))
+        for index, (start, end) in enumerate(window_ranges(content, size, overlap, fit=fit))
     ]
 
 
@@ -62,7 +66,7 @@ def estimate_long_text(content: str) -> dict:
         blocks = len(chunk_content(content))
     else:
         blocks = 1
-    estimated_tokens = max(1, round(char_count / 1.5))
+    estimated_tokens = estimate_text_tokens(content)
     estimated_minutes = round(blocks * 0.27, 1)
     return {
         "char_count": char_count,

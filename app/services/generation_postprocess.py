@@ -394,6 +394,7 @@ def _alignment_runtime() -> tuple[dict[str, Any], Any]:
 def _memory_runtime() -> tuple[dict[str, Any], Any]:
     from app.prompts.graph_gen import MEMORY_SUMMARY_PROMPT
     from app.services.generation_cache import model_fingerprint
+    from app.services.token_budget import model_budget
     from app.services.model_profiles import model_available
     from app.services.llm import invoke_structured
     from app.memory.repos.memory_repo import ensure_generated_memory_snapshot
@@ -421,7 +422,7 @@ def _memory_runtime() -> tuple[dict[str, Any], Any]:
         MEMORY_SUMMARY_PROMPT,
         MEMORY_SPEC_VERSION,
         MAX_MEMORY_WORK_BYTES,
-        int(config.MAX_CONTENT_LENGTH),
+        _canonical(model_budget(llm).report()) if llm is not None else "offline",
     )
     return {"code_sha256": code_sha, **model_identity}, llm
 
@@ -796,7 +797,7 @@ def _prepare_memory_work(
     from app.services.llm import invoke_structured
 
     source = _memory_source(graph_id)
-    prompt = MEMORY_SUMMARY_PROMPT.replace("{content}", source[: config.MAX_CONTENT_LENGTH])
+    prompt = MEMORY_SUMMARY_PROMPT.replace("{content}", source)
     status = "model"
     data = None
     if llm is not None:

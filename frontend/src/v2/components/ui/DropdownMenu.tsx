@@ -2,7 +2,12 @@ import * as RadixDropdown from "@radix-ui/react-dropdown-menu";
 import type { ComponentPropsWithoutRef } from "react";
 import { cn } from "../../lib/cn";
 
-export const DropdownMenu = RadixDropdown.Root;
+export function DropdownMenu({
+  modal = false,
+  ...props
+}: ComponentPropsWithoutRef<typeof RadixDropdown.Root>) {
+  return <RadixDropdown.Root modal={modal} {...props} />;
+}
 export const DropdownMenuTrigger = RadixDropdown.Trigger;
 export const DropdownMenuSub = RadixDropdown.Sub;
 
@@ -16,12 +21,13 @@ export function DropdownMenuContent({
     <RadixDropdown.Portal>
       <RadixDropdown.Content
         sideOffset={sideOffset}
+        data-glass-container="true"
         style={{
           transformOrigin: "var(--radix-dropdown-menu-content-transform-origin)",
           ...style,
         }}
         className={cn(
-          "v2-popover-content v2-glass-surface z-50 min-w-44 p-1.5 rounded-xl text-[var(--ink-primary)] focus:outline-none",
+          "v2-popover-content v2-glass-surface z-50 min-w-44 p-1.5 rounded-2xl text-[var(--ink-primary)] focus:outline-none",
           className,
         )}
         {...props}
@@ -55,12 +61,13 @@ export function DropdownMenuSubContent({
     <RadixDropdown.Portal>
       <RadixDropdown.SubContent
         sideOffset={sideOffset}
+        data-glass-container="true"
         style={{
           transformOrigin: "var(--radix-dropdown-menu-content-transform-origin)",
           ...style,
         }}
         className={cn(
-          "v2-popover-content v2-glass-surface z-50 min-w-44 p-1.5 rounded-xl text-[var(--ink-primary)] focus:outline-none",
+          "v2-popover-content v2-glass-surface z-50 min-w-44 p-1.5 rounded-2xl text-[var(--ink-primary)] focus:outline-none",
           className,
         )}
         {...props}

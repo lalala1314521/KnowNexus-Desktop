@@ -101,26 +101,33 @@ def _missing(field: str) -> str:
     return f"本轮检索到的材料未提供足以确认{field}的依据，暂时无法回答。"
 
 
+def evidence_text(source: dict) -> str:
+    """Use only the delivered excerpt. Keep labels out of the numeric evidence."""
+    raw = str(source.get("context_excerpt") or "").strip()
+    return re.sub(r"^\[[^\]\n]+\](?:\([^\n]*?\))?[ \t]*\n?", "", raw).strip()
+
+
 def assess(question: str, sources: list[dict]) -> EvidenceCheck:
     passages = []
     excerpts = []
     for index, source in enumerate(sources, 1):
-        raw = str(source.get("context_excerpt") or "").strip()
-        # Strip only the rendered source label, preserving same-line text.
-        raw = re.sub(r"^\[[^\]\n]+\](?:\([^\n]*?\))?[ \t]*\n?", "", raw)
-        if raw.strip():
-            excerpts.append(raw.strip())
+        raw = evidence_text(source)
+        if raw:
+            excerpts.append(raw)
             identity = str(source.get("source_version_id") or source.get("source_id")
                            or source.get("url") or source.get("id") or index)
             title = str(source.get("title") or source.get("source_name") or "").splitlines()
             label = title[0][:64] if title and title[0] else f"资料 {index}"
-            passages.append(answer_facts.Passage(identity, label, raw.strip()))
+            passages.append(answer_facts.Passage(identity, label, raw))
     body = "\n".join(excerpts)
     if not body:
         return EvidenceCheck(decision="empty", answer="本轮未检索到可用于回答的原文依据，暂时无法判断。")
     conflict = answer_facts.disagreement(question, passages, _canonical) if _QUESTION.search(question) else ""
     if conflict:
         return EvidenceCheck(decision="conflict", answer=conflict)
+    schedule = answer_facts.regular_schedule(question, passages)
+    if schedule:
+        return EvidenceCheck(decision="schedule", answer=schedule)
     if not _QUESTION.search(question):
         return EvidenceCheck(body=body)
     if (re.search(r"最终|确切|哪(?:条|份|个).{0,6}(?:正确|准确|可信)|到底", question)

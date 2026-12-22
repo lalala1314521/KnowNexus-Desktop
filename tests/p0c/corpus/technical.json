@@ -1,0 +1,803 @@
+[
+  {
+    "id": "T01",
+    "genre": "technical",
+    "title": "Kubernetes 持久卷",
+    "url": "https://raw.githubusercontent.com/kubernetes/website/31362232f166353a226f19ced6b45a6ed7ae8d59/content/zh-cn/docs/concepts/storage/persistent-volumes.md",
+    "sha256": "a1447ae75f16811eb4399f688b5a9b29a88cbed2950bff2379a1e2859fe98174",
+    "chars": 33622,
+    "features": [
+      "code",
+      "table",
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "持久卷的生命周期独立于使用它的 Pod。",
+        "start": 439,
+        "end": 653
+      },
+      {
+        "text": "PVC 显式把存储类设为空字符串，就排除了动态制备的卷。",
+        "start": 1776,
+        "end": 1815
+      },
+      {
+        "text": "PVC 与 PV 一旦绑定，二者形成排他的一对一映射。",
+        "start": 2441,
+        "end": 2579
+      },
+      {
+        "text": "持久卷未填写 volumeMode 时，Kubernetes 默认使用 Filesystem 模式。",
+        "start": 16289,
+        "end": 16424
+      },
+      {
+        "text": "ReadWriteOnce 限制的是读写挂载的节点数，同一节点的多个 Pod 仍可读写该卷。",
+        "start": 16997,
+        "end": 17126
+      },
+      {
+        "text": "PVC 指向已被另一申领绑定的 PV 时，新的绑定操作会停在 Pending 状态。",
+        "start": 23193,
+        "end": 23356
+      },
+      {
+        "text": "按静态制备卷的绑定矩阵，Block 模式的 PV 无法与未指定卷模式的 PVC 绑定。",
+        "start": 29721,
+        "end": 30057
+      }
+    ],
+    "relations": [
+      {
+        "subject": "持久卷申领（PVC）",
+        "predicate": "表达",
+        "object": "用户的存储请求",
+        "modality": "asserted",
+        "start": 707,
+        "end": 849
+      },
+      {
+        "subject": "使用中 PVC 的移除",
+        "predicate": "推迟至",
+        "object": "所有 Pod 均不再使用该 PVC 时",
+        "modality": "qualified",
+        "start": 3304,
+        "end": 3373
+      },
+      {
+        "subject": "ReadWriteOncePod 访问模式",
+        "predicate": "将读写范围限制为",
+        "object": "整个集群中的单个 Pod",
+        "modality": "qualified",
+        "start": 17199,
+        "end": 17367
+      }
+    ],
+    "questions": {
+      "positive": "希望整个集群中只有一个 Pod 能读写某个 PVC 时应选什么访问模式？ReadWriteOnce 能否保证这一点？",
+      "negative": "文中的 Kubernetes 控制回路每隔多少秒重新检查一次未绑定的 PVC？"
+    }
+  },
+  {
+    "id": "T02",
+    "genre": "technical",
+    "title": "Vue 组件注册",
+    "url": "https://raw.githubusercontent.com/vuejs-translations/docs-zh-cn/8724d1e4b141eee590a267b74768ac94373133f8/src/guide/components/registration.md",
+    "sha256": "3ade4f5eecaf1206c0b9d1df2dba7e7e4c4d918f4b1e3be2c4fc7153a2c74114",
+    "chars": 2817,
+    "features": [
+      "code",
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "在 Vue 应用实例上调用 .component() 可把组件注册给当前整个应用。",
+        "start": 329,
+        "end": 416
+      },
+      {
+        "text": "全局注册的组件即使从未使用，也不会被生产打包自动移除。",
+        "start": 1055,
+        "end": 1150
+      },
+      {
+        "text": "单文件组件采用 <script setup> 时，导入的组件可直接用于模板，省去另行注册。",
+        "start": 1353,
+        "end": 1403
+      },
+      {
+        "text": "组件在父组件中局部注册后，后代组件不会因此获得使用权。",
+        "start": 2122,
+        "end": 2208
+      },
+      {
+        "text": "Vue 能把模板里的 kebab-case 标签匹配到以 PascalCase 注册的组件。",
+        "start": 2622,
+        "end": 2816
+      }
+    ],
+    "relations": [
+      {
+        "subject": "全局注册的组件",
+        "predicate": "可用于",
+        "object": "当前应用内任意组件的模板",
+        "modality": "asserted",
+        "start": 848,
+        "end": 873
+      },
+      {
+        "subject": "局部注册",
+        "predicate": "不会使组件自动可用于",
+        "object": "注册位置的后代组件",
+        "modality": "qualified",
+        "start": 2122,
+        "end": 2208
+      }
+    ],
+    "questions": {
+      "positive": "同一个 Vue 应用中，全局注册与局部注册对组件在后代模板中的可用范围有何影响？",
+      "negative": "单个 Vue 应用允许全局注册的组件数量上限是多少？"
+    }
+  },
+  {
+    "id": "T03",
+    "genre": "technical",
+    "title": "Rust 程序设计语言 · 使用 Drop Trait 运行清理代码",
+    "url": "https://raw.githubusercontent.com/rust-lang-cn/book-cn/cde74c448e301ce8ac7960a0d3dc879efd83635d/src/ch15-03-drop.md",
+    "sha256": "544f0b679c0544f8d656a80e7d139a348c2fd70d725e40530ba333883ae21540",
+    "chars": 4355,
+    "features": [
+      "code"
+    ],
+    "facts": [
+      {
+        "text": "实现 Drop 时须提供接收 self 可变引用的 drop 方法。",
+        "start": 375,
+        "end": 519
+      },
+      {
+        "text": "示例中同一作用域的两个变量按创建顺序的逆序丢弃，先丢弃 d。",
+        "start": 1706,
+        "end": 1837
+      },
+      {
+        "text": "显式调用 c.drop() 会触发 E0040 编译错误。",
+        "start": 2581,
+        "end": 2741
+      },
+      {
+        "text": "手动调用析构方法与作用域末尾的自动析构叠加会导致重复释放。",
+        "start": 2872,
+        "end": 2977
+      },
+      {
+        "text": "若需在作用域结束前清理值，可以把它传给标准库函数 std::mem::drop。",
+        "start": 2979,
+        "end": 3215
+      }
+    ],
+    "relations": [
+      {
+        "subject": "Box<T> 的 Drop 实现",
+        "predicate": "释放",
+        "object": "box 指向的堆空间",
+        "modality": "asserted",
+        "start": 27,
+        "end": 215
+      },
+      {
+        "subject": "Rust",
+        "predicate": "禁止主动调用",
+        "object": "Drop trait 的 drop 方法",
+        "modality": "qualified",
+        "start": 1871,
+        "end": 2121
+      }
+    ],
+    "questions": {
+      "positive": "在作用域结束前需要释放智能指针持有的资源时，该怎么处理？为什么不能直接调用它的析构方法？",
+      "negative": "文中示例的 CustomSmartPointer 实例在 64 位目标平台上占用多少字节栈空间？"
+    }
+  },
+  {
+    "id": "T04",
+    "genre": "technical",
+    "title": "MDN HTTP 参考 · Content-Type",
+    "url": "https://raw.githubusercontent.com/mdn/translated-content/165b74b8ae47bb78243c46a255091ff4ac358409/files/zh-cn/web/http/reference/headers/content-type/index.md",
+    "sha256": "002bab3c094179f5582baeb68dceca05be51657753adc288b30fb32f0e4fb044",
+    "chars": 2632,
+    "features": [
+      "code",
+      "table",
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "Content-Type 指明资源应用内容编码之前的原始媒体类型。",
+        "start": 0,
+        "end": 81
+      },
+      {
+        "text": "浏览器执行 MIME 嗅探时，可能忽略响应给出的 Content-Type。",
+        "start": 83,
+        "end": 222
+      },
+      {
+        "text": "作为 CORS 白名单请求标头，Content-Type 除满足字节限制外，去掉参数的 MIME 类型还必须为 application/x-www-form-urlencoded、multipart/form-data 或 text/plain。",
+        "start": 749,
+        "end": 1097
+      },
+      {
+        "text": "多部分实体必须设置 boundary，其值长度为 1 至 70 个字符且末尾不能是空白。",
+        "start": 1378,
+        "end": 1536
+      },
+      {
+        "text": "HTML 表单产生 POST 请求时，form 元素的 enctype 属性指定请求的 Content-Type。",
+        "start": 1578,
+        "end": 1688
+      },
+      {
+        "text": "示例中上传文件 foo.txt 所在的消息部分标有单独的 text/plain 内容类型。",
+        "start": 2193,
+        "end": 2360
+      }
+    ],
+    "relations": [
+      {
+        "subject": "X-Content-Type-Options 设为 nosniff",
+        "predicate": "可防止",
+        "object": "MIME 嗅探导致浏览器忽略 Content-Type",
+        "modality": "qualified",
+        "start": 83,
+        "end": 222
+      },
+      {
+        "subject": "boundary 指令",
+        "predicate": "标示",
+        "object": "多部分消息各部分的边界",
+        "modality": "asserted",
+        "start": 1378,
+        "end": 1536
+      }
+    ],
+    "questions": {
+      "positive": "HTML 表单通过 POST 提交多部分数据时，哪个属性决定请求的 Content-Type？其中的 boundary 必须符合哪些长度和结尾限制？",
+      "negative": "在这份表单示例中，服务器允许上传的单个文件最大为多少字节？"
+    }
+  },
+  {
+    "id": "T05",
+    "genre": "technical",
+    "title": "语义化版本 2.0.0 · 语义化版本控制规范（SemVer）",
+    "url": "https://raw.githubusercontent.com/semver/semver.org/ff8a06d9b9e0a5d00b8ec5ba29dfc367f7c1ea7f/lang/zh-CN/index.md",
+    "sha256": "a01e85235124990bb0efa8bf132bc7a3c5e3217244f5af7a1be3a2ea42e9d414",
+    "chars": 2011,
+    "features": [
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "采用语义化版本的软件必须明确定义公共 API。",
+        "start": 132,
+        "end": 207
+      },
+      {
+        "text": "已发布的带版本号软件不得原地改动，变更必须用新版本发布。",
+        "start": 353,
+        "end": 411
+      },
+      {
+        "text": "主版本号大于零时，增加向下兼容的功能必须递增次版本号。",
+        "start": 610,
+        "end": 764
+      },
+      {
+        "text": "主版本号递增时，次版本号和修订号必须归零。",
+        "start": 766,
+        "end": 877
+      },
+      {
+        "text": "两个版本若只有编译信息不同，其优先级相同。",
+        "start": 1128,
+        "end": 1376
+      },
+      {
+        "text": "比较核心版本相同的两个先行版本时，首个不同位置的纯数字标识符排在非数字标识符之前。",
+        "start": 1664,
+        "end": 1885
+      }
+    ],
+    "relations": [
+      {
+        "subject": "主版本号大于零时的公共 API 不兼容变更",
+        "predicate": "要求递增",
+        "object": "主版本号",
+        "modality": "qualified",
+        "start": 766,
+        "end": 877
+      },
+      {
+        "subject": "先行版本的优先级",
+        "predicate": "低于",
+        "object": "对应标准版本的优先级",
+        "modality": "asserted",
+        "start": 879,
+        "end": 1126
+      }
+    ],
+    "questions": {
+      "positive": "若当前主版本号为正，公共 API 出现不兼容修改时，三个版本号分量分别应如何调整？",
+      "negative": "公共 API 的功能标为弃用以后，至少要保留多少个月才能删除？"
+    }
+  },
+  {
+    "id": "T06",
+    "genre": "technical",
+    "title": "Apache Doris · 转换为 BOOLEAN 类型",
+    "url": "https://raw.githubusercontent.com/apache/doris-website/21ff5da1c088d477fd632a9c7a859c65f218ae32/i18n/zh-CN/docusaurus-plugin-content-docs/current/sql-manual/basic-element/sql-data-types/conversion/boolean-conversion.md",
+    "sha256": "d32155a62958cff88900482585d737a2ccc68ba1ddaabad3bd9d1e7f179fd4d7",
+    "chars": 2602,
+    "features": [
+      "code",
+      "table"
+    ],
+    "facts": [
+      {
+        "text": "从 Doris 4.0 起，字符串 1.11 转 BOOLEAN 在严格模式下会报错。",
+        "start": 69,
+        "end": 146
+      },
+      {
+        "text": "从 4.0 起，on、off、yes、no 这几种字符串可转成相应的布尔值。",
+        "start": 147,
+        "end": 210
+      },
+      {
+        "text": "布尔字符串的大小写可混用，示例 YeS 被转换为真值。",
+        "start": 890,
+        "end": 1080
+      },
+      {
+        "text": "非严格模式的语法允许将单个字母 T 或 F 作为布尔值字符串。",
+        "start": 1103,
+        "end": 1287
+      },
+      {
+        "text": "Doris 4.0 起不再支持把 date 和 datetime 值转为布尔类型。",
+        "start": 2033,
+        "end": 2078
+      },
+      {
+        "text": "在非严格模式下，正零和负零这两种浮点数都转换为 false。",
+        "start": 2343,
+        "end": 2427
+      }
+    ],
+    "relations": [
+      {
+        "subject": "4.0 起非严格模式下的字符串 1.11",
+        "predicate": "转为 BOOLEAN 时返回",
+        "object": "null",
+        "modality": "qualified",
+        "start": 69,
+        "end": 146
+      },
+      {
+        "subject": "严格模式下的非零 int、double 或 decimal 值",
+        "predicate": "转为 BOOLEAN 时得到",
+        "object": "true",
+        "modality": "qualified",
+        "start": 2084,
+        "end": 2167
+      }
+    ],
+    "questions": {
+      "positive": "在 Doris 4.0 中，把字符串 1.11 转为 BOOLEAN 时，严格模式和非严格模式的结果有什么差别？",
+      "negative": "在 Doris 4.0 中，切换 BOOLEAN 转换严格模式的会话变量叫什么？"
+    }
+  },
+  {
+    "id": "L01",
+    "genre": "policy",
+    "title": "中华人民共和国公司法（2023 年修订）",
+    "url": "https://raw.githubusercontent.com/YuleBest/chinese-laws/0e93eb68278075f50e6d78ec77c4c7e303203017/laws/%E6%B3%95%E5%BE%8B/%E6%B3%95%E5%BE%8B/%E6%B0%91%E6%B3%95%E5%95%86%E6%B3%95/zhrmghggsf-20231229.md",
+    "sha256": "23f50398d3cfe7c402b7bb62475545191500f279fce0082d341e0e4d74cd1ff7",
+    "chars": 34223,
+    "features": [
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "公司作为企业法人，以自己的全部财产承担公司债务。",
+        "start": 543,
+        "end": 595
+      },
+      {
+        "text": "按公司法第四条，有限责任公司股东对公司的责任以其认缴出资额为限。",
+        "start": 617,
+        "end": 678
+      },
+      {
+        "text": "只有一个股东的有限责任公司不设股东会。",
+        "start": 7260,
+        "end": 7332
+      },
+      {
+        "text": "规模较小或者股东人数较少的股份有限公司，可以只设一名董事行使董事会职权。",
+        "start": 16364,
+        "end": 16436
+      },
+      {
+        "text": "董事执行职务致他人受损，有故意或重大过失时，董事本人也应承担赔偿责任。",
+        "start": 24931,
+        "end": 25008
+      },
+      {
+        "text": "公开发行公司债券需要经国务院证券监督管理机构注册。",
+        "start": 25305,
+        "end": 25354
+      },
+      {
+        "text": "外国公司在中国境内设立的分支机构没有中国法人资格。",
+        "start": 31706,
+        "end": 31749
+      }
+    ],
+    "relations": [
+      {
+        "subject": "股份有限公司股东对公司的责任",
+        "predicate": "限于",
+        "object": "该股东认购的股份",
+        "modality": "qualified",
+        "start": 617,
+        "end": 678
+      },
+      {
+        "subject": "股份有限公司董事会",
+        "predicate": "决定聘任或者解聘",
+        "object": "经理",
+        "modality": "asserted",
+        "start": 16250,
+        "end": 16285
+      },
+      {
+        "subject": "外国公司",
+        "predicate": "承担",
+        "object": "其分支机构在中国境内经营产生的民事责任",
+        "modality": "asserted",
+        "start": 31751,
+        "end": 31784
+      }
+    ],
+    "questions": {
+      "positive": "公司用哪些财产对自身债务负责？有限责任公司股东与股份有限公司股东对公司的责任上限分别是什么？",
+      "negative": "外国公司在中国境内设立分支机构时，经营资金的最低限额具体是多少元？"
+    }
+  },
+  {
+    "id": "L02",
+    "genre": "policy",
+    "title": "中华人民共和国海商法（2025 年修订）",
+    "url": "https://raw.githubusercontent.com/YuleBest/chinese-laws/0e93eb68278075f50e6d78ec77c4c7e303203017/laws/%E6%B3%95%E5%BE%8B/%E6%B3%95%E5%BE%8B/%E6%B0%91%E6%B3%95%E5%95%86%E6%B3%95/zhrmghghsf-20251028.md",
+    "sha256": "5e40a86e3d64dbf2167c0bb05fa20caa3bce55dfa67cb13b99f67a0cd4acf3a1",
+    "chars": 40249,
+    "features": [
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "船舶所有权变动未经登记，不得对抗善意第三人。",
+        "start": 655,
+        "end": 708
+      },
+      {
+        "text": "托运人与承运人可以约定由收货人付运费，但须把约定写进运输单证。",
+        "start": 8964,
+        "end": 9002
+      },
+      {
+        "text": "承运人接收货物或装船后，托运人提出要求时，承运人应签发提单。",
+        "start": 9190,
+        "end": 9269
+      },
+      {
+        "text": "光船租赁期间，承租人负责保养和维修船舶。",
+        "start": 19917,
+        "end": 19951
+      },
+      {
+        "text": "未经出租人书面同意，光船承租人不得再以光船租赁方式转租船舶。",
+        "start": 20166,
+        "end": 20229
+      },
+      {
+        "text": "船舶所有人能证明受害人的过错造成全部或部分油污损害时，可以相应免除其对该受害人的全部或部分赔偿责任。",
+        "start": 29973,
+        "end": 30031
+      },
+      {
+        "text": "就海上货物运输向承运人索赔的时效为一年，从货物交付或应当交付之日起计算。",
+        "start": 37926,
+        "end": 38045
+      }
+    ],
+    "relations": [
+      {
+        "subject": "建造中船舶的所有权",
+        "predicate": "在未约定或约定不明时归属",
+        "object": "造船人",
+        "modality": "qualified",
+        "start": 949,
+        "end": 1005
+      },
+      {
+        "subject": "光船租赁期间的承租人",
+        "predicate": "负担",
+        "object": "船舶保险费用",
+        "modality": "asserted",
+        "start": 19953,
+        "end": 20017
+      },
+      {
+        "subject": "光船租赁期间出租人设立船舶抵押权",
+        "predicate": "须事先取得",
+        "object": "承租人的书面同意",
+        "modality": "qualified",
+        "start": 20231,
+        "end": 20275
+      }
+    ],
+    "questions": {
+      "positive": "在光船租赁期间，船舶保养维修和保险费用由谁负责？出租人要给这艘船设抵押权，须先满足什么条件？",
+      "negative": "光船承租人给船舶投保时，法律规定每年按船舶价值的百分之几支付保费？"
+    }
+  },
+  {
+    "id": "L03",
+    "genre": "policy",
+    "title": "中华人民共和国居民身份证法（2011 年修正）",
+    "url": "https://raw.githubusercontent.com/YuleBest/chinese-laws/0e93eb68278075f50e6d78ec77c4c7e303203017/laws/%E6%B3%95%E5%BE%8B/%E6%B3%95%E5%BE%8B/%E8%A1%8C%E6%94%BF%E6%B3%95/zhrmghgjmsfzf-20111029.md",
+    "sha256": "77733770753b693cb25d1ffd1a068bf1659e366b8800f2c001836ad09b05d3d7",
+    "chars": 3534,
+    "features": [
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "未满十六周岁的公民自愿申领居民身份证时，证件有效期为五年。",
+        "start": 658,
+        "end": 695
+      },
+      {
+        "text": "公民年满十六周岁后，应在三个月内向常住户口所在地公安机关申领居民身份证。",
+        "start": 854,
+        "end": 904
+      },
+      {
+        "text": "通常应在公民提交申领登记表之日起六十日内发放居民身份证。",
+        "start": 1353,
+        "end": 1468
+      },
+      {
+        "text": "原则上不得扣押居民身份证，公安机关依刑事诉讼法执行监视居住强制措施时除外。",
+        "start": 2122,
+        "end": 2179
+      },
+      {
+        "text": "领取最低生活保障金的城市居民首次申领和换领居民身份证时免交工本费。",
+        "start": 3145,
+        "end": 3275
+      }
+    ],
+    "relations": [
+      {
+        "subject": "常住户口所在地的县级人民政府公安机关",
+        "predicate": "签发",
+        "object": "居民身份证",
+        "modality": "asserted",
+        "start": 934,
+        "end": 971
+      },
+      {
+        "subject": "交通不便地区居民身份证办理时间的延长期限",
+        "predicate": "不得超过",
+        "object": "三十日",
+        "modality": "qualified",
+        "start": 1353,
+        "end": 1468
+      }
+    ],
+    "questions": {
+      "positive": "交了居民身份证申领登记表后，公安机关通常应在多久内发证？交通不便地区最多能延长多久？",
+      "negative": "因遗失而补领居民身份证，每张证件的工本费定为多少元？"
+    }
+  },
+  {
+    "id": "L04",
+    "genre": "policy",
+    "title": "中华人民共和国反家庭暴力法（2015 年）",
+    "url": "https://raw.githubusercontent.com/YuleBest/chinese-laws/0e93eb68278075f50e6d78ec77c4c7e303203017/laws/%E6%B3%95%E5%BE%8B/%E6%B3%95%E5%BE%8B/%E7%A4%BE%E4%BC%9A%E6%B3%95/zhrmghgfjtblf-20151227.md",
+    "sha256": "da4ce1d57e0f317c60107878b271521e6a3bc74d7a8c9f5c85a7e6a023e9b506",
+    "chars": 3495,
+    "features": [
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "家庭成员经常谩骂造成精神侵害也属于家庭暴力。",
+        "start": 138,
+        "end": 206
+      },
+      {
+        "text": "学校工作人员工作中发现限制民事行为能力人疑似遭遇家暴，应及时向公安机关报案。",
+        "start": 1285,
+        "end": 1412
+      },
+      {
+        "text": "家暴情节较轻且依法不予治安管理处罚时，公安机关应批评教育加害人或出具告诫书。",
+        "start": 1573,
+        "end": 1627
+      },
+      {
+        "text": "法院受理人身安全保护令申请后通常须在七十二小时内决定签发或驳回，紧急时须在二十四小时内决定。",
+        "start": 2593,
+        "end": 2656
+      },
+      {
+        "text": "对法院依法作出的人身安全保护令申请复议，不会暂停保护令的执行。",
+        "start": 2846,
+        "end": 2949
+      }
+    ],
+    "relations": [
+      {
+        "subject": "公安机关",
+        "predicate": "应保密",
+        "object": "第十四条规定的报案人信息",
+        "modality": "asserted",
+        "start": 1285,
+        "end": 1412
+      },
+      {
+        "subject": "人身安全保护令",
+        "predicate": "自作出之日起有效期不超过",
+        "object": "六个月",
+        "modality": "qualified",
+        "start": 2773,
+        "end": 2844
+      }
+    ],
+    "questions": {
+      "positive": "法院受理人身安全保护令申请后，一般和紧急情形下分别应在多久内作出决定？",
+      "negative": "对保护令提起复议后，法院必须在多少天内作出复议决定？"
+    }
+  },
+  {
+    "id": "L05",
+    "genre": "policy",
+    "title": "中华人民共和国国家通用语言文字法（2025 年修订）",
+    "url": "https://raw.githubusercontent.com/YuleBest/chinese-laws/0e93eb68278075f50e6d78ec77c4c7e303203017/laws/%E6%B3%95%E5%BE%8B/%E6%B3%95%E5%BE%8B/%E5%AE%AA%E6%B3%95%E7%9B%B8%E5%85%B3%E6%B3%95/zhrmghggjtyyywzf-20251227.md",
+    "sha256": "60c46bc394502175521cbb83c24a5634b3daba99d112734a41419d201a8d65ba",
+    "chars": 3101,
+    "features": [
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "国家法定全国通用的语言文字为普通话和规范汉字。",
+        "start": 214,
+        "end": 260
+      },
+      {
+        "text": "县级以上政府应把语言文字工作所需经费列进本级预算。",
+        "start": 618,
+        "end": 677
+      },
+      {
+        "text": "在境内办国际会议时，若标识需要外语文字，也应同时使用国家通用语言文字。",
+        "start": 1521,
+        "end": 1585
+      },
+      {
+        "text": "教学中确实有需要时可以使用方言。",
+        "start": 1672,
+        "end": 1810
+      },
+      {
+        "text": "县级以上政府市场监督管理部门依法监管广告用语用字。",
+        "start": 2445,
+        "end": 2507
+      }
+    ],
+    "relations": [
+      {
+        "subject": "国家机关的公务用语用字",
+        "predicate": "除法律另有规定外应采用",
+        "object": "国家通用语言文字",
+        "modality": "qualified",
+        "start": 917,
+        "end": 956
+      },
+      {
+        "subject": "国务院语言文字工作部门",
+        "predicate": "颁布",
+        "object": "普通话水平测试等级标准",
+        "modality": "asserted",
+        "start": 2509,
+        "end": 2544
+      }
+    ],
+    "questions": {
+      "positive": "法律对国家通用语言文字如何定义？境内国际会议的标牌需要用外文时，还有什么要求？",
+      "negative": "本法给小学语文教师规定的普通话最低具体等级是多少？"
+    }
+  },
+  {
+    "id": "L06",
+    "genre": "policy",
+    "title": "中华人民共和国耕地占用税法（2018 年）",
+    "url": "https://raw.githubusercontent.com/YuleBest/chinese-laws/0e93eb68278075f50e6d78ec77c4c7e303203017/laws/%E6%B3%95%E5%BE%8B/%E6%B3%95%E5%BE%8B/%E7%BB%8F%E6%B5%8E%E6%B3%95/zhrmghggdzysf-20181229.md",
+    "sha256": "27cae5f99c8af94f58183076623b762108adfb652d495410601ff55530f5df91",
+    "chars": 3158,
+    "features": [
+      "table",
+      "list"
+    ],
+    "facts": [
+      {
+        "text": "耕地占用税按实际占地平方米数乘以适用税额一次征收。",
+        "start": 217,
+        "end": 293
+      },
+      {
+        "text": "学校占用耕地，免征耕地占用税。",
+        "start": 824,
+        "end": 868
+      },
+      {
+        "text": "纳税人收到自然资源主管部门办理占用耕地手续的书面通知当天发生纳税义务。",
+        "start": 1253,
+        "end": 1335
+      },
+      {
+        "text": "因施工或地质勘查临时占用耕地仍须依法缴纳耕地占用税。",
+        "start": 1380,
+        "end": 1429
+      },
+      {
+        "text": "获准临时占地期满之日起一年内依法复垦并恢复种植条件的，可全额退回已缴耕地占用税。",
+        "start": 1429,
+        "end": 1477
+      },
+      {
+        "text": "附表中北京的耕地占用税平均税额为每平方米四十元。",
+        "start": 2121,
+        "end": 2423
+      }
+    ],
+    "relations": [
+      {
+        "subject": "税务机关",
+        "predicate": "负责征收",
+        "object": "耕地占用税",
+        "modality": "asserted",
+        "start": 1228,
+        "end": 1251
+      },
+      {
+        "subject": "纳税人",
+        "predicate": "应在纳税义务发生之日起三十日内申报缴纳",
+        "object": "耕地占用税",
+        "modality": "qualified",
+        "start": 1253,
+        "end": 1335
+      }
+    ],
+    "questions": {
+      "positive": "建设项目施工临时占用耕地要不要先缴税？满足哪些复垦条件可以全额退税？",
+      "negative": "临时占地复垦符合退税条件后，税务机关须在多少个工作日内把税款退到账户？"
+    }
+  }
+]

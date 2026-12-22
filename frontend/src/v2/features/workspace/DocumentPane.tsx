@@ -9,24 +9,31 @@ import {
   useState,
   type CSSProperties,
   type DragEvent,
+  type ReactNode,
 } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertCircle,
   BookOpenText,
+  Check,
+  ChevronRight,
+  Code2,
   Columns2,
   Copy,
   Download,
-  FileCode2,
+  FileDown,
   FileText,
   GripVertical,
+  History,
   List,
   Maximize2,
   Minimize2,
+  MoreHorizontal,
   Pencil,
   Quote,
   RefreshCw,
   Save,
+  Search,
   Sparkles,
   Stamp,
   StickyNote,
@@ -50,10 +57,20 @@ import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { ErrorBoundary } from "../../components/desktop/ErrorBoundary";
 import { InPageFindBar } from "../../components/desktop/InPageFindBar";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
-import { Badge } from "../../components/ui/Badge";
+import { ExLibrisSeal, FrostedPageSpine } from "../../components/tactile";
 import { Button } from "../../components/ui/Button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "../../components/ui/DropdownMenu";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { CompactSelect } from "../../components/ui/Select";
 import { DocumentSkeleton } from "../../components/ui/Skeleton";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
@@ -1200,6 +1217,11 @@ export function DocumentPane({
   locator,
   zenMode = false,
   showPageHeader = false,
+  topLevel = true,
+  compactBreadcrumbs = false,
+  hideSectionStrip = false,
+  headerLeading,
+  headerExtraActions,
   tocOpen = false,
   jumpToHighlightSignal,
   jumpToSectionSignal,
@@ -1220,6 +1242,11 @@ export function DocumentPane({
   locator?: DocumentLocator | null;
   zenMode?: boolean;
   showPageHeader?: boolean;
+  topLevel?: boolean;
+  compactBreadcrumbs?: boolean;
+  hideSectionStrip?: boolean;
+  headerLeading?: ReactNode;
+  headerExtraActions?: ReactNode;
   tocOpen?: boolean;
   jumpToHighlightSignal?: { id: string; nonce: number } | null;
   jumpToSectionSignal?: { section: DocumentSection; nonce: number } | null;
@@ -1331,6 +1358,7 @@ export function DocumentPane({
     key: "",
     state: "idle",
   });
+  const [headerScrolled, setHeaderScrolled] = useState(false);
   const progressWrapRef = useRef<HTMLDivElement>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const scrollRafRef = useRef<number | null>(null);
@@ -1762,8 +1790,13 @@ export function DocumentPane({
     setManualView(null);
     setFallbackRawKey("");
     setCiteMatch({ key: "", state: "idle" });
+    setHeaderScrolled(false);
     lastScrolledLocatorKeyRef.current = "";
   }, [sourceId, activeVersionId, updateProgressBarDom, stopScrollStabilization, flushPendingReadingProgress]);
+
+  useEffect(() => {
+    setHeaderScrolled(false);
+  }, [pdfMode, editingContent, squeezeMode]);
 
   useEffect(() => {
     if (squeezeMode && annotations.length === 0) setSqueezeMode(false);
@@ -2003,6 +2036,9 @@ export function DocumentPane({
       if (Math.abs(container.scrollTop - desiredTop) > 16) {
         container.scrollTop = desiredTop;
       }
+      if (container.scrollTop > 8) {
+        setHeaderScrolled(true);
+      }
       updateProgressBarDom(targetRatio * 100);
     };
 
@@ -2185,6 +2221,8 @@ export function DocumentPane({
       scrollRafRef.current = null;
       const el = scrollWrapRef.current;
       if (!el) return;
+      const nextScrolled = el.scrollTop > 8;
+      setHeaderScrolled((prev) => (prev === nextScrolled ? prev : nextScrolled));
       syncScrollSpy();
       const maxScroll = el.scrollHeight - el.clientHeight;
       if (maxScroll <= 10) {
@@ -2790,238 +2828,301 @@ export function DocumentPane({
     [detail?.versions, detail?.current_version_id],
   );
 
+  const canExtractChapter =
+    sections.length > 1 && activeSectionSlice.chapterIndex !== undefined && Boolean(version?.structure);
+  const indexSummary = indexStatus ? readerIndexState(indexStatus) : null;
+
   const headerActions = (
     <>
-      {versionOptions.length > 1 && onVersionChange && !editingContent && !busyAction ? (
-        <CompactSelect
-          value={activeVersionId}
-          onValueChange={(nextVer) => onVersionChange?.(nextVer)}
-          options={versionOptions}
-          ariaLabel="选择版本"
-          className="h-7 w-auto max-w-40 px-2.5 text-xs bg-[var(--bg-subtle)] border-transparent shadow-none"
-        />
-      ) : selectedVersion ? (
-        <Badge variant="neutral">v{selectedVersion.version_number}</Badge>
-      ) : null}
-
-      {/* PDF Dual-Mode Toggle (Smart Typeset vs Original PDF) */}
-      {isPdfSource && canDownload && !editingContent ? (
-        <AnimatedTabs<"markdown" | "pdf">
-          value={pdfMode ? "pdf" : "markdown"}
-          onValueChange={(next) => {
-            if (next === "pdf") {
-              setSqueezeMode(false);
-              setPdfMode(true);
-            } else {
-              setPdfMode(false);
-            }
-          }}
-          ariaLabel="阅读模式切换"
-          className="mr-0.5"
-          items={[
-            { value: "markdown", label: "智能排版" },
-            { value: "pdf", label: "原件 PDF" },
-          ]}
-        />
-      ) : null}
-
-      {!pdfMode && annotations.length > 0 ? (
-        <Button
-          size="sm"
-          variant={squeezeMode ? "primary" : "ghost"}
-          onClick={() => {
-            setSqueezeMode((v) => !v);
-            setMarkPopover(null);
-            setSelectionPopup(null);
-          }}
-          className="h-7 px-2.5 text-xs"
-        >
-          <Quote className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">{squeezeMode ? "返回全文" : "只看摘录"}</span>
-        </Button>
-      ) : null}
-
-      {!pdfMode && text && version ? (
-        editingContent ? (
-          <div className="inline-flex items-center gap-1">
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={savingContent}
-              onClick={() => setEditBase(null)}
-              className="h-7 px-2 text-xs"
-            >
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={savingContent}
-              onClick={() => void handleSaveEditedContent()}
-              className="h-7 px-2.5 text-xs"
-            >
-              <Save className="h-3 w-3" />
-              {savingContent ? "保存中…" : "保存"}
-            </Button>
-          </div>
-        ) : historical ? (
-          <Badge variant="neutral">历史版本 · 只读</Badge>
-        ) : (
-          <SimpleTooltip label="编辑后保存为新版本，原有引用和批注保持不变">
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={busyAction}
-              onClick={() => {
-                setSqueezeMode(false);
-                setSelectionPopup(null);
-                setMarkPopover(null);
-                setEditDraft(text);
-                setEditConflict(false);
-                setEditBase({ sourceId, versionId: version.id });
+      {editingContent ? (
+        <div className="inline-flex items-center gap-1">
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={savingContent}
+            onClick={() => setEditBase(null)}
+            className="h-7 px-2.5 text-xs"
+          >
+            取消
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={savingContent}
+            onClick={() => void handleSaveEditedContent()}
+            className="h-7 px-2.5 text-xs"
+          >
+            <Save className="h-3 w-3" />
+            {savingContent ? "保存中…" : "保存"}
+          </Button>
+        </div>
+      ) : (
+        <>
+          {/* 1. PDF Dual-Mode Toggle (Original PDF vs Smart Typeset) */}
+          {isPdfSource && canDownload ? (
+            <AnimatedTabs<"markdown" | "pdf">
+              value={pdfMode ? "pdf" : "markdown"}
+              onValueChange={(next) => {
+                if (next === "pdf") {
+                  setSqueezeMode(false);
+                  setPdfMode(true);
+                } else {
+                  setPdfMode(false);
+                }
               }}
-              className="h-7 px-2 text-xs"
+              ariaLabel="阅读模式切换"
+              className="mr-0.5"
+              items={[
+                { value: "markdown", label: "排版" },
+                { value: "pdf", label: "原文" },
+              ]}
+            />
+          ) : null}
+
+          {/* 2. Ex-Libris Finished Seal (tactile wax-glass seal when stamped, quiet ghost trigger before) */}
+          {!pdfMode ? (
+            isStamped ? (
+              <ExLibrisSeal
+                size="sm"
+                reflection={currentExLibris?.reflection}
+                stampedAt={currentExLibris?.stampedAt}
+                onClick={handleStampButtonClick}
+              />
+            ) : (
+              <SimpleTooltip label="标记读完并落印收藏（精读至文末也会自动落印）">
+                <Button
+                  size={showPageHeader ? "sm" : "icon"}
+                  variant="ghost"
+                  aria-label="标记读完并落印收藏"
+                  onClick={handleStampButtonClick}
+                  className={cn(
+                    "h-7 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                    showPageHeader ? "px-2" : "w-7",
+                  )}
+                >
+                  <Stamp className="h-3.5 w-3.5" />
+                  {showPageHeader ? <span className="hidden sm:inline">已读落印</span> : null}
+                </Button>
+              </SimpleTooltip>
+            )
+          ) : null}
+
+          {/* 3. Extract Knowledge Graph */}
+          <SimpleTooltip label="从当前资料提取知识脉络">
+            <Button
+              size={showPageHeader ? "sm" : "icon"}
+              variant="ghost"
+              aria-label="从当前资料提取知识脉络"
+              onClick={() => void handleGenerateGraph()}
+              disabled={!text.trim()}
+              className={cn("h-7 text-xs", showPageHeader ? "px-2.5" : "w-7")}
             >
-              <Pencil className="h-3 w-3" />
-              <span className="hidden sm:inline">编辑正文</span>
+              <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+              {showPageHeader ? <span className="hidden lg:inline">提取脉络</span> : null}
             </Button>
           </SimpleTooltip>
-        )
-      ) : null}
 
-      {!pdfMode && !editingContent ? (
-        <SimpleTooltip
-          label={
-            isStamped
-              ? "已落印收藏 · 点击编辑一句话读后感或查看藏书票"
-              : "手动标记读完并落印收藏（精读至文末也会自动落印）"
-          }
-        >
-          <Button
-            size="sm"
-            variant={isStamped ? "secondary" : "ghost"}
-            onClick={handleStampButtonClick}
-            className="h-7 px-2 text-xs"
-          >
-            <Stamp className={cn("h-3 w-3", isStamped && "text-[var(--warm)]")} />
-            <span className="hidden sm:inline">{isStamped ? "已落印" : "已读落印"}</span>
-          </Button>
-        </SimpleTooltip>
-      ) : null}
+          {/* 4. Zen Immersion Toggle */}
+          {onToggleZen ? (
+            <SimpleTooltip label={zenMode ? "退出沉浸无框阅读 (Esc)" : "沉浸无框阅读"}>
+              <Button
+                size="icon"
+                variant={zenMode ? "secondary" : "ghost"}
+                aria-label={zenMode ? "退出沉浸无框阅读" : "沉浸无框阅读"}
+                onClick={onToggleZen}
+                className="h-7 w-7"
+              >
+                {zenMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              </Button>
+            </SimpleTooltip>
+          ) : null}
+        </>
+      )}
 
-      {!pdfMode && !editingContent ? (
-        <SimpleTooltip label={renderMode === "markdown" ? "查看原文偏移视图" : "切回排版视图"}>
-          <Button
-            size="icon"
-            variant={renderMode === "raw" && !squeezeMode ? "secondary" : "ghost"}
-            aria-label="切换原文偏移视图"
-            onClick={() => {
-              setSqueezeMode(false);
-              setManualViewMode(renderMode === "markdown" ? "raw" : "markdown");
-            }}
-            className="h-7 w-7"
-          >
-            {renderMode === "markdown" ? (
-              <FileCode2 className="h-3.5 w-3.5" />
-            ) : (
-              <BookOpenText className="h-3.5 w-3.5" />
-            )}
-          </Button>
-        </SimpleTooltip>
-      ) : null}
-
-      {canDownload && !pdfMode && !historical && !editingContent ? (
-        <SimpleTooltip label="从原件重新解析，正文有变化时另存为新版本">
-          <button
-            type="button"
-            onClick={() => void handleReparseVersion()}
-            disabled={busyAction}
-            className="v2-pressable hidden sm:inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-          >
-            <RefreshCw className={cn("h-3 w-3", busyAction && "animate-spin")} />
-            重新解析
-          </button>
-        </SimpleTooltip>
-      ) : null}
-
-      {version && !editingContent ? (
-        <SimpleTooltip label={indexStatus ? readerIndexState(indexStatus).description + " 点击重建索引。" : "索引状态待核对，点击重试"}>
-          <button
-            type="button"
-            onClick={() => void handleRebuildIndex()}
-            disabled={busyAction}
-            className="v2-pressable hidden md:inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-          >
-            <RefreshCw className={cn("h-3 w-3", busyAction && "animate-spin")} />
-            {indexStatus ? readerIndexState(indexStatus).label : "核对索引"}
-          </button>
-        </SimpleTooltip>
-      ) : null}
-
-      <SimpleTooltip label="从当前资料提取知识脉络">
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => void handleGenerateGraph()}
-          disabled={!text.trim()}
-          className="h-7 px-2.5 text-xs"
-        >
-          <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-          <span className="hidden lg:inline">提取脉络</span>
-        </Button>
-      </SimpleTooltip>
-
-      {sections.length > 1 && activeSectionSlice.chapterIndex !== undefined && version?.structure ? (
-        <SimpleTooltip label={`仅提取「${activeSectionSlice.title}」及其子章节`}>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => void handleGenerateGraph(activeSectionSlice.chapterIndex)}
-            disabled={!activeSectionSlice.content.trim()}
-            className="h-7 px-2 text-xs"
-          >
-            提取本章
-          </Button>
-        </SimpleTooltip>
-      ) : null}
-
-      {onToggleZen ? (
-        <SimpleTooltip label={zenMode ? "退出沉浸无框阅读 (Esc)" : "沉浸无框阅读"}>
-          <Button
-            size="icon"
-            variant={zenMode ? "secondary" : "ghost"}
-            aria-label={zenMode ? "退出沉浸无框阅读" : "沉浸无框阅读"}
-            onClick={onToggleZen}
-            className="h-7 w-7"
-          >
-            {zenMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-          </Button>
-        </SimpleTooltip>
-      ) : null}
-
-      {version && (text || editingContent) ? (
-        <SimpleTooltip label={editingContent ? "导出草稿" : "导出当前版本正文"}>
-          <Button size="icon" variant="ghost" aria-label={editingContent ? "导出草稿" : "导出当前版本正文"}
-            onClick={exportBody} className="h-7 w-7">
-            <FileCode2 className="h-3.5 w-3.5" />
-          </Button>
-        </SimpleTooltip>
-      ) : null}
-
-      {canDownload ? (
-        <SimpleTooltip label="下载原件">
+      {/* Overflow Document Actions Menu (`···`) */}
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
           <Button
             size="icon"
             variant="ghost"
-            aria-label="下载原件"
-            disabled={busyAction}
-            onClick={() => void handleDownload()}
-            className="h-7 w-7"
+            title="更多文档操作"
+            aria-label="更多文档操作"
+            className="h-7 w-7 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
           >
-            <Download className="h-3.5 w-3.5" />
+            <MoreHorizontal className="h-4 w-4" />
           </Button>
-        </SimpleTooltip>
-      ) : null}
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-60">
+          {!editingContent && !pdfMode ? (
+            <>
+              {text && version ? (
+                historical ? (
+                  <DropdownMenuLabel className="flex items-center gap-2 text-[var(--ink-muted)]">
+                    <Pencil className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                    <span>历史版本 · 只读</span>
+                  </DropdownMenuLabel>
+                ) : (
+                  <DropdownMenuItem
+                    disabled={busyAction}
+                    onSelect={() => {
+                      setSqueezeMode(false);
+                      setSelectionPopup(null);
+                      setMarkPopover(null);
+                      setEditDraft(text);
+                      setEditConflict(false);
+                      setEditBase({ sourceId, versionId: version.id });
+                    }}
+                  >
+                    <Pencil className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                    <span className="flex-1">编辑正文</span>
+                  </DropdownMenuItem>
+                )
+              ) : null}
+
+              <DropdownMenuItem onSelect={() => setFindOpen(true)}>
+                <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                <span className="flex-1">页内查找</span>
+                <kbd className="text-[10px] font-mono text-[var(--ink-muted)]">Ctrl+F</kbd>
+              </DropdownMenuItem>
+
+              {annotations.length > 0 ? (
+                <DropdownMenuItem
+                  onSelect={() => {
+                    setSqueezeMode((v) => !v);
+                    setMarkPopover(null);
+                    setSelectionPopup(null);
+                  }}
+                >
+                  <Quote className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                  <span className="flex-1">
+                    {squeezeMode ? "返回全文视图" : `只看摘录 (${annotations.length})`}
+                  </span>
+                </DropdownMenuItem>
+              ) : null}
+
+              <DropdownMenuItem
+                onSelect={() => {
+                  setSqueezeMode(false);
+                  setManualViewMode(renderMode === "markdown" ? "raw" : "markdown");
+                }}
+              >
+                {renderMode === "markdown" ? (
+                  <Code2 className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                ) : (
+                  <BookOpenText className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                )}
+                <span className="flex-1">
+                  {renderMode === "markdown" ? "原文偏移视图" : "切回排版视图"}
+                </span>
+              </DropdownMenuItem>
+
+              {canExtractChapter ? (
+                <DropdownMenuItem
+                  disabled={!activeSectionSlice.content.trim()}
+                  onSelect={() => void handleGenerateGraph(activeSectionSlice.chapterIndex)}
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  <span className="flex-1 truncate" title={activeSectionSlice.title}>
+                    仅提取当前章节
+                  </span>
+                </DropdownMenuItem>
+              ) : null}
+
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
+
+          {!editingContent ? (
+            <>
+              {versionOptions.length > 1 && onVersionChange ? (
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger disabled={busyAction}>
+                    <span className="inline-flex items-center gap-2 min-w-0">
+                      <History className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                      <span>版本历史</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
+                      {selectedVersion ? `v${selectedVersion.version_number}` : ""}
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </span>
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent className="w-60 max-h-64 overflow-y-auto">
+                    <DropdownMenuLabel>切换文档版本</DropdownMenuLabel>
+                    {versionOptions.map((opt) => {
+                      const active = opt.value === activeVersionId;
+                      return (
+                        <DropdownMenuItem
+                          key={opt.value}
+                          onSelect={() => onVersionChange(opt.value)}
+                        >
+                          <Check
+                            className={cn(
+                              "h-3.5 w-3.5 shrink-0",
+                              active ? "text-[var(--accent)] opacity-100" : "opacity-0",
+                            )}
+                          />
+                          <span className="truncate tabular-nums text-xs">{opt.label}</span>
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+              ) : selectedVersion ? (
+                <DropdownMenuLabel className="tabular-nums">
+                  当前版本 · v{selectedVersion.version_number}
+                </DropdownMenuLabel>
+              ) : null}
+
+              {canDownload && !pdfMode && !historical ? (
+                <DropdownMenuItem
+                  disabled={busyAction}
+                  onSelect={() => void handleReparseVersion()}
+                >
+                  <RefreshCw
+                    className={cn("h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0", busyAction && "animate-spin")}
+                  />
+                  <span className="flex-1">从原件重新解析</span>
+                </DropdownMenuItem>
+              ) : null}
+
+              {version ? (
+                <DropdownMenuItem
+                  disabled={busyAction}
+                  title={indexSummary ? `${indexSummary.description} 点击重建索引。` : "索引状态待核对，点击重试"}
+                  onSelect={() => void handleRebuildIndex()}
+                >
+                  <RefreshCw
+                    className={cn("h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0", busyAction && "animate-spin")}
+                  />
+                  <span className="flex-1 truncate">
+                    {indexSummary ? `${indexSummary.label} · 重建索引` : "核对 / 重建检索索引"}
+                  </span>
+                </DropdownMenuItem>
+              ) : null}
+
+              {(version && (text || editingContent)) || canDownload ? <DropdownMenuSeparator /> : null}
+            </>
+          ) : null}
+
+          {version && (text || editingContent) ? (
+            <DropdownMenuItem onSelect={exportBody}>
+              <FileDown className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+              <span className="flex-1">
+                {editingContent ? "导出当前草稿 (.md)" : "导出当前版本正文 (.md)"}
+              </span>
+            </DropdownMenuItem>
+          ) : null}
+
+          {canDownload ? (
+            <DropdownMenuItem disabled={busyAction} onSelect={() => void handleDownload()}>
+              <Download className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+              <span className="flex-1">下载本地原件</span>
+            </DropdownMenuItem>
+          ) : null}
+        </DropdownMenuContent>
+      </DropdownMenu>
+
+      {headerExtraActions}
 
       {onClose ? (
         <SimpleTooltip label="收起原文栏">
@@ -3039,6 +3140,15 @@ export function DocumentPane({
     </>
   );
 
+  const showSectionStrip =
+    !hideSectionStrip &&
+    !tocOpen &&
+    !pdfMode &&
+    !editingContent &&
+    !squeezeMode &&
+    sections.length > 0 &&
+    Boolean(activeSectionSlice.title);
+
   return (
     <section
       aria-label="原文阅读"
@@ -3048,15 +3158,23 @@ export function DocumentPane({
         readerPaper === "bamboo" && "v2-paper-bamboo",
       )}
     >
-      {/* Unified Frameless Desktop Page Header (primary reader) OR Compact Safe-Area Bar (embedded split) */}
+      {/* Unified Frameless Desktop Page Header (primary reader) OR Compact Split Header (embedded/compare) */}
       {showPageHeader ? (
         <DesktopPageHeader
           title={displayTitle}
           backTo="/sources"
-          breadcrumbs={[
-            { label: "资料", to: "/sources" },
-            { label: displayTitle },
-          ]}
+          breadcrumbs={
+            compactBreadcrumbs
+              ? undefined
+              : [
+                  { label: "资料", to: "/sources" },
+                  { label: displayTitle },
+                ]
+          }
+          leading={headerLeading}
+          topLevel={topLevel}
+          scrolled={headerScrolled}
+          borderless={showSectionStrip}
           onTitleCommit={async (nextTitle) => {
             try {
               await api.updateSource(sourceId, { title: nextTitle });
@@ -3072,21 +3190,34 @@ export function DocumentPane({
               throw err;
             }
           }}
-          borderless
           actions={headerActions}
         />
       ) : (
         <div
-          data-tauri-drag-region=""
-          className="h-11 flex items-center justify-between gap-2 shrink-0"
+          data-tauri-drag-region={topLevel ? "" : undefined}
+          data-scrolled={headerScrolled ? "true" : undefined}
+          className={cn(
+            "relative z-30 h-12 flex items-center justify-between gap-2 shrink-0 overflow-visible transition-colors",
+            topLevel ? "v2-header-safe" : "px-4",
+            headerScrolled && "v2-backdrop-blur",
+            headerScrolled && !showSectionStrip && "border-b border-[var(--border-default)]",
+          )}
           style={{
-            paddingLeft: "max(1rem, var(--win-controls-inset-left, 0px))",
-            paddingRight: "max(1rem, var(--win-controls-inset-right, 0px))",
+            ...(topLevel
+              ? {
+                  paddingLeft: "max(1rem, var(--win-controls-inset-left, 0px))",
+                  paddingRight: "max(1rem, var(--win-controls-inset-right, 0px))",
+                }
+              : undefined),
+            backgroundColor: headerScrolled
+              ? "color-mix(in srgb, var(--bg-surface) 84%, transparent)"
+              : undefined,
           }}
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {headerLeading}
             <h2
-              className="text-sm font-semibold text-[var(--ink-primary)] truncate"
+              className="text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate"
               title={displayTitle}
             >
               {displayTitle}
@@ -3210,11 +3341,20 @@ export function DocumentPane({
         </div>
       ) : null}
 
-      {/* Single-Line Current Section Strip when TOC is collapsed (never obscures highlights; omitted on PDF/headingless docs) */}
-      {!tocOpen && !pdfMode && !editingContent && !squeezeMode && sections.length > 0 && activeSectionSlice.title ? (
+      {/* Single-Line Current Section Strip when TOC is collapsed (borderless at rest, fuses into scrolled edge) */}
+      {showSectionStrip ? (
         <div
           aria-label="当前所在章节"
-          className="h-8 px-4 sm:px-6 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-3 shrink-0"
+          data-scrolled={headerScrolled ? "true" : undefined}
+          style={{
+            backgroundColor: headerScrolled
+              ? "color-mix(in srgb, var(--bg-surface) 84%, transparent)"
+              : undefined,
+          }}
+          className={cn(
+            "h-7 px-5 flex items-center justify-between gap-3 shrink-0 transition-colors",
+            headerScrolled && "v2-backdrop-blur border-b border-[var(--border-default)]",
+          )}
         >
           {onOpenTocIsland ? (
             <button
@@ -3276,6 +3416,7 @@ export function DocumentPane({
               jumpToPageSignal={
                 locator?.page ? { page: locator.page, nonce: locator.nonce ?? 0 } : null
               }
+              onScrolledChange={setHeaderScrolled}
               onSwitchToMarkdown={() => setPdfMode(false)}
               onSendExcerptToBoard={onSendExcerptToBoard}
             />
@@ -3406,9 +3547,10 @@ export function DocumentPane({
             <div
               role="region"
               aria-label="藏书票读后感"
+              data-glass-container="true"
               onMouseEnter={() => setReflectionInteracting(true)}
               style={{ width: "min(560px, calc(100% - 2rem))" }}
-              className="v2-glass-surface absolute bottom-4 left-1/2 -translate-x-1/2 z-30 rounded-2xl border border-[var(--border-strong)] p-3.5 shadow-lg space-y-2.5"
+              className="v2-glass-surface v2-spotlight-enter absolute bottom-4 left-1/2 -translate-x-1/2 z-30 rounded-2xl p-3.5 space-y-2.5"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
@@ -3514,6 +3656,14 @@ export function DocumentPane({
             handleGap={20}
             safeEdge={16}
           />
+          {!pdfMode && !editingContent && !squeezeMode && annotations.length > 0 && text.length > 0 ? (
+            <FrostedPageSpine
+              annotations={annotations}
+              textLength={text.length}
+              onJumpToHighlight={handleJumpToHighlight}
+              className={zenMode ? "right-4" : undefined}
+            />
+          ) : null}
           <div
             ref={scrollWrapRef}
             data-width-scrollport="true"
@@ -3565,6 +3715,7 @@ export function DocumentPane({
               <div
                 ref={markPopoverRef}
                 data-mark-popover="true"
+                data-glass-container="true"
                 data-placement={markPopover.placement}
                 style={{
                   top: `${markPopover.top}px`,
@@ -3670,6 +3821,7 @@ export function DocumentPane({
               ref={selectionBarRef}
               role="toolbar"
               aria-label="划词划线工具条"
+              data-glass-container="true"
               data-placement={selectionPopup.placement}
               onMouseDown={(e) => {
                 // Keep text selection alive unless initiating drag on the excerpt drag handle

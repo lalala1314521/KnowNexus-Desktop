@@ -3,7 +3,8 @@
 from collections import deque
 
 from app.memory import repository
-from app.services.llm import get_llm
+from app.services.llm import get_llm, invoke_safe
+from app.services.token_budget import message_text
 
 
 class PathSearchIncomplete(RuntimeError):
@@ -105,8 +106,8 @@ def explain_path(path: list[dict], relations: list[dict] | None = None, llm=None
                 + " -> ".join(labels)
                 + (f"\n关系证据：{relation_summary}" if relation_summary else "")
             )
-            response = current.invoke([HumanMessage(content=prompt)])
-            text = response.content if hasattr(response, "content") else str(response)
+            response = invoke_safe(current, [HumanMessage(content=prompt)], context="knowledge_path")
+            text = message_text(response)
             if text and text.strip():
                 return str(text).strip()
         except Exception:

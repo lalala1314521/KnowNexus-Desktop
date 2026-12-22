@@ -511,7 +511,7 @@ class GenerationStage4AcceptanceTests(TestCase):
         self.assertEqual(snapshot["status"], "done", snapshot)
         graph_id = self._graph_id_from_snapshot(snapshot)
         self.assertEqual(model_calls["generate_fields"], 1)
-        self.assertEqual(model_calls["agent_final"], 1)
+        self.assertEqual(model_calls["agent_final"], 0, "explicit material must bypass the conversation agent")
         manifest = self.verify_core_manifest(job_id, path=self.database_path)["manifest"]
         self.assertEqual(manifest["root_graph_id"], graph_id)
         statuses = self._phase_statuses(job_id, graph_id)
@@ -571,7 +571,7 @@ class GenerationStage4AcceptanceTests(TestCase):
         self.assertEqual(terminal["attempt"], 2)
         self.assertEqual(self._graph_id_from_snapshot(terminal), graph_id)
         self.assertEqual(model_calls["generate_fields"], 1)
-        self.assertEqual(model_calls["agent_final"], 1, "post-save resume must not re-enter generation")
+        self.assertEqual(model_calls["agent_final"], 0, "resume must not send source material to the agent")
         self.assertEqual(self._phase_statuses(job_id, graph_id), {
             "alignment": "done", "memory": "done", "auto_link": "done", "quiz": "done",
         })
