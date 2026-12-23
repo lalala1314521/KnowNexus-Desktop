@@ -7,6 +7,34 @@
     padding-right: max(var(--header-pad-x, 1.25rem), var(--win-controls-inset-right));
   }
 
+  .v2-centered-header {
+    container: page-header / inline-size;
+  }
+
+  .v2-centered-header > div {
+    min-height: 3rem;
+  }
+
+  .v2-header-actions {
+    flex: 1;
+  }
+
+  /* Keep one live tab list, even when the available window area needs a second row. */
+  @container page-header (width < 980px) {
+    .v2-header-center {
+      order: 1;
+      flex-basis: 100%;
+    }
+    .v2-header-actions {
+      flex-basis: auto;
+      flex-grow: 0;
+    }
+  }
+
+  @container page-header (width < 1580px) {
+    .v2-header-return-label { display: none; }
+  }
+
   .v2-backdrop-blur {
     -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);

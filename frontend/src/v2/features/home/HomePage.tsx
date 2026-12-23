@@ -39,6 +39,7 @@ import { Button } from "../../components/ui/Button";
 import { LibraryEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
+import { prefersReducedMotion } from "../../lib/motion";
 import { isMacPlatform } from "../../lib/desktopBridge";
 import {
   cleanDisplayTitle,
@@ -104,6 +105,7 @@ export default function HomePage() {
   const [quickNoteOpen, setQuickNoteOpen] = useState(false);
   const [quickNoteBody, setQuickNoteBody] = useState("");
   const [orbitBatch, setOrbitBatch] = useState(0);
+  const [orbitCapacity, setOrbitCapacity] = useState(ORBIT_SLOT_COUNT);
   const [scrolled, setScrolled] = useState(false);
   const heroRef = useRef<HTMLElement | null>(null);
   const parallaxRafRef = useRef<number | null>(null);
@@ -111,12 +113,11 @@ export default function HomePage() {
 
   const handleHeroPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const el = heroRef.current;
-    if (!el) return;
+    if (!el || e.pointerType === "touch" || prefersReducedMotion() || parallaxRafRef.current !== null) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
     const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
-    if (parallaxRafRef.current !== null) return;
     parallaxRafRef.current = window.requestAnimationFrame(() => {
       parallaxRafRef.current = null;
       el.style.setProperty("--px", nx.toFixed(3));
@@ -125,6 +126,10 @@ export default function HomePage() {
   };
 
   const handleHeroPointerLeave = () => {
+    if (parallaxRafRef.current !== null) {
+      window.cancelAnimationFrame(parallaxRafRef.current);
+      parallaxRafRef.current = null;
+    }
     const el = heroRef.current;
     if (!el) return;
     el.style.setProperty("--px", "0");
@@ -188,8 +193,7 @@ export default function HomePage() {
     navigate(`/sources/${encodeURIComponent(hl.sourceId)}?${q.toString()}`);
   };
 
-  // Build authentic Orbit cards from ALL user sources + highlights + standalone notes,
-  // dynamically filling all 8 ring slots and supporting batch rotation for large libraries.
+  // Fill the measured ring without duplicating a document or note.
   const { orbitItems, totalOrbitPool } = useMemo<{
     orbitItems: OrbitCardItem[];
     totalOrbitPool: number;
@@ -198,39 +202,33 @@ export default function HomePage() {
       const meta = extractSourceDisplayMeta(src);
       return {
         id: `src-${src.id}`,
+        sourceId: src.id,
+        sourceType: src.type,
         kind: "source",
         title: meta.displayTitle,
-        excerpt: meta.excerpt,
         accent: meta.formatTint,
         badge: meta.format,
-        fileName: meta.fileName,
         readPct: readingProgress[src.id] ?? 0,
         onClick: () => openSource(src),
       };
     });
     const noteCards: OrbitCardItem[] = [
       ...allHighlights.map((hl): OrbitCardItem => {
-        const src = sourceById.get(hl.sourceId);
         return {
           id: `hl-${hl.id}`,
           kind: "note",
           title: cleanPlainSummary(hl.quote, 56) || "原文摘录",
-          excerpt: hl.note
-            ? cleanPlainSummary(hl.note, 90)
-            : cleanDisplayTitle(src?.title || src?.source_name, "原文摘录"),
           accent: "var(--accent)",
           badge: "摘录",
           onClick: () => openHighlight(hl),
         };
       }),
       ...standaloneNotes.map((sn): OrbitCardItem => {
-        const cleanTitle = cleanPlainSummary(sn.title, 48);
-        const cleanBody = cleanPlainSummary(sn.body, 90);
+        const cleanTitle = sn.title.trim();
         return {
           id: `sn-${sn.id}`,
           kind: "note",
           title: cleanTitle || cleanPlainSummary(sn.body, 48) || "未命名随记",
-          excerpt: cleanTitle ? cleanBody : "",
           accent: "var(--ink-muted)",
           badge: "随记",
           onClick: () => navigate(`/notes?id=${encodeURIComponent(sn.id)}`),
@@ -238,11 +236,11 @@ export default function HomePage() {
       }),
     ];
     return {
-      orbitItems: selectOrbitBatch(sourceCards, noteCards, orbitBatch, ORBIT_SLOT_COUNT),
+      orbitItems: selectOrbitBatch(sourceCards, noteCards, orbitBatch, orbitCapacity),
       totalOrbitPool: sourceCards.length + noteCards.length,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sources, allHighlights, standaloneNotes, sourceById, readingProgress, orbitBatch]);
+  }, [sources, allHighlights, standaloneNotes, readingProgress, orbitBatch, orbitCapacity]);
 
   // Actively reading first, then recently imported
   const continueSources = useMemo(() => {
@@ -464,16 +462,16 @@ export default function HomePage() {
             onPointerLeave={handleHeroPointerLeave}
             className="v2-home-hero"
           >
-            <div className="absolute inset-0 pointer-events-none overflow-hidden">
+            <div className="absolute inset-0 pointer-events-none overflow-hidden opacity-30">
               <WatercolorHeroWash tone="explore" />
             </div>
-            <OrbitCardsRing items={orbitItems} batchKey={orbitBatch} />
+            <OrbitCardsRing items={orbitItems} batchKey={orbitBatch} onCapacityChange={setOrbitCapacity} />
 
             <div
               data-orbit-safe-zone="true"
               className="relative z-10 w-full max-w-xl mx-auto flex flex-col items-center text-center space-y-5"
             >
-              <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink-primary)] leading-tight">
+              <h2 className="v2-orbit-heading">
                 探索下一个灵感脉络
               </h2>
 
@@ -703,7 +701,7 @@ export default function HomePage() {
                     <AssociativeGlyph kind="board" />
                     <span>线索白板</span>
                   </button>
-                  {totalOrbitPool > ORBIT_SLOT_COUNT ? (
+                  {orbitCapacity > 0 && totalOrbitPool > orbitCapacity ? (
                     <SimpleTooltip label={`共 ${totalOrbitPool} 项，换一批展示内容`}>
                       <button
                         type="button"

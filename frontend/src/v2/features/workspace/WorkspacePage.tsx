@@ -83,6 +83,7 @@ import { useIslandStore, type IslandPluginId } from "../../stores/islandStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/workspace.css";
+import { ComparePickerContent, ReaderDock } from "./ReaderDock";
 import { AskPane } from "./AskPane";
 import {
   DocumentPane,
@@ -196,6 +197,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   // Parallel Spatial Whiteboard + Dual-Document Compare + Gravitational Bézier Tether
   const [parallelBoardOpen, setParallelBoardOpen] = useState(false);
   const [compareSourceId, setCompareSourceId] = useState<string | null>(compareParam);
+  const [dockOpen, setDockOpen] = useState(true);
+  const compareTriggerRef = useRef<HTMLButtonElement>(null);
   const [comparePickerOpen, setComparePickerOpen] = useState(false);
   const [compareFilter, setCompareFilter] = useState("");
   const [collapsedCompareFolders, setCollapsedCompareFolders] = useState<Record<string, boolean>>({});
@@ -241,6 +244,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     (otherId: string) => {
       if (!otherId || otherId === docTarget?.sourceId) return;
       setParallelBoardOpen(false);
+      setPendingBoardExcerpt(null);
       setCompareSourceId(otherId);
       setComparePickerOpen(false);
       setCompareFilter("");
@@ -253,10 +257,21 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const closeCompareSource = useCallback(() => {
     setCompareSourceId(null);
+    if (!params.has("compare")) return;
     const next = new URLSearchParams(params);
     next.delete("compare");
     setParams(next, { replace: true });
   }, [params, setParams]);
+
+  const openParallelBoard = useCallback(() => {
+    closeCompareSource();
+    setParallelBoardOpen(true);
+  }, [closeCompareSource]);
+
+  const closeParallelBoard = useCallback(() => {
+    setParallelBoardOpen(false);
+    setPendingBoardExcerpt(null);
+  }, []);
 
   const swapCompareSources = useCallback(() => {
     if (!compareSourceId || !docTarget?.sourceId) return;
@@ -430,19 +445,19 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [tetherLine?.kind]);
-  const { data: graphsList = [] } = useGraphsQuery();
+  const graphsQuery = useGraphsQuery();
+  const graphsList = graphsQuery.data;
+  const boardSourceId = docTarget?.sourceId || routeSourceId;
   const matchedSourceGraph = useMemo(
-    () =>
-      docTarget
-        ? graphsList.find((g) => g.source_id === docTarget.sourceId) ?? null
-        : null,
-    [graphsList, docTarget],
+    () => boardSourceId ? graphsList?.find((g) => g.source_id === boardSourceId && g.id) : undefined,
+    [graphsList, boardSourceId],
   );
-  const { data: matchedGraphDetail } = useGraphDetailQuery(
+  const graphQuery = useGraphDetailQuery(
     parallelBoardOpen && matchedSourceGraph ? matchedSourceGraph.id : null,
   );
+  const matchedGraphDetail = graphQuery.data;
   const parallelBoardId =
-    matchedSourceGraph?.id ?? (docTarget ? `source-board:${docTarget.sourceId}` : "");
+    matchedSourceGraph?.id ?? (boardSourceId ? `source-board:${boardSourceId}` : null);
   const parallelBoardEdges = useMemo<NormalizedEdge[]>(() => {
     if (!matchedGraphDetail) return [];
     const seen = new Set<string>();
@@ -473,19 +488,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       setDraggingExcerpt(false);
       setEdgeWakeHovering(false);
       setTetherLine(null);
-      setCompareSourceId(null);
-      if (params.has("compare")) {
-        const next = new URLSearchParams(params);
-        next.delete("compare");
-        setParams(next, { replace: true });
-      }
+      openParallelBoard();
       if (useIslandStore.getState().islands.radar.mode === "floating") {
         closeIsland("radar");
       }
-      setParallelBoardOpen(true);
       setPendingBoardExcerpt({ nonce: Date.now() + Math.random(), anchor });
     },
-    [params, setParams, closeIsland, clearEdgeWakeTimer],
+    [openParallelBoard, closeIsland, clearEdgeWakeTimer],
   );
 
   const handleSendImageToParallelBoard = useCallback(
@@ -497,8 +506,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
       sourceTitle: string;
     }) => {
       clearEdgeWakeTimer();
-      setCompareSourceId(null);
-      setParallelBoardOpen(true);
+      openParallelBoard();
       setPendingBoardExcerpt({
         nonce: Date.now() + Math.random(),
         imageUrl: payload.imageUrl,
@@ -511,7 +519,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         },
       });
     },
-    [clearEdgeWakeTimer],
+    [clearEdgeWakeTimer, openParallelBoard],
   );
 
   const handleJumpParallelBoardNode = useCallback(
@@ -889,23 +897,28 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const handleSplitPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     const container = stageRef.current;
-    if (!container) return;
+    if (!container || event.button !== 0) return;
+    const { pointerId } = event;
     event.preventDefault();
     splitDragCleanupRef.current?.();
     setDraggingSplit(true);
     let dirty = false;
     const onMove = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      if (e.pointerType === "mouse" && e.buttons === 0) return cleanup();
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0) return;
       const pct = ((e.clientX - rect.left) / rect.width) * 100;
       dirty = true;
       setSplitRatio(pct, { persist: false });
     };
-    const cleanup = () => {
+    const cleanup = (event?: Event) => {
+      if (event instanceof PointerEvent && event.pointerId !== pointerId) return;
       setDraggingSplit(false);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", cleanup);
       window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
       if (splitDragCleanupRef.current === cleanup) splitDragCleanupRef.current = null;
       if (dirty) {
         dirty = false;
@@ -916,6 +929,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", cleanup);
     window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
   };
 
   const handleAskSelection = useCallback(
@@ -1132,14 +1146,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         : {}),
     });
 
-    closeCompareSource();
-    setParallelBoardOpen(true);
+    openParallelBoard();
     pushToast({
       kind: "success",
       title: "已合成对比卡并写入线索白板",
       description: "已在右侧并行线索白板展开展示。",
     });
-  }, [resolveComparePair, parallelBoardId, docTarget, closeCompareSource, pushToast]);
+  }, [resolveComparePair, parallelBoardId, docTarget, openParallelBoard, pushToast]);
 
   const handleSynthesizeCompareToNote = useCallback(() => {
     const { leftText, rightText, leftTitle, rightTitle } = resolveComparePair();
@@ -1193,11 +1206,6 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     });
   }, [resolveComparePair, docTarget?.sourceId, compareSourceId, pushToast, navigate]);
 
-  const handleAskBoardCardsCreated = useCallback(() => {
-    closeCompareSource();
-    setParallelBoardOpen(true);
-  }, [closeCompareSource]);
-
   const hasDoc = Boolean(docTarget?.sourceId);
   const zenActive = zenMode && hasDoc && showDocPane;
   const zenReadProgress = useUiStore((s) =>
@@ -1240,7 +1248,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             }
             activeSectionContext={askSectionContext}
             activeSelectionText={askSelectionText}
-            onBoardCardsCreated={handleAskBoardCardsCreated}
+            onBoardCardsCreated={openParallelBoard}
           />
         </ErrorBoundary>
       ) : null;
@@ -1372,8 +1380,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               <div
                 style={{ "--split-w": `${splitRatio}%` } as React.CSSProperties}
                 className={cn(
-                  "h-full min-h-0 overflow-hidden v2-split-left lg:shrink-0 lg:flex lg:flex-col",
-                  mobileTab === "doc" ? "w-full flex flex-col" : "hidden",
+                  "h-full min-h-0 min-w-0 overflow-hidden v2-split-left v2-split-wide lg:shrink-0 lg:flex lg:flex-col",
+                  mobileTab === "doc" ? "flex flex-col" : "hidden",
                 )}
               >
                 <ErrorBoundary
@@ -1456,7 +1464,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   // Borderless Document Reader + Frosted-Glass Floating Plugin Islands (`/sources/:sourceId`)
   const isComparing = Boolean(compareSourceId && !parallelBoardOpen);
-  const isSplitRightActive = Boolean(dockedPluginId || parallelBoardOpen || compareSourceId);
+  const boardVisible = parallelBoardOpen && Boolean(parallelBoardId);
+  const splitReading = boardVisible || isComparing;
+  const isSplitRightActive = Boolean(dockedPluginId || splitReading);
 
   return (
     <TooltipProvider>
@@ -1556,6 +1566,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           ref={stageRef}
           className={cn(
             "flex-1 min-h-0 flex overflow-hidden",
+            splitReading && "flex-col lg:flex-row",
             draggingSplit && "select-none cursor-col-resize",
           )}
         >
@@ -1566,11 +1577,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               style={
                 isSplitRightActive
                   ? ({ "--split-w": `${splitRatio}%` } as React.CSSProperties)
-                  : { width: "100%" }
+                  : undefined
               }
               className={cn(
-                "h-full min-h-0 overflow-hidden flex flex-col",
-                isSplitRightActive ? "v2-split-left md:shrink-0 w-full" : "w-full",
+                "h-full min-h-0 min-w-0 overflow-hidden flex flex-col",
+                splitReading
+                  ? "v2-split-left v2-split-wide flex-1 lg:flex-none"
+                  : dockedPluginId ? "v2-split-left md:flex-none" : "w-full",
               )}
             >
               <ErrorBoundary
@@ -1657,7 +1670,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           ) : null}
 
           {/* Optional Split Handle when a Plugin Island, Compare Reader, or Parallel Whiteboard is Docked Right */}
-          {dockedPluginId || parallelBoardOpen || compareSourceId ? (
+          {isSplitRightActive ? (
             <div
               role="separator"
               aria-orientation="vertical"
@@ -1665,7 +1678,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               data-dragging={draggingSplit ? "true" : "false"}
               onPointerDown={handleSplitPointerDown}
               onDoubleClick={resetSplitRatio}
-              className="hidden md:block v2-split-handle"
+              className={cn("hidden v2-split-handle", splitReading ? "lg:block" : "md:block")}
             >
               {compareSourceId && !parallelBoardOpen ? (
                 <CompareClasp
@@ -1685,7 +1698,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           {isComparing && compareSourceId ? (
             <div
               ref={rightComparePaneRef}
-              className="hidden md:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-surface)] overflow-hidden v2-board-panel-enter"
+              className="flex flex-1 min-w-0 min-h-0 h-full flex-col bg-[var(--bg-surface)] overflow-hidden v2-board-panel-enter"
             >
               <ErrorBoundary
                 variant="panel"
@@ -1734,7 +1747,10 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     <div className="inline-flex items-center gap-0.5 pl-1 ml-0.5 border-l border-[var(--border-default)] shrink-0">
                       <button
                         type="button"
-                        onClick={() => setComparePickerOpen(true)}
+                        onClick={() => {
+                          setDockOpen(true);
+                          setComparePickerOpen(true);
+                        }}
                         className="h-7 px-2 rounded-lg text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                       >
                         切换
@@ -1767,18 +1783,33 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
           {/* Parallel Spatial Whiteboard Docked Right */}
           {parallelBoardOpen && parallelBoardId ? (
-            <div className="hidden md:flex flex-1 min-w-0 h-full flex-col bg-[var(--bg-app)] v2-board-panel-enter">
+            <div className="flex flex-1 min-w-0 min-h-0 h-full flex-col overflow-hidden bg-[var(--bg-app)] v2-board-panel-enter">
               <div className="h-12 px-4 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <Network className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                   <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
                     线索白板
                   </span>
-                  <span className="text-[11px] text-[var(--ink-muted)] truncate hidden xl:inline">
-                    划词拖放或点「摘录到白板」生成带定位摘录
+                  <span role="status" className="text-[11px] text-[var(--ink-muted)] truncate">
+                    {graphsQuery.isLoading || graphQuery.isLoading
+                      ? "正在加载脉络…"
+                      : graphsQuery.isError || graphQuery.isError
+                        ? "脉络加载失败，可继续摘录"
+                        : matchedSourceGraph
+                          ? "划词拖放或点「摘录到白板」生成带定位摘录"
+                          : "尚无脉络，可拖入摘录或双击建卡"}
                   </span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
+                  {graphsQuery.isError || graphQuery.isError ? (
+                    <button
+                      type="button"
+                      className="text-xs text-[var(--accent)] hover:underline"
+                      onClick={() => void (graphsQuery.isError ? graphsQuery : graphQuery).refetch()}
+                    >
+                      重试
+                    </button>
+                  ) : null}
                   {matchedSourceGraph ? (
                     <button
                       type="button"
@@ -1791,7 +1822,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   <button
                     type="button"
                     aria-label="收起线索白板"
-                    onClick={() => setParallelBoardOpen(false)}
+                    onClick={closeParallelBoard}
                     className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     <X className="h-3.5 w-3.5" />
@@ -1799,36 +1830,43 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 </div>
               </div>
               <div className="flex-1 min-h-0">
-                <ErrorBoundary
-                  variant="panel"
-                  title="线索白板渲染异常"
-                  resetKey={parallelBoardId}
-                  onClosePanel={() => setParallelBoardOpen(false)}
-                >
-                  <Suspense
-                    fallback={
-                      <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        正在加载线索白板…
-                      </div>
-                    }
+                {graphsQuery.isLoading ? (
+                  <div role="status" className="h-full grid place-items-center text-xs text-[var(--ink-muted)]">
+                    正在加载线索白板…
+                  </div>
+                ) : (
+                  <ErrorBoundary
+                    variant="panel"
+                    title="线索白板渲染异常"
+                    resetKey={parallelBoardId}
+                    onClosePanel={closeParallelBoard}
                   >
-                    <LazyRelationGraphCanvas
-                      graphId={parallelBoardId}
-                      nodes={matchedGraphDetail?.nodes ?? EMPTY_GRAPH_NODES}
-                      edges={parallelBoardEdges}
-                      selectedNodeId={null}
-                      selectedEdgeId={null}
-                      pendingExcerpt={pendingBoardExcerpt}
-                      hasLinkedSource={Boolean(docTarget?.sourceId)}
-                      onSelectNode={handleJumpParallelBoardNode}
-                      onSelectEdge={NOOP_SELECT}
-                      onJumpToSourceAnchor={handleJumpFromParallelBoard}
-                      onJumpNodeToSource={handleJumpParallelBoardNode}
-                      onHoverSourceAnchor={handleHoverBoardSourceAnchor}
-                    />
-                  </Suspense>
-                </ErrorBoundary>
+                    <Suspense
+                      fallback={
+                        <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--ink-muted)]">
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          正在加载线索白板…
+                        </div>
+                      }
+                    >
+                      <LazyRelationGraphCanvas
+                        graphId={parallelBoardId}
+                        linkedSourceId={boardSourceId}
+                        nodes={matchedGraphDetail?.nodes ?? EMPTY_GRAPH_NODES}
+                        edges={parallelBoardEdges}
+                        selectedNodeId={null}
+                        selectedEdgeId={null}
+                        pendingExcerpt={pendingBoardExcerpt}
+                        hasLinkedSource={Boolean(docTarget?.sourceId)}
+                        onSelectNode={handleJumpParallelBoardNode}
+                        onSelectEdge={NOOP_SELECT}
+                        onJumpToSourceAnchor={handleJumpFromParallelBoard}
+                        onJumpNodeToSource={handleJumpParallelBoardNode}
+                        onHoverSourceAnchor={handleHoverBoardSourceAnchor}
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
+                )}
               </div>
             </div>
           ) : null}
@@ -1896,7 +1934,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               edgeWakeTimerRef.current = window.setTimeout(() => {
                 edgeWakeTimerRef.current = null;
                 setEdgeWakeHovering(false);
-                setParallelBoardOpen(true);
+                openParallelBoard();
               }, 380);
             }}
             onDragOver={(e) => {
@@ -1942,7 +1980,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   quote: plain,
                 });
               } else {
-                setParallelBoardOpen(true);
+                openParallelBoard();
               }
             }}
           >
@@ -1956,27 +1994,19 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           </div>
         ) : null}
 
-        {/* Minimal Right-Edge Frosted-Glass Plugin Dock */}
         {!zenActive ? (
-          <aside
-            aria-label="阅读插件浮空岛坞"
-            data-glass-container="true"
-            className="v2-plugin-dock"
-          >
+          <ReaderDock open={dockOpen} onOpenChange={setDockOpen}>
             <SimpleTooltip
               side="left"
               label={parallelBoardOpen ? "收起并行线索白板" : "展开并行线索白板（边读边摘录连线）"}
             >
               <button
                 type="button"
-                data-active={parallelBoardOpen ? "true" : "false"}
+                data-active={boardVisible}
+                aria-pressed={boardVisible}
+                disabled={!boardSourceId}
                 aria-label="线索白板"
-                onClick={() => {
-                  setParallelBoardOpen((v) => {
-                    if (!v) setCompareSourceId(null);
-                    return !v;
-                  });
-                }}
+                onClick={boardVisible ? closeParallelBoard : openParallelBoard}
                 className="v2-plugin-dock-btn v2-pressable"
               >
                 <Network className="h-4 w-4" />
@@ -1986,7 +2016,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
               <PopoverTrigger asChild>
                 <button
                   type="button"
-                  data-active={compareSourceId ? "true" : "false"}
+                  ref={compareTriggerRef}
+                  data-active={isComparing || comparePickerOpen}
                   title={compareSourceId ? "切换或收起双资料对照精读" : "双资料左右对照精读"}
                   aria-label="双资料对照精读"
                   className="v2-plugin-dock-btn v2-pressable"
@@ -1994,12 +2025,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   <Columns2 className="h-4 w-4" />
                 </button>
               </PopoverTrigger>
-              <PopoverContent
-                side="left"
-                align="center"
-                style={{ width: 384, maxWidth: "calc(100vw - 3rem)" }}
-                className="p-3 space-y-2.5"
-              >
+              <ComparePickerContent trigger={compareTriggerRef}>
                 <div className="flex items-center justify-between gap-2 px-0.5">
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="text-xs font-semibold text-[var(--ink-primary)]">选择对照资料</span>
@@ -2026,7 +2052,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   placeholder="输入文件名、目录名或标题模糊筛选…"
                   className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent)]"
                 />
-                <div style={{ maxHeight: 420 }} className="overflow-y-auto pr-0.5 space-y-2">
+                <div className="max-h-[420px] min-h-0 overflow-y-auto pr-0.5 space-y-2">
                   {!compareTrimmedFilter && relatedSources.length > 0 ? (
                     <div className="space-y-1">
                       <p className="px-1.5 text-[11px] font-medium text-[var(--accent)] flex items-center gap-1">
@@ -2160,7 +2186,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     </p>
                   )}
                 </div>
-              </PopoverContent>
+              </ComparePickerContent>
             </Popover>
             {(["ask", "notes", "radar", "typography", "toc"] as IslandPluginId[]).map((id) => {
               const cfg = ISLAND_CONFIG[id];
@@ -2211,7 +2237,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 <ExternalLink className="h-4 w-4" />
               </button>
             </SimpleTooltip>
-          </aside>
+          </ReaderDock>
         ) : null}
       </div>
     </TooltipProvider>

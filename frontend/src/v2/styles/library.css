@@ -22,7 +22,7 @@
 }
 
 @layer components {
-  /* ── 1. Tahoe Single-Row Finder Toolbar Controls ────────────────────────── */
+  /* 根据工具栏可用宽度折叠搜索，展开时保留按钮的位置。 */
   .kn-lib-search-wrap {
     position: relative;
     display: inline-flex;
@@ -81,15 +81,30 @@
       0 6px 18px -6px rgba(0, 0, 0, 0.52);
   }
 
-  .kn-lib-search-wrap.is-expanded .kn-lib-search-trigger {
-    display: none;
+  @container page-header (width < 1190px) {
+    .kn-lib-action-label { display: none; }
   }
 
-  .kn-lib-search-wrap.is-expanded .kn-lib-search-pill {
-    display: inline-flex;
+  @container page-header (width < 1480px) {
+    .kn-lib-search-wrap.is-expanded .kn-lib-search-pill {
+      display: inline-flex;
+      position: absolute;
+      top: calc(100% + 10px);
+      left: 0;
+      z-index: 1;
+      width: 224px;
+      background: var(--bg-surface);
+      box-shadow: var(--glass-highlight), var(--glass-shadow);
+    }
   }
 
-  @media (min-width: 1280px) {
+  @container page-header (width < 980px) {
+    .kn-lib-search-wrap.is-expanded .kn-lib-search-pill {
+      top: calc(100% + 3rem + 10px);
+    }
+  }
+
+  @container page-header (width >= 1480px) {
     .kn-lib-search-trigger {
       display: none;
     }

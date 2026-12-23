@@ -219,25 +219,78 @@
     box-shadow: var(--glass-highlight), var(--glass-island-shadow);
   }
 
-  /* Subtle Floating Right-Edge Glass Plugin Dock (Tahoe 26 single Tier-2 pill) */
   .v2-plugin-dock {
     position: fixed;
     right: 16px;
     top: 50%;
     transform: translateY(-50%);
     z-index: 28;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 6px;
+    width: 48px;
     border-radius: var(--r-pill);
-    background-color: var(--glass-bg);
-    -webkit-backdrop-filter: blur(26px) saturate(150%);
-    backdrop-filter: blur(26px) saturate(150%);
-    box-shadow: var(--glass-highlight), var(--glass-shadow);
+    pointer-events: none;
   }
 
-  :is(.v2-island-window, .v2-plugin-dock)::before {
+  .v2-dock-toggle {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    color: var(--ink-primary);
+    cursor: pointer;
+    pointer-events: auto;
+    z-index: 2;
+  }
+
+  .v2-dock-toggle:is(:hover, :focus-visible) {
+    background-color: var(--bg-hover);
+  }
+
+  .v2-dock-surface {
+    position: relative;
+    transform-origin: top left;
+    border-radius: inherit;
+    padding: 48px 6px 6px;
+  }
+
+  .v2-dock-tools {
+    display: flex;
+    align-items: center;
+    flex-direction: column;
+    gap: clamp(2px, 1vh, 6px);
+    max-height: calc(100dvh - 90px);
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+
+  .v2-plugin-dock[data-state="closed"]:not([data-liquid]) .v2-dock-surface {
+    visibility: hidden;
+  }
+
+  .v2-plugin-dock:not([data-liquid])[data-state="open"] .v2-dock-surface,
+  .v2-plugin-dock:not([data-liquid])[data-state="closed"] .v2-dock-toggle {
+    background-color: var(--glass-bg);
+    backdrop-filter: blur(24px) saturate(150%);
+    box-shadow: var(--glass-highlight), var(--glass-shadow), inset 0 0 0 1px var(--border-default);
+    pointer-events: auto;
+  }
+
+  .v2-plugin-dock .v2-picker-lens {
+    inset: -28px;
+  }
+
+  .v2-plugin-dock[data-liquid] .v2-picker-lens {
+    visibility: visible;
+  }
+
+  .v2-plugin-dock[data-liquid] .v2-dock-surface {
+    opacity: 0;
+  }
+
+  :is(.v2-island-window, .v2-dock-surface, .v2-plugin-dock[data-state="closed"] .v2-dock-toggle)::before {
     content: "";
     position: absolute;
     inset: 0;
@@ -289,6 +342,7 @@
 
   .v2-plugin-dock-btn {
     position: relative;
+    flex-shrink: 0;
     height: 36px;
     width: 36px;
     border-radius: var(--r-pill);
@@ -301,7 +355,7 @@
       color var(--motion-fast, 160ms) var(--ease-out-crisp, ease);
   }
 
-  .v2-plugin-dock-btn:hover {
+  .v2-plugin-dock-btn:is(:hover, :focus-visible) {
     background-color: var(--bg-hover);
     color: var(--ink-primary);
   }
@@ -309,23 +363,84 @@
   .v2-plugin-dock-btn[data-active="true"] {
     background-color: var(--accent-soft);
     color: var(--accent);
+    box-shadow: var(--glass-highlight);
   }
 
-  /* LiquidText Drop Zone Active Glow */
+  .v2-compare-picker {
+    width: min(384px, var(--radix-popover-content-available-width));
+  }
+
+  .v2-picker-surface {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    transform-origin: top left;
+    max-height: var(--radix-popover-content-available-height);
+  }
+
+  .v2-picker-lens {
+    position: absolute;
+    inset: -56px;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .v2-compare-picker[data-liquid] {
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    pointer-events: none;
+  }
+
+  .v2-compare-picker[data-liquid]::before { display: none; }
+  .v2-compare-picker[data-liquid] .v2-picker-lens { visibility: visible; }
+  .v2-compare-picker[data-liquid] .v2-picker-surface { opacity: 0; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-reduced-motion="true"]) .v2-compare-picker[data-state="open"] {
+      animation: none;
+    }
+
+    /* Keep the portal mounted while the spring pulls the lens back into its trigger. */
+    :root:not([data-reduced-motion="true"]) .v2-compare-picker[data-state="closed"] {
+      animation: v2-picker-return 280ms ease-in both;
+      pointer-events: none;
+    }
+    .v2-compare-picker[data-state="closed"]:not([data-liquid]) { visibility: hidden; }
+  }
+
+  @keyframes v2-picker-return {
+    0%, 60% { opacity: 1; }
+    to { opacity: 0; }
+  }
+
+  /* 拖放区高光 */
   .v2-drop-zone-active {
     border-color: var(--accent);
     background-color: var(--accent-soft);
   }
 
-  /* Split Pane */
-  @media (min-width: 768px) {
-    .v2-split-left {
+  /* Keep the handle centred on the stored percentage, including at 50%. */
+  .v2-split-left {
+    width: 100%;
+  }
+
+  @media (min-width: 48rem) {
+    .v2-split-left:not(.v2-split-wide) {
+      width: var(--split-w, 58%);
+    }
+  }
+
+  @media (min-width: 64rem) {
+    .v2-split-wide {
       width: var(--split-w, 58%);
     }
   }
 
   .v2-split-handle {
     width: 8px;
+    margin-inline: -4px;
+    touch-action: none;
     cursor: col-resize;
     position: relative;
     z-index: 24;
