@@ -437,6 +437,40 @@
     }
   }
 
+  /* Only the panel touching a window corner needs to clear the native controls. */
+  .v2-reader-split .v2-split-left [data-page-header] {
+    margin-left: max(0px, var(--win-controls-inset-left) - 1.25rem);
+  }
+
+  @media (width < 64rem) {
+    .v2-reader-split .v2-split-left [data-page-header] {
+      margin-right: max(0px, var(--win-controls-inset-right) - 1.25rem);
+    }
+  }
+
+  @media (width >= 64rem) {
+    .v2-reader-split .v2-board-panel-enter {
+      --panel-controls-gap: max(0px, var(--win-controls-inset-right) - 1rem);
+    }
+
+    .v2-parallel-board-header > :last-child,
+    .v2-board-panel-enter .v2-embedded-reader-header > :last-child {
+      margin-right: var(--panel-controls-gap);
+    }
+
+    /* The compact layout puts actions on row two, below the window controls. */
+    @container reader (width < 460px) {
+      .v2-board-panel-enter .v2-embedded-reader-header > :first-child {
+        margin-right: var(--panel-controls-gap);
+      }
+
+      .v2-board-panel-enter .v2-embedded-reader-header > :last-child {
+        margin-top: min(0.75rem, var(--panel-controls-gap));
+        margin-right: 0;
+      }
+    }
+  }
+
   .v2-split-handle {
     width: 8px;
     margin-inline: -4px;

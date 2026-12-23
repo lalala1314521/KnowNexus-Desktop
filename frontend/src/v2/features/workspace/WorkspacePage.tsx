@@ -1566,7 +1566,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           ref={stageRef}
           className={cn(
             "flex-1 min-h-0 flex overflow-hidden",
-            splitReading && "flex-col lg:flex-row",
+            splitReading && "v2-reader-split flex-col lg:flex-row",
             draggingSplit && "select-none cursor-col-resize",
           )}
         >
@@ -1784,7 +1784,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           {/* Parallel Spatial Whiteboard Docked Right */}
           {parallelBoardOpen && parallelBoardId ? (
             <div className="flex flex-1 min-w-0 min-h-0 h-full flex-col overflow-hidden bg-[var(--bg-app)] v2-board-panel-enter">
-              <div className="h-12 px-4 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
+              <div className="v2-parallel-board-header h-12 px-4 border-b border-[var(--border-default)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <Network className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                   <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">

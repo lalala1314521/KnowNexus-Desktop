@@ -3204,7 +3204,7 @@ export function DocumentPane({
           data-tauri-drag-region={topLevel ? "" : undefined}
           data-scrolled={headerScrolled ? "true" : undefined}
           className={cn(
-            "relative z-30 h-12 flex items-center justify-between gap-2 shrink-0 overflow-visible transition-colors",
+            "v2-embedded-reader-header relative z-30 h-12 flex items-center justify-between gap-2 shrink-0 overflow-visible transition-colors",
             topLevel ? "v2-header-safe" : "px-4",
             compactHeader && splitHeaderClass,
             headerScrolled && "v2-backdrop-blur",
