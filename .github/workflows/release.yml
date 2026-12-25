@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.0)"
+        description: "Release tag (e.g. v0.6.1)"
         required: false
-        default: "v0.6.0"
+        default: "v0.6.1"
 
 permissions:
   contents: write
@@ -147,4 +147,41 @@ jobs:
             gh release edit $tag --title "KnowNexus Desktop $tag" --notes-file release_notes.md --draft=false --latest
           } else {
             gh release create $tag @assets --title "KnowNexus Desktop $tag" --notes-file release_notes.md --latest
+          }
+
+      - name: Neutralize historical v0.6.0 release notes if needed
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $existingBody = gh release view v0.6.0 --json body --jq ".body" 2>$null
+          $hasV060 = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($hasV060 -and ($existingBody -match "Apple|Tahoe|Finder|Spotlight|System Settings")) {
+            $v060Notes = @'
+          ## KnowNexus Desktop v0.6.0
+
+          > **简体中文** · **English** | [中文文档](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/README.md) · [English Docs](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/README.en.md) · [图文导览 / Visual Showcase](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/docs/FEATURE_SHOWCASE.md)
+
+          ---
+
+          ### 简体中文更新亮点
+
+          - **原生桌面液态玻璃界面体系**：重构全站 12 个路由与无边框桌面外壳为统一 4 级材质架构（底幕 / 纸面 / 常驻导航玻璃 / 瞬态折射玻璃），全部组件规则隔离入 `@layer components`；升级悬浮圆角玻璃侧栏、单行分组胶囊工具栏与 3D 磨砂玻璃文件夹、纯 React 响应式泪滴菜单、纯净三栏写作纸面与圆角分组设置面板。
+          - **模型能力分级单合同生成与问答逐段事实核验**：自动识别 `compact`（本地小模型）与 `standard`（主流云端/强模型）分档，全模型统一单 JSON 合同由 Python 确定性渲染 Markdown / Mermaid 消除输出截断；强模型默认启用独立关系抽取与逐段语义核验 + 数值复算 + 失败局部隔离。
+          - **全文检索真实分页与深度摘要清洗**：检索页接入 `offset + limit` 增量「加载更多」，前后端双保险清洗截断 URL 编码碎片、尾部 `###`、`[!NOTE]` 与重复句并精准保留高亮。
+          - **白板、星图、首页与平台体验打磨**：白板原文抽屉改为精确容器追滚与可见性校验；概念星图清除内部审计文本并按缩放级别防标签碰撞；AI 伴读历史栏释放完整标题宽度且引用区默认折叠；Windows 统一原生快捷键（`Ctrl+K` / `Ctrl+Shift+N`）与 UIA 菜单可访问性，适配 2560 宽屏布局。
+
+          ---
+
+          ### English Highlights
+
+          - **Native Desktop Liquid Glass UI Architecture**: Rebuilt all 12 workspace routes and the frameless desktop shell around a unified 4-tier material system inside `@layer components`—featuring a floating monochrome glass sidebar, single-row grouped pill toolbars with 3D frosted folders, pure-React reactive teardrop menus, serene three-pane writing paper, and rounded inset settings panels.
+          - **Model-Tiered Single-Contract Generation & Isolated Paragraph Fact Verification**: Added automatic `compact` vs. `standard` capability tiering and deterministic Python Markdown/Mermaid rendering from a single JSON contract to eliminate output truncation, alongside grounded relation extraction and per-paragraph semantic + numeric verification for capable models.
+          - **Full-Text Search Pagination & Deep Snippet Cleaning**: Wired `offset + limit` "Load More" pagination and dual backend/frontend cleaning for truncated percent-encoded URLs, trailing `###`, callout tokens, and duplicate sentences while preserving highlight ranges.
+          - **Whiteboard, Concept Galaxy, Home & Platform Consistency Polish**: Verified container scrolling for the whiteboard source drawer, zoom-adaptive label gating and audit-free list summaries in Concept Galaxy, collapsible cleaned citations and full-width history titles in AI Companion, platform-native Windows shortcuts (`Ctrl+K` / `Ctrl+Shift+N`), UIA menu accessibility, and wide-screen layout refinements.
+          '@
+            $v060Notes | Set-Content -Path release_notes_v060.md -Encoding utf8
+            gh release edit v0.6.0 --title "KnowNexus Desktop v0.6.0" --notes-file release_notes_v060.md
           }
