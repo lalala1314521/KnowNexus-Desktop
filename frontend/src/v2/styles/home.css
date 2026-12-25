@@ -27,11 +27,11 @@
 }
 
 @layer components {
-  /* Hero Stage: overflow visible so LiquidOpticalSearchCapsule shadow & focus halo never clip */
+  /* Single-Viewport Explore Hero Stage: fits 100% cleanly on screen with bottom pull-reveal anchor */
   .v2-home-hero {
     position: relative;
-    min-height: clamp(730px, calc(100dvh - 70px), 1300px);
-    padding: 2rem 1.5rem 2.75rem;
+    min-height: clamp(540px, calc(100dvh - 52px), 1080px);
+    padding: 1.75rem 1.5rem 4.25rem;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -48,15 +48,15 @@
   }
 
   .v2-orbit-heading {
-    font-size: clamp(32px, 3.5vw, 55px);
+    font-size: clamp(32px, 3.5vw, 52px);
     font-weight: 700;
-    letter-spacing: -0.055em;
+    letter-spacing: -0.05em;
     line-height: 1.2;
     color: var(--ink-primary);
   }
 
   @media (max-width: 1080px), (max-height: 680px) {
-    .v2-home-hero { min-height: clamp(500px, 80vh, 730px); }
+    .v2-home-hero { min-height: clamp(480px, calc(100dvh - 52px), 680px); }
   }
 
   .v2-home-hero .kn-search-capsule > div:last-child {
@@ -97,7 +97,7 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    align-items: start;
+    align-items: stretch;
     width: 100%;
     height: 100%;
     overflow: hidden;
@@ -105,51 +105,50 @@
     cursor: pointer;
     color: var(--ink-primary);
     text-align: left;
-    background: color-mix(in srgb, var(--tint) 5%, var(--bg-surface));
-    border: 1px solid var(--border-default);
-    border-radius: 5px 10px 10px 5px;
-    box-shadow: 0 8px 18px -9px rgb(18 19 26 / 19%), 0 2px 5px rgb(18 19 26 / 5%);
+    background: color-mix(in srgb, var(--tint) 6%, var(--bg-surface));
+    border: 1px solid color-mix(in srgb, var(--border-default) 70%, transparent);
+    border-radius: 12px;
+    box-shadow: 0 12px 24px -14px rgb(18 19 26 / 22%), 0 2px 6px rgb(18 19 26 / 5%);
     transform: rotate(var(--tilt)) scale(var(--scale));
     opacity: var(--opacity);
     filter: blur(var(--blur));
-    transition: transform 280ms var(--ease-out-crisp), opacity 200ms, filter 200ms, box-shadow 240ms;
+    transition:
+      transform 260ms var(--ease-out-crisp),
+      opacity 220ms var(--ease-out-crisp),
+      filter 220ms var(--ease-out-crisp),
+      box-shadow 240ms var(--ease-out-crisp),
+      border-color 200ms ease;
   }
 
   .v2-orbit-wash {
     position: relative;
     width: 100%;
-    height: 72px;
-    flex-shrink: 0;
-    background: linear-gradient(160deg, var(--sky), var(--paper) 75%, var(--tint));
+    height: 100%;
+    flex: 1;
+    background: linear-gradient(155deg, var(--sky), var(--paper) 68%, var(--tint));
   }
 
   .v2-orbit-book::after {
     content: "";
     position: absolute;
-    inset: 0 auto 0 3px;
+    inset: 0 auto 0 4px;
     width: 2px;
-    box-shadow: 1px 0 1px rgb(255 255 255 / 28%);
-    background: rgb(23 33 44 / 10%);
+    box-shadow: 1px 0 1px rgb(255 255 255 / 26%);
+    background: rgb(23 33 44 / 9%);
+    pointer-events: none;
   }
 
-  .v2-orbit-badge {
+  .v2-orbit-caption {
     position: absolute;
-    top: 7px;
-    left: 9px;
-    max-width: 78px;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-    font: 600 9px/1.45 var(--font-mono, monospace);
-    letter-spacing: .05em;
-    background: rgb(255 255 255 / 85%);
-    padding-inline: 4px;
-    border-radius: 4px;
-    color: #252733;
-  }
-
-  .v2-orbit-book .v2-orbit-title {
-    margin-top: 7px;
+    inset: auto 0 0 0;
+    padding: 18px 9px 7px;
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--bg-surface) 92%, transparent) 38%,
+      transparent 100%
+    );
+    opacity: var(--caption-o, 0);
+    transition: opacity 200ms ease;
   }
 
   .v2-orbit-title {
@@ -158,47 +157,116 @@
     -webkit-line-clamp: 2;
     overflow: hidden;
     overflow-wrap: anywhere;
-    margin-inline: 12px 9px;
-    font-size: 12px;
-    line-height: 1.45;
+    font-size: 11px;
+    line-height: 1.38;
     font-weight: 550;
-  }
-
-  .v2-orbit-progress {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    height: 2px;
-    background: var(--tint);
   }
 
   .v2-orbit-note {
     justify-content: center;
-    border-radius: 9px;
+    padding: 10px 11px;
+    border-radius: 12px;
     background: color-mix(in srgb, var(--tint) 7%, var(--bg-surface));
   }
 
   .v2-orbit-note::before {
     content: "";
     position: absolute;
-    inset: 8px auto auto 12px;
-    width: 14px;
+    inset: 8px auto auto 11px;
+    width: 12px;
     height: 2px;
+    border-radius: 999px;
     background: var(--tint);
-    opacity: 0.56;
+    opacity: 0.45;
   }
 
   [data-theme="dark"] :is(.v2-orbit-book, .v2-orbit-note) {
     background-color: color-mix(in srgb, var(--tint) 12%, var(--bg-elevated, var(--bg-surface)));
-    box-shadow: 0 10px 25px -9px rgb(0 0 0 / 52%);
+    box-shadow: 0 14px 28px -12px rgb(0 0 0 / 56%);
   }
 
   .v2-orbit-anchor button:is(:hover, :focus-visible) {
-    transform: translateY(-4px) rotate(0deg) scale(1.08);
+    transform: translateY(-5px) rotate(0deg) scale(1.1);
     opacity: 1;
     filter: blur(0);
     border-color: var(--border-strong);
-    box-shadow: 0 14px 26px -10px rgb(16 17 22 / 30%);
+    box-shadow: 0 18px 34px -12px rgb(16 17 22 / 30%);
+  }
+
+  .v2-orbit-anchor button:is(:hover, :focus-visible) .v2-orbit-caption {
+    opacity: 1;
+  }
+
+  /* Bottom Single-Viewport Liquid Pull-Reveal Pill */
+  .v2-home-scroll-cue {
+    position: absolute;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    z-index: 12;
+    height: 32px;
+    padding: 0 14px;
+    border-radius: var(--r-pill);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    background-color: var(--glass-bg);
+    -webkit-backdrop-filter: blur(18px) saturate(145%);
+    backdrop-filter: blur(18px) saturate(145%);
+    box-shadow:
+      inset 0 0 0 1px var(--border-default),
+      var(--glass-highlight),
+      0 8px 20px -10px rgba(17, 20, 26, 0.16);
+    transition:
+      opacity 220ms ease,
+      transform 220ms var(--ease-out-crisp),
+      color 140ms ease,
+      box-shadow 180ms ease;
+  }
+
+  .v2-home-scroll-cue:hover {
+    color: var(--ink-primary);
+    transform: translate(-50%, -1.5px);
+    box-shadow:
+      inset 0 0 0 1px var(--border-strong),
+      var(--glass-highlight),
+      0 12px 24px -10px rgba(17, 20, 26, 0.22);
+  }
+
+  .v2-home-scroll-cue[data-hidden="true"] {
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(-50%, 6px);
+  }
+
+  .v2-home-scroll-cue-icon {
+    transition: transform 200ms var(--ease-out-crisp);
+  }
+
+  .v2-home-scroll-cue:hover .v2-home-scroll-cue-icon {
+    transform: translateY(1.5px);
+  }
+
+  /* Elevated Calm Paper Sheet for Below-the-Fold Workspace Stream */
+  .v2-home-stream-sheet {
+    position: relative;
+    z-index: 10;
+    border-top: 1px solid var(--border-default);
+    border-top-left-radius: 28px;
+    border-top-right-radius: 28px;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg-subtle) 42%, var(--bg-surface)) 0%,
+      var(--bg-surface) 140px
+    );
+    box-shadow: 0 -14px 36px -22px rgba(17, 20, 26, 0.12);
+  }
+
+  [data-theme="dark"] .v2-home-stream-sheet {
+    box-shadow: 0 -16px 40px -20px rgba(0, 0, 0, 0.52);
   }
 
   .v2-orbit-anchor button:focus-visible {
@@ -427,11 +495,11 @@
   /* Home-scoped workspace stream layout & airy section headers */
   .v2-home-stream {
     max-width: 1440px;
-    padding-top: 0.75rem;
+    padding-top: 2rem;
     padding-bottom: 4rem;
     display: flex;
     flex-direction: column;
-    gap: 3rem;
+    gap: 2.75rem;
   }
 
   .v2-home-section-head {

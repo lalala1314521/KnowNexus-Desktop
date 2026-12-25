@@ -101,7 +101,7 @@
     }
   }
 
-  @container page-header (width < 980px) {
+  @container page-header (width < 880px) {
     .kn-lib-search-wrap.is-expanded .kn-lib-search-pill {
       top: calc(100% + 3rem + 10px);
     }

@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   ArrowRight,
   ArrowUpRight,
+  ChevronDown,
   Clock,
   Compass,
   FileText,
@@ -108,6 +109,7 @@ export default function HomePage() {
   const [orbitCapacity, setOrbitCapacity] = useState(ORBIT_SLOT_COUNT);
   const [scrolled, setScrolled] = useState(false);
   const heroRef = useRef<HTMLElement | null>(null);
+  const streamRef = useRef<HTMLDivElement | null>(null);
   const parallaxRafRef = useRef<number | null>(null);
   const blurTimerRef = useRef<number | null>(null);
 
@@ -780,10 +782,34 @@ export default function HomePage() {
                 </div>
               ) : null}
             </div>
+
+            {/* Bottom Liquid Glass Pull-Reveal Pill (single-viewport anchor to smoothly enter workspace stream) */}
+            {!searchQuery.trim() ? (
+              <button
+                type="button"
+                aria-label="展开下方工作区"
+                data-hidden={scrolled ? "true" : undefined}
+                onClick={() => {
+                  streamRef.current?.scrollIntoView({
+                    behavior: prefersReducedMotion() ? "auto" : "smooth",
+                    block: "start",
+                  });
+                }}
+                className="v2-home-scroll-cue v2-pressable"
+              >
+                <span className="tabular-nums">
+                  {continueSources.length > 0
+                    ? `继续研读 · ${sources.length} 份资料`
+                    : "展开下方工作台"}
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 v2-home-scroll-cue-icon" aria-hidden="true" />
+              </button>
+            ) : null}
           </section>
 
-          {/* Below-the-Fold Clean Workspace Stream (adaptive up to 27" monitors) */}
-          <div className="v2-home-stream mx-auto px-5 sm:px-8">
+          {/* Below-the-Fold Elevated Paper Workspace Sheet (smooth tonal rise from Explore Hero) */}
+          <div ref={streamRef} className="v2-home-stream-sheet">
+            <div className="v2-home-stream mx-auto px-5 sm:px-8">
             {/* Continue Reading */}
             <section className="space-y-4">
               <div className="v2-home-section-head">
@@ -1003,6 +1029,7 @@ export default function HomePage() {
                   </div>
                 )}
               </section>
+            </div>
             </div>
           </div>
         </div>
