@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.0)"
+        description: "Release tag (e.g. v0.6.1)"
         required: false
-        default: "v0.6.0"
+        default: "v0.6.1"
 
 permissions:
   contents: write
@@ -93,7 +93,9 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **原生桌面液态玻璃界面体系**：重构全站 12 个路由与无边框桌面外壳为统一 4 级材质架构（底幕 / 纸面 / 常驻导航玻璃 / 瞬态折射玻璃），全部组件规则隔离入 `@layer components`；升级悬浮圆角玻璃侧栏（单色高对比图标 + 弹簧滑行激活囊）、单行分组胶囊工具栏与 3D 磨砂玻璃文件夹、纯 React 响应式泪滴菜单、纯净三栏写作纸面与圆角分组设置面板；首屏入口 CSS 压降至 `54.19 KiB`（远低于 `60 KiB` 红线）。
+          - **原生桌面液态玻璃界面体系**：重构全站 12 个路由与无边框桌面外壳为统一 4 级材质架构（底幕 / 纸面 / 常驻导航玻璃 / 瞬态折射玻璃），全部组件规则隔离入 `@layer components`；升级悬浮圆角玻璃侧栏（单色高对比图标 + 弹簧滑行激活囊）、对称定心单行分组胶囊顶栏与 3D 磨砂玻璃文件夹、全站指针防粘连折射分段滑块、阅读器液态一体展开工具坞、纯 React 响应式泪滴菜单、纯净三栏写作纸面与圆角分组设置面板，严格守住首屏入口 JS `< 500 KiB` 与 CSS `< 60 KiB` 预算。
+          - **阅读器分屏、独立窗口与浮空岛全面加固**：彻底修复双文档对照分屏与并行线索白板分屏的宽屏层叠显示、左右对照顶栏单行对齐、当前章节吸顶条防透字、浮空岛自动避让右侧工具坞、独立阅读窗口分屏系统按钮避让及缺失资料 404 快速恢复。
+          - **首页径向景深雾化星环与星图可读性升级**：首页升级为四周散落的微缩书封与摘录卡径向景深雾化星环（70%+ 开放留白、轻呼吸与分层视差、悬停清晰聚焦、零穿模重叠）；全库概念星图升级明暗双主题高对比领域聚类徽章，回收站预览同步清洗内部双链标记；资料库展开搜索框与导入弹窗排版与遮罩清晰度全面优化。
           - **模型能力分级单合同生成与问答逐段事实核验**：自动识别 `compact`（本地小模型）与 `standard`（主流云端/强模型）分档（支持 `LLM_CAPABILITY_TIER` 覆写），全模型统一单 JSON 合同由 Python 确定性渲染 Markdown / Mermaid 彻底消除 S 级 2,048 输出截断，补齐零基编号归一化、占位语拦截与长法规限定条件保真；强模型默认启用独立关系抽取（核对原文方向）与逐段语义核验 + 数值复算 + 失败局部隔离。
           - **全文检索真实分页与深度摘要清洗**：检索页接入 `offset + limit` 增量「加载更多」让全部命中可访问；前后端双保险清洗截断 URL 编码碎片、残缺 CDN 路径、尾部 `###`、GitHub `[!NOTE]`、反斜杠转义与相邻重复句，同时保持精准高亮坐标。
           - **白板、星图、首页星环与 AI 伴读深度打磨**：
@@ -108,7 +110,9 @@ jobs:
 
           ### English Highlights
 
-          - **Native Desktop Liquid Glass UI Architecture**: Rebuilt all 12 workspace routes and the frameless desktop shell around a unified 4-tier material system inside `@layer components`—featuring a floating monochrome glass sidebar with spring-gliding active pill, single-row grouped pill toolbars with 3D frosted folders, pure-React liquid teardrop menus, serene three-pane writing paper, and rounded inset settings panels, keeping first-load entry CSS at `54.19 KiB` (`< 60 KiB` budget).
+          - **Native Desktop Liquid Glass UI Architecture**: Rebuilt all 12 workspace routes and the frameless desktop shell around a unified 4-tier material system inside `@layer components`—featuring a floating monochrome glass sidebar with spring-gliding active pill, symmetrically centered single-row grouped pill toolbars with 3D frosted folders, pointer-release-hardened refractive segmented tabs, a liquid-morphing reader dock, pure-React liquid teardrop menus, serene three-pane writing paper, and rounded inset settings panels within strict `< 500 KiB` JS and `< 60 KiB` CSS first-load budgets.
+          - **Reader Split-Screen, Detached Window & Floating Island Hardening**: Fixed dual-document compare split and parallel whiteboard split layout cascading, aligned split compare headers on a single row, added opaque scroll protection for the sticky current-section strip, enforced right-dock clearance for floating islands, prevented native window control overlap in detached split windows, and added instant recovery for missing 404 source routes.
+          - **Radial Depth-Fog Explore Star Ring & Visual Polish**: Rebuilt the Explore Home orbit into a four-sided radial depth-fog star ring of miniature covers and quotes (70%+ whitespace, gentle breathing + layered parallax, hover-to-focus, zero overlap), upgraded Concept Galaxy cluster pills to high-contrast frosted badges in both themes, cleaned raw wiki-link tokens in Trash previews, and refined Library search input padding and Import Dialog layout & legibility.
           - **Model-Tiered Single-Contract Generation & Isolated Paragraph Fact Verification**: Added automatic `compact` vs. `standard` capability tiering (`LLM_CAPABILITY_TIER` override supported), deterministic Python Markdown/Mermaid rendering from a single JSON contract to eliminate S-tier 2,048-token truncation, zero-based index normalization, placeholder rejection, and long-document qualifier preservation; `standard` models enable independent grounded relation extraction and per-paragraph semantic + numeric verification with failure isolation.
           - **Full-Text Search Pagination & Deep Snippet Cleaning**: Wired `offset + limit` "Load More" pagination so every search match is reachable, and added dual backend/frontend cleaning for truncated percent-encoded URL fragments, trailing `###`, callout tokens, backslash escapes, and adjacent duplicate sentences while preserving exact highlight ranges.
           - **Whiteboard, Concept Galaxy, Home Orbit & AI Companion Polish**:
@@ -143,4 +147,41 @@ jobs:
             gh release edit $tag --title "KnowNexus Desktop $tag" --notes-file release_notes.md --draft=false --latest
           } else {
             gh release create $tag @assets --title "KnowNexus Desktop $tag" --notes-file release_notes.md --latest
+          }
+
+      - name: Neutralize historical v0.6.0 release notes if needed
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $existingBody = gh release view v0.6.0 --json body --jq ".body" 2>$null
+          $hasV060 = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($hasV060 -and ($existingBody -match "Apple|Tahoe|Finder|Spotlight|System Settings")) {
+            $v060Notes = @'
+          ## KnowNexus Desktop v0.6.0
+
+          > **简体中文** · **English** | [中文文档](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/README.md) · [English Docs](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/README.en.md) · [图文导览 / Visual Showcase](https://github.com/lalala1314521/KnowNexus-Desktop/blob/main/docs/FEATURE_SHOWCASE.md)
+
+          ---
+
+          ### 简体中文更新亮点
+
+          - **原生桌面液态玻璃界面体系**：重构全站 12 个路由与无边框桌面外壳为统一 4 级材质架构（底幕 / 纸面 / 常驻导航玻璃 / 瞬态折射玻璃），全部组件规则隔离入 `@layer components`；升级悬浮圆角玻璃侧栏、单行分组胶囊工具栏与 3D 磨砂玻璃文件夹、纯 React 响应式泪滴菜单、纯净三栏写作纸面与圆角分组设置面板。
+          - **模型能力分级单合同生成与问答逐段事实核验**：自动识别 `compact`（本地小模型）与 `standard`（主流云端/强模型）分档，全模型统一单 JSON 合同由 Python 确定性渲染 Markdown / Mermaid 消除输出截断；强模型默认启用独立关系抽取与逐段语义核验 + 数值复算 + 失败局部隔离。
+          - **全文检索真实分页与深度摘要清洗**：检索页接入 `offset + limit` 增量「加载更多」，前后端双保险清洗截断 URL 编码碎片、尾部 `###`、`[!NOTE]` 与重复句并精准保留高亮。
+          - **白板、星图、首页与平台体验打磨**：白板原文抽屉改为精确容器追滚与可见性校验；概念星图清除内部审计文本并按缩放级别防标签碰撞；AI 伴读历史栏释放完整标题宽度且引用区默认折叠；Windows 统一原生快捷键（`Ctrl+K` / `Ctrl+Shift+N`）与 UIA 菜单可访问性，适配 2560 宽屏布局。
+
+          ---
+
+          ### English Highlights
+
+          - **Native Desktop Liquid Glass UI Architecture**: Rebuilt all 12 workspace routes and the frameless desktop shell around a unified 4-tier material system inside `@layer components`—featuring a floating monochrome glass sidebar, single-row grouped pill toolbars with 3D frosted folders, pure-React reactive teardrop menus, serene three-pane writing paper, and rounded inset settings panels.
+          - **Model-Tiered Single-Contract Generation & Isolated Paragraph Fact Verification**: Added automatic `compact` vs. `standard` capability tiering and deterministic Python Markdown/Mermaid rendering from a single JSON contract to eliminate output truncation, alongside grounded relation extraction and per-paragraph semantic + numeric verification for capable models.
+          - **Full-Text Search Pagination & Deep Snippet Cleaning**: Wired `offset + limit` "Load More" pagination and dual backend/frontend cleaning for truncated percent-encoded URLs, trailing `###`, callout tokens, and duplicate sentences while preserving highlight ranges.
+          - **Whiteboard, Concept Galaxy, Home & Platform Consistency Polish**: Verified container scrolling for the whiteboard source drawer, zoom-adaptive label gating and audit-free list summaries in Concept Galaxy, collapsible cleaned citations and full-width history titles in AI Companion, platform-native Windows shortcuts (`Ctrl+K` / `Ctrl+Shift+N`), UIA menu accessibility, and wide-screen layout refinements.
+          '@
+            $v060Notes | Set-Content -Path release_notes_v060.md -Encoding utf8
+            gh release edit v0.6.0 --title "KnowNexus Desktop v0.6.0" --notes-file release_notes_v060.md
           }

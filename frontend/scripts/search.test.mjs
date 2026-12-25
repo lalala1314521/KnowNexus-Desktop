@@ -118,6 +118,14 @@ test("cleanPlainSummary strips truncated percent-encoded URLs, trailing hashes, 
     cleanPlainSummary("依赖注入了解吗？依赖注入了解吗？ 在传统编程中通过构造器注入。在传统编程中通过构造器注入。"),
     "依赖注入了解吗？ 在传统编程中通过构造器注入。",
   );
+
+  // Truncated and nested wiki-link tokens (e.g. Trash note previews cut mid-token)
+  const truncatedWiki = cleanPlainSummary(
+    "[[source:38fce7aa1328455a|bytes]] [[[[source:38fce7aa1328455a|bytes]] [[concept:abc123",
+  );
+  assert.equal(truncatedWiki.includes("[["), false);
+  assert.equal(truncatedWiki.includes("concept:"), false);
+  assert.ok(truncatedWiki.includes("bytes"));
   assert.equal(
     cleanPlainSummary("Spring AOP 核心原理 Spring AOP 核心原理 详细介绍"),
     "Spring AOP 核心原理 详细介绍",

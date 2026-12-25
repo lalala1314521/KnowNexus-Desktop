@@ -2832,6 +2832,11 @@ export function DocumentPane({
     sections.length > 1 && activeSectionSlice.chapterIndex !== undefined && Boolean(version?.structure);
   const indexSummary = indexStatus ? readerIndexState(indexStatus) : null;
 
+  const compactHeader = !showPageHeader || !topLevel;
+  const splitHeaderClass = cn(
+    "@max-[330px]/reader:h-auto @max-[330px]/reader:flex-col",
+    "@max-[330px]/reader:items-stretch @max-[330px]/reader:gap-1 @max-[330px]/reader:py-1.5",
+  );
   const headerActions = (
     <>
       {editingContent ? (
@@ -2891,17 +2896,17 @@ export function DocumentPane({
             ) : (
               <SimpleTooltip label="标记读完并落印收藏（精读至文末也会自动落印）">
                 <Button
-                  size={showPageHeader ? "sm" : "icon"}
+                  size={compactHeader ? "icon" : "sm"}
                   variant="ghost"
                   aria-label="标记读完并落印收藏"
                   onClick={handleStampButtonClick}
                   className={cn(
                     "h-7 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                    showPageHeader ? "px-2" : "w-7",
+                    compactHeader ? "w-7" : "px-2",
                   )}
                 >
                   <Stamp className="h-3.5 w-3.5" />
-                  {showPageHeader ? <span className="hidden sm:inline">已读落印</span> : null}
+                  {!compactHeader ? <span className="hidden sm:inline">已读落印</span> : null}
                 </Button>
               </SimpleTooltip>
             )
@@ -2910,15 +2915,15 @@ export function DocumentPane({
           {/* 3. Extract Knowledge Graph */}
           <SimpleTooltip label="从当前资料提取知识脉络">
             <Button
-              size={showPageHeader ? "sm" : "icon"}
+              size={compactHeader ? "icon" : "sm"}
               variant="ghost"
               aria-label="从当前资料提取知识脉络"
               onClick={() => void handleGenerateGraph()}
               disabled={!text.trim()}
-              className={cn("h-7 text-xs", showPageHeader ? "px-2.5" : "w-7")}
+              className={cn("h-7 text-xs", compactHeader ? "w-7" : "px-2.5")}
             >
               <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-              {showPageHeader ? <span className="hidden lg:inline">提取脉络</span> : null}
+              {!compactHeader ? <span className="hidden lg:inline">提取脉络</span> : null}
             </Button>
           </SimpleTooltip>
 
@@ -3154,6 +3159,7 @@ export function DocumentPane({
       aria-label="原文阅读"
       className={cn(
         "flex flex-col flex-1 h-full min-h-0 overflow-hidden bg-[var(--bg-surface)] transition-colors duration-200",
+        compactHeader && "@container/reader",
         readerPaper === "sepia" && "v2-paper-sepia",
         readerPaper === "bamboo" && "v2-paper-bamboo",
       )}
@@ -3171,6 +3177,7 @@ export function DocumentPane({
                   { label: displayTitle },
                 ]
           }
+          className={compactHeader ? splitHeaderClass : undefined}
           leading={headerLeading}
           topLevel={topLevel}
           scrolled={headerScrolled}
@@ -3197,8 +3204,9 @@ export function DocumentPane({
           data-tauri-drag-region={topLevel ? "" : undefined}
           data-scrolled={headerScrolled ? "true" : undefined}
           className={cn(
-            "relative z-30 h-12 flex items-center justify-between gap-2 shrink-0 overflow-visible transition-colors",
+            "v2-embedded-reader-header relative z-30 h-12 flex items-center justify-between gap-2 shrink-0 overflow-visible transition-colors",
             topLevel ? "v2-header-safe" : "px-4",
+            compactHeader && splitHeaderClass,
             headerScrolled && "v2-backdrop-blur",
             headerScrolled && !showSectionStrip && "border-b border-[var(--border-default)]",
           )}
@@ -3341,18 +3349,18 @@ export function DocumentPane({
         </div>
       ) : null}
 
-      {/* Single-Line Current Section Strip when TOC is collapsed (borderless at rest, fuses into scrolled edge) */}
+      {/* Single-Line Current Section Strip when TOC is collapsed (opaque paper at rest, crisp frosted edge on scroll) */}
       {showSectionStrip ? (
         <div
           aria-label="当前所在章节"
           data-scrolled={headerScrolled ? "true" : undefined}
           style={{
             backgroundColor: headerScrolled
-              ? "color-mix(in srgb, var(--bg-surface) 84%, transparent)"
+              ? "color-mix(in srgb, var(--bg-surface) 96%, transparent)"
               : undefined,
           }}
           className={cn(
-            "h-7 px-5 flex items-center justify-between gap-3 shrink-0 transition-colors",
+            "relative z-20 min-h-8 h-8 px-5 bg-[var(--bg-surface)] flex items-center justify-between gap-3 shrink-0 transition-colors",
             headerScrolled && "v2-backdrop-blur border-b border-[var(--border-default)]",
           )}
         >
@@ -3951,17 +3959,26 @@ export function DocumentPane({
             <EmptyState
               icon={<AlertCircle className="h-5 w-5 text-[var(--danger)]" />}
               title="原文加载失败"
-              description={errorMessage(contentErr || detailErr, "暂时无法读取该版本正文。")}
+              description={errorMessage(contentErr || detailErr, "该资料可能已被移除，或暂时无法读取该版本正文。")}
               action={
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    void refetchDetail();
-                    void refetchContent();
-                  }}
-                >
-                  重试
-                </Button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      void refetchDetail();
+                      void refetchContent();
+                    }}
+                  >
+                    重试
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => navigate("/sources")}>
+                    返回资料库
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => navigate("/")}>
+                    回到首页
+                  </Button>
+                </div>
               }
             />
           ) : !text ? (

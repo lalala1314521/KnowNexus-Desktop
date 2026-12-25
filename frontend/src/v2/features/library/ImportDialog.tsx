@@ -223,7 +223,7 @@ export function ImportDialog() {
       return;
     }
     const measure = () => {
-      const next = Math.ceil(bodyMeasureEl.getBoundingClientRect().height);
+      const next = Math.ceil(Math.max(bodyMeasureEl.scrollHeight, bodyMeasureEl.getBoundingClientRect().height));
       if (next > 0) setBodyHeight(next);
     };
     measure();
@@ -980,6 +980,9 @@ export function ImportDialog() {
             </div>
           ) : null}
 
+            </div>
+          </div>
+
           {recentImports.length > 0 ? (
             <details className="text-xs text-[var(--ink-muted)]">
               <summary className="cursor-pointer select-none hover:text-[var(--ink-primary)] tabular-nums">
@@ -1004,8 +1007,6 @@ export function ImportDialog() {
               {error}
             </p>
           ) : null}
-            </div>
-          </div>
 
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-default)]">
             <Button variant="ghost" onClick={() => setOpen(false)} disabled={submitting}>

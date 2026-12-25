@@ -12,6 +12,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import { beginTabPointer } from "./tabPointer";
 import { cn } from "../../lib/cn";
 import { useUiStore } from "../../stores/uiStore";
 import {
@@ -97,16 +98,7 @@ export type AnimatedTabsProps<T extends string = string> = {
 };
 
 const PAD_X = 18;
-const SCRUB_THRESHOLD_PX = 6;
 
-/**
- * AnimatedTabs — Apple WWDC25 Two-Layer Refractive Liquid Glass Segmented Control:
- * - Single-source selection dispatch (zero double-trigger between pointer press and Radix click),
- *   supporting normal click, horizontal liquid scrub, and full Radix keyboard navigation.
- * - `onLostPointerCapture` guarantees scrubbing state never locks on focus loss or interruption.
- * - Upper optical bloom layer stays `display: none` at rest so it never triggers scrollbars.
- * - Automatically degrades to a crisp recessed trough when nested inside glass containers.
- */
 export function AnimatedTabs<T extends string = string>({
   value,
   onValueChange,
@@ -141,10 +133,9 @@ export function AnimatedTabs<T extends string = string>({
   const targetWRef = useRef(72);
   const targetGlintRef = useRef(0);
 
-  const pointerDownRef = useRef({ active: false, pointerId: -1, startX: 0 });
+  const pointerRef = useRef<ReturnType<typeof beginTabPointer> | null>(null);
   const pressedRef = useRef(false);
   const scrubbingRef = useRef(false);
-  const scrubPidRef = useRef(-1);
   const pendingValueRef = useRef<T | null>(null);
   const suppressClickRef = useRef(false);
   const suppressRafRef = useRef(0);
@@ -315,14 +306,6 @@ export function AnimatedTabs<T extends string = string>({
     return () => {
       offTuning();
       engineRef.current = null;
-      if (rafRef.current) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = 0;
-      }
-      if (suppressRafRef.current) {
-        window.cancelAnimationFrame(suppressRafRef.current);
-        suppressRafRef.current = 0;
-      }
     };
   }, [variant, filterId, renderPillFrame]);
 
@@ -369,11 +352,21 @@ export function AnimatedTabs<T extends string = string>({
     return best;
   };
 
-  const resetPointerInteraction = (wasScrubbing: boolean) => {
-    pointerDownRef.current = { active: false, pointerId: -1, startX: 0 };
+  useLayoutEffect(() => {
+    return () => {
+      pointerRef.current?.dispose();
+      pointerRef.current = null;
+      pressedRef.current = scrubbingRef.current = suppressClickRef.current = false;
+      window.cancelAnimationFrame(rafRef.current);
+      window.cancelAnimationFrame(suppressRafRef.current);
+      rafRef.current = suppressRafRef.current = 0;
+    };
+  }, [variant]);
+
+  const finishPointer = (wasScrubbing: boolean) => {
+    pointerRef.current = null;
     pressedRef.current = false;
     scrubbingRef.current = false;
-    scrubPidRef.current = -1;
     targetGlintRef.current = 0;
     if (wasScrubbing) {
       suppressClickRef.current = true;
@@ -388,32 +381,20 @@ export function AnimatedTabs<T extends string = string>({
   };
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (variant !== "pill" || e.button > 0) return;
-    const hit = hitTestTab(e.clientX);
-    if (!hit) return;
-    pointerDownRef.current = { active: true, pointerId: e.pointerId, startX: e.clientX };
+    if (e.button !== 0 || !e.isPrimary || pointerRef.current || !hitTestTab(e.clientX)) return;
+    suppressClickRef.current = false;
+    pointerRef.current = beginTabPointer(e.currentTarget, e, finishPointer);
     pressedRef.current = true;
     tapBoostUntilRef.current = performance.now() + 180;
     kickPill();
   };
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (variant !== "pill") return;
-    const list = listRef.current;
-    if (!list) return;
-    const tr = list.getBoundingClientRect();
+    if (!pointerRef.current?.move(e)) return;
+    scrubbingRef.current = true;
+    const tr = e.currentTarget.getBoundingClientRect();
     if (tr.width > 0) {
       targetGlintRef.current = bound(((e.clientX - tr.left) / tr.width) * 2 - 1, -1, 1);
-    }
-
-    const down = pointerDownRef.current;
-    if (!down.active || e.pointerId !== down.pointerId) return;
-
-    if (!scrubbingRef.current) {
-      if (Math.abs(e.clientX - down.startX) < SCRUB_THRESHOLD_PX) return;
-      scrubbingRef.current = true;
-      scrubPidRef.current = e.pointerId;
-      e.currentTarget.setPointerCapture(e.pointerId);
     }
 
     const hit = hitTestTab(e.clientX);
@@ -428,20 +409,6 @@ export function AnimatedTabs<T extends string = string>({
         kickPill();
       }
     }
-  };
-
-  const handlePointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const down = pointerDownRef.current;
-    if (!down.active && !scrubbingRef.current) return;
-    if (down.pointerId !== -1 && e.pointerId !== down.pointerId && e.pointerId !== scrubPidRef.current) {
-      return;
-    }
-    resetPointerInteraction(scrubbingRef.current);
-  };
-
-  const handleLostPointerCapture = () => {
-    if (!pointerDownRef.current.active && !scrubbingRef.current) return;
-    resetPointerInteraction(scrubbingRef.current);
   };
 
   const handleValueChange = (nextValue: string) => {
@@ -516,9 +483,10 @@ export function AnimatedTabs<T extends string = string>({
         data-glass-nested={nested ? "true" : undefined}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerEnd}
-        onPointerCancel={handlePointerEnd}
-        onLostPointerCapture={handleLostPointerCapture}
+        onLostPointerCapture={(e) => {
+          // Ignore the implicit capture transferred from a touched child to the list.
+          if (e.target === e.currentTarget) pointerRef.current?.end(e);
+        }}
         onClickCapture={(e) => {
           if (suppressClickRef.current) {
             suppressClickRef.current = false;

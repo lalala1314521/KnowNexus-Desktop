@@ -1,7 +1,14 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../api";
+import { ApiHttpError, api } from "../../api";
 import type { ConceptAlignmentReviewState } from "../../types";
 import { nextTrashOffset } from "../lib/trashUtils";
+
+function shouldRetrySourceRead(failureCount: number, error: unknown): boolean {
+  if (error instanceof ApiHttpError && (error.status === 404 || error.status === 410)) {
+    return false;
+  }
+  return failureCount < 2;
+}
 
 export const LIBRARY_PAGE_SIZE = 100;
 
@@ -87,6 +94,7 @@ export function useSourceDetailQuery(sourceId: string) {
     refetchOnWindowFocus: "always",
     queryFn: () => api.source(sourceId),
     enabled: Boolean(sourceId),
+    retry: shouldRetrySourceRead,
     staleTime: 30_000,
   });
 }
@@ -96,6 +104,7 @@ export function useSourceContentQuery(sourceId: string, versionId: string) {
     queryKey: queryKeys.sourceContent(sourceId, versionId),
     queryFn: ({ signal }) => api.sourceContent(sourceId, versionId, signal),
     enabled: Boolean(sourceId && versionId),
+    retry: shouldRetrySourceRead,
     staleTime: 60_000,
   });
 }

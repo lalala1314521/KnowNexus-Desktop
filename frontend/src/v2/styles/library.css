@@ -22,7 +22,7 @@
 }
 
 @layer components {
-  /* ── 1. Tahoe Single-Row Finder Toolbar Controls ────────────────────────── */
+  /* 根据工具栏可用宽度折叠搜索，展开时保留按钮的位置。 */
   .kn-lib-search-wrap {
     position: relative;
     display: inline-flex;
@@ -56,7 +56,9 @@
     position: relative;
     display: none;
     align-items: center;
-    width: 184px;
+    gap: 6px;
+    padding: 0 10px;
+    width: 188px;
     height: 32px;
     border-radius: var(--r-pill);
     background: var(--glass-track);
@@ -81,15 +83,31 @@
       0 6px 18px -6px rgba(0, 0, 0, 0.52);
   }
 
-  .kn-lib-search-wrap.is-expanded .kn-lib-search-trigger {
-    display: none;
+  @container page-header (width < 1190px) {
+    .kn-lib-action-label { display: none; }
   }
 
-  .kn-lib-search-wrap.is-expanded .kn-lib-search-pill {
-    display: inline-flex;
+  @container page-header (width < 1480px) {
+    .kn-lib-search-wrap.is-expanded .kn-lib-search-pill {
+      display: inline-flex;
+      position: absolute;
+      top: calc(100% + 10px);
+      right: 0;
+      left: auto;
+      z-index: 40;
+      width: 236px;
+      background: var(--bg-surface);
+      box-shadow: var(--glass-highlight), var(--glass-shadow);
+    }
   }
 
-  @media (min-width: 1280px) {
+  @container page-header (width < 980px) {
+    .kn-lib-search-wrap.is-expanded .kn-lib-search-pill {
+      top: calc(100% + 3rem + 10px);
+    }
+  }
+
+  @container page-header (width >= 1480px) {
     .kn-lib-search-trigger {
       display: none;
     }
@@ -100,9 +118,11 @@
   }
 
   .kn-lib-search-input {
+    flex: 1;
+    min-width: 0;
     width: 100%;
     height: 100%;
-    padding: 0 28px 0 30px;
+    padding: 0;
     border: 0;
     border-radius: inherit;
     background: transparent;

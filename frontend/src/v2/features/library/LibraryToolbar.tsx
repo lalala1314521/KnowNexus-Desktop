@@ -337,14 +337,12 @@ export function LibraryToolbar({
         breadcrumbs={headerBreadcrumbs}
         leading={headerLeading}
         center={
-          <div className="hidden md:flex items-center">
-            <AnimatedTabs<LibrarySpaceTab>
-              value={activeSpace}
-              onValueChange={onSpaceChange}
-              items={spaceTabItems}
-              ariaLabel="资料库视角"
-            />
-          </div>
+          <AnimatedTabs<LibrarySpaceTab>
+            value={activeSpace}
+            onValueChange={onSpaceChange}
+            items={spaceTabItems}
+            ariaLabel="资料库视角"
+          />
         }
         actions={
           <div className="flex items-center gap-2">
@@ -360,6 +358,7 @@ export function LibraryToolbar({
                   <button
                     type="button"
                     aria-label="展开筛选搜索"
+                    aria-expanded={searchExpanded || Boolean(query)}
                     onClick={openSearchCapsule}
                     className="kn-lib-search-trigger v2-pressable"
                   >
@@ -368,7 +367,7 @@ export function LibraryToolbar({
                 </SimpleTooltip>
                 <label className="kn-lib-search-pill">
                   <Search
-                    className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0 pointer-events-none"
                     aria-hidden="true"
                   />
                   <input
@@ -402,7 +401,7 @@ export function LibraryToolbar({
                       aria-label="清空搜索"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => onQueryChange("")}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors"
+                      className="shrink-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
@@ -411,7 +410,7 @@ export function LibraryToolbar({
               </div>
             ) : null}
 
-            {/* 2. Tahoe Grouped Toolbar Capsule Cluster */}
+            {/* 视图与筛选 */}
             <div className="v2-toolbar-group" role="group" aria-label="视图与筛选">
               {activeSpace === "all" ? (
                 <>
@@ -425,7 +424,7 @@ export function LibraryToolbar({
                         className="kn-lib-tool-btn kn-lib-tool-btn--label v2-pressable"
                       >
                         <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        <span className="hidden lg:inline">筛选</span>
+                        <span className="kn-lib-action-label">筛选</span>
                         {activeFilterCount > 0 ? (
                           <span className="kn-lib-filter-badge">{activeFilterCount}</span>
                         ) : null}
@@ -566,9 +565,9 @@ export function LibraryToolbar({
             </div>
 
             {/* 3. Primary Action Capsule */}
-            <Button size="sm" variant="primary" onClick={onImportOpen}>
+            <Button size="sm" variant="primary" aria-label="放入资料" title="放入资料" onClick={onImportOpen}>
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">放入资料</span>
+              <span className="kn-lib-action-label">放入资料</span>
             </Button>
 
             {/* 4. Trailing Edge 2D SDF Liquid Teardrop Menu (expands cleanly into right whitespace) */}
@@ -583,16 +582,6 @@ export function LibraryToolbar({
           </div>
         }
       />
-
-      {/* Narrow-window tab strip (< md only) */}
-      <div className="md:hidden px-4 pb-2 flex items-center justify-center shrink-0">
-        <AnimatedTabs<LibrarySpaceTab>
-          value={activeSpace}
-          onValueChange={onSpaceChange}
-          items={spaceTabItems}
-          ariaLabel="资料库视角"
-        />
-      </div>
     </>
   );
 }

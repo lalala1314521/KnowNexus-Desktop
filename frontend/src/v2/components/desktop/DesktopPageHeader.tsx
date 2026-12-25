@@ -190,7 +190,8 @@ export function DesktopPageHeader({
           : undefined,
       }}
       className={cn(
-        "relative z-30 h-12 shrink-0 flex items-center justify-between gap-3 bg-transparent select-none overflow-visible transition-colors",
+        "relative z-30 shrink-0 flex items-center gap-x-3 bg-transparent select-none overflow-visible transition-colors",
+        center ? "v2-centered-header flex-wrap" : "h-12 justify-between",
         topLevel ? "v2-header-safe" : "px-5",
         scrolled && "v2-backdrop-blur",
         scrolled && !borderless && "border-b border-[var(--border-default)]",
@@ -211,7 +212,7 @@ export function DesktopPageHeader({
           </button>
         ) : null}
 
-        {leading ? <div className="flex items-center gap-1.5 shrink-0">{leading}</div> : null}
+        {leading ? <div className={cn("flex items-center gap-1.5", center ? "min-w-0" : "shrink-0")}>{leading}</div> : null}
 
         <div className="flex items-baseline gap-2 min-w-0">
           {hasBreadcrumbs ? (
@@ -275,21 +276,22 @@ export function DesktopPageHeader({
 
       {/* Optional Center Zone */}
       {center ? (
-        <div className="flex items-center justify-center min-w-0 shrink-0">{center}</div>
+        <div className="v2-header-center flex items-center justify-center shrink-0">{center}</div>
       ) : null}
 
       {/* Right: Page Actions + Detached-Window Return Action */}
-      <div className="flex items-center justify-end gap-1.5 shrink-0">
+      <div className={cn("flex items-center justify-end gap-1.5", center ? "v2-header-actions min-w-0" : "shrink-0")}>
         {actions}
         {detached ? (
           <button
             type="button"
             onClick={handleFocusMainWindow}
             title="在主窗口中打开当前页面"
+            aria-label="回到主窗口"
             className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] transition-colors v2-pressable shrink-0"
           >
             <PanelLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>回到主窗口</span>
+            <span className="v2-header-return-label">回到主窗口</span>
           </button>
         ) : null}
       </div>

@@ -13,10 +13,10 @@ import { useUiStore } from "../../../stores/uiStore";
 import {
   bound,
   createSdfOpticalEngine,
-  smooth,
   subscribeOpticalTuning,
   type SdfOpticalEngine,
 } from "./liquidOpticsEngine";
+import { paintTeardrop, type TeardropGeom } from "./paintTeardrop";
 import { OpticalFilterSvg } from "./OpticalFilterSvg";
 import { axis, prefersReducedMotionNow, snap, SPRINGS, stepSpring } from "./springEngine";
 import "./liquid-optics-v2.css";
@@ -51,22 +51,6 @@ export type LiquidTeardropMenuProps = {
   triggerClassName?: string;
   /** Optional key so sibling teardrop menus close mutually when another opens. */
   groupKey?: string;
-};
-
-type TeardropGeom = {
-  btnSize: number;
-  btnR: number;
-  pad: number;
-  menuWidth: number;
-  menuH: number;
-  stageW: number;
-  stageH: number;
-  btnX: number;
-  btnY: number;
-  menuLeft: number;
-  menuRight: number;
-  menuTop: number;
-  align: "right" | "left";
 };
 
 type TeardropControls = {
@@ -135,36 +119,29 @@ export function LiquidTeardropMenu({
   const btnX = align === "left" ? PAD + BTN_R : STAGE_W - PAD - BTN_R;
   const btnY = -STAGE_H * 0.5 + PAD + BTN_R;
   const menuLeft = align === "left" ? PAD : btnX + BTN_R - menuWidth;
-  const menuRight = menuLeft + menuWidth;
   const menuTop = PAD;
 
   const geomRef = useRef<TeardropGeom>({
     btnSize: BTN_SIZE,
     btnR: BTN_R,
-    pad: PAD,
     menuWidth,
     menuH: MENU_H,
-    stageW: STAGE_W,
     stageH: STAGE_H,
     btnX,
     btnY,
     menuLeft,
-    menuRight,
     menuTop,
     align,
   });
   geomRef.current = {
     btnSize: BTN_SIZE,
     btnR: BTN_R,
-    pad: PAD,
     menuWidth,
     menuH: MENU_H,
-    stageW: STAGE_W,
     stageH: STAGE_H,
     btnX,
     btnY,
     menuLeft,
-    menuRight,
     menuTop,
     align,
   };
@@ -366,79 +343,12 @@ export function LiquidTeardropMenu({
     const drawTeardrop = (quality: "motion" | "settle") => {
       const g = geomRef.current;
       const reduced = prefersReducedMotionNow();
-      const p = bound(pA.x, 0, 1.04);
-      const cp = bound(p, 0, 1);
-      const sp = smooth(cp);
-      const sw = smooth(bound((cp - 0.06) / 0.94, 0, 1));
-      const dip = reduced ? 0 : Math.sin(cp * Math.PI);
-      const neckK = dip > 0.02 ? 34 * Math.pow(dip, 0.78) : 0;
-      const swingDir = g.align === "left" ? 1 : -1;
-
-      const curW = g.btnSize + (g.menuWidth - g.btnSize) * sw;
-      const curH = g.btnSize + (g.menuH - g.btnSize) * sp;
-      const curR = g.btnR + (22 - g.btnR) * sp;
-
-      const finalCx = g.menuLeft + g.menuWidth * 0.5;
-      const finalCy = -g.stageH * 0.5 + g.menuTop + g.menuH * 0.5;
-      const curCx = g.btnX + (finalCx - g.btnX) * sp + dip * 10 * swingDir;
-      const curCy = g.btnY + (finalCy - g.btnY) * sp + dip * 32;
-
-      const orbScale = cp < 0.72 ? 1 : bound(1 - (cp - 0.72) / 0.28, 0, 1);
-
-      engine.paint(
-        {
-          kind: "capsule",
-          x: g.btnX,
-          y: g.btnY,
-          width: g.btnSize * Math.max(0.2, orbScale),
-          height: g.btnSize * Math.max(0.2, orbScale),
-        },
-        cp > 0.015
-          ? {
-              kind: "roundRect",
-              x: curCx,
-              y: curCy,
-              width: curW,
-              height: curH,
-              radius: curR,
-            }
-          : null,
-        {
-          mode: cp > 0.15 ? "menu" : "regular",
-          profile: "squircle",
-          ior: 1.52,
-          bend: 12.5 + dip * 4.5,
-          frost: 1.35 + dip * 1.2,
-          blend: neckK,
-          glint: -0.22 + cp * 0.28,
-          bevelWidth: 11.5,
-          topSilk: cp > 0.25 ? (cp - 0.25) / 0.75 : 0.28,
-          chromatic: dip * 0.45,
-          dispersionSplit: 0.26,
-          rimOpacity: 1.0,
-          quality,
-        },
-      );
-
+      const cp = paintTeardrop(engine, surfaceEl, g, pA.x, quality, reduced, {
+        open: isOpen,
+        keepFilter: Boolean(activeSub),
+      });
       triggerBtn.style.opacity = bound(1 - cp * 2.6, 0, 1).toFixed(3);
       triggerBtn.style.pointerEvents = cp > 0.25 ? "none" : "auto";
-
-      const contentAlpha = bound((cp - 0.16) / 0.65, 0, 1);
-      const defocusPx = reduced ? 0 : Math.max(0, (1 - bound((cp - 0.3) / 0.65, 0, 1)) * 11);
-      const sx = curW / Math.max(1, g.menuWidth);
-      const sy = curH / Math.max(1, g.menuH);
-      const tx = curCx - curW * 0.5 - g.menuLeft;
-      const ty = curCy + g.stageH * 0.5 - curH * 0.5 - g.menuTop;
-
-      surfaceEl.style.opacity = contentAlpha.toFixed(3);
-      surfaceEl.style.visibility = isOpen || cp > 0.01 ? "visible" : "hidden";
-      surfaceEl.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
-      if (defocusPx > 0.25) {
-        surfaceEl.style.filter = `blur(${defocusPx.toFixed(2)}px)`;
-      } else if (!activeSub) {
-        surfaceEl.style.filter = "";
-      }
-      surfaceEl.style.pointerEvents = cp > 0.65 ? "auto" : "none";
 
       if (activeSub) {
         if (!isOpen && cp < 0.08) hardHideSub();

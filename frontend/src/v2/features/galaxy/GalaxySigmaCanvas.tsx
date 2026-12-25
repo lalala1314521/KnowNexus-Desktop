@@ -1010,7 +1010,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         }
 
         placedBoxes.length = 0;
-        const targetOpacity = cam.ratio < 0.6 ? "0.48" : "0.84";
+        const targetOpacity = cam.ratio < 0.6 ? "0.82" : "0.96";
         for (let i = 0; i < cachedWatermarks.length; i += 1) {
           const item = cachedWatermarks[i];
           const anchor = activeClusterAnchors.get(item.cid);
@@ -1364,16 +1364,21 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             <span
               key={comm.id}
               data-cluster-wm={comm.id}
-              className="reader-serif pointer-events-none select-none absolute left-0 top-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs tracking-widest whitespace-nowrap transition-opacity duration-200"
+              className="reader-serif pointer-events-none select-none absolute left-0 top-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium tracking-wide whitespace-nowrap transition-opacity duration-200"
               style={{
                 opacity: 0,
-                backgroundColor: dark ? "rgba(27, 29, 35, 0.72)" : "rgba(245, 244, 240, 0.78)",
-                color: dark ? "#d8cfc0" : "#564c40",
-                border: `1px solid ${comm.color}38`,
+                backgroundColor: dark ? "rgba(22, 24, 30, 0.90)" : "rgba(255, 255, 255, 0.92)",
+                color: dark ? "#f2f3f6" : "#14171f",
+                border: `1px solid ${comm.color}70`,
+                backdropFilter: "blur(8px)",
+                WebkitBackdropFilter: "blur(8px)",
+                boxShadow: dark
+                  ? "0 4px 12px rgba(0, 0, 0, 0.42)"
+                  : "0 3px 10px rgba(17, 20, 26, 0.10)",
               }}
             >
               <i
-                className="h-1.5 w-1.5 rotate-45 shrink-0"
+                className="h-2 w-2 rotate-45 shrink-0"
                 style={{ backgroundColor: comm.color }}
               />
               <span>{comm.label}</span>
