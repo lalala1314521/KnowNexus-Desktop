@@ -2,7 +2,7 @@
 
 > [简体中文](FEATURE_SHOWCASE.md) | **English** · [Back to English README](../README.en.md)
 
-This visual guide walks through the nine core workspaces of **KnowNexus Desktop (`v0.5.0`)** with application screenshots and workflow diagrams.
+This visual guide walks through the nine core workspaces of **KnowNexus Desktop** with application screenshots and workflow diagrams.
 
 > Note: Every screenshot below was captured against a clean, 100% synthetic demonstration dataset containing zero personal data or real API keys.
 
@@ -22,9 +22,9 @@ flowchart LR
 
 ---
 
-## 1. Explore Home: Watercolor Atmosphere, Zero-Overlap Ring & Instant Resume
+## 1. Explore Home: Watercolor Atmosphere, Radial Depth-Fog Star Ring & Instant Resume
 
-Launch into a calm watercolor hero that shifts subtly with your local time of day (dawn, afternoon, dusk, night), framed by 3D tactile floating ring cards guarded by a **dynamic central safe zone** (zero overlap against the hero or resume card). Center stage features a smooth-reveal omni search dock, a **Continue Reading + Recent AI Companion** instant resume card, and unified plain-text summary cleaning with zero raw Markdown noise.
+Launch into a calm watercolor hero that shifts subtly with your local time of day (dawn, afternoon, dusk, night), framed by a four-sided **radial depth-fog star ring** of miniature book covers and quote cards (70%+ open whitespace, soft inner depth fade, hover-to-focus, and zero overlap against the hero or resume card). Center stage features a smooth-reveal optical search dock, a **Continue Reading + Recent AI Companion** instant resume card, and unified plain-text summary cleaning across home, search, and trash views.
 
 ![Explore Home](images/home-explore.png)
 

@@ -82,6 +82,14 @@
     box-shadow: var(--glass-highlight), var(--glass-island-shadow);
   }
 
+  .v2-dialog-content {
+    background-color: color-mix(in srgb, var(--bg-surface) 95%, transparent);
+  }
+
+  [data-theme="dark"] .v2-dialog-content {
+    background-color: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  }
+
   /* Nested glass automatic backoff: prevent muddy glass-on-glass stacking inside glass containers */
   [data-glass-container="true"] :is(.v2-glass-bar, .v2-glass-surface, .v2-glass-island) {
     background-color: var(--glass-nested-bg);

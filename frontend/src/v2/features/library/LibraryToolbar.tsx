@@ -367,7 +367,7 @@ export function LibraryToolbar({
                 </SimpleTooltip>
                 <label className="kn-lib-search-pill">
                   <Search
-                    className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0 pointer-events-none"
                     aria-hidden="true"
                   />
                   <input
@@ -401,7 +401,7 @@ export function LibraryToolbar({
                       aria-label="清空搜索"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => onQueryChange("")}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors"
+                      className="shrink-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>

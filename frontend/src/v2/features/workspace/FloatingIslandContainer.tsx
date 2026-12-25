@@ -61,11 +61,12 @@ export function FloatingIslandContainer({
 
   const isDocked = island.mode === "docked-right";
 
+  // Keep floating islands clear of the right-edge ReaderDock (`48px` wide + `12px` edge gap + `16px` breathing room).
+  const rightDockClearance = 76;
+  const maxFloatingX = Math.max(12, window.innerWidth - island.width - rightDockClearance);
+
   // Compute viewport-clamped position once so both rendering and drag start share identical origin.
-  const clampedLeft = Math.max(
-    12,
-    Math.min(Math.max(12, window.innerWidth - island.width - 12), island.x),
-  );
+  const clampedLeft = Math.max(12, Math.min(maxFloatingX, island.x));
   const clampedTop = Math.max(
     64,
     Math.min(Math.max(64, window.innerHeight - 120), island.y),
@@ -85,7 +86,7 @@ export function FloatingIslandContainer({
     let dirty = false;
 
     const onMove = (e: PointerEvent) => {
-      const maxX = Math.max(12, window.innerWidth - island.width - 12);
+      const maxX = Math.max(12, window.innerWidth - island.width - rightDockClearance);
       const maxY = Math.max(64, window.innerHeight - 80);
       const nx = Math.max(12, Math.min(maxX, origX + (e.clientX - startX)));
       const ny = Math.max(64, Math.min(maxY, origY + (e.clientY - startY)));

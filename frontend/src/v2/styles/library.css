@@ -56,7 +56,9 @@
     position: relative;
     display: none;
     align-items: center;
-    width: 184px;
+    gap: 6px;
+    padding: 0 10px;
+    width: 188px;
     height: 32px;
     border-radius: var(--r-pill);
     background: var(--glass-track);
@@ -90,9 +92,10 @@
       display: inline-flex;
       position: absolute;
       top: calc(100% + 10px);
-      left: 0;
-      z-index: 1;
-      width: 224px;
+      right: 0;
+      left: auto;
+      z-index: 40;
+      width: 236px;
       background: var(--bg-surface);
       box-shadow: var(--glass-highlight), var(--glass-shadow);
     }
@@ -115,9 +118,11 @@
   }
 
   .kn-lib-search-input {
+    flex: 1;
+    min-width: 0;
     width: 100%;
     height: 100%;
-    padding: 0 28px 0 30px;
+    padding: 0;
     border: 0;
     border-radius: inherit;
     background: transparent;

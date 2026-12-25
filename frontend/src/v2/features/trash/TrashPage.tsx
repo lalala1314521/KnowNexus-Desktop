@@ -19,6 +19,7 @@ import { Button } from "../../components/ui/Button";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { AnimatedTabs } from "../../components/ui/Tabs";
+import { cleanDisplayTitle, cleanPlainSummary } from "../../lib/format";
 import {
   collectTrashItems,
   countTrashByType,
@@ -219,6 +220,8 @@ export default function TrashPage() {
                 const Icon = meta.icon;
                 const restoreKey = `restore:${item.type}:${item.id}`;
                 const purgeKey = `purge:${item.type}:${item.id}`;
+                const cleanTitle = cleanDisplayTitle(item.title, "未命名条目");
+                const cleanPreview = item.preview ? cleanPlainSummary(item.preview, 180) : "";
                 return (
                   <li key={`${item.type}:${item.id}`} className="py-1">
                     <div className="px-3 py-2.5 rounded-xl flex items-start gap-3 transition-colors hover:bg-[var(--bg-hover)]">
@@ -228,15 +231,15 @@ export default function TrashPage() {
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2">
                           <p className="text-sm font-medium text-[var(--ink-primary)] truncate">
-                            {item.title}
+                            {cleanTitle}
                           </p>
                           <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--ink-muted)] shrink-0">
                             {meta.label}
                           </span>
                         </div>
-                        {item.preview ? (
+                        {cleanPreview ? (
                           <p className="mt-0.5 text-xs text-[var(--ink-secondary)] truncate">
-                            {item.preview}
+                            {cleanPreview}
                           </p>
                         ) : null}
                         <p className="mt-1 text-xs text-[var(--ink-muted)] tabular-nums">

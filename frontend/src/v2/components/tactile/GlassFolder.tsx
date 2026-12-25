@@ -509,7 +509,7 @@ export function GlassFolder({
             >
               <div className="kn-afc-header">
                 <strong>自定义文件夹外观</strong>
-                <span>macOS Tahoe 压印磨砂玻璃</span>
+                <span>压印磨砂玻璃</span>
               </div>
               <div className="kn-afc-section">
                 <label>玻璃釉色</label>

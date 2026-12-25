@@ -401,16 +401,18 @@
       animation: none;
     }
 
-    /* Keep the portal mounted while the spring pulls the lens back into its trigger. */
+    /* Keep the portal mounted briefly while closing without leaving a blurred veil over the right pane. */
     :root:not([data-reduced-motion="true"]) .v2-compare-picker[data-state="closed"] {
-      animation: v2-picker-return 280ms ease-in both;
+      animation: v2-picker-return 160ms ease-out both;
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
       pointer-events: none;
     }
     .v2-compare-picker[data-state="closed"]:not([data-liquid]) { visibility: hidden; }
   }
 
   @keyframes v2-picker-return {
-    0%, 60% { opacity: 1; }
+    0% { opacity: 0.92; }
     to { opacity: 0; }
   }
 
@@ -459,7 +461,7 @@
     }
 
     /* The compact layout puts actions on row two, below the window controls. */
-    @container reader (width < 460px) {
+    @container reader (width < 330px) {
       .v2-board-panel-enter .v2-embedded-reader-header > :first-child {
         margin-right: var(--panel-controls-gap);
       }
@@ -468,6 +470,11 @@
         margin-top: min(0.75rem, var(--panel-controls-gap));
         margin-right: 0;
       }
+    }
+
+    /* Keep compare reader text and scrollbars clear of the right-edge floating ReaderDock. */
+    .v2-reader-split .v2-board-panel-enter .v2-embedded-reader-header {
+      padding-right: 3.75rem;
     }
   }
 

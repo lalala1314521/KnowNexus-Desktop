@@ -2834,8 +2834,8 @@ export function DocumentPane({
 
   const compactHeader = !showPageHeader || !topLevel;
   const splitHeaderClass = cn(
-    "@max-[460px]/reader:h-auto @max-[460px]/reader:flex-col",
-    "@max-[460px]/reader:items-stretch @max-[460px]/reader:gap-1 @max-[460px]/reader:py-1.5",
+    "@max-[330px]/reader:h-auto @max-[330px]/reader:flex-col",
+    "@max-[330px]/reader:items-stretch @max-[330px]/reader:gap-1 @max-[330px]/reader:py-1.5",
   );
   const headerActions = (
     <>
@@ -3349,18 +3349,18 @@ export function DocumentPane({
         </div>
       ) : null}
 
-      {/* Single-Line Current Section Strip when TOC is collapsed (borderless at rest, fuses into scrolled edge) */}
+      {/* Single-Line Current Section Strip when TOC is collapsed (opaque paper at rest, crisp frosted edge on scroll) */}
       {showSectionStrip ? (
         <div
           aria-label="当前所在章节"
           data-scrolled={headerScrolled ? "true" : undefined}
           style={{
             backgroundColor: headerScrolled
-              ? "color-mix(in srgb, var(--bg-surface) 84%, transparent)"
+              ? "color-mix(in srgb, var(--bg-surface) 96%, transparent)"
               : undefined,
           }}
           className={cn(
-            "h-7 px-5 flex items-center justify-between gap-3 shrink-0 transition-colors",
+            "relative z-20 min-h-8 h-8 px-5 bg-[var(--bg-surface)] flex items-center justify-between gap-3 shrink-0 transition-colors",
             headerScrolled && "v2-backdrop-blur border-b border-[var(--border-default)]",
           )}
         >
@@ -3959,17 +3959,26 @@ export function DocumentPane({
             <EmptyState
               icon={<AlertCircle className="h-5 w-5 text-[var(--danger)]" />}
               title="原文加载失败"
-              description={errorMessage(contentErr || detailErr, "暂时无法读取该版本正文。")}
+              description={errorMessage(contentErr || detailErr, "该资料可能已被移除，或暂时无法读取该版本正文。")}
               action={
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    void refetchDetail();
-                    void refetchContent();
-                  }}
-                >
-                  重试
-                </Button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      void refetchDetail();
+                      void refetchContent();
+                    }}
+                  >
+                    重试
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => navigate("/sources")}>
+                    返回资料库
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => navigate("/")}>
+                    回到首页
+                  </Button>
+                </div>
               }
             />
           ) : !text ? (
