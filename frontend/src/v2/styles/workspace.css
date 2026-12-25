@@ -253,7 +253,16 @@
     position: relative;
     transform-origin: top left;
     border-radius: inherit;
-    padding: 48px 6px 6px;
+    padding: 46px 6px 6px;
+  }
+
+  .v2-dock-spine-sep {
+    display: block;
+    width: 18px;
+    height: 1px;
+    margin: 0 auto 2px;
+    background: var(--border-default);
+    flex-shrink: 0;
   }
 
   .v2-dock-tools {

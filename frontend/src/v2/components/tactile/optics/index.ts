@@ -54,6 +54,10 @@ export {
   type TeardropMenuItem,
   type TeardropSubOption,
 } from "./LiquidTeardropMenu";
+export {
+  LiquidPopoverSurface,
+  type LiquidPopoverSurfaceProps,
+} from "./LiquidPopoverSurface";
 
 export { LiquidOpticalSlider, type LiquidOpticalSliderProps } from "./LiquidOpticalSlider";
 export { LiquidOpticalLoupe, type LiquidOpticalLoupeProps } from "./LiquidOpticalLoupe";

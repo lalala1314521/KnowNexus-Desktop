@@ -153,10 +153,11 @@ export function OrbitCardsRing({
           width,
           height,
           "--tilt": `${rotation}deg`,
-          "--scale": 0.68 + 0.31 * depth,
-          "--opacity": 0.29 + 0.65 * depth,
-          "--blur": `${1.15 * (1 - depth) ** 2}px`,
-          "--parallax": `${2 + 5 * depth}px`,
+          "--scale": (0.62 + 0.37 * depth).toFixed(3),
+          "--opacity": (0.14 + 0.78 * Math.pow(depth, 0.85)).toFixed(3),
+          "--blur": `${(1.8 * (1 - depth) ** 2).toFixed(2)}px`,
+          "--caption-o": depth > 0.48 ? Math.min(0.92, (depth - 0.42) * 1.55).toFixed(2) : "0",
+          "--parallax": `${2 + 6 * depth}px`,
           "--drift-x": `${dx}px`,
           "--drift-y": `${dy}px`,
           "--phase": `${-index * 2.7}s`,
@@ -181,10 +182,10 @@ export function OrbitCardsRing({
                       style={override?.customImage ? cover?.coverStyle : override?.customBg ? { background: override.customBg } : undefined}
                     >
                       {!override?.customBg && !override?.customImage && <CoverArt variant={cover?.motifIndex ?? 0} />}
-                      <span className="v2-orbit-badge">{item.badge}</span>
                     </span>
-                    <span className="v2-orbit-title">{item.title}</span>
-                    {progress > 0 && <span className="v2-orbit-progress" style={{ width: `${progress}%` }} />}
+                    <span className="v2-orbit-caption">
+                      <span className="v2-orbit-title">{item.title}</span>
+                    </span>
                   </>
                 ) : (
                   <span className="v2-orbit-title reader-serif">“{item.title}”</span>

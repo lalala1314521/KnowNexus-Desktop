@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -8,6 +9,10 @@ import {
 import { GripHorizontal, PanelRight, PictureInPicture2, X } from "lucide-react";
 import { Sheet, SheetContent, SheetTitle } from "../../components/ui/Sheet";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
+import {
+  animateSpatialZoom,
+  prefersReducedMotionNow,
+} from "../../components/tactile/optics/springEngine";
 import {
   ISLAND_Z_MAX,
   ISLAND_Z_MIN,
@@ -18,20 +23,25 @@ import {
 /**
  * Translucent Frosted-Glass Floating Plugin Island Host.
  * Renders a plugin either as a freely draggable/resizable floating glass window
- * (`floating`) OR seamlessly docked to the right split pane (`docked-right`).
+ * (`floating`) with origin-anchored "from-where-it-came / back-to-where-it-came"
+ * liquid morphing OR seamlessly docked to the right split pane (`docked-right`).
  */
 export function FloatingIslandContainer({
   id,
   title,
   icon,
   headerExtra,
+  getOriginEl,
+  renderBody,
   children,
 }: {
   id: IslandPluginId;
   title: string;
   icon?: ReactNode;
   headerExtra?: ReactNode;
-  children: ReactNode;
+  getOriginEl?: () => HTMLElement | null;
+  renderBody?: () => ReactNode;
+  children?: ReactNode;
 }) {
   const island = useIslandStore((s) => s.islands[id]);
   const closeIsland = useIslandStore((s) => s.closeIsland);
@@ -42,35 +52,117 @@ export function FloatingIslandContainer({
   const bringToFront = useIslandStore((s) => s.bringToFront);
 
   const activeCleanupRef = useRef<(() => void) | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const morphCancelRef = useRef<(() => void) | null>(null);
+  const getOriginElRef = useRef(getOriginEl);
+  getOriginElRef.current = getOriginEl;
+  const prevModeRef = useRef(island.mode);
 
-  const [isMobile, setIsMobile] = useState(
-    () => typeof window !== "undefined" && window.innerWidth < 768,
+  const [closing, setClosing] = useState(false);
+
+  const [viewport, setViewport] = useState(() =>
+    typeof window !== "undefined"
+      ? { w: window.innerWidth, h: window.innerHeight }
+      : { w: 1360, h: 860 },
   );
+  const isMobile = viewport.w < 768;
 
   useEffect(() => {
-    const onResize = () => setIsMobile(window.innerWidth < 768);
+    const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
     window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("resize", onResize);
       activeCleanupRef.current?.();
       activeCleanupRef.current = null;
+      morphCancelRef.current?.();
+      morphCancelRef.current = null;
     };
   }, []);
 
-  if (island.mode === "closed") return null;
+  useLayoutEffect(() => {
+    const prevMode = prevModeRef.current;
+    prevModeRef.current = island.mode;
+
+    if (isMobile) {
+      morphCancelRef.current?.();
+      morphCancelRef.current = null;
+      if (closing) setClosing(false);
+      return;
+    }
+
+    // Opening into floating mode: bloom smoothly from the exact dock trigger icon.
+    if (island.mode === "floating" && prevMode !== "floating") {
+      setClosing(false);
+      morphCancelRef.current?.();
+      morphCancelRef.current = null;
+      const el = panelRef.current;
+      const originRect = getOriginElRef.current?.()?.getBoundingClientRect() ?? null;
+      if (el && originRect && originRect.width > 0 && !prefersReducedMotionNow()) {
+        morphCancelRef.current = animateSpatialZoom(el, originRect, {
+          onDone: () => {
+            morphCancelRef.current = null;
+          },
+        });
+      }
+      return;
+    }
+
+    // Closing from floating mode: retract cleanly back into the originating dock trigger icon.
+    if (island.mode === "closed" && prevMode === "floating") {
+      const originRect = getOriginElRef.current?.()?.getBoundingClientRect() ?? null;
+      if (originRect && originRect.width > 0 && !prefersReducedMotionNow()) {
+        setClosing(true);
+      } else {
+        setClosing(false);
+      }
+      return;
+    }
+
+    // Switching to docked-right immediately cancels any floating close animation.
+    if (island.mode === "docked-right") {
+      morphCancelRef.current?.();
+      morphCancelRef.current = null;
+      if (closing) setClosing(false);
+    }
+  }, [island.mode, isMobile, closing]);
+
+  useLayoutEffect(() => {
+    if (!closing || isMobile || island.mode !== "closed") return;
+    const el = panelRef.current;
+    const originRect = getOriginElRef.current?.()?.getBoundingClientRect() ?? null;
+    if (!el || !originRect || originRect.width <= 0 || prefersReducedMotionNow()) {
+      setClosing(false);
+      return;
+    }
+    morphCancelRef.current?.();
+    morphCancelRef.current = animateSpatialZoom(el, originRect, {
+      reverse: true,
+      onDone: () => {
+        morphCancelRef.current = null;
+        setClosing(false);
+      },
+    });
+    return () => {
+      morphCancelRef.current?.();
+      morphCancelRef.current = null;
+    };
+  }, [closing, isMobile, island.mode]);
+
+  if (island.mode === "closed" && !closing) return null;
 
   const isDocked = island.mode === "docked-right";
+  const bodyContent = renderBody ? renderBody() : children;
 
-  // Keep floating islands clear of the right-edge ReaderDock (`48px` wide + `12px` edge gap + `16px` breathing room).
+  // Keep floating islands clear of the right-edge ReaderDock AND fully within viewport height.
   const rightDockClearance = 76;
-  const maxFloatingX = Math.max(12, window.innerWidth - island.width - rightDockClearance);
+  const clampedHeight = Math.min(island.height, Math.max(280, viewport.h - 80));
+  const clampedWidth = Math.min(island.width, Math.max(260, viewport.w - rightDockClearance - 24));
+  const maxFloatingX = Math.max(12, viewport.w - clampedWidth - rightDockClearance);
+  const maxFloatingY = Math.max(64, viewport.h - clampedHeight - 16);
 
   // Compute viewport-clamped position once so both rendering and drag start share identical origin.
   const clampedLeft = Math.max(12, Math.min(maxFloatingX, island.x));
-  const clampedTop = Math.max(
-    64,
-    Math.min(Math.max(64, window.innerHeight - 120), island.y),
-  );
+  const clampedTop = Math.max(64, Math.min(maxFloatingY, island.y));
 
   const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (isDocked || isMobile) return;
@@ -86,8 +178,8 @@ export function FloatingIslandContainer({
     let dirty = false;
 
     const onMove = (e: PointerEvent) => {
-      const maxX = Math.max(12, window.innerWidth - island.width - rightDockClearance);
-      const maxY = Math.max(64, window.innerHeight - 80);
+      const maxX = Math.max(12, window.innerWidth - clampedWidth - rightDockClearance);
+      const maxY = Math.max(64, window.innerHeight - clampedHeight - 16);
       const nx = Math.max(12, Math.min(maxX, origX + (e.clientX - startX)));
       const ny = Math.max(64, Math.min(maxY, origY + (e.clientY - startY)));
       dirty = true;
@@ -184,7 +276,7 @@ export function FloatingIslandContainer({
             </SimpleTooltip>
           </div>
         </div>
-        <div className="flex-1 min-h-0 flex flex-col overflow-hidden v2-docked-island-body">{children}</div>
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden v2-docked-island-body">{bodyContent}</div>
       </section>
     );
   }
@@ -221,7 +313,7 @@ export function FloatingIslandContainer({
               <X className="h-4 w-4" />
             </button>
           </div>
-          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{bodyContent}</div>
         </SheetContent>
       </Sheet>
     );
@@ -229,17 +321,22 @@ export function FloatingIslandContainer({
 
   return (
     <section
+      ref={panelRef}
       aria-label={title}
       data-glass-container="true"
-      onPointerDown={() => bringToFront(id)}
+      data-closing={closing ? "true" : undefined}
+      onPointerDown={() => {
+        if (!closing) bringToFront(id);
+      }}
       style={{
         left: `${clampedLeft}px`,
         top: `${clampedTop}px`,
-        width: `${island.width}px`,
-        height: `${island.height}px`,
+        width: `${clampedWidth}px`,
+        height: `${clampedHeight}px`,
         zIndex: Math.min(ISLAND_Z_MAX, Math.max(ISLAND_Z_MIN, island.zIndex)),
+        pointerEvents: closing ? "none" : undefined,
       }}
-      className="v2-island-window v2-spotlight-enter"
+      className={getOriginEl ? "v2-island-window" : "v2-island-window v2-spotlight-enter"}
     >
       <div onPointerDown={startDrag} className="v2-island-header">
         <div className="flex items-center gap-2 min-w-0">
@@ -272,7 +369,7 @@ export function FloatingIslandContainer({
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{bodyContent}</div>
 
       {/* Bottom-right resize handle */}
       <div

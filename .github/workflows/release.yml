@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.1)"
+        description: "Release tag (e.g. v0.6.2)"
         required: false
-        default: "v0.6.1"
+        default: "v0.6.2"
 
 permissions:
   contents: write
@@ -93,7 +93,10 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **原生桌面液态玻璃界面体系**：重构全站 12 个路由与无边框桌面外壳为统一 4 级材质架构（底幕 / 纸面 / 常驻导航玻璃 / 瞬态折射玻璃），全部组件规则隔离入 `@layer components`；升级悬浮圆角玻璃侧栏（单色高对比图标 + 弹簧滑行激活囊）、对称定心单行分组胶囊顶栏与 3D 磨砂玻璃文件夹、全站指针防粘连折射分段滑块、阅读器液态一体展开工具坞、纯 React 响应式泪滴菜单、纯净三栏写作纸面与圆角分组设置面板，严格守住首屏入口 JS `< 500 KiB` 与 CSS `< 60 KiB` 预算。
+          - **统一「从哪里来、回哪里去」源点液态动效与弹簧校准**：抽离共用 2D SDF 液态泪滴原语，打通阅读器右侧工具坞与 5 个浮空岛（AI 伴读 / 批注随记 / 关联雷达 / 排版与主题 / 章节目录）从触发图标原地胀开与原路回缩闭环，并补齐小屏/缩放时的实时视口防裁切钳制；白板左侧工具坞同步接入一体化竖向液态收放与「更多工具」液态泪滴面板；全站交互弹簧阻尼比收束至临界区间（ζ ∈ [0.87, 0.93]），消除发飘过冲感。
+          - **探索首页画意星环与单屏展开体验升级**：去除星环默认态格式贴纸、硬描边与进度条，升级为满幅水彩微缩书封与极简摘录纸片径向雾化星环（内环柔和融雾、外环清晰、悬停浮正聚焦）；首屏精准定高并底部常驻「继续研读 ∨」液态展开条，点击或轻滑顺畅进入圆角抬升的下方工作区。
+          - **工程拆包减负与资料库单行顶栏**：将 React 与 Query 核心运行时拆入长期缓存公共块，应用首屏入口 JS 从 `495 KiB` 大幅压降至 `203 KiB`（远低于 `500 KiB` 预算）；优化资料库 `1360×860` 顶栏断点，保持标题、居中分段滑块与右侧工具单行对齐。
+          - **原生桌面液态玻璃界面体系**：重构全站 12 个路由与无边框桌面外壳为统一 4 级材质架构（底幕 / 纸面 / 常驻导航玻璃 / 瞬态折射玻璃），全部组件规则隔离入 `@layer components`；升级悬浮圆角玻璃侧栏、对称定心单行分组胶囊顶栏与 3D 磨砂玻璃文件夹、全站指针防粘连折射分段滑块、纯 React 响应式泪滴菜单、纯净三栏写作纸面与圆角分组设置面板。
           - **阅读器分屏、独立窗口与浮空岛全面加固**：彻底修复双文档对照分屏与并行线索白板分屏的宽屏层叠显示、左右对照顶栏单行对齐、当前章节吸顶条防透字、浮空岛自动避让右侧工具坞、独立阅读窗口分屏系统按钮避让及缺失资料 404 快速恢复。
           - **首页径向景深雾化星环与星图可读性升级**：首页升级为四周散落的微缩书封与摘录卡径向景深雾化星环（70%+ 开放留白、轻呼吸与分层视差、悬停清晰聚焦、零穿模重叠）；全库概念星图升级明暗双主题高对比领域聚类徽章，回收站预览同步清洗内部双链标记；资料库展开搜索框与导入弹窗排版与遮罩清晰度全面优化。
           - **模型能力分级单合同生成与问答逐段事实核验**：自动识别 `compact`（本地小模型）与 `standard`（主流云端/强模型）分档（支持 `LLM_CAPABILITY_TIER` 覆写），全模型统一单 JSON 合同由 Python 确定性渲染 Markdown / Mermaid 彻底消除 S 级 2,048 输出截断，补齐零基编号归一化、占位语拦截与长法规限定条件保真；强模型默认启用独立关系抽取（核对原文方向）与逐段语义核验 + 数值复算 + 失败局部隔离。
@@ -110,7 +113,10 @@ jobs:
 
           ### English Highlights
 
-          - **Native Desktop Liquid Glass UI Architecture**: Rebuilt all 12 workspace routes and the frameless desktop shell around a unified 4-tier material system inside `@layer components`—featuring a floating monochrome glass sidebar with spring-gliding active pill, symmetrically centered single-row grouped pill toolbars with 3D frosted folders, pointer-release-hardened refractive segmented tabs, a liquid-morphing reader dock, pure-React liquid teardrop menus, serene three-pane writing paper, and rounded inset settings panels within strict `< 500 KiB` JS and `< 60 KiB` CSS first-load budgets.
+          - **Unified Origin-Anchored Liquid Motion & Calibrated Springs**: Extracted a shared 2D SDF teardrop surface powering both the Reader vertical dock and the Spatial Whiteboard left dock (including its "More Tools" teardrop popover); wired all 5 Reader floating islands (AI Companion, Notes, Radar, Typography, TOC) to bloom from and retract back into their exact originating dock icons with live viewport height clamping; calibrated UI spring damping ratios to ζ ∈ [0.87, 0.93] to eliminate rubbery overshoot.
+          - **Painterly Explore Home & Single-Viewport Reveal**: Stripped default badge/border clutter from Home orbit cards into full-bleed watercolor miniature covers and minimalist quote slips with deep inner-ring radial mist and crisp hover focus; locked the Explore Hero to a single viewport with a bottom liquid-glass "Continue Reading" reveal pill gliding smoothly into an elevated paper workspace stream.
+          - **Entry Bundle Optimization & Compact 1360px Library Bar**: Split core React and Query runtimes into long-lived vendor chunks, shrinking the app entry JS bundle from `495 KiB` down to `203 KiB` (`< 500 KiB` budget), and refined the Library header breakpoint so `1360×860` stays strictly single-row.
+          - **Native Desktop Liquid Glass UI Architecture**: Rebuilt all 12 workspace routes and the frameless desktop shell around a unified 4-tier material system inside `@layer components`—featuring a floating monochrome glass sidebar, symmetrically centered single-row grouped pill toolbars with 3D frosted folders, pointer-release-hardened refractive segmented tabs, pure-React liquid teardrop menus, serene three-pane writing paper, and rounded inset settings panels.
           - **Reader Split-Screen, Detached Window & Floating Island Hardening**: Fixed dual-document compare split and parallel whiteboard split layout cascading, aligned split compare headers on a single row, added opaque scroll protection for the sticky current-section strip, enforced right-dock clearance for floating islands, prevented native window control overlap in detached split windows, and added instant recovery for missing 404 source routes.
           - **Radial Depth-Fog Explore Star Ring & Visual Polish**: Rebuilt the Explore Home orbit into a four-sided radial depth-fog star ring of miniature covers and quotes (70%+ whitespace, gentle breathing + layered parallax, hover-to-focus, zero overlap), upgraded Concept Galaxy cluster pills to high-contrast frosted badges in both themes, cleaned raw wiki-link tokens in Trash previews, and refined Library search input padding and Import Dialog layout & legibility.
           - **Model-Tiered Single-Contract Generation & Isolated Paragraph Fact Verification**: Added automatic `compact` vs. `standard` capability tiering (`LLM_CAPABILITY_TIER` override supported), deterministic Python Markdown/Mermaid rendering from a single JSON contract to eliminate S-tier 2,048-token truncation, zero-based index normalization, placeholder rejection, and long-document qualifier preservation; `standard` models enable independent grounded relation extraction and per-paragraph semantic + numeric verification with failure isolation.

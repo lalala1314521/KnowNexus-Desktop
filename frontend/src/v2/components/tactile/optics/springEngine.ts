@@ -17,21 +17,22 @@ export type SpringAxis = {
 };
 
 export const SPRINGS = {
-  capsule: { stiffness: 420, damping: 27, eps: 0.015 },
-  capsuleDrag: { stiffness: 760, damping: 42, eps: 0.015 },
-  liquidPress: { stiffness: 520, damping: 22, eps: 0.003 },
-  liquidBridge: { stiffness: 360, damping: 22, eps: 0.012 },
-  dragFollow: { stiffness: 680, damping: 40, eps: 0.012 },
-  spatialZoom: { stiffness: 290, damping: 26, eps: 0.0025 },
-  sidebar: { stiffness: 390, damping: 28, eps: 0.015 },
-  tilt: { stiffness: 260, damping: 22, eps: 0.005 },
-  glint: { stiffness: 210, damping: 18, eps: 0.004 },
-  sealImpact: { stiffness: 560, damping: 20, eps: 0.003 },
-  magnet: { stiffness: 330, damping: 23, eps: 0.01 },
-  teardropOpen: { stiffness: 245, damping: 21, eps: 0.002 },
-  teardropClose: { stiffness: 280, damping: 24, eps: 0.002 },
-  subOpen: { stiffness: 285, damping: 23, eps: 0.004 },
-  subClose: { stiffness: 420, damping: 32, eps: 0.004 },
+  // Critically-damped / lightly underdamped physical springs (zeta ~0.86..0.95): crisp settle, zero rubbery wobble.
+  capsule: { stiffness: 420, damping: 37, eps: 0.015 },
+  capsuleDrag: { stiffness: 760, damping: 51, eps: 0.015 },
+  liquidPress: { stiffness: 520, damping: 40, eps: 0.003 },
+  liquidBridge: { stiffness: 360, damping: 34, eps: 0.012 },
+  dragFollow: { stiffness: 680, damping: 48, eps: 0.012 },
+  spatialZoom: { stiffness: 460, damping: 39, eps: 0.008 },
+  sidebar: { stiffness: 420, damping: 37, eps: 0.015 },
+  tilt: { stiffness: 280, damping: 29, eps: 0.005 },
+  glint: { stiffness: 240, damping: 27, eps: 0.004 },
+  sealImpact: { stiffness: 520, damping: 30, eps: 0.003 },
+  magnet: { stiffness: 360, damping: 34, eps: 0.01 },
+  teardropOpen: { stiffness: 310, damping: 32, eps: 0.002 },
+  teardropClose: { stiffness: 400, damping: 37, eps: 0.002 },
+  subOpen: { stiffness: 340, damping: 33, eps: 0.004 },
+  subClose: { stiffness: 460, damping: 41, eps: 0.004 },
 } as const satisfies Record<string, SpringPreset>;
 
 export function axis(initial = 0): SpringAxis {
@@ -108,23 +109,25 @@ export function animateSpatialZoom(
   let last = performance.now();
   let stopped = false;
 
-  destEl.style.willChange = "transform, opacity, border-radius";
+  destEl.style.willChange = "transform, opacity, border-radius, filter";
   destEl.style.transformOrigin = "center center";
 
   const apply = (val: number) => {
-    const clamped = Math.max(-0.08, Math.min(1.08, val));
-    const inv = 1 - clamped;
-    const tx = dx0 * inv;
-    const ty = dy0 * inv;
+    const clamped = Math.max(-0.04, Math.min(1.04, val));
+    const inv = Math.max(0, 1 - clamped);
+    const tx = dx0 * (1 - clamped);
+    const ty = dy0 * (1 - clamped);
     const sx = sx0 + (1 - sx0) * clamped;
     const sy = sy0 + (1 - sy0) * clamped;
-    const radius = Math.max(14, Math.round(14 + 22 * Math.max(0, inv)));
+    const radius = Math.max(18, Math.round(22 + 20 * inv));
+    const blurPx = inv > 0.08 ? Math.min(4.5, inv * 5.2) : 0;
     const op = reverse
-      ? Math.max(0, Math.min(1, clamped * 1.25))
-      : Math.max(0, Math.min(1, 0.22 + clamped * 0.85));
+      ? Math.max(0, Math.min(1, clamped * 1.35))
+      : Math.max(0, Math.min(1, 0.16 + clamped * 0.92));
     destEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
     destEl.style.borderRadius = `${radius}px`;
     destEl.style.opacity = op.toFixed(3);
+    destEl.style.filter = blurPx > 0.2 ? `blur(${blurPx.toFixed(2)}px)` : "";
   };
 
   apply(p.x);
@@ -142,6 +145,7 @@ export function animateSpatialZoom(
         destEl.style.transform = "";
         destEl.style.borderRadius = "";
         destEl.style.opacity = "";
+        destEl.style.filter = "";
         destEl.style.willChange = "";
         destEl.style.transformOrigin = "";
       }
@@ -156,6 +160,7 @@ export function animateSpatialZoom(
     destEl.style.transform = "";
     destEl.style.borderRadius = "";
     destEl.style.opacity = "";
+    destEl.style.filter = "";
     destEl.style.willChange = "";
     destEl.style.transformOrigin = "";
   };

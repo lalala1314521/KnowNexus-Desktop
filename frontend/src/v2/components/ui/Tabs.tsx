@@ -432,7 +432,7 @@ export function AnimatedTabs<T extends string = string>({
       width: `${underlineRect.width}px`,
       opacity: underlineRect.ready ? 1 : 0,
       transition: underlineRect.ready
-        ? "transform 280ms cubic-bezier(0.22, 1.25, 0.36, 1), width 280ms cubic-bezier(0.22, 1.25, 0.36, 1)"
+        ? "transform 240ms cubic-bezier(0.22, 1.04, 0.36, 1), width 240ms cubic-bezier(0.22, 1.04, 0.36, 1)"
         : "none",
     };
     return (

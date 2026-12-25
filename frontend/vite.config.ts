@@ -33,5 +33,24 @@ export default defineConfig({
     port: 5173,
     proxy: { "/api": nodeEnv?.VITE_API_TARGET || "http://127.0.0.1:8000" },
   },
-  build: { outDir: "../app/web/static/app", emptyOutDir: true },
+  build: {
+    outDir: "../app/web/static/app",
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (
+            /[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom)[\\/]/.test(id)
+          ) {
+            return "vendor-react";
+          }
+          if (/[\\/]node_modules[\\/]@tanstack[\\/]/.test(id)) {
+            return "vendor-query";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 });

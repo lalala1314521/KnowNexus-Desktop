@@ -199,6 +199,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const [compareSourceId, setCompareSourceId] = useState<string | null>(compareParam);
   const [dockOpen, setDockOpen] = useState(true);
   const compareTriggerRef = useRef<HTMLButtonElement>(null);
+  const dockAnchorRefs = useRef<Partial<Record<IslandPluginId, HTMLButtonElement | null>>>({});
   const [comparePickerOpen, setComparePickerOpen] = useState(false);
   const [compareFilter, setCompareFilter] = useState("");
   const [collapsedCompareFolders, setCollapsedCompareFolders] = useState<Record<string, boolean>>({});
@@ -1887,10 +1888,10 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           })() : null}
         </div>
 
-        {/* Floating Frosted-Glass Plugin Islands (Overlaying Borderless Canvas) */}
+        {/* Floating Frosted-Glass Plugin Islands (Origin-anchored liquid morph from/back-to dock icons) */}
         {!zenActive
           ? (["ask", "notes", "radar", "typography", "toc"] as IslandPluginId[]).map((id) => {
-              if (islands[id].mode !== "floating") return null;
+              if (islands[id].mode === "docked-right") return null;
               const cfg = ISLAND_CONFIG[id];
               const Icon = cfg.icon;
               return (
@@ -1899,9 +1900,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   id={id}
                   title={cfg.title}
                   icon={<Icon className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />}
-                >
-                  {renderIslandBody(id)}
-                </FloatingIslandContainer>
+                  getOriginEl={() => dockAnchorRefs.current[id] ?? null}
+                  renderBody={() => renderIslandBody(id)}
+                />
               );
             })
           : null}
@@ -2199,6 +2200,9 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   label={`${cfg.title}${active ? "（点击收起）" : "（点击展开浮空岛）"}`}
                 >
                   <button
+                    ref={(el) => {
+                      dockAnchorRefs.current[id] = el;
+                    }}
                     type="button"
                     data-active={active ? "true" : "false"}
                     aria-label={cfg.title}
