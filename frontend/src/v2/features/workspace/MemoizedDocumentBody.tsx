@@ -5,6 +5,7 @@ import {
 } from "../../components/markdown/MarkdownView";
 import { cn } from "../../lib/cn";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
+import { readerFontClass } from "../../lib/typography";
 import type { ReaderFont, ReaderHeadingStyle } from "../../stores/uiStore";
 
 export type RawDocumentRange = { start: number; end: number };
@@ -82,7 +83,7 @@ export const MemoizedDocumentBody = memo(function MemoizedDocumentBody({
       style={articleStyle}
       className={cn(
         "mx-auto w-full pb-20",
-        readerFont === "serif" && "reader-serif",
+        readerFontClass(readerFont),
       )}
     >
       {viewMode === "markdown" ? (

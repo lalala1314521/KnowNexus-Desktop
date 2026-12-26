@@ -3,11 +3,12 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   ArrowRight,
   ArrowUpRight,
-  ChevronDown,
+  ChevronUp,
   Clock,
   Compass,
   FileText,
   GitBranch,
+  Layers,
   Loader2,
   Plus,
   RefreshCw,
@@ -107,9 +108,8 @@ export default function HomePage() {
   const [quickNoteBody, setQuickNoteBody] = useState("");
   const [orbitBatch, setOrbitBatch] = useState(0);
   const [orbitCapacity, setOrbitCapacity] = useState(ORBIT_SLOT_COUNT);
-  const [scrolled, setScrolled] = useState(false);
+  const [shelfOpen, setShelfOpen] = useState(false);
   const heroRef = useRef<HTMLElement | null>(null);
-  const streamRef = useRef<HTMLDivElement | null>(null);
   const parallaxRafRef = useRef<number | null>(null);
   const blurTimerRef = useRef<number | null>(null);
 
@@ -137,6 +137,15 @@ export default function HomePage() {
     el.style.setProperty("--px", "0");
     el.style.setProperty("--py", "0");
   };
+
+  useEffect(() => {
+    if (!shelfOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShelfOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [shelfOpen]);
 
   useEffect(() => {
     return () => {
@@ -208,18 +217,23 @@ export default function HomePage() {
         sourceType: src.type,
         kind: "source",
         title: meta.displayTitle,
+        excerpt: cleanPlainSummary(meta.excerpt || src.summary || "", 56) || undefined,
         accent: meta.formatTint,
         badge: meta.format,
         readPct: readingProgress[src.id] ?? 0,
+        stamped: Boolean(exLibrisBySource[src.id]),
         onClick: () => openSource(src),
       };
     });
     const noteCards: OrbitCardItem[] = [
       ...allHighlights.map((hl): OrbitCardItem => {
+        const src = sourceById.get(hl.sourceId);
+        const srcTitle = src ? cleanDisplayTitle(src.title, "") : "";
         return {
           id: `hl-${hl.id}`,
           kind: "note",
-          title: cleanPlainSummary(hl.quote, 56) || "原文摘录",
+          title: cleanPlainSummary(hl.quote, 52) || "原文摘录",
+          metaLabel: srcTitle ? `摘自 · ${srcTitle}` : "原文摘录",
           accent: "var(--accent)",
           badge: "摘录",
           onClick: () => openHighlight(hl),
@@ -227,10 +241,13 @@ export default function HomePage() {
       }),
       ...standaloneNotes.map((sn): OrbitCardItem => {
         const cleanTitle = sn.title.trim();
+        const firstTag = sn.tags[0] ? `#${sn.tags[0]}` : "随记";
+        const snippet = cleanPlainSummary(sn.body, 52);
         return {
           id: `sn-${sn.id}`,
           kind: "note",
-          title: cleanTitle || cleanPlainSummary(sn.body, 48) || "未命名随记",
+          title: cleanTitle || snippet || "未命名随记",
+          metaLabel: firstTag,
           accent: "var(--ink-muted)",
           badge: "随记",
           onClick: () => navigate(`/notes?id=${encodeURIComponent(sn.id)}`),
@@ -242,7 +259,7 @@ export default function HomePage() {
       totalOrbitPool: sourceCards.length + noteCards.length,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sources, allHighlights, standaloneNotes, readingProgress, orbitBatch, orbitCapacity]);
+  }, [sources, allHighlights, standaloneNotes, readingProgress, exLibrisBySource, orbitBatch, orbitCapacity]);
 
   // Actively reading first, then recently imported
   const continueSources = useMemo(() => {
@@ -435,7 +452,7 @@ export default function HomePage() {
       <div className="relative flex flex-col flex-1 min-h-0 bg-[var(--bg-surface)]">
         <DesktopPageHeader
           title="探索首页"
-          scrolled={scrolled}
+          scrolled={shelfOpen}
           actions={
             <>
               <Button size="sm" variant="ghost" onClick={() => navigate("/search")}>
@@ -451,11 +468,11 @@ export default function HomePage() {
         />
 
         <div
-          className="flex-1 min-h-0 overflow-y-auto"
-          onScroll={(e) => {
-            const next = e.currentTarget.scrollTop > 8;
-            setScrolled((prev) => (prev === next ? prev : next));
-          }}
+          className={
+            searchQuery.trim() || quickNoteOpen
+              ? "flex-1 min-h-0 overflow-y-auto"
+              : "flex-1 min-h-0 overflow-hidden flex flex-col"
+          }
         >
           {/* Airy Explore Hero Stage with Subtle Watercolor Wash & Parallax Orbit */}
           <section
@@ -467,7 +484,12 @@ export default function HomePage() {
             <div className="absolute inset-0 pointer-events-none overflow-hidden opacity-30">
               <WatercolorHeroWash tone="explore" />
             </div>
-            <OrbitCardsRing items={orbitItems} batchKey={orbitBatch} onCapacityChange={setOrbitCapacity} />
+            <OrbitCardsRing
+              items={orbitItems}
+              batchKey={orbitBatch}
+              dimmed={Boolean(searchFocused || searchQuery.trim() || shelfOpen)}
+              onCapacityChange={setOrbitCapacity}
+            />
 
             <div
               data-orbit-safe-zone="true"
@@ -783,255 +805,324 @@ export default function HomePage() {
               ) : null}
             </div>
 
-            {/* Bottom Liquid Glass Pull-Reveal Pill (single-viewport anchor to smoothly enter workspace stream) */}
+            {/* In-stage Bottom Floating Capsule -> Smooth 60fps GPU Upward Liquid Glass Shelf (zero horizontal jump) */}
             {!searchQuery.trim() ? (
-              <button
-                type="button"
-                aria-label="展开下方工作区"
-                data-hidden={scrolled ? "true" : undefined}
-                onClick={() => {
-                  streamRef.current?.scrollIntoView({
-                    behavior: prefersReducedMotion() ? "auto" : "smooth",
-                    block: "start",
-                  });
-                }}
-                className="v2-home-scroll-cue v2-pressable"
-              >
-                <span className="tabular-nums">
-                  {continueSources.length > 0
-                    ? `继续研读 · ${sources.length} 份资料`
-                    : "展开下方工作台"}
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 v2-home-scroll-cue-icon" aria-hidden="true" />
-              </button>
-            ) : null}
-          </section>
+              <>
+                {shelfOpen ? (
+                  <div
+                    aria-hidden="true"
+                    className="v2-home-shelf-backdrop"
+                    onClick={() => setShelfOpen(false)}
+                  />
+                ) : null}
 
-          {/* Below-the-Fold Elevated Paper Workspace Sheet (smooth tonal rise from Explore Hero) */}
-          <div ref={streamRef} className="v2-home-stream-sheet">
-            <div className="v2-home-stream mx-auto px-5 sm:px-8">
-            {/* Continue Reading */}
-            <section className="space-y-4">
-              <div className="v2-home-section-head">
-                <div className="flex items-center gap-2.5 text-[var(--ink-secondary)]">
-                  <AssociativeGlyph kind="library" />
-                  <h2 className="v2-home-section-title">继续研读</h2>
-                </div>
-                <Link
-                  to="/sources"
-                  className="v2-home-section-link group tabular-nums"
-                >
-                  <span>全部资料（{sources.length}）</span>
-                  <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
-                </Link>
-              </div>
-
-              {sourcesLoading ? (
                 <div
-                  role="status"
-                  aria-live="polite"
-                  className="v2-home-panel v2-home-loading-panel"
+                  className="v2-home-shelf-dock"
+                  data-open={shelfOpen ? "true" : "false"}
                 >
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)] shrink-0" aria-hidden="true" />
-                  <span className="text-xs text-[var(--ink-muted)]">正在载入最近研读…</span>
-                </div>
-              ) : continueSources.length === 0 ? (
-                <div className="v2-home-panel p-8 text-center space-y-3">
-                  <div className="flex justify-center">
-                    <LibraryEmptyArt />
-                  </div>
-                  <h3 className="text-base font-semibold text-[var(--ink-primary)]">
-                    放入第一份论文、笔记或网页文章
-                  </h3>
-                  <p className="text-sm text-[var(--ink-secondary)] max-w-md mx-auto leading-relaxed">
-                    支持直接把 PDF、DOCX、Markdown、HTML 或本地 Markdown 笔记库拖进窗口，开启无边框精读与伴读。
-                  </p>
-                  <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
-                    <Plus className="h-3.5 w-3.5" />
-                    放入第一份资料
-                  </Button>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                  {continueSources.map((source) => {
-                    const meta = extractSourceDisplayMeta(source);
-                    const pct = readingProgress[source.id] ?? 0;
-                    const scrollMeta = extractReadingScrollMeta(
-                      readingScroll[source.id] as ScrollRecordInput,
-                    );
-                    const isStamped = Boolean(exLibrisBySource[source.id]);
-                    const isCompleted = isStamped || pct >= 95;
-                    return (
+                  <div
+                    role="dialog"
+                    aria-label="书桌展台"
+                    aria-hidden={!shelfOpen}
+                    inert={!shelfOpen}
+                    className="v2-home-shelf-panel"
+                  >
+                    <div className="v2-home-shelf-header">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Layers className="h-4 w-4 text-[var(--accent)] shrink-0" aria-hidden="true" />
+                        <span className="text-sm font-semibold text-[var(--ink-primary)]">书桌展台</span>
+                        <span className="text-xs text-[var(--ink-muted)] hidden sm:inline">
+                          继续研读 · 最近沉淀 · 线索白板
+                        </span>
+                      </div>
                       <button
-                        key={source.id}
                         type="button"
-                        onClick={() => openSource(source)}
-                        className="v2-soft-card v2-home-source-card group p-4 text-left flex flex-col justify-between gap-3.5"
+                        aria-label="收起书桌展台"
+                        onClick={() => setShelfOpen(false)}
+                        className="v2-pressable h-7 w-7 rounded-full inline-flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                       >
-                        <div className="flex items-start gap-3 min-w-0">
-                          <FormatPaperIcon
-                            format={meta.format}
-                            className="mt-0.5 transition-transform duration-200 group-hover:-translate-y-0.5"
-                          />
-                          <div className="min-w-0 flex-1 space-y-1.5">
-                            <h3 className="text-sm font-semibold text-[var(--ink-primary)] line-clamp-2 leading-snug group-hover:text-[var(--accent)] transition-colors">
-                              {meta.displayTitle}
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="v2-home-shelf-scroll">
+                      {/* Continue Reading */}
+                      <section className="space-y-3">
+                        <div className="v2-home-section-head">
+                          <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
+                            <AssociativeGlyph kind="library" />
+                            <h2 className="v2-home-section-title">继续研读</h2>
+                          </div>
+                          <Link
+                            to="/sources"
+                            onClick={() => setShelfOpen(false)}
+                            className="v2-home-section-link group tabular-nums"
+                          >
+                            <span>全部资料（{sources.length}）</span>
+                            <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                          </Link>
+                        </div>
+
+                        {sourcesLoading ? (
+                          <div
+                            role="status"
+                            aria-live="polite"
+                            className="v2-home-panel v2-home-loading-panel"
+                          >
+                            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)] shrink-0" aria-hidden="true" />
+                            <span className="text-xs text-[var(--ink-muted)]">正在载入最近研读…</span>
+                          </div>
+                        ) : continueSources.length === 0 ? (
+                          <div className="v2-home-panel p-6 text-center space-y-2.5">
+                            <div className="flex justify-center">
+                              <LibraryEmptyArt />
+                            </div>
+                            <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                              放入第一份论文、笔记或网页文章
                             </h3>
-                            {meta.excerpt ? (
-                              <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
-                                {meta.excerpt}
-                              </p>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        <div className="space-y-2 pt-1">
-                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
-                            <ReadingStatusBadge
-                              readPct={pct}
-                              stamped={isStamped}
-                              showPercent={pct > 0 && pct < 95}
-                            />
-                            <span className="tabular-nums truncate">
-                              {formatHumanRelativeTime(scrollMeta.updatedAt || source.captured_at)}
-                            </span>
-                          </div>
-                          <div className="v2-home-progress-track h-1 w-full rounded-full overflow-hidden">
-                            <div
-                              className="h-full rounded-full transition-all duration-300"
-                              style={{
-                                width: `${isCompleted ? 100 : pct > 0 ? Math.max(8, pct) : 0}%`,
-                                backgroundColor: isCompleted ? "var(--ok)" : "var(--accent)",
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              onClick={() => {
+                                setShelfOpen(false);
+                                setImportOpen(true);
                               }}
-                            />
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              放入第一份资料
+                            </Button>
                           </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                            {continueSources.map((source) => {
+                              const meta = extractSourceDisplayMeta(source);
+                              const pct = readingProgress[source.id] ?? 0;
+                              const scrollMeta = extractReadingScrollMeta(
+                                readingScroll[source.id] as ScrollRecordInput,
+                              );
+                              const isStamped = Boolean(exLibrisBySource[source.id]);
+                              const isCompleted = isStamped || pct >= 95;
+                              return (
+                                <button
+                                  key={source.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setShelfOpen(false);
+                                    openSource(source);
+                                  }}
+                                  className="v2-soft-card v2-home-source-card group p-3.5 text-left flex flex-col justify-between gap-2.5"
+                                >
+                                  <div className="flex items-start gap-2.5 min-w-0">
+                                    <FormatPaperIcon
+                                      format={meta.format}
+                                      className="mt-0.5 transition-transform duration-200 group-hover:-translate-y-0.5"
+                                    />
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                      <h3 className="text-xs font-semibold text-[var(--ink-primary)] line-clamp-2 leading-snug group-hover:text-[var(--accent)] transition-colors">
+                                        {meta.displayTitle}
+                                      </h3>
+                                      {meta.excerpt ? (
+                                        <p className="text-[11px] text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
+                                          {meta.excerpt}
+                                        </p>
+                                      ) : null}
+                                    </div>
+                                  </div>
 
-            {/* Bottom 2-Column Row: Recent Notes & Recent Clue Boards */}
-            <div className="v2-home-bottom-grid">
-              <section className="space-y-4 min-w-0">
-                <div className="v2-home-section-head">
-                  <div className="flex items-center gap-2.5 text-[var(--ink-secondary)]">
-                    <AssociativeGlyph kind="notes" />
-                    <h2 className="v2-home-section-title">最近随记与摘录</h2>
-                  </div>
-                  <Link
-                    to="/notes"
-                    className="v2-home-section-link group tabular-nums"
-                  >
-                    <span>进入笔记库（{totalNotesCount}）</span>
-                    <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
-                  </Link>
-                </div>
+                                  <div className="space-y-1.5 pt-0.5">
+                                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                                      <ReadingStatusBadge
+                                        readPct={pct}
+                                        stamped={isStamped}
+                                        showPercent={pct > 0 && pct < 95}
+                                      />
+                                      <span className="tabular-nums truncate">
+                                        {formatHumanRelativeTime(scrollMeta.updatedAt || source.captured_at)}
+                                      </span>
+                                    </div>
+                                    <div className="v2-home-progress-track h-1 w-full rounded-full overflow-hidden">
+                                      <div
+                                        className="h-full rounded-full transition-all duration-300"
+                                        style={{
+                                          width: `${isCompleted ? 100 : pct > 0 ? Math.max(8, pct) : 0}%`,
+                                          backgroundColor: isCompleted ? "var(--ok)" : "var(--accent)",
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </section>
 
-                {recentNotes.length === 0 ? (
-                  <div className="v2-home-panel p-6 flex flex-wrap items-center justify-between gap-4">
-                    <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-                      阅读时划线批注，或点上方「记一条随记」，所有想法会自动汇总于此并支持点击直跳原文。
-                    </p>
-                    <Button size="sm" variant="secondary" onClick={() => setQuickNoteOpen(true)}>
-                      记第一条随记
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    {recentNotes.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={item.onOpen}
-                        className="v2-soft-card group p-4 text-left flex flex-col justify-between gap-2.5"
-                      >
-                        <p className="pl-3 border-l-2 border-[var(--border-strong)] group-hover:border-[var(--accent)] transition-colors text-sm text-[var(--ink-primary)] leading-relaxed line-clamp-3">
-                          {item.text}
-                        </p>
-                        {item.subtext ? (
-                          <p className="text-xs text-[var(--ink-secondary)] line-clamp-2">
-                            {item.subtext}
-                          </p>
-                        ) : null}
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)] pt-1">
-                          <span className="truncate inline-flex items-center gap-1.5">
-                            {item.isHighlight ? (
-                              <FileText className="h-3 w-3 shrink-0" />
-                            ) : (
-                              <StickyNote className="h-3 w-3 shrink-0" />
-                            )}
-                            <span className="truncate">{item.sourceLabel}</span>
-                          </span>
-                          <span className="inline-flex items-center gap-2 shrink-0 tabular-nums">
-                            <span>{formatHumanRelativeTime(item.updatedAt)}</span>
-                            <span className="text-[var(--accent)] font-medium">直跳 →</span>
-                          </span>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </section>
+                      {/* Bottom 2-Column Row: Recent Notes & Recent Clue Boards */}
+                      <div className="v2-home-bottom-grid">
+                        <section className="space-y-3 min-w-0">
+                          <div className="v2-home-section-head">
+                            <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
+                              <AssociativeGlyph kind="notes" />
+                              <h2 className="v2-home-section-title">最近随记与摘录</h2>
+                            </div>
+                            <Link
+                              to="/notes"
+                              onClick={() => setShelfOpen(false)}
+                              className="v2-home-section-link group tabular-nums"
+                            >
+                              <span>进入笔记库（{totalNotesCount}）</span>
+                              <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                            </Link>
+                          </div>
 
-              <section className="space-y-4 min-w-0">
-                <div className="v2-home-section-head">
-                  <div className="flex items-center gap-2.5 text-[var(--ink-secondary)]">
-                    <AssociativeGlyph kind="board" />
-                    <h2 className="v2-home-section-title">线索白板</h2>
-                  </div>
-                  <Link
-                    to="/knowledge"
-                    className="v2-home-section-link group tabular-nums"
-                  >
-                    <span>全部白板（{graphs.length}）</span>
-                    <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
-                  </Link>
-                </div>
+                          {recentNotes.length === 0 ? (
+                            <div className="v2-home-panel p-5 flex flex-wrap items-center justify-between gap-3">
+                              <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
+                                阅读时划线批注，或点上方「记随记」，所有想法会自动汇总于此。
+                              </p>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => {
+                                  setShelfOpen(false);
+                                  setQuickNoteOpen(true);
+                                }}
+                              >
+                                记第一条随记
+                              </Button>
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              {recentNotes.map((item) => (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setShelfOpen(false);
+                                    item.onOpen();
+                                  }}
+                                  className="v2-soft-card group p-3.5 text-left flex flex-col justify-between gap-2"
+                                >
+                                  <p className="pl-2.5 border-l-2 border-[var(--border-strong)] group-hover:border-[var(--accent)] transition-colors text-xs text-[var(--ink-primary)] leading-relaxed line-clamp-3">
+                                    {item.text}
+                                  </p>
+                                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)] pt-0.5">
+                                    <span className="truncate inline-flex items-center gap-1.5">
+                                      {item.isHighlight ? (
+                                        <FileText className="h-3 w-3 shrink-0" />
+                                      ) : (
+                                        <StickyNote className="h-3 w-3 shrink-0" />
+                                      )}
+                                      <span className="truncate">{item.sourceLabel}</span>
+                                    </span>
+                                    <span className="text-[var(--accent)] font-medium shrink-0">直跳 →</span>
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </section>
 
-                {graphs.length === 0 ? (
-                  <div className="v2-home-panel p-6 space-y-3.5">
-                    <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-                      导入资料时可提取结构脉络，也可以在「线索白板」中手动分区、连线并对照原文推演。
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <Button size="sm" variant="secondary" onClick={() => navigate("/knowledge")}>
-                        <GitBranch className="h-3.5 w-3.5" />
-                        打开白板
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => navigate("/galaxy")}>
-                        <Compass className="h-3.5 w-3.5" />
-                        浏览星图
-                      </Button>
+                        <section className="space-y-3 min-w-0">
+                          <div className="v2-home-section-head">
+                            <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
+                              <AssociativeGlyph kind="board" />
+                              <h2 className="v2-home-section-title">线索白板</h2>
+                            </div>
+                            <Link
+                              to="/knowledge"
+                              onClick={() => setShelfOpen(false)}
+                              className="v2-home-section-link group tabular-nums"
+                            >
+                              <span>全部白板（{graphs.length}）</span>
+                              <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                            </Link>
+                          </div>
+
+                          {graphs.length === 0 ? (
+                            <div className="v2-home-panel p-5 space-y-3">
+                              <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
+                                导入资料时可提取结构脉络，也可以在「线索白板」中手动分区、连线推演。
+                              </p>
+                              <div className="flex items-center gap-2">
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() => {
+                                    setShelfOpen(false);
+                                    navigate("/knowledge");
+                                  }}
+                                >
+                                  <GitBranch className="h-3.5 w-3.5" />
+                                  打开白板
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => {
+                                    setShelfOpen(false);
+                                    navigate("/galaxy");
+                                  }}
+                                >
+                                  <Compass className="h-3.5 w-3.5" />
+                                  浏览星图
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="v2-home-list-panel">
+                              {graphs.slice(0, 4).map((g) => (
+                                <Link
+                                  key={g.id}
+                                  to={`/knowledge?graph=${encodeURIComponent(g.id)}`}
+                                  onClick={() => setShelfOpen(false)}
+                                  className="v2-home-list-row group"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-medium text-[var(--ink-primary)] group-hover:text-[var(--accent)] transition-colors truncate">
+                                      {cleanDisplayTitle(g.title)}
+                                    </p>
+                                    <p className="text-[11px] text-[var(--ink-muted)] truncate mt-0.5 tabular-nums">
+                                      {g.source_name || formatHumanRelativeTime(g.updated_at || g.created_at)}
+                                    </p>
+                                  </div>
+                                  <GitBranch className="h-3.5 w-3.5 text-[var(--ink-muted)] group-hover:text-[var(--accent)] transition-colors shrink-0" />
+                                </Link>
+                              ))}
+                            </div>
+                          )}
+                        </section>
+                      </div>
                     </div>
                   </div>
-                ) : (
-                  <div className="v2-home-list-panel">
-                    {graphs.slice(0, 4).map((g) => (
-                      <Link
-                        key={g.id}
-                        to={`/knowledge?graph=${encodeURIComponent(g.id)}`}
-                        className="v2-home-list-row group"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-[var(--ink-primary)] group-hover:text-[var(--accent)] transition-colors truncate">
-                            {cleanDisplayTitle(g.title)}
-                          </p>
-                          <p className="text-xs text-[var(--ink-muted)] truncate mt-0.5 tabular-nums">
-                            {g.source_name || formatHumanRelativeTime(g.updated_at || g.created_at)}
-                          </p>
-                        </div>
-                        <GitBranch className="h-4 w-4 text-[var(--ink-muted)] group-hover:text-[var(--accent)] transition-colors shrink-0" />
-                      </Link>
-                    ))}
-                  </div>
-                )}
-              </section>
-            </div>
-            </div>
-          </div>
+
+                  <button
+                    type="button"
+                    aria-label={shelfOpen ? "收起书桌展台" : "向上展开书桌玻璃展台"}
+                    aria-expanded={shelfOpen}
+                    data-open={shelfOpen ? "true" : "false"}
+                    onClick={() => setShelfOpen((v) => !v)}
+                    className="v2-home-shelf-trigger v2-pressable"
+                  >
+                    <Layers className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" aria-hidden="true" />
+                    <span className="font-medium text-[var(--ink-primary)]">书桌展台</span>
+                    <span aria-hidden="true" className="text-[var(--border-strong)]">·</span>
+                    <span className="tabular-nums text-[var(--ink-secondary)]">
+                      {sources.length} 资料 · {totalNotesCount} 随记 · {graphs.length} 白板
+                    </span>
+                    <ChevronUp
+                      className={
+                        shelfOpen
+                          ? "h-3.5 w-3.5 text-[var(--ink-muted)] rotate-180 transition-transform duration-200"
+                          : "h-3.5 w-3.5 text-[var(--ink-muted)] transition-transform duration-200"
+                      }
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </section>
         </div>
       </div>
     </TooltipProvider>

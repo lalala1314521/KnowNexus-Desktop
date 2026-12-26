@@ -14,6 +14,8 @@ export type LiquidPopoverSurfaceProps = {
   children: ReactNode;
   /** Vertical teardrop growth (e.g. collapsible vertical tool docks). */
   vertical?: boolean;
+  /** Upward teardrop growth from a bottom-centered capsule (e.g. Home glass shelf). */
+  upward?: boolean;
   /** CSS class for the inner content surface wrapper. */
   surfaceClassName?: string;
   /** Optional SVG filter canvas dimensions. */
@@ -30,6 +32,7 @@ export function LiquidPopoverSurface({
   trigger,
   children,
   vertical = false,
+  upward = false,
   surfaceClassName,
   filterWidth = 496,
   filterHeight = 560,
@@ -78,12 +81,15 @@ export function LiquidPopoverSurface({
 
       const rect = stage.getBoundingClientRect();
       const anchor = button.getBoundingClientRect();
+      const anchorMin = Math.min(anchor.width, anchor.height);
       paintTeardrop(
         engine,
         surface,
         {
-          btnSize: anchor.width,
-          btnR: anchor.width / 2,
+          btnSize: anchorMin,
+          btnW: upward ? anchor.width : anchor.width,
+          btnH: upward ? anchor.height : anchor.height,
+          btnR: anchorMin / 2,
           btnX: anchor.left + anchor.width / 2 - rect.left,
           btnY: anchor.top + anchor.height / 2 - rect.top - rect.height / 2,
           stageH: rect.height,
@@ -91,12 +97,12 @@ export function LiquidPopoverSurface({
           menuH: host.offsetHeight,
           menuLeft: -stage.offsetLeft,
           menuTop: -stage.offsetTop,
-          align: host.dataset.side === "right" ? "left" : "right",
+          align: upward ? "center" : host.dataset.side === "right" ? "left" : "right",
         },
         progress.x,
         "motion",
         false,
-        { open, sideways: !vertical, vertical },
+        { open, sideways: !vertical && !upward, vertical, upward },
       );
       frame = requestAnimationFrame(tick);
     };
@@ -121,7 +127,7 @@ export function LiquidPopoverSurface({
       delete host.dataset.liquid;
       surface.removeAttribute("style");
     };
-  }, [filterId, trigger, vertical]);
+  }, [filterId, trigger, vertical, upward]);
 
   return (
     <>

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { HashRouter } from "react-router-dom";
 import { configureApiConnection } from "./api";
 import App from "./v2/entry";
+import { isBootSplashPreviewMode, mountBootSplash } from "./v2/lib/bootSplash";
 import { desktopBridge, isDetachedWindow, isTauriDesktop } from "./v2/lib/desktopBridge";
 import { LAST_ROUTE_KEY, resolveInitialRoute } from "./v2/lib/lastRoute";
 
@@ -32,6 +33,14 @@ if (detachedRoute.length > 0) {
     // Restricted storage: start from the default route.
   }
 }
+
+const splashPreview = isBootSplashPreviewMode();
+const isQuickCaptureRoute =
+  typeof window !== "undefined" && window.location.hash.startsWith("#/quick-capture");
+const shouldShowBootSplash = splashPreview || (isTauriDesktop() && !isDetachedWindow() && !isQuickCaptureRoute);
+const dismissBootSplash = shouldShowBootSplash
+  ? mountBootSplash({ preview: splashPreview })
+  : () => {};
 
 async function bootstrap() {
   const connection = await desktopBridge.init();
@@ -64,6 +73,12 @@ async function bootstrap() {
       </HashRouter>
     </StrictMode>,
   );
+
+  if (!splashPreview) {
+    window.requestAnimationFrame(() => {
+      window.setTimeout(dismissBootSplash, 140);
+    });
+  }
 }
 
 void bootstrap();

@@ -379,12 +379,46 @@
     width: min(384px, var(--radix-popover-content-available-width));
   }
 
-  .v2-picker-surface {
+  .v2-dock-panel-sm {
+    width: min(304px, var(--radix-popover-content-available-width));
+    height: min(480px, var(--radix-popover-content-available-height, calc(100dvh - 110px)));
+  }
+
+  .v2-dock-panel-md {
+    width: min(364px, var(--radix-popover-content-available-width));
+    height: min(620px, var(--radix-popover-content-available-height, calc(100dvh - 100px)));
+  }
+
+  .v2-dock-panel-lg {
+    width: min(420px, var(--radix-popover-content-available-width));
+    height: min(580px, var(--radix-popover-content-available-height, calc(100dvh - 104px)));
+  }
+
+  .v2-picker-surface,
+  .v2-dock-panel-surface {
     position: relative;
     display: flex;
     flex-direction: column;
     transform-origin: top left;
-    max-height: var(--radix-popover-content-available-height);
+    max-height: var(--radix-popover-content-available-height, calc(100dvh - 104px));
+  }
+
+  .v2-dock-panel-surface {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    border-radius: inherit;
+  }
+
+  .v2-dock-panel-header {
+    height: 40px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid var(--border-default);
+    flex-shrink: 0;
   }
 
   .v2-picker-lens {
@@ -394,30 +428,31 @@
     pointer-events: none;
   }
 
-  .v2-compare-picker[data-liquid] {
+  .v2-dock-popover[data-liquid] {
     background: transparent;
     box-shadow: none;
     backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     pointer-events: none;
   }
 
-  .v2-compare-picker[data-liquid]::before { display: none; }
-  .v2-compare-picker[data-liquid] .v2-picker-lens { visibility: visible; }
-  .v2-compare-picker[data-liquid] .v2-picker-surface { opacity: 0; }
+  .v2-dock-popover[data-liquid]::before { display: none; }
+  .v2-dock-popover[data-liquid] .v2-picker-lens { visibility: visible; }
+  .v2-dock-popover[data-liquid] :is(.v2-picker-surface, .v2-dock-panel-surface) { opacity: 0; }
 
   @media (prefers-reduced-motion: no-preference) {
-    :root:not([data-reduced-motion="true"]) .v2-compare-picker[data-state="open"] {
+    :root:not([data-reduced-motion="true"]) .v2-dock-popover[data-state="open"] {
       animation: none;
     }
 
     /* Keep the portal mounted briefly while closing without leaving a blurred veil over the right pane. */
-    :root:not([data-reduced-motion="true"]) .v2-compare-picker[data-state="closed"] {
+    :root:not([data-reduced-motion="true"]) .v2-dock-popover[data-state="closed"] {
       animation: v2-picker-return 160ms ease-out both;
       backdrop-filter: none;
       -webkit-backdrop-filter: none;
       pointer-events: none;
     }
-    .v2-compare-picker[data-state="closed"]:not([data-liquid]) { visibility: hidden; }
+    .v2-dock-popover[data-state="closed"]:not([data-liquid]) { visibility: hidden; }
   }
 
   @keyframes v2-picker-return {

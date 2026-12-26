@@ -27,16 +27,17 @@
 }
 
 @layer components {
-  /* Single-Viewport Explore Hero Stage: fits 100% cleanly on screen with bottom pull-reveal anchor */
+  /* Single-Viewport Explore Hero Stage: fits 100% cleanly on screen with bottom liquid shelf anchor */
   .v2-home-hero {
     position: relative;
-    min-height: clamp(540px, calc(100dvh - 52px), 1080px);
-    padding: 1.75rem 1.5rem 4.25rem;
+    flex: 1 1 auto;
+    min-height: 100%;
+    padding: 1.5rem 1.5rem 4.5rem;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    overflow: visible;
+    overflow: hidden;
     --px: 0;
     --py: 0;
   }
@@ -70,6 +71,17 @@
     pointer-events: none;
     overflow: hidden;
     isolation: isolate;
+    transition: opacity 280ms var(--ease-out-crisp), transform 340ms var(--ease-out-crisp);
+  }
+
+  .v2-orbit-layer[data-dimmed="true"] {
+    opacity: 0.34;
+    transform: scale(0.985);
+  }
+
+  .v2-orbit-layer[data-dimmed="true"] .v2-orbit-book,
+  .v2-orbit-layer[data-dimmed="true"] .v2-orbit-note {
+    pointer-events: none;
   }
 
   .v2-orbit-anchor {
@@ -92,6 +104,7 @@
     z-index: 1;
   }
 
+  /* Editorial Paper Book Slips & Zettelkasten Marginalia Cards (zero cartoon clip-art) */
   .v2-orbit-book,
   .v2-orbit-note {
     position: relative;
@@ -105,11 +118,14 @@
     cursor: pointer;
     color: var(--ink-primary);
     text-align: left;
-    background: color-mix(in srgb, var(--tint) 6%, var(--bg-surface));
-    border: 1px solid color-mix(in srgb, var(--border-default) 70%, transparent);
-    border-radius: 12px;
-    box-shadow: 0 12px 24px -14px rgb(18 19 26 / 22%), 0 2px 6px rgb(18 19 26 / 5%);
-    transform: rotate(var(--tilt)) scale(var(--scale));
+    background: color-mix(in srgb, var(--tint) 3.5%, var(--bg-surface));
+    border: 1px solid color-mix(in srgb, var(--border-default) 85%, var(--tint) 15%);
+    border-radius: 10px;
+    box-shadow:
+      0 10px 24px -14px rgb(18 22 32 / 18%),
+      0 1px 3px rgb(18 22 32 / 6%),
+      inset 0 1px 0 rgb(255 255 255 / 72%);
+    transform: perspective(900px) rotateX(var(--bank-x, 0deg)) rotateY(var(--bank-y, 0deg)) rotate(var(--tilt)) scale(var(--scale));
     opacity: var(--opacity);
     filter: blur(var(--blur));
     transition:
@@ -120,38 +136,69 @@
       border-color 200ms ease;
   }
 
-  .v2-orbit-wash {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    flex: 1;
-    background: linear-gradient(155deg, var(--sky), var(--paper) 68%, var(--tint));
+  .v2-orbit-book {
+    padding: 9px 10px 8px 13px;
+    gap: 5px;
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--tint) 6%, var(--bg-surface)) 0%, var(--bg-surface) 44%);
+  }
+
+  /* Subtle letterpress book-spine binding rule */
+  .v2-orbit-book::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 3px;
+    background: color-mix(in srgb, var(--tint) 58%, transparent);
+    pointer-events: none;
   }
 
   .v2-orbit-book::after {
     content: "";
     position: absolute;
-    inset: 0 auto 0 4px;
-    width: 2px;
-    box-shadow: 1px 0 1px rgb(255 255 255 / 26%);
-    background: rgb(23 33 44 / 9%);
+    inset: 0 auto 0 5px;
+    width: 1px;
+    background: color-mix(in srgb, var(--ink-primary) 6%, transparent);
     pointer-events: none;
   }
 
-  .v2-orbit-caption {
-    position: absolute;
-    inset: auto 0 0 0;
-    padding: 18px 9px 7px;
-    background: linear-gradient(
-      to top,
-      color-mix(in srgb, var(--bg-surface) 92%, transparent) 38%,
-      transparent 100%
-    );
-    opacity: var(--caption-o, 0);
-    transition: opacity 200ms ease;
+  .v2-orbit-folio-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    font-size: 9px;
+    line-height: 1;
+    color: var(--ink-muted);
   }
 
-  .v2-orbit-title {
+  .v2-orbit-folio-badge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0.04em;
+    font-weight: 600;
+    opacity: 0.8;
+  }
+
+  .v2-orbit-folio-pct {
+    font-size: 9px;
+    color: color-mix(in srgb, var(--tint) 82%, var(--ink-muted));
+  }
+
+  .v2-orbit-seal-dot {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    display: inline-grid;
+    place-items: center;
+    font-size: 8px;
+    line-height: 1;
+    font-weight: 600;
+    color: #b4342d;
+    border: 1px solid rgb(180 52 45 / 45%);
+    background: rgb(180 52 45 / 8%);
+  }
+
+  .v2-orbit-book-title {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
@@ -159,114 +206,279 @@
     overflow-wrap: anywhere;
     font-size: 11px;
     line-height: 1.38;
-    font-weight: 550;
+    font-weight: 600;
+    color: var(--ink-primary);
   }
 
+  .v2-orbit-book-excerpt {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    font-size: 9.5px;
+    line-height: 1.42;
+    color: var(--ink-muted);
+    margin-top: 1px;
+  }
+
+  .v2-orbit-folio-foot {
+    margin-top: auto;
+    height: 1.5px;
+    width: 100%;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--border-default) 80%, transparent);
+    overflow: hidden;
+  }
+
+  .v2-orbit-folio-rule {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: color-mix(in srgb, var(--tint) 60%, var(--ink-muted));
+  }
+
+  .v2-orbit-plate-img {
+    position: absolute;
+    inset: 0;
+    background-size: cover;
+    background-position: center;
+  }
+
+  .v2-orbit-plate-caption {
+    position: absolute;
+    inset: auto 0 0 0;
+    padding: 16px 9px 7px;
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--bg-surface) 94%, transparent) 44%,
+      transparent 100%
+    );
+  }
+
+  /* Zettelkasten Note / Marginalia Slip */
   .v2-orbit-note {
-    justify-content: center;
-    padding: 10px 11px;
-    border-radius: 12px;
-    background: color-mix(in srgb, var(--tint) 7%, var(--bg-surface));
+    padding: 8px 10px 7px 12px;
+    gap: 3px;
+    border-radius: 10px;
+    background: color-mix(in srgb, #f6f0e2 46%, var(--bg-surface));
+    border-color: color-mix(in srgb, #c8b691 36%, var(--border-default));
   }
 
   .v2-orbit-note::before {
     content: "";
     position: absolute;
-    inset: 8px auto auto 11px;
-    width: 12px;
-    height: 2px;
+    inset: 8px auto 8px 0;
+    width: 2px;
     border-radius: 999px;
-    background: var(--tint);
-    opacity: 0.45;
+    background: color-mix(in srgb, var(--accent) 55%, #b88a44);
   }
 
-  [data-theme="dark"] :is(.v2-orbit-book, .v2-orbit-note) {
-    background-color: color-mix(in srgb, var(--tint) 12%, var(--bg-elevated, var(--bg-surface)));
+  .v2-orbit-note-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    line-height: 1;
+  }
+
+  .v2-orbit-note-quote {
+    font-family: Georgia, "Songti SC", serif;
+    font-size: 16px;
+    line-height: 0.7;
+    color: color-mix(in srgb, var(--accent) 62%, var(--ink-muted));
+    transform: translateY(2px);
+  }
+
+  .v2-orbit-note-kind {
+    font-size: 8.5px;
+    letter-spacing: 0.04em;
+    color: var(--ink-muted);
+  }
+
+  .v2-orbit-note-body {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    font-size: 10.5px;
+    line-height: 1.42;
+    color: var(--ink-primary);
+  }
+
+  .v2-orbit-note-meta {
+    margin-top: auto;
+    font-size: 8.5px;
+    color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  [data-theme="dark"] .v2-orbit-book {
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--tint) 10%, var(--bg-elevated, var(--bg-surface))) 0%, var(--bg-elevated, var(--bg-surface)) 50%);
+    box-shadow: 0 14px 28px -12px rgb(0 0 0 / 56%), inset 0 1px 0 rgb(255 255 255 / 7%);
+  }
+
+  [data-theme="dark"] .v2-orbit-note {
+    background: color-mix(in srgb, #2e2920 44%, var(--bg-elevated, var(--bg-surface)));
+    border-color: color-mix(in srgb, #d4be92 20%, var(--border-default));
     box-shadow: 0 14px 28px -12px rgb(0 0 0 / 56%);
   }
 
   .v2-orbit-anchor button:is(:hover, :focus-visible) {
-    transform: translateY(-5px) rotate(0deg) scale(1.1);
+    transform: perspective(900px) translateY(-4px) rotateX(0deg) rotateY(0deg) rotate(0deg) scale(1.1);
     opacity: 1;
     filter: blur(0);
     border-color: var(--border-strong);
-    box-shadow: 0 18px 34px -12px rgb(16 17 22 / 30%);
+    box-shadow: 0 18px 34px -12px rgb(16 17 22 / 28%);
   }
 
-  .v2-orbit-anchor button:is(:hover, :focus-visible) .v2-orbit-caption {
-    opacity: 1;
+  /* In-Stage Centered Bottom Floating Pill -> Smooth 60fps GPU Upward Liquid Glass Showcase Board */
+  .v2-home-shelf-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    background: color-mix(in srgb, var(--bg-app) 18%, transparent);
+    -webkit-backdrop-filter: blur(2px);
+    backdrop-filter: blur(2px);
   }
 
-  /* Bottom Single-Viewport Liquid Pull-Reveal Pill */
-  .v2-home-scroll-cue {
+  .v2-home-shelf-dock {
     position: absolute;
     left: 50%;
     bottom: 18px;
     transform: translateX(-50%);
-    z-index: 12;
-    height: 32px;
-    padding: 0 14px;
-    border-radius: var(--r-pill);
-    display: inline-flex;
+    z-index: 24;
+    display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--ink-secondary);
-    background-color: var(--glass-bg);
-    -webkit-backdrop-filter: blur(18px) saturate(145%);
-    backdrop-filter: blur(18px) saturate(145%);
+    pointer-events: none;
+    max-width: calc(100% - 32px);
+  }
+
+  .v2-home-shelf-panel {
+    position: relative;
+    width: min(920px, calc(100vw - 300px));
+    max-width: calc(100vw - 44px);
+    max-height: min(66dvh, 536px);
+    margin-bottom: 12px;
+    border-radius: 24px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transform-origin: bottom center;
+    background-color: var(--glass-island-bg);
+    -webkit-backdrop-filter: blur(28px) saturate(158%);
+    backdrop-filter: blur(28px) saturate(158%);
     box-shadow:
       inset 0 0 0 1px var(--border-default),
       var(--glass-highlight),
-      0 8px 20px -10px rgba(17, 20, 26, 0.16);
+      var(--glass-island-shadow);
+    opacity: 0;
+    transform: translate3d(0, 26px, 0) scale(0.86, 0.72);
+    visibility: hidden;
+    pointer-events: none;
+    will-change: transform, opacity;
     transition:
+      transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
       opacity 220ms ease,
-      transform 220ms var(--ease-out-crisp),
-      color 140ms ease,
-      box-shadow 180ms ease;
+      visibility 0s linear 340ms;
   }
 
-  .v2-home-scroll-cue:hover {
-    color: var(--ink-primary);
-    transform: translate(-50%, -1.5px);
+  .v2-home-shelf-panel::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--glass-rim);
+    -webkit-mask-image: linear-gradient(#fff 0 0), linear-gradient(#fff 0 0);
+    -webkit-mask-clip: content-box, border-box;
+    -webkit-mask-composite: xor;
+    mask-image: linear-gradient(#fff 0 0), linear-gradient(#fff 0 0);
+    mask-clip: content-box, border-box;
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .v2-home-shelf-dock[data-open="true"] .v2-home-shelf-panel {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1, 1);
+    visibility: visible;
+    pointer-events: auto;
+    transition:
+      transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 240ms ease,
+      visibility 0s linear 0s;
+  }
+
+  .v2-home-shelf-trigger {
+    position: relative;
+    height: 38px;
+    padding: 0 16px;
+    border-radius: var(--r-pill);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    pointer-events: auto;
+    background-color: var(--glass-bg);
+    -webkit-backdrop-filter: blur(22px) saturate(155%);
+    backdrop-filter: blur(22px) saturate(155%);
+    box-shadow:
+      inset 0 0 0 1px var(--border-default),
+      var(--glass-highlight),
+      0 10px 26px -12px rgba(17, 20, 26, 0.2);
+    transition:
+      transform 220ms var(--ease-out-crisp),
+      box-shadow 180ms ease,
+      background-color 160ms ease;
+  }
+
+  .v2-home-shelf-trigger:hover {
+    transform: translateY(-2px);
     box-shadow:
       inset 0 0 0 1px var(--border-strong),
       var(--glass-highlight),
-      0 12px 24px -10px rgba(17, 20, 26, 0.22);
+      0 14px 30px -12px rgba(17, 20, 26, 0.24);
   }
 
-  .v2-home-scroll-cue[data-hidden="true"] {
-    opacity: 0;
-    pointer-events: none;
-    transform: translate(-50%, 6px);
+  .v2-home-shelf-trigger[data-open="true"] {
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--border-default)),
+      var(--glass-highlight),
+      0 12px 26px -10px rgba(37, 99, 235, 0.2);
   }
 
-  .v2-home-scroll-cue-icon {
-    transition: transform 200ms var(--ease-out-crisp);
+  .v2-home-shelf-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border-default);
+    flex-shrink: 0;
   }
 
-  .v2-home-scroll-cue:hover .v2-home-scroll-cue-icon {
-    transform: translateY(1.5px);
+  .v2-home-shelf-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
   }
 
-  /* Elevated Calm Paper Sheet for Below-the-Fold Workspace Stream */
-  .v2-home-stream-sheet {
-    position: relative;
-    z-index: 10;
-    border-top: 1px solid var(--border-default);
-    border-top-left-radius: 28px;
-    border-top-right-radius: 28px;
-    background: linear-gradient(
-      to bottom,
-      color-mix(in srgb, var(--bg-subtle) 42%, var(--bg-surface)) 0%,
-      var(--bg-surface) 140px
-    );
-    box-shadow: 0 -14px 36px -22px rgba(17, 20, 26, 0.12);
-  }
-
-  [data-theme="dark"] .v2-home-stream-sheet {
-    box-shadow: 0 -16px 40px -20px rgba(0, 0, 0, 0.52);
+  @media (prefers-reduced-motion: reduce) {
+    .v2-home-shelf-panel {
+      transition: opacity 120ms ease, visibility 0s linear 120ms;
+      transform: none;
+    }
+    .v2-home-shelf-dock[data-open="true"] .v2-home-shelf-panel {
+      transition: opacity 120ms ease, visibility 0s linear 0s;
+    }
   }
 
   .v2-orbit-anchor button:focus-visible {

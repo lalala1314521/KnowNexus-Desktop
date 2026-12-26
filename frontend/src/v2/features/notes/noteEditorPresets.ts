@@ -1,4 +1,20 @@
-export type NotePaperFont = "sans" | "serif";
+export type NotePaperFont = "sans" | "serif" | "kai" | "fangsong" | "humanist" | "mono";
+
+const VALID_NOTE_PAPER_FONTS = new Set<string>([
+  "sans",
+  "serif",
+  "kai",
+  "fangsong",
+  "humanist",
+  "mono",
+]);
+
+function normalizeNotePaperFont(raw: unknown): NotePaperFont {
+  if (typeof raw === "string" && VALID_NOTE_PAPER_FONTS.has(raw)) {
+    return raw as NotePaperFont;
+  }
+  return "sans";
+}
 export type NotePaperTint = "default" | "sepia" | "bamboo";
 export type NoteEditorModePref = "edit" | "split" | "preview";
 export type NoteStudioViewPref = "studio" | "wall";
@@ -33,7 +49,7 @@ export function readNotePaperPrefs(): NotePaperPrefs {
     if (!raw) return DEFAULT_NOTE_PAPER_PREFS;
     const parsed = JSON.parse(raw) as Partial<NotePaperPrefs>;
     return {
-      font: parsed.font === "serif" ? "serif" : "sans",
+      font: normalizeNotePaperFont(parsed.font),
       fontSize: parsed.fontSize === 14 || parsed.fontSize === 17 ? parsed.fontSize : 15,
       lineHeight: parsed.lineHeight === 1.65 || parsed.lineHeight === 2.05 ? parsed.lineHeight : 1.85,
       paper: parsed.paper === "sepia" || parsed.paper === "bamboo" ? parsed.paper : "default",

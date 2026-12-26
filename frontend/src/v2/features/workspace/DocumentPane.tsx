@@ -101,6 +101,10 @@ import {
 } from "../../stores/notesExtensionStore";
 import { useTaskStore } from "../../stores/taskStore";
 import {
+  READER_FONT_OPTIONS,
+  readerFontClass,
+} from "../../lib/typography";
+import {
   useUiStore,
   type ReaderFont,
   type ReaderHeadingStyle,
@@ -290,10 +294,10 @@ type ReaderPreset = {
 };
 
 const READER_PRESETS: ReaderPreset[] = [
-  { id: "tech", label: "论文研读", desc: "无衬线 · 15px · 标准栏", font: "sans", fontSize: 15, lineHeight: 1.8, width: "standard" },
-  { id: "editorial", label: "书刊精读", desc: "衬线 · 16px · 标准栏", font: "serif", fontSize: 16, lineHeight: 1.88, width: "standard" },
-  { id: "scan", label: "宽屏速览", desc: "无衬线 · 14px · 自适应", font: "sans", fontSize: 14, lineHeight: 1.68, width: "auto" },
-  { id: "comfort", label: "护眼大字", desc: "衬线 · 18px · 宽幅", font: "serif", fontSize: 18, lineHeight: 1.95, width: "wide" },
+  { id: "tech", label: "论文研读", desc: "黑体 · 15px · 标准栏", font: "sans", fontSize: 15, lineHeight: 1.8, width: "standard" },
+  { id: "editorial", label: "书刊精读", desc: "宋体 · 16px · 标准栏", font: "serif", fontSize: 16, lineHeight: 1.88, width: "standard" },
+  { id: "literary", label: "人文手札", desc: "楷体 · 16px · 舒朗行距", font: "kai", fontSize: 16, lineHeight: 1.92, width: "standard" },
+  { id: "comfort", label: "护眼大字", desc: "仿宋 · 18px · 宽幅", font: "fangsong", fontSize: 18, lineHeight: 1.95, width: "wide" },
 ];
 
 /** Reader Typography & Surface Theme Controls */
@@ -418,59 +422,74 @@ export function ReaderTypographyPanel() {
         </div>
       </div>
 
-      {/* Font & Line Height */}
-      <div className="grid grid-cols-2 gap-2">
-        <div className="space-y-1.5">
-          <p className="text-xs font-medium text-[var(--ink-muted)]">字体</p>
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
-            {(
-              [
-                { id: "sans", label: "无衬线" },
-                { id: "serif", label: "衬线" },
-              ] as Array<{ id: ReaderFont; label: string }>
-            ).map((opt) => (
+      {/* Font Family Gallery (6 curated local typefaces with live glyph preview) */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-medium text-[var(--ink-muted)]">正文字体</span>
+          <span className="text-[11px] text-[var(--ink-muted)]">
+            {READER_FONT_OPTIONS.find((f) => f.id === readerFont)?.desc ?? ""}
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {READER_FONT_OPTIONS.map((opt) => {
+            const active = readerFont === opt.id;
+            return (
               <button
                 key={opt.id}
                 type="button"
+                title={`${opt.label} · ${opt.desc}`}
                 onClick={() => setReaderFont(opt.id)}
                 className={cn(
-                  "h-7 rounded-lg text-xs transition-colors",
-                  opt.id === "serif" && "reader-serif",
-                  readerFont === opt.id
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
-                    : "text-[var(--ink-secondary)]",
+                  "px-2 py-1.5 rounded-xl text-left transition-colors flex items-center gap-1.5",
+                  active
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/25"
+                    : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                 )}
               >
-                {opt.label}
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "w-5 text-center text-sm leading-none shrink-0",
+                    opt.className,
+                    active ? "text-[var(--accent)]" : "text-[var(--ink-primary)]",
+                  )}
+                >
+                  {opt.sample}
+                </span>
+                <span className={cn("text-xs truncate", active && "font-medium", opt.className)}>
+                  {opt.shortLabel}
+                </span>
               </button>
-            ))}
-          </div>
+            );
+          })}
         </div>
-        <div className="space-y-1.5">
-          <p className="text-xs font-medium text-[var(--ink-muted)]">行距</p>
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
-            {(
-              [
-                { val: 1.65, label: "紧" },
-                { val: 1.8, label: "中" },
-                { val: 1.95, label: "宽" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.label}
-                type="button"
-                onClick={() => setReaderLineHeight(opt.val)}
-                className={cn(
-                  "h-7 rounded-lg text-xs transition-colors",
-                  Math.abs(readerLineHeight - opt.val) < 0.08
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
-                    : "text-[var(--ink-secondary)]",
-                )}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+      </div>
+
+      {/* Line Height */}
+      <div className="space-y-1.5">
+        <p className="text-xs font-medium text-[var(--ink-muted)]">行距</p>
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+          {(
+            [
+              { val: 1.65, label: "紧" },
+              { val: 1.8, label: "中" },
+              { val: 1.95, label: "宽" },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.label}
+              type="button"
+              onClick={() => setReaderLineHeight(opt.val)}
+              className={cn(
+                "h-7 rounded-lg text-xs transition-colors",
+                Math.abs(readerLineHeight - opt.val) < 0.08
+                  ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                  : "text-[var(--ink-secondary)]",
+              )}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -3516,7 +3535,7 @@ export function DocumentPane({
                       "--doc-line-height": String(readerLineHeight),
                     } as CSSProperties
                   }
-                  className={cn("max-w-3xl mx-auto", readerFont === "serif" && "reader-serif")}
+                  className={cn("max-w-3xl mx-auto", readerFontClass(readerFont))}
                 >
                   <MarkdownView
                     content={editDraft}

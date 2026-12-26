@@ -83,7 +83,12 @@ import { useIslandStore, type IslandPluginId } from "../../stores/islandStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/workspace.css";
-import { ComparePickerContent, ReaderDock } from "./ReaderDock";
+import {
+  ComparePickerContent,
+  ReaderDock,
+  ReaderDockPluginPopover,
+  type ReaderDockPluginSize,
+} from "./ReaderDock";
 import { AskPane } from "./AskPane";
 import {
   DocumentPane,
@@ -198,6 +203,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const [parallelBoardOpen, setParallelBoardOpen] = useState(false);
   const [compareSourceId, setCompareSourceId] = useState<string | null>(compareParam);
   const [dockOpen, setDockOpen] = useState(true);
+  const [activeDockPanel, setActiveDockPanel] = useState<IslandPluginId | null>(null);
   const compareTriggerRef = useRef<HTMLButtonElement>(null);
   const dockAnchorRefs = useRef<Partial<Record<IslandPluginId, HTMLButtonElement | null>>>({});
   const [comparePickerOpen, setComparePickerOpen] = useState(false);
@@ -1632,12 +1638,20 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                       </div>
                     ) : undefined
                   }
-                  tocOpen={islands.toc.mode !== "closed"}
+                  tocOpen={islands.toc.mode !== "closed" || activeDockPanel === "toc"}
                   jumpToHighlightSignal={jumpHlSignal}
                   jumpToSectionSignal={jumpSecSignal}
                   squeezeTriggerNonce={squeezeNonce}
                   onToggleZen={toggleZenMode}
-                  onOpenTocIsland={() => openIsland("toc")}
+                  onOpenTocIsland={() => {
+                    if (islands.toc.mode !== "closed") {
+                      openIsland("toc");
+                    } else {
+                      setComparePickerOpen(false);
+                      setDockOpen(true);
+                      setActiveDockPanel((cur) => (cur === "toc" ? null : "toc"));
+                    }
+                  }}
                   onReaderMetaChange={setReaderMeta}
                   onVersionChange={(nextVer) => {
                     setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur));
@@ -1663,7 +1677,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   onSendImageToBoard={handleSendImageToParallelBoard}
                   onOpenNotesIsland={(createdId) => {
                     if (createdId) setActiveNoteId(createdId);
-                    openIsland("notes");
+                    if (islands.notes.mode !== "closed") {
+                      openIsland("notes");
+                    } else {
+                      setComparePickerOpen(false);
+                      setDockOpen(true);
+                      setActiveDockPanel("notes");
+                    }
                   }}
                 />
               </ErrorBoundary>
@@ -1996,7 +2016,16 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         ) : null}
 
         {!zenActive ? (
-          <ReaderDock open={dockOpen} onOpenChange={setDockOpen}>
+          <ReaderDock
+            open={dockOpen}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) {
+                setActiveDockPanel(null);
+                setComparePickerOpen(false);
+              }
+              setDockOpen(nextOpen);
+            }}
+          >
             <SimpleTooltip
               side="left"
               label={parallelBoardOpen ? "收起并行线索白板" : "展开并行线索白板（边读边摘录连线）"}
@@ -2013,7 +2042,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 <Network className="h-4 w-4" />
               </button>
             </SimpleTooltip>
-            <Popover open={comparePickerOpen} onOpenChange={setComparePickerOpen}>
+            <Popover
+              open={comparePickerOpen}
+              onOpenChange={(nextOpen) => {
+                if (nextOpen) setActiveDockPanel(null);
+                setComparePickerOpen(nextOpen);
+              }}
+            >
               <PopoverTrigger asChild>
                 <button
                   type="button"
@@ -2192,31 +2227,43 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             {(["ask", "notes", "radar", "typography", "toc"] as IslandPluginId[]).map((id) => {
               const cfg = ISLAND_CONFIG[id];
               const Icon = cfg.icon;
-              const active = islands[id].mode !== "closed";
+              const externalActive = islands[id].mode !== "closed";
+              const panelSize: ReaderDockPluginSize =
+                id === "toc" ? "sm" : id === "typography" ? "md" : "lg";
               return (
-                <SimpleTooltip
+                <ReaderDockPluginPopover
                   key={id}
-                  side="left"
-                  label={`${cfg.title}${active ? "（点击收起）" : "（点击展开浮空岛）"}`}
+                  title={cfg.title}
+                  icon={<Icon className="h-4 w-4" />}
+                  badge={cfg.badge}
+                  size={panelSize}
+                  popoverOpen={!externalActive && activeDockPanel === id}
+                  isExternalActive={externalActive}
+                  onToggleExternal={() => toggleIsland(id, "floating")}
+                  onPopoverOpenChange={(nextOpen) => {
+                    if (nextOpen) {
+                      setComparePickerOpen(false);
+                      setActiveDockPanel(id);
+                    } else {
+                      setActiveDockPanel((cur) => (cur === id ? null : cur));
+                    }
+                  }}
+                  onDockRight={() => {
+                    setActiveDockPanel(null);
+                    closeCompareSource();
+                    closeParallelBoard();
+                    openIsland(id, "docked-right");
+                  }}
+                  onTearOffFloating={() => {
+                    setActiveDockPanel(null);
+                    openIsland(id, "floating");
+                  }}
+                  onRegisterAnchor={(el) => {
+                    dockAnchorRefs.current[id] = el;
+                  }}
                 >
-                  <button
-                    ref={(el) => {
-                      dockAnchorRefs.current[id] = el;
-                    }}
-                    type="button"
-                    data-active={active ? "true" : "false"}
-                    aria-label={cfg.title}
-                    onClick={() => toggleIsland(id, "floating")}
-                    className="v2-plugin-dock-btn v2-pressable"
-                  >
-                    <Icon className="h-4 w-4" />
-                    {cfg.badge && cfg.badge > 0 ? (
-                      <span className="absolute -top-0.5 -right-0.5 h-4 min-w-4 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-semibold tabular-nums inline-flex items-center justify-center">
-                        {cfg.badge > 99 ? "99+" : cfg.badge}
-                      </span>
-                    ) : null}
-                  </button>
-                </SimpleTooltip>
+                  {renderIslandBody(id)}
+                </ReaderDockPluginPopover>
               );
             })}
             <span aria-hidden="true" className="h-px w-5 bg-[var(--border-default)] my-0.5" />

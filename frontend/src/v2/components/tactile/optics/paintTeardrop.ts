@@ -2,6 +2,8 @@ import { bound, smooth, type SdfOpticalEngine, type OpticalQuality } from "./liq
 
 export type TeardropGeom = {
   btnSize: number;
+  btnW?: number;
+  btnH?: number;
   btnR: number;
   menuWidth: number;
   menuH: number;
@@ -10,7 +12,7 @@ export type TeardropGeom = {
   btnY: number;
   menuLeft: number;
   menuTop: number;
-  align: "right" | "left";
+  align: "right" | "left" | "center";
 };
 
 /** The trigger and the emerging surface share one refractive contour. */
@@ -21,24 +23,33 @@ export function paintTeardrop(
   progress: number,
   quality: OpticalQuality,
   reduced: boolean,
-  options: { sideways?: boolean; vertical?: boolean; keepFilter?: boolean; open: boolean },
+  options: { sideways?: boolean; vertical?: boolean; upward?: boolean; keepFilter?: boolean; open: boolean },
 ) {
   const p = bound(progress, 0, 1.04);
   const cp = bound(p, 0, 1);
   const sp = smooth(cp);
   const sw = smooth(bound((cp - 0.06) / 0.94, 0, 1));
   const dip = reduced ? 0 : Math.sin(cp * Math.PI);
-  const neckK = dip > 0.02 ? 34 * Math.pow(dip, 0.78) : 0;
-  const swingDir = g.align === "left" ? 1 : -1;
+  const neckK = dip > 0.02 ? (options.upward ? 42 : 34) * Math.pow(dip, 0.78) : 0;
+  const swingDir = g.align === "center" ? 0 : g.align === "left" ? 1 : -1;
 
-  const curW = g.btnSize + (g.menuWidth - g.btnSize) * sw;
-  const curH = g.btnSize + (g.menuH - g.btnSize) * sp;
-  const curR = g.btnR + (22 - g.btnR) * sp;
+  const startW = g.btnW ?? g.btnSize;
+  const startH = g.btnH ?? g.btnSize;
+  const curW = startW + (g.menuWidth - startW) * sw;
+  const curH = startH + (g.menuH - startH) * sp;
+  const targetR = options.upward ? 24 : 22;
+  const curR = g.btnR + (targetR - g.btnR) * sp;
 
   const finalCx = g.menuLeft + g.menuWidth * 0.5;
   const finalCy = -g.stageH * 0.5 + g.menuTop + g.menuH * 0.5;
-  const curCx = g.btnX + (finalCx - g.btnX) * sp + dip * (options.sideways ? 26 : options.vertical ? 4 : 10) * swingDir;
-  const curCy = g.btnY + (finalCy - g.btnY) * sp + dip * (options.sideways ? 0 : options.vertical ? 18 : 32);
+  const curCx =
+    g.btnX +
+    (finalCx - g.btnX) * sp +
+    dip * (options.upward ? 0 : options.sideways ? 26 : options.vertical ? 4 : 10) * swingDir;
+  const curCy =
+    g.btnY +
+    (finalCy - g.btnY) * sp +
+    dip * (options.upward ? -20 : options.sideways ? 0 : options.vertical ? 18 : 32);
 
   const orbScale = cp < 0.72 ? 1 : bound(1 - (cp - 0.72) / 0.28, 0, 1);
 
@@ -47,8 +58,8 @@ export function paintTeardrop(
       kind: "capsule",
       x: g.btnX,
       y: g.btnY,
-      width: g.btnSize * Math.max(0.2, orbScale),
-      height: g.btnSize * Math.max(0.2, orbScale),
+      width: startW * Math.max(0.22, orbScale),
+      height: startH * Math.max(0.22, orbScale),
     },
     cp > 0.015
       ? {
@@ -73,7 +84,7 @@ export function paintTeardrop(
       chromatic: dip * 0.45,
       dispersionSplit: 0.26,
       rimOpacity: 1.0,
-      shadowOpacity: options.sideways || options.vertical ? 0 : 1,
+      shadowOpacity: options.sideways || options.vertical || options.upward ? 0 : 1,
       quality,
     },
   );

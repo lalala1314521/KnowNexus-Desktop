@@ -51,6 +51,7 @@ import { CompactSelect } from "../../components/ui/Select";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
+import { READER_FONT_OPTIONS, readerFontClass } from "../../lib/typography";
 import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
 import { registerPendingFlush } from "../../lib/flushRegistry";
 import { cleanDisplayTitle, cleanPlainSummary } from "../../lib/format";
@@ -3173,19 +3174,16 @@ export default function NotesStudioPage() {
                             <span className="text-xs font-semibold" style={{ color: "var(--ink-muted)" }}>
                               纸面排版预设
                             </span>
-                            <div className="grid grid-cols-2 gap-1.5">
-                              {(
-                                [
-                                  { id: "sans", label: "无衬线" },
-                                  { id: "serif", label: "衬线纸感" },
-                                ] as const
-                              ).map((opt) => (
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {READER_FONT_OPTIONS.map((opt) => (
                                 <button
                                   key={opt.id}
                                   type="button"
+                                  title={`${opt.label} · ${opt.desc}`}
                                   onClick={() => updatePaperPrefs({ font: opt.id })}
                                   className={cn(
-                                    "h-7 rounded-lg text-xs transition-colors",
+                                    "h-7 rounded-lg text-xs transition-colors inline-flex items-center justify-center gap-1",
+                                    opt.className,
                                     paperPrefs.font === opt.id && "font-medium",
                                   )}
                                   style={
@@ -3194,7 +3192,7 @@ export default function NotesStudioPage() {
                                       : { backgroundColor: "var(--bg-subtle)", color: "var(--ink-secondary)" }
                                   }
                                 >
-                                  {opt.label}
+                                  <span>{opt.shortLabel}</span>
                                 </button>
                               ))}
                             </div>
@@ -3469,7 +3467,7 @@ export default function NotesStudioPage() {
                           }}
                           className={cn(
                             "ns-editor-textarea flex-1 w-full bg-transparent text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none ns-pane-scroll",
-                            paperPrefs.font === "serif" && "reader-serif",
+                            readerFontClass(paperPrefs.font),
                           )}
                         />
                       </div>
@@ -3487,7 +3485,7 @@ export default function NotesStudioPage() {
                       className={cn(
                         "flex-1 min-w-0 overflow-y-auto ns-pane-scroll px-5 md:px-10 pt-16 pb-16",
                         editorMode === "preview" && "w-full",
-                        paperPrefs.font === "serif" && "reader-serif",
+                        readerFontClass(paperPrefs.font),
                       )}
                       style={
                         {
