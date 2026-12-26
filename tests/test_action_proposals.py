@@ -26,7 +26,7 @@ BOARD = dict(SESSION, **SOURCE, action="create_cards", graph_id="g", expected_ve
              cards=[CARD, dict(CARD, title="要点", y=220)])
 
 
-class ProposalTests(unittest.TestCase):
+class ProposalFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = create_app()
@@ -64,6 +64,8 @@ class ProposalTests(unittest.TestCase):
         self.assertTrue(item["changes"])
         return "/" + item["id"], {"thread_id": intent["thread_id"], "token": item["token"]}, item
 
+
+class ProposalTests(ProposalFixture):
     def test_auth_strict_action_and_confirmation(self):
         with closing(TestClient(self.app)) as client:
             self.assertEqual(client.post(BASE + "/preview", json=NOTE).status_code, 401)

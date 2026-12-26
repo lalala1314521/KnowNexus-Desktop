@@ -76,6 +76,9 @@ import { buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
 import { ActionProposalDialog } from "./ActionProposalDialog";
+import { ActionHistoryDialog } from "./ActionHistoryDialog";
+import { CompactSelect } from "../../components/ui/Select";
+import { useActionHistory } from "./useActionHistory";
 import { useActionProposal } from "./useActionProposal";
 import { CARD_COLOR_PALETTE, useBoardStore } from "../../stores/boardStore";
 import {
@@ -357,6 +360,7 @@ type AskTurnRowProps = {
   onSubmitEdit: (text: string, turnIdx: number) => void;
   onSaveAsNote: (turn: V2AskTurn, turnIdx: number) => void;
   onExportToBoard: (turn: V2AskTurn, turnIdx: number) => void;
+  onOrganize: (turn: V2AskTurn) => void;
   onCopy: (turn: V2AskTurn) => void;
   onObjectClick: (embed: NoteObjectEmbed) => void;
   onOpenCitation: (citation: V2Citation) => void;
@@ -384,6 +388,7 @@ const AskTurnRow = memo(function AskTurnRow({
   onSubmitEdit,
   onSaveAsNote,
   onExportToBoard,
+  onOrganize,
   onCopy,
   onObjectClick,
   onOpenCitation,
@@ -526,6 +531,15 @@ const AskTurnRow = memo(function AskTurnRow({
               >
                 {isBoardExported ? <Check className="h-3 w-3" /> : <LayoutGrid className="h-3 w-3" />}
                 {isBoardExported ? "已拆白板" : "拆成白板卡片组"}
+              </button>
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => onOrganize(turn)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+              >
+                <Layers className="h-3 w-3" />
+                整理到笔记和白板
               </button>
               {canSaveNote ? (
                 <button
@@ -1106,7 +1120,26 @@ export function AskPane({
     noteTarget?.sourceId, noteTarget?.versionId, activeDoc?.sourceId, activeDoc?.versionId,
     session.turns.map((t) => t.id), isRunning,
   ]);
-  useEffect(() => setSelectBoardFor(null), [actionContext]);
+  const [organize, setOrganize] = useState<V2AskTurn | null>(null);
+  const [organizeSource, setOrganizeSource] = useState("");
+  const [organizeSpace, setOrganizeSpace] = useState("");
+  const collections = useUiStore((s) => s.collections);
+  useEffect(() => {
+    setSelectBoardFor(null);
+    setOrganize(null);
+  }, [actionContext]);
+  const history = useActionHistory(session.threadId, (item) => {
+    if (item.action === "save_note") setSavedThreadTurn((id) => id === item.turn_id ? "" : id);
+    if (item.action === "save_annotation") setSavedNoteIds((prev) => ({ ...prev, [item.turn_id]: false }));
+    if (item.action === "create_cards") setExportedBoardIds((prev) => ({ ...prev, [item.turn_id]: false }));
+  });
+  const historyButton = (
+    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" title="操作记录"
+      disabled={isRunning} onClick={() => void history.show()}>
+      <RotateCcw className="h-3.5 w-3.5" />
+      <span>操作记录</span>
+    </Button>
+  );
   const { propose, dialog } = useActionProposal(actionContext, (result, intent) => {
     const turnId = intent.turn_id;
     if (result.action === "save_note") {
@@ -1115,6 +1148,12 @@ export function AskPane({
         kind: "success",
         title: "已将整段伴读沉淀为随记",
         action: { label: "打开随记", onClick: () => navigate(`/notes?id=${encodeURIComponent(result.record.id)}`) },
+      });
+    } else if (result.action === "organize_answer") {
+      pushToast({
+        kind: "success", title: "已保存随记和白板卡片组",
+        description: "可在操作记录中整组撤销。",
+        action: { label: "打开随记", onClick: () => navigate(`/notes?id=${encodeURIComponent(result.record.note.id)}`) },
       });
     } else if (result.action === "save_annotation") {
       setSavedNoteIds((prev) => ({ ...prev, [turnId]: true }));
@@ -1151,7 +1190,9 @@ export function AskPane({
     });
   }, [noteTarget, session.threadId, propose]);
 
-  const handleExportToBoard = useCallback((turn: V2AskTurn, turnIdx: number, target = noteTarget) => {
+  const handleExportToBoard = useCallback((
+    turn: V2AskTurn, turnIdx: number, target = noteTarget, bundle?: { spaceId: string },
+  ) => {
     if (turnIdx < 0 || turnsRef.current[turnIdx]?.id !== turn.id || !turn.text.trim() || turn.role !== "assistant") return;
     if (!target) {
       setSelectBoardFor(turn);
@@ -1168,8 +1209,8 @@ export function AskPane({
     const notes = board.byGraph[id]?.pinnedNotes ?? [];
     const originY = notes.reduce((y, n) => Math.max(y, n.y + 228), 80);
     const layout = computeBoardCardGroupLayout(group.points.length, { x: 80, y: originY });
-    void propose({
-      action: "create_cards", thread_id: session.threadId, turn_id: turn.id,
+    const draft = {
+      thread_id: session.threadId, turn_id: turn.id,
       source_id: sourceId, source_version_id: versionId,
       graph_id: id, expected_version: board.versionByGraph[id] ?? 0,
       cards: [
@@ -1178,7 +1219,19 @@ export function AskPane({
           ...pt, ...layout.points[i], color: BOARD_POINT_CARD_COLORS[i % BOARD_POINT_CARD_COLORS.length],
         })),
       ],
-    });
+    };
+    if (bundle) {
+      const references = turn.citations?.map((cite, i) =>
+        formatThreadCitationMarkdown(cite, i, cleanDisplayTitle(cite.title, cite.title))).join("\n");
+      void propose({
+        ...draft, action: "organize_answer", space_id: bundle.spaceId || undefined,
+        title: group.center.title,
+        content: [prev?.role === "user" && prev.text.trim() ? `## ${prev.text.trim()}` : "",
+          turn.text.trim(), references ? `**参考出处**\n${references}` : ""].filter(Boolean).join("\n\n"),
+      });
+    } else {
+      void propose({ ...draft, action: "create_cards" });
+    }
   }, [noteTarget, allGraphs, session.threadId, propose]);
 
   const handleCopy = useCallback((turn: V2AskTurn) => {
@@ -1501,6 +1554,7 @@ export function AskPane({
                 <Layers className="h-3 w-3 text-[var(--accent)] shrink-0" />
                 <span className="truncate">{cleanScopeLabel}</span>
               </span>
+              {historyButton}
               {showSourceToggle ? (
                 <Button
                   size="sm"
@@ -1594,6 +1648,7 @@ export function AskPane({
                 <span className="truncate">{cleanScopeLabel}</span>
               </span>
               <div className="flex items-center gap-1 shrink-0">
+                {historyButton}
                 <Popover open={compactHistoryOpen} onOpenChange={setCompactHistoryOpen}>
                   <PopoverTrigger asChild>
                     <button
@@ -1746,6 +1801,11 @@ export function AskPane({
                   onSubmitEdit={handleSubmitEditTurn}
                   onSaveAsNote={handleSaveAsNote}
                   onExportToBoard={handleExportToBoard}
+                  onOrganize={(item) => {
+                    setOrganizeSource("");
+                    setOrganizeSpace("");
+                    setOrganize(item);
+                  }}
                   onCopy={handleCopy}
                   onObjectClick={handleObjectClick}
                   onOpenCitation={onOpenCitation}
@@ -2253,7 +2313,51 @@ export function AskPane({
           </div>
         </DialogContent>
       </Dialog>
+      <Dialog open={Boolean(organize)} onOpenChange={(open) => { if (!open) setOrganize(null); }}>
+        <DialogContent title="整理到笔记和白板" description="将这条回答和出处保存为随记，并在所选资料的白板上添加要点卡片。">
+          <div className="space-y-4 text-sm">
+            <label className="block space-y-1.5">
+              <span>目标资料</span>
+              {noteTarget ? (
+                <span className="block text-[var(--ink-secondary)]">
+                  {sources.find((s) => s.id === noteTarget.sourceId)?.title || cleanScopeLabel}
+                </span>
+              ) : (
+                <CompactSelect ariaLabel="目标资料" className="w-full" value={organizeSource}
+                  onValueChange={setOrganizeSource} placeholder="请选择资料"
+                  options={sources.filter((s) => !s.archived_at && s.latest_version_id)
+                    .map((s) => ({ value: s.id, label: s.title || s.source_name || s.id }))} />
+              )}
+            </label>
+            <label className="block space-y-1.5">
+              <span>加入专题</span>
+              <CompactSelect ariaLabel="加入专题" className="w-full" value={organizeSpace}
+                onValueChange={setOrganizeSpace}
+                options={[{ value: "", label: "不加入专题" },
+                  ...collections.map((space) => ({ value: space.id, label: space.name }))]} />
+            </label>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setOrganize(null)}>取消</Button>
+              <Button disabled={(!noteTarget && !organizeSource) || dialog.busy || isRunning} onClick={() => {
+                if (!organize) return;
+                const sourceId = noteTarget?.sourceId || organizeSource;
+                const versionId = noteTarget?.versionId ||
+                  session.scope.sourceVersionIds[session.scope.sourceIds.indexOf(sourceId)] ||
+                  sources.find((s) => s.id === sourceId)?.latest_version_id;
+                if (!versionId) {
+                  pushToast({ kind: "error", title: "资料版本不可用，请重新选择。" });
+                  return;
+                }
+                setOrganize(null);
+                handleExportToBoard(organize, session.turns.findIndex((t) => t.id === organize.id),
+                  { sourceId, versionId }, { spaceId: organizeSpace });
+              }}>预览整理</Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
       <ActionProposalDialog {...dialog} />
+      <ActionHistoryDialog {...history.dialog} />
     </section>
   );
 }

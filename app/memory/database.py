@@ -5,6 +5,7 @@ import logging
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from app.config import config
@@ -109,6 +110,27 @@ def get_connection(database_path: str | Path | None = None) -> sqlite3.Connectio
     conn.execute("PRAGMA synchronous=NORMAL")
     _load_vector_extension(conn)
     return conn
+
+
+@contextmanager
+def write_transaction(connection: sqlite3.Connection | None = None):
+    """事务只由最外层持有者提交。内层仓储不得提交或关闭借入的连接。"""
+    if connection is not None:
+        if not connection.in_transaction:
+            raise RuntimeError("借用的写连接未开启事务")
+        yield connection
+        return
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db(database_path: str | Path | None = None) -> None:

@@ -118,7 +118,7 @@ export function hasPendingBoardSync(graphId: string): boolean {
 }
 
 type BoardStoreState = {
-  acceptConfirmedBoard: (saved: WorkspaceBoardOverlayRecord) => boolean;
+  acceptConfirmedBoard: (saved: WorkspaceBoardOverlayRecord, atomic?: boolean) => boolean;
   byGraph: Record<string, GraphBoardOverlay>;
   versionByGraph: Record<string, number>;
   historyByGraph: Record<string, BoardHistory>;
@@ -445,19 +445,21 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
     byGraph: loadBoards(),
     versionByGraph: {},
     historyByGraph: {},
-    acceptConfirmedBoard: ({ graph_id: id, payload, version }) => {
+    acceptConfirmedBoard: ({ graph_id: id, payload, version }, atomic = false) => {
       const { byGraph, versionByGraph, historyByGraph } = get();
       const current = versionByGraph[id] ?? 0;
       if (hasPendingBoardSync(id)) return false;
       if (current === version) return true;
-      if (current !== version - 1) return false;
+      if (version < current || (!atomic && current !== version - 1)) return false;
       const previous = normalizeBoardOverlay(byGraph[id] ?? emptyOverlay());
       const next = { ...byGraph, [id]: normalizeBoardOverlay(payload) };
       saveBoards(next);
       set({
         byGraph: next,
         versionByGraph: { ...versionByGraph, [id]: version },
-        historyByGraph: { ...historyByGraph, [id]: pushBoardHistory(historyByGraph[id], previous) },
+        // 跨对象操作只通过操作记录撤销，不能单独回放白板半边。
+        historyByGraph: { ...historyByGraph, [id]: atomic ? { past: [], future: [] }
+          : pushBoardHistory(historyByGraph[id], previous) },
       });
       desktopBridge.window.emitStateSync("boards", id);
       return true;
@@ -1445,10 +1447,13 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       const current = get();
       const nextByGraph: Record<string, GraphBoardOverlay> = {};
       const nextVersions: Record<string, number> = { ...current.versionByGraph };
+      const historyByGraph = { ...current.historyByGraph };
       for (const [graphId, entry] of Object.entries(boards)) {
-        if (hasPendingBoardSync(graphId) && current.byGraph[graphId]) {
+        const previous = current.versionByGraph[graphId] ?? 0;
+        if ((hasPendingBoardSync(graphId) || entry.version < previous) && current.byGraph[graphId]) {
           nextByGraph[graphId] = current.byGraph[graphId];
         } else {
+          if (previous !== entry.version) delete historyByGraph[graphId];
           nextVersions[graphId] = entry.version;
           nextByGraph[graphId] = normalizeBoardOverlay(entry.overlay);
         }
@@ -1459,7 +1464,7 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
         }
       }
       saveBoards(nextByGraph);
-      set({ byGraph: nextByGraph, versionByGraph: nextVersions });
+      set({ byGraph: nextByGraph, versionByGraph: nextVersions, historyByGraph });
     },
   };
 });

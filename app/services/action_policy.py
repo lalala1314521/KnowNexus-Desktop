@@ -10,7 +10,7 @@ class Level(StrEnum):
 
 
 MODEL_READS = frozenset({"tool_list_graphs", "tool_get_graph", "tool_search_graphs", "tool_ask_knowledge"})
-PROPOSALS = frozenset({"save_note", "save_annotation", "create_cards"})
+PROPOSALS = frozenset({"save_note", "save_annotation", "create_cards", "organize_answer"})
 
 
 def permission(name: str) -> Level:

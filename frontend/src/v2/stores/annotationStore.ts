@@ -101,6 +101,7 @@ export const HIGHLIGHT_COLORS: Array<{
 type AnnotationState = {
   byDoc: Record<string, DocumentAnnotation[]>;
   acceptAnnotation: (saved: SourceAnnotation) => void;
+  removeConfirmedAnnotation: (sourceId: string, versionId: string, id: string) => void;
   syncingDocs: Record<string, boolean>;
   loadFromServer: (sourceId: string, versionId: string) => Promise<void>;
   hydrateAllFromServer: () => Promise<void>;
@@ -125,7 +126,13 @@ type AnnotationState = {
   flushPendingSync: () => Promise<void>;
 };
 
+export function hasPendingAnnotationEdit(sourceId: string, versionId: string, id: string) {
+  const key = `${docKey(sourceId, versionId)}:${id}`;
+  return pendingNoteEdits.has(key) || pendingColorEdits.has(key) || noteTimers.has(key);
+}
+
 export const useAnnotationStore = create<AnnotationState>((set, get) => {
+  let revision = 0;
   const flushNoteEdit = async (
     sourceId: string,
     versionId: string,
@@ -298,13 +305,14 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
   return {
   byDoc: typeof window !== "undefined" ? loadAll() : {},
   acceptAnnotation: (saved) => {
+    revision++;
     const item = fromServer(saved);
     const key = docKey(item.sourceId, item.versionId);
     const { byDoc } = get();
     const next = { ...byDoc, [key]: [item, ...(byDoc[key] ?? []).filter((x) => x.id !== item.id)] };
     saveAll(next);
     set({ byDoc: next });
-    desktopBridge.window.emitStateSync("notes", item.sourceId);
+    desktopBridge.window.emitStateSync("notes", "annotation:" + item.sourceId);
   },
   syncingDocs: {},
 
@@ -313,7 +321,9 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     const key = docKey(sourceId, versionId);
     set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: true } }));
     try {
+      const before = revision;
       const remote = await api.sourceAnnotations(sourceId, versionId);
+      if (before !== revision) return;
       if (!Array.isArray(remote)) return;
       const mapped = remote.map(fromServer);
       set((state) => {
@@ -352,7 +362,10 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
 
   hydrateAllFromServer: async () => {
     try {
+      // 全量快照涵盖所有文档，撤销前发出的旧请求不得在此后回填。
+      const before = ++revision;
       const remote = await api.listAllAnnotations();
+      if (before !== revision) return;
       if (!Array.isArray(remote)) return;
       const mapped = remote.map(fromServer);
       set((state) => {
@@ -538,6 +551,13 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     if (cur && cur.synced === false) {
       deletedDraftIds.add(id);
     }
+    get().removeConfirmedAnnotation(sourceId, versionId, id);
+    return true;
+  },
+
+  removeConfirmedAnnotation: (sourceId, versionId, id) => {
+    revision++;
+    const key = docKey(sourceId, versionId);
     const timerKey = `${key}:${id}`;
     pendingNoteEdits.delete(timerKey);
     pendingColorEdits.delete(timerKey);
@@ -554,7 +574,6 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
       saveAll(next);
       return { byDoc: next };
     });
-    return true;
   },
 
   flushPendingSync: async () => {

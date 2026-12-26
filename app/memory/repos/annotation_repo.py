@@ -8,10 +8,10 @@ import sqlite3
 import re
 import uuid
 from datetime import datetime, timezone
-from collections.abc import Callable
 from typing import Any
 
 from app.memory.database import (
+    write_transaction,
     delete_workspace_fts,
     get_connection,
     upsert_workspace_fts,
@@ -194,7 +194,7 @@ def create_source_annotation(
     page: int | None = None,
     rects: list[dict[str, Any]] | None = None,
     annotation_id: str | None = None,
-    before_write: Callable[[sqlite3.Connection], None] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     clean_page, clean_rects = _validate_pdf_anchor(page, rects)
     clean_quote = (quote or "").strip()
@@ -209,11 +209,7 @@ def create_source_annotation(
     now = _now()
     annotation_id = annotation_id or f"ann_{uuid.uuid4().hex[:12]}"
 
-    conn = get_connection()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if before_write is not None:
-            before_write(conn)
+    with write_transaction(connection) as conn:
         if not conn.execute(
             """SELECT 1 FROM source_documents d JOIN source_versions v ON v.source_id = d.id
                WHERE d.id = ? AND v.id = ? AND d.deleted_at IS NULL""", (source_id, source_version_id),
@@ -240,9 +236,6 @@ def create_source_annotation(
             ),
         )
         upsert_workspace_fts(conn, "annotation", annotation_id, clean_quote, clean_note)
-        conn.commit()
-    finally:
-        conn.close()
 
     return {
         "id": annotation_id,

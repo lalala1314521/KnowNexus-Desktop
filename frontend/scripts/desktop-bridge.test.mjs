@@ -295,6 +295,80 @@ test("P4-B: confirmed card groups use one undo step and never overwrite concurre
   });
 });
 
+test("P4-C: atomic board updates cannot be replayed locally or revived by an older snapshot", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
+    const { useBoardStore, hasPendingBoardSync } = await loadTsModule("frontend/src/v2/stores/boardStore.ts", {
+      "../../api": "export class ApiHttpError extends Error {} export const api = {};",
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+      "../lib/flushRegistry": "export function registerPendingFlush() {}",
+      "./uiStore": "export function reportWriteFailure() {}",
+    });
+    const get = useBoardStore.getState;
+    const manual = { id: "manual", title: "手工卡片", body: "保留", x: 5, y: 10, color: "#2563eb" };
+    const organized = { ...manual, id: "organized", title: "整理卡片" };
+    const original = { schema_version: 4, pinnedNotes: [manual] };
+    const withOrganized = { ...original, pinnedNotes: [manual, organized] };
+    assert.ok(get().acceptConfirmedBoard({ graph_id: "g", version: 1, payload: original }));
+    assert.equal(get().historyByGraph.g.past.length, 1);
+    assert.ok(get().acceptConfirmedBoard({ graph_id: "g", version: 2, payload: withOrganized }, true));
+    assert.deepEqual(get().byGraph.g.pinnedNotes.map(({ id }) => id), ["manual", "organized"]);
+    assert.equal(get().undo("g"), false);
+    assert.equal(get().redo("g"), false);
+
+    assert.ok(get().acceptConfirmedBoard({ graph_id: "g", version: 3, payload: original }, true));
+    assert.equal(get().undo("g"), false);
+    assert.equal(get().redo("g"), false);
+    get().hydrateFromWorkspace({ g: { version: 2, overlay: withOrganized } });
+    assert.equal(get().versionByGraph.g, 3);
+    assert.deepEqual(get().byGraph.g.pinnedNotes.map(({ id }) => id), ["manual"]);
+    assert.deepEqual(
+      JSON.parse(storage.getItem("nexus-v2-investigation-boards")).g.pinnedNotes.map(({ id }) => id),
+      ["manual"],
+    );
+    assert.equal(hasPendingBoardSync("g"), false);
+  });
+});
+
+test("P4-C: an older document annotation response cannot revive an annotation after global hydration", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
+    let finishOldLoad;
+    const oldLoad = new Promise((resolve) => { finishOldLoad = resolve; });
+    const annotation = {
+      id: "ann_old", source_id: "source", source_version_id: "version",
+      quote: "原文", note: "批注", color: "amber", created_at: "2026-12-17", updated_at: "2026-12-17",
+    };
+    let documentResponse = oldLoad;
+    globalThis.__annotationHydrationApi = {
+      sourceAnnotations: () => documentResponse,
+      listAllAnnotations: async () => [],
+    };
+    try {
+      const { useAnnotationStore } = await loadTsModule("frontend/src/v2/stores/annotationStore.ts", {
+        "../../api": "export const api = globalThis.__annotationHydrationApi;",
+        "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+        "../lib/flushRegistry": "export function registerPendingFlush() {}",
+        "./uiStore": "export function reportWriteFailure() {}",
+      });
+      const get = useAnnotationStore.getState;
+      get().acceptAnnotation(annotation);
+      const pending = get().loadFromServer("source", "version");
+      assert.equal(get().byDoc["source:version"][0].id, "ann_old");
+      await get().hydrateAllFromServer();
+      assert.deepEqual(get().byDoc, {});
+      finishOldLoad([annotation]);
+      await pending;
+      assert.deepEqual(get().byDoc, {});
+      assert.deepEqual(JSON.parse(storage.getItem("nexus-v2-doc-annotations")), {});
+
+      documentResponse = Promise.resolve([{ ...annotation, id: "ann_new" }]);
+      await get().loadFromServer("source", "version");
+      assert.deepEqual(get().byDoc["source:version"].map(({ id }) => id), ["ann_new"]);
+    } finally {
+      delete globalThis.__annotationHydrationApi;
+    }
+  });
+});
+
 test("Audit #9 & #24: islandStore normalizes zIndex into [30..34] and defers localStorage writes during drag", async () => {
   await withMockBrowserGlobals(async ({ storage }) => {
     const mod = await loadTsModule("frontend/src/v2/stores/islandStore.ts", {
@@ -382,8 +456,9 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
     assert.ok(merged["t-pending-sync"], "unsynced new local session is preserved");
 
     const hydratorMod = await loadTsModule("frontend/src/v2/lib/workspaceHydrator.ts", {
-      "../../api": "export const api = {};",
-      "./desktopBridge": "export const desktopBridge = { window: { onStateSync: () => () => {} } };",
+      "../../api": "export const api = { workspaceSnapshot: async () => globalThis.__workspaceSnap };",
+      "./desktopBridge": "export const desktopBridge = { window: { onStateSync: (cb) => { globalThis.__sendWorkspaceSync = cb; return () => {}; } } };",
+      "../stores/annotationStore": "export const useAnnotationStore = { getState: () => ({ hydrateAllFromServer: async () => {} }) };",
       "../stores/askSessionStore":
         "export const normalizeReasoningEffort = (x) => x; export const sanitizeAskTurns = (x) => x || []; export const sessionDisplayTitle = () => ''; export const useAskSessionStore = { getState: () => ({ sessions: {}, hydrateFromWorkspace: () => {} }) };",
       "../stores/boardStore":
@@ -413,6 +488,26 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
       standalone_notes: [{ id: "note-1", title: "Old", content: "Body" }],
     };
 
+    // P4-C: a remote undo can arrive before the originating window gets its confirmation.
+    globalThis.__workspaceSnap = populatedSnap;
+    window.localStorage.setItem("nexus-v2-migrated-v1", "1");
+    try {
+      assert.equal(await hydratorMod.initWorkspaceHydration(), populatedSnap);
+      const first = hydratorMod.watchActionUndos();
+      const second = hydratorMod.watchActionUndos();
+      globalThis.__sendWorkspaceSync({ domain: "notes", entityId: "action:receipt-1" });
+      first.close();
+      globalThis.__sendWorkspaceSync({ domain: "notes", entityId: "action:receipt-2" });
+      assert.equal(first.has("receipt-1"), true);
+      assert.equal(first.has("receipt-2"), false);
+      assert.equal(second.has("receipt-2"), true);
+      assert.equal(second.has("unrelated"), false);
+      second.close();
+      assert.equal(await hydratorMod.refreshWorkspaceFromBackend("spaces"), populatedSnap);
+    } finally {
+      delete globalThis.__sendWorkspaceSync;
+      delete globalThis.__workspaceSnap;
+    }
     assert.equal(hydratorMod.isServerWorkspaceEmpty(emptySnap), true);
     assert.equal(hydratorMod.isServerWorkspaceEmpty(populatedSnap), false);
     assert.equal(hydratorMod.shouldRecoverLocalWorkspace(emptySnap, localWithNote), true);
@@ -446,8 +541,8 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
   });
 });
 
-test("Audit #10: notesExtensionStore returns honest Promise<boolean> and protects dirty edits from hydration", async () => {
-  await withMockBrowserGlobals(async () => {
+test("Audit #10: notesExtensionStore protects dirty edits and only recreates missing local notes", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
     let updateMode = "ok";
     let createCalls = 0;
     globalThis.__testNotesMock = {
@@ -513,7 +608,75 @@ test("Audit #10: notesExtensionStore returns honest Promise<boolean> and protect
       "dirty note being edited must not be overwritten by hydration",
     );
     store.getState().setStandaloneNoteDirty(created.id, false);
+
+    const confirmed = {
+      id: "note_confirmed", title: "伴读随记", content: "正文", color: "sky", tags: [],
+      pinned: false, created_at: "2026-12-17", updated_at: "2026-12-17",
+    };
+    store.getState().acceptStandaloneNote(confirmed);
+    const beforeMissingConfirmed = createCalls;
+    assert.equal(await store.getState().updateStandaloneNote(confirmed.id, { body: "本地修改" }), false);
+    assert.equal(createCalls, beforeMissingConfirmed, "a missing confirmed note must never trigger POST recovery");
+
+    store.getState().setStandaloneNoteDirty(confirmed.id, true);
+    store.getState().removeConfirmedNote(confirmed.id);
+    const other = store.getState().standaloneNotes.find((n) => n.id === created.id);
+    store.getState().hydrateFromWorkspace({ extensionsById: {}, standaloneNotes: [other], links: [] });
+    assert.equal(store.getState().standaloneNotes.find((n) => n.id === confirmed.id)?.body, "本地修改");
+    store.getState().setStandaloneNoteDirty(confirmed.id, false);
+    store.getState().removeConfirmedNote(confirmed.id);
+    assert.deepEqual(store.getState().standaloneNotes.map(({ id }) => id), [created.id]);
+    assert.deepEqual(
+      JSON.parse(storage.getItem("nexus-v2-note-extensions")).standaloneNotes.map(({ id }) => id),
+      [created.id],
+    );
     delete globalThis.__testNotesMock;
+  });
+});
+
+test("P4-C: single and batch collection edits send only their source deltas", async () => {
+  await withMockBrowserGlobals(async () => {
+    const calls = [];
+    const serverIds = new Set(["unchanged", "remove-one", "newer-window"]);
+    const source = (id) => ({ item_type: "source", item_id: id });
+    globalThis.__collectionDeltaApi = {
+      workspaceReplaceSpaceItems: async (id, items, mode) => {
+        calls.push([id, items, mode]);
+        for (const { item_id: sourceId } of items) {
+          if (mode === "remove") serverIds.delete(sourceId);
+          else serverIds.add(sourceId);
+        }
+        return {
+          id, name: "专题", color: "#1e56a0",
+          items: [...Array.from(serverIds, source), { item_type: "note", item_id: "note_other" }],
+        };
+      },
+    };
+    try {
+      const { useUiStore } = await loadTsModule("frontend/src/v2/stores/uiStore.ts", {
+        "../../api": "export const api = globalThis.__collectionDeltaApi;",
+        "../lib/desktopBridge":
+          "export const desktopBridge = { window: { emitStateSync() {} }, app: { setCloseAction: async () => true } };",
+        "../lib/flushRegistry": "export function registerPendingFlush() {}",
+      });
+      const get = useUiStore.getState;
+      get().hydrateCollectionsFromWorkspace([{
+        id: "space", name: "专题", color: "#1e56a0", sourceIds: ["unchanged", "remove-one"],
+      }]);
+      assert.equal(await get().toggleSourceInCollection("space", "remove-one"), true);
+      assert.equal(await get().toggleSourceInCollection("space", "add-one"), true);
+      assert.equal(await get().batchUpdateCollectionSources("space", ["batch-a", "batch-b"], "add"), true);
+      assert.equal(await get().batchUpdateCollectionSources("space", ["batch-a", "unchanged"], "remove"), true);
+      assert.deepEqual(calls, [
+        ["space", [source("remove-one")], "remove"],
+        ["space", [source("add-one")], "add"],
+        ["space", [source("batch-a"), source("batch-b")], "add"],
+        ["space", [source("batch-a"), source("unchanged")], "remove"],
+      ]);
+      assert.deepEqual(new Set(get().collections[0].sourceIds), new Set(["newer-window", "add-one", "batch-b"]));
+    } finally {
+      delete globalThis.__collectionDeltaApi;
+    }
   });
 });
 

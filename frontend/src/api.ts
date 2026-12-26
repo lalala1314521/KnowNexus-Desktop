@@ -366,19 +366,40 @@ export type ActionIntent = { thread_id: string; turn_id: string } & (
   | { action: "save_note"; title: string; content: string }
   | { action: "save_annotation"; source_id: string; source_version_id: string;
       quote: string; note: string; start?: number; end?: number }
-  | { action: "create_cards"; source_id: string; source_version_id: string; graph_id: string;
-      expected_version: number; cards: { title: string; body: string; color: string; x: number; y: number; width: number }[] }
+  | ({ source_id: string; source_version_id: string; graph_id: string;
+       expected_version: number; cards: { title: string; body: string; color: string; x: number; y: number; width: number }[] }
+      & ({ action: "create_cards" } | { action: "organize_answer"; title: string; content: string; space_id?: string }))
 );
 export type ActionPreview = {
   id: string; token: string; level: "L2"; title: string; destination: string;
   changes: { label: string; content: string }[]; expires_at: number;
 };
-export type ActionResult =
+export type ActionSpace = { id: string; source_ids: string[] };
+export type ActionOperation = {
+  id: string; title: string; destination: string; summary: string; turn_id: string;
+  action: ActionIntent["action"]; created_at: number; undone_at: number | null;
+  graph_id: string | null; note_id: string | null; annotation_id: string | null;
+  source_id: string | null; source_version_id: string | null; space_id: string | null;
+};
+export type UndoResult = {
+  operation: ActionOperation; board: WorkspaceBoardOverlayRecord | null; space: ActionSpace | null;
+};
+export type ActionResult = { operation: ActionOperation } & (
   | { action: "save_note"; record: WorkspaceStandaloneNoteRecord }
   | { action: "save_annotation"; record: SourceAnnotation }
-  | { action: "create_cards"; record: WorkspaceBoardOverlayRecord };
+  | { action: "create_cards"; record: WorkspaceBoardOverlayRecord }
+  | { action: "organize_answer"; record: {
+      note: WorkspaceStandaloneNoteRecord; board: WorkspaceBoardOverlayRecord; space: ActionSpace | null;
+    } }
+);
 
 export const api = {
+  actionHistory: (threadId: string) =>
+    request<ActionOperation[]>(`/ai/actions/history?thread_id=${encodeURIComponent(threadId)}`),
+  undoAction: (id: string, thread_id: string) =>
+    request<UndoResult>(`/ai/actions/${encodeURIComponent(id)}/undo`, {
+      method: "POST", body: JSON.stringify({ thread_id, confirmed: true }),
+    }),
   previewAction: (intent: ActionIntent) =>
     request<ActionPreview>("/ai/actions/preview", { method: "POST", body: JSON.stringify(intent) }),
   cancelAction: (id: string, thread_id: string, token: string) =>
@@ -830,11 +851,15 @@ export const api = {
     request<{ deleted: boolean; id: string }>(`/workspace/spaces/${encodeURIComponent(spaceId)}`, {
       method: "DELETE",
     }),
-  workspaceReplaceSpaceItems: (spaceId: string, items: WorkspaceSpaceItem[]) =>
-    request<WorkspaceSpaceRecord>(`/workspace/spaces/${encodeURIComponent(spaceId)}/items`, {
+  workspaceReplaceSpaceItems: (
+    spaceId: string, items: WorkspaceSpaceItem[], sourceDelta?: "add" | "remove",
+  ) => {
+    const suffix = sourceDelta ? `?sources_only=true&source_delta=${sourceDelta}` : "";
+    return request<WorkspaceSpaceRecord>(`/workspace/spaces/${encodeURIComponent(spaceId)}/items${suffix}`, {
       method: "PUT",
       body: JSON.stringify({ items }),
-    }),
+    });
+  },
   workspaceReorderSpaces: (spaceIds: string[]) =>
     request<{ spaces: WorkspaceSpaceRecord[] }>("/workspace/spaces/order", {
       method: "PUT",

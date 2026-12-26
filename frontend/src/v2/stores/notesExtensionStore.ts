@@ -149,6 +149,10 @@ function syncAnnotationExtension(id: string, ext: AnnotationExtension): void {
 
 const dirtyStandaloneNoteIds = new Set<string>();
 const pendingStandaloneSaves = new Map<string, number>();
+
+export function hasPendingNoteEdit(id: string): boolean {
+  return dirtyStandaloneNoteIds.has(id) || pendingStandaloneSaves.has(id);
+}
 const inFlightTempLinkIds = new Set<string>();
 
 function deleteServerNoteLinkWithRetry(linkId: string, scope: string, title: string): void {
@@ -231,6 +235,7 @@ type NotesExtensionState = PersistedExtensions & {
   setAnnotationPinned: (id: string, pinned: boolean) => void;
   removeAnnotationMetadata: (id: string, options?: { persist?: boolean }) => void;
   acceptStandaloneNote: (saved: WorkspaceStandaloneNoteRecord) => void;
+  removeConfirmedNote: (id: string) => void;
   addStandaloneNote: (input: {
     title?: string;
     body: string;
@@ -307,6 +312,17 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
 
   return {
     ...initial,
+    removeConfirmedNote: (id) => {
+      if (hasPendingNoteEdit(id)) return;
+      const current = get();
+      const next = {
+        extensionsById: current.extensionsById,
+        standaloneNotes: current.standaloneNotes.filter((n) => n.id !== id),
+        links: current.links.filter((l) => l.fromId !== id && l.toId !== id),
+      };
+      savePersisted(next);
+      set(next);
+    },
     acceptStandaloneNote: (saved) => {
       const note: StandaloneNote = {
         id: saved.id, title: saved.title, body: saved.content, color: saved.color,
@@ -490,7 +506,7 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
           });
         } catch (err) {
           // Recover cleanly if a note was created while Sidecar was temporarily unavailable.
-          if (err instanceof ApiHttpError && err.status === 404) {
+          if (err instanceof ApiHttpError && err.status === 404 && id.startsWith("note-")) {
             await api.workspaceCreateNote({
               id: updatedNote.id,
               title: updatedNote.title,

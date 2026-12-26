@@ -6,10 +6,10 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime, timezone
-from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from app.memory.database import (
+    write_transaction,
     delete_workspace_fts,
     get_connection,
     upsert_workspace_fts,
@@ -406,9 +406,30 @@ def purge_expired_spaces(cutoff_iso: str | None) -> int:
         conn.close()
 
 
-def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str, Any] | None:
-    conn = get_connection()
-    try:
+def replace_space_items(
+    space_id: str,
+    items: list[dict[str, str]],
+    *,
+    sources_only: bool = False,
+    source_delta: Literal["add", "remove"] | None = None,
+) -> dict[str, Any] | None:
+    if source_delta is not None and (not sources_only or source_delta not in ("add", "remove")):
+        raise ValueError("资料增删仅支持仅资料模式中的 add 或 remove。")
+    normalized = [
+        (str(item.get("item_type") or "").strip(), str(item.get("item_id") or "").strip())
+        for item in items
+    ]
+    if sources_only and any(item_type != "source" for item_type, _ in normalized):
+        raise ValueError("仅替换资料时不能提交其他类型的专题成员。")
+    if source_delta is not None and any(not item_id for _, item_id in normalized):
+        raise ValueError("资料 ID 不能为空。")
+    unique_items = dict.fromkeys(
+        (item_type, item_id) for item_type, item_id in normalized
+        if item_type in _VALID_SPACE_ITEM_TYPES and item_id
+    )
+    requested_ids = json.dumps([item_id for _, item_id in unique_items]) if sources_only else "[]"
+
+    with write_transaction() as conn:
         row = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ? AND deleted_at IS NULL",
             (space_id,),
@@ -416,26 +437,30 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
         if not row:
             return None
         now = _now()
-        # The visible snapshot omits trashed members. Preserve them across unrelated edits.
-        conn.execute(
-            """DELETE FROM space_items WHERE space_id = ?
-               AND (item_type, item_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)""", (space_id,),
-        )
-        seen: set[tuple[str, str]] = set()
-        for item in items:
-            itype = str(item.get("item_type") or "").strip()
-            iid = str(item.get("item_id") or "").strip()
-            if itype not in _VALID_SPACE_ITEM_TYPES or not iid:
-                continue
-            if (itype, iid) in seen:
-                continue
-            seen.add((itype, iid))
+        if source_delta != "add":
+            # A removal targets requested IDs. A replacement keeps those IDs.
             conn.execute(
-                "INSERT OR IGNORE INTO space_items (space_id, item_type, item_id, added_at) VALUES (?, ?, ?, ?)",
-                (space_id, itype, iid, now),
+                """DELETE FROM space_items WHERE space_id = ?
+                   AND (item_type, item_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
+                   AND (NOT ? OR (
+                       item_type = 'source'
+                       AND item_id NOT IN (SELECT id FROM source_documents WHERE archived_at IS NOT NULL)
+                       AND (item_id IN (SELECT value FROM json_each(?))) = ?
+                   ))""",
+                (space_id, sources_only, requested_ids, source_delta == "remove"),
+            )
+        if source_delta != "remove":
+            conn.executemany(
+                """INSERT OR IGNORE INTO space_items (space_id, item_type, item_id, added_at)
+                   SELECT ?, ?, ?, ?
+                   WHERE NOT ? OR NOT EXISTS (
+                       SELECT 1 FROM source_documents
+                       WHERE id = ? AND (archived_at IS NOT NULL OR deleted_at IS NOT NULL)
+                   )""",
+                ((space_id, item_type, item_id, now, sources_only, item_id)
+                 for item_type, item_id in unique_items),
             )
         conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
-        conn.commit()
         updated = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
             (space_id,),
@@ -454,8 +479,6 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
             ).fetchall()
         ]
         return _space_row_to_dict(updated, saved_items)
-    finally:
-        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +512,7 @@ def create_standalone_note(
     source_id: str | None = None,
     space_id: str | None = None,
     note_id: str | None = None,
-    before_write: Callable[[sqlite3.Connection], None] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     clean_content = (content or "").strip()
     clean_title = (title or "").strip()
@@ -500,18 +523,13 @@ def create_standalone_note(
     clean_space = (space_id or "").strip() or None
     nid = (note_id or "").strip() or f"note_{uuid.uuid4().hex[:12]}"
     now = _now()
-    conn = get_connection()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if before_write is not None:
-            before_write(conn)
+    with write_transaction(connection) as conn:
         if clean_space:
             space_row = conn.execute(
                 "SELECT id FROM spaces WHERE id = ? AND deleted_at IS NULL",
                 (clean_space,),
             ).fetchone()
             if not space_row:
-                conn.rollback()
                 raise ValueError("指定的专题空间不存在或已被删除")
         resolved_source = None
         if source_id:
@@ -543,7 +561,6 @@ def create_standalone_note(
                 (clean_space, nid, now),
             )
         upsert_workspace_fts(conn, "note", nid, clean_title, clean_content)
-        conn.commit()
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ?""",
@@ -553,12 +570,6 @@ def create_standalone_note(
         if clean_space:
             result["space_id"] = clean_space
         return result
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 def update_standalone_note(
@@ -570,8 +581,7 @@ def update_standalone_note(
     tags: list[str] | None = None,
     pinned: bool | None = None,
 ) -> dict[str, Any] | None:
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ? AND deleted_at IS NULL""",
@@ -600,15 +610,12 @@ def update_standalone_note(
             (next_title, next_content, next_color, next_tags_json, next_pinned, now, note_id),
         )
         upsert_workspace_fts(conn, "note", note_id, next_title, next_content)
-        conn.commit()
         updated = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ?""",
             (note_id,),
         ).fetchone()
         return _note_row_to_dict(updated)
-    finally:
-        conn.close()
 
 
 def delete_standalone_note(note_id: str) -> bool:
@@ -1002,18 +1009,14 @@ def upsert_board_overlay(
     payload: dict[str, Any],
     *,
     expected_version: int | None = None,
-    before_write: Callable[[sqlite3.Connection], None] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     clean_gid = (graph_id or "").strip()
     if not clean_gid:
         raise ValueError("graph_id 不能为空")
     encoded = json.dumps(payload or {}, ensure_ascii=False)
     now = _now()
-    conn = get_connection()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if before_write is not None:
-            before_write(conn)
+    with write_transaction(connection) as conn:
         if conn.execute(
             "SELECT 1 FROM knowledge_graphs WHERE id = ? AND deleted_at IS NOT NULL", (clean_gid,),
         ).fetchone():
@@ -1025,7 +1028,6 @@ def upsert_board_overlay(
         if row is not None:
             current_version = int(row["version"])
             if expected_version is not None and int(expected_version) != current_version:
-                conn.rollback()
                 raise BoardVersionConflictError(clean_gid, int(expected_version), current_version)
             next_version = current_version + 1
             conn.execute(
@@ -1036,7 +1038,6 @@ def upsert_board_overlay(
             )
         else:
             if expected_version is not None and int(expected_version) != 0:
-                conn.rollback()
                 raise BoardVersionConflictError(clean_gid, int(expected_version), 0)
             next_version = 1
             conn.execute(
@@ -1044,19 +1045,12 @@ def upsert_board_overlay(
                    VALUES (?, ?, ?, ?)""",
                 (clean_gid, encoded, next_version, now),
             )
-        conn.commit()
         return {
             "graph_id": clean_gid,
             "payload": payload or {},
             "version": next_version,
             "updated_at": now,
         }
-    except Exception:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 # ---------------------------------------------------------------------------

@@ -826,14 +826,14 @@ export const useUiStore = create<UiState>((set, get) => {
       const target = get().collections.find((c) => c.id === collectionId);
       if (!target) return false;
       const exists = target.sourceIds.includes(sourceId);
-      const updatedIds = exists
-        ? target.sourceIds.filter((id) => id !== sourceId)
-        : [...target.sourceIds, sourceId];
+      let updatedIds: string[];
       try {
-        await api.workspaceReplaceSpaceItems(
+        const saved = await api.workspaceReplaceSpaceItems(
           collectionId,
-          updatedIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+          [{ item_type: "source", item_id: sourceId }],
+          exists ? "remove" : "add",
         );
+        updatedIds = saved.items.filter((i) => i.item_type === "source").map((i) => i.item_id);
       } catch (err) {
         get().pushToast({
           kind: "error",
@@ -854,16 +854,14 @@ export const useUiStore = create<UiState>((set, get) => {
     batchUpdateCollectionSources: async (collectionId, sourceIds, mode) => {
       const target = get().collections.find((c) => c.id === collectionId);
       if (!target || sourceIds.length === 0) return false;
-      const incoming = new Set(sourceIds);
-      const updatedIds =
-        mode === "add"
-          ? Array.from(new Set([...target.sourceIds, ...sourceIds]))
-          : target.sourceIds.filter((id) => !incoming.has(id));
+      let updatedIds: string[];
       try {
-        await api.workspaceReplaceSpaceItems(
+        const saved = await api.workspaceReplaceSpaceItems(
           collectionId,
-          updatedIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+          sourceIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+          mode,
         );
+        updatedIds = saved.items.filter((i) => i.item_type === "source").map((i) => i.item_id);
       } catch (err) {
         get().pushToast({
           kind: "error",

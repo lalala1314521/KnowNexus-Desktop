@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, File, Query, Response, UploadFile
 from fastapi.responses import FileResponse
@@ -109,12 +110,22 @@ def workspace_reorder_spaces(payload: SpaceOrderUpdateRequest):
 
 
 @router.put("/workspace/spaces/{space_id}/items")
-def workspace_replace_space_items(space_id: str, payload: SpaceItemsReplaceRequest):
+def workspace_replace_space_items(
+    space_id: str,
+    payload: SpaceItemsReplaceRequest,
+    sources_only: bool = False,
+    source_delta: Literal["add", "remove"] | None = None,
+):
     init_db()
-    updated = repository.replace_space_items(
-        space_id,
-        [item.model_dump() for item in payload.items],
-    )
+    try:
+        updated = repository.replace_space_items(
+            space_id,
+            [item.model_dump() for item in payload.items],
+            sources_only=sources_only,
+            source_delta=source_delta,
+        )
+    except ValueError as exc:
+        raise ApiError(str(exc), status=400) from None
     if not updated:
         raise ApiError("空间不存在", status=404)
     return ok(updated)

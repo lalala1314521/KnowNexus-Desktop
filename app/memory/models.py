@@ -678,6 +678,23 @@ DDL_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_source_annotations_doc ON source_annotations(source_id, source_version_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_source_annotations_version ON source_annotations(source_version_id, updated_at DESC)",
     """
+    CREATE TABLE IF NOT EXISTS ai_action_receipts (
+        id            TEXT PRIMARY KEY,
+        thread_id     TEXT NOT NULL,
+        turn_id       TEXT NOT NULL,
+        action        TEXT NOT NULL,
+        intent_key    TEXT NOT NULL,
+        title         TEXT NOT NULL,
+        destination   TEXT NOT NULL,
+        summary       TEXT NOT NULL,
+        effects_json  TEXT NOT NULL,
+        created_at    INTEGER NOT NULL,
+        undone_at     INTEGER
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ai_receipts_thread ON ai_action_receipts(thread_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_receipts_intent ON ai_action_receipts(intent_key)",
+    """
     CREATE TABLE IF NOT EXISTS spaces (
         id          TEXT PRIMARY KEY,
         name        TEXT NOT NULL,

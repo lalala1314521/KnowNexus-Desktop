@@ -5,6 +5,8 @@ import { hasPendingBoardSync, useBoardStore } from "../../stores/boardStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import type { ActionProposal } from "./ActionProposalDialog";
+import { invalidateWorkspaceRefresh, refreshWorkspaceFromBackend, watchActionUndos } from "../../lib/workspaceHydrator";
+import { acceptActionSpace } from "./useActionHistory";
 
 type Request = {
   intent: ActionIntent;
@@ -13,7 +15,7 @@ type Request = {
 };
 
 function checkBoard(intent: ActionIntent) {
-  if (intent.action !== "create_cards") return;
+  if (intent.action !== "create_cards" && intent.action !== "organize_answer") return;
   const id = intent.graph_id;
   if (hasPendingBoardSync(id) || (useBoardStore.getState().versionByGraph[id] ?? 0) !== intent.expected_version) {
     throw new Error("白板有未同步或已更新的内容，请同步后重新预览。");
@@ -28,7 +30,18 @@ function discard(request: Request | null) {
 }
 
 function accept(result: ActionResult) {
+  invalidateWorkspaceRefresh();
   switch (result.action) {
+    case "organize_answer":
+      if (!useBoardStore.getState().acceptConfirmedBoard(result.record.board, true)) {
+        void refreshWorkspaceFromBackend("notes");
+        void refreshWorkspaceFromBackend("spaces");
+        void refreshWorkspaceFromBackend("boards");
+        throw new Error("白板有更新，已请求同步工作区。请在操作记录中核对结果。");
+      }
+      useNotesExtensionStore.getState().acceptStandaloneNote(result.record.note);
+      acceptActionSpace(result.record.space);
+      break;
     case "save_note":
       useNotesExtensionStore.getState().acceptStandaloneNote(result.record);
       break;
@@ -107,11 +120,15 @@ export function useActionProposal(
     const { preview, intent } = request;
     if (!(Date.now() < preview.expires_at)) return;
     request.state = "executing";
+    const undos = watchActionUndos();
     setBusy(true);
     try {
       checkBoard(intent);
       const result = await api.confirmAction(preview.id, intent.thread_id, preview.token);
       if (result.action !== intent.action) throw new Error("返回的操作类型异常，请刷新核对。");
+      if (undos.has(result.operation.id)) {
+        throw new Error("该操作已在其他窗口撤销，请查看操作记录。");
+      }
       accept(result);
       if (current.current !== request) return;
       setProposal(null);
@@ -123,6 +140,7 @@ export function useActionProposal(
         setError(e instanceof Error ? e.message : "未能确认执行结果，请核对后再操作。");
       }
     } finally {
+      undos.close();
       if (!current.current || current.current === request) setBusy(false);
     }
   };
