@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Body
 from pydantic import Field
 
-from app.services import action_history
+from app.services import action_history, organization
 from app.services import action_proposals as actions
 from app.web.routers.common import ApiError, ok
 
@@ -23,6 +23,52 @@ class Confirmation(Ticket):
 class Undo(actions.StrictInput):
     thread_id: actions.Id
     confirmed: bool
+
+
+class OrganizationSelection(actions.StrictInput):
+    ids: list[actions.Id] = Field(min_length=1, max_length=20)
+    confirmed: bool
+
+
+class OrganizationEntry(actions.StrictInput):
+    id: actions.Id
+
+
+class OrganizationUndo(OrganizationEntry):
+    confirmed: bool
+
+
+@router.post("/organization/scan")
+def organization_scan(request: actions.StrictInput):
+    try:
+        return ok(organization.scan())
+    except actions.ActionConflict as exc:
+        raise ApiError(str(exc), 409) from exc
+
+
+@router.post("/organization/apply")
+def organization_apply(request: OrganizationSelection):
+    try:
+        return ok(organization.apply(request.ids, confirmed=request.confirmed))
+    except actions.ActionConflict as exc:
+        raise ApiError(str(exc), 409) from exc
+
+
+@router.post("/organization/dismiss")
+def organization_dismiss(request: OrganizationEntry):
+    try:
+        return ok(organization.dismiss(request.id))
+    except actions.ActionConflict as exc:
+        raise ApiError(str(exc), 409) from exc
+
+
+# 固定的整理路由必须先于 /{operation_id}/undo 注册。
+@router.post("/organization/undo")
+def organization_undo(request: OrganizationUndo):
+    try:
+        return ok(organization.undo(request.id, confirmed=request.confirmed))
+    except actions.ActionConflict as exc:
+        raise ApiError(str(exc), 409) from exc
 
 
 @router.get("/history")

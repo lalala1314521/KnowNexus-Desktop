@@ -680,6 +680,44 @@ test("P4-C: single and batch collection edits send only their source deltas", as
   });
 });
 
+test("P4-D: inbox sends only opaque proposal IDs and explicit confirmations", async () => {
+  await withMockBrowserGlobals(async () => {
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      assert.equal(init.method, "POST");
+      assert.match(url, /\/api\/v1\/ai\/actions\/organization\//);
+      calls.push([url.split("/").at(-1), JSON.parse(init.body)]);
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { id: "batch" } }) };
+    };
+    const { api } = await loadTsModule("frontend/src/api.ts");
+    await api.organizationScan(new AbortController().signal);
+    await api.organizationDismiss("ignore");
+    assert.equal((await api.organizationApply(["one", "two"])).id, "batch");
+    await api.organizationUndo("batch");
+    assert.deepEqual(calls, [
+      ["scan", {}], ["dismiss", { id: "ignore" }],
+      ["apply", { ids: ["one", "two"], confirmed: true }],
+      ["undo", { id: "batch", confirmed: true }],
+    ]);
+  });
+});
+
+test("P4-D: closing an incremental scan forwards abort to the active request", async () => {
+  await withMockBrowserGlobals(async () => {
+    const controller = new AbortController();
+    let sent = 0;
+    globalThis.fetch = async (_url, { signal }) => new Promise((_, reject) => {
+      sent++;
+      signal.addEventListener("abort", () => reject(new DOMException("closed", "AbortError")), { once: true });
+    });
+    const { api } = await loadTsModule("frontend/src/api.ts");
+    const inFlight = api.organizationScan(controller.signal);
+    controller.abort();
+    await assert.rejects(inFlight, { name: "AbortError" });
+    assert.equal(sent, 1);
+  });
+});
+
 test("Audit #7 & #11-fe: api.ts enforces tiered long timeouts and sends optional title in parseSource FormData", async () => {
   await withMockBrowserGlobals(async () => {
     const captured = [];

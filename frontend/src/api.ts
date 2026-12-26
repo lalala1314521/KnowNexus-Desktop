@@ -393,7 +393,47 @@ export type ActionResult = { operation: ActionOperation } & (
     } }
 );
 
+export type OrganizationItem = {
+  id: string;
+  kind: "title" | "space" | "link" | "duplicate" | "concept";
+  label: string;
+  subject: string;
+  before: string;
+  after: string;
+  reason: string;
+  actionable: boolean;
+  source_id: string | null;
+  version_id: string | null;
+  other_id: string | null;
+  other_version_id: string | null;
+  concept_id?: string;
+};
+export type OrganizationBatch = {
+  id: string;
+  created_at: number;
+  undone_at: number | null;
+  items: OrganizationItem[];
+};
+type OrganizationScan = {
+  items: OrganizationItem[];
+  history: OrganizationBatch[];
+  processed: number;
+  more: boolean;
+};
+
 export const api = {
+  organizationScan: (signal: AbortSignal) =>
+    request<OrganizationScan>("/ai/actions/organization/scan", { method: "POST", body: "{}", signal }),
+  organizationApply: (ids: string[]) =>
+    request<OrganizationBatch>("/ai/actions/organization/apply", {
+      method: "POST", body: JSON.stringify({ ids, confirmed: true }),
+    }),
+  organizationDismiss: (id: string) =>
+    request<{ id: string }>("/ai/actions/organization/dismiss", { method: "POST", body: JSON.stringify({ id }) }),
+  organizationUndo: (id: string) =>
+    request<OrganizationBatch>("/ai/actions/organization/undo", {
+      method: "POST", body: JSON.stringify({ id, confirmed: true }),
+    }),
   actionHistory: (threadId: string) =>
     request<ActionOperation[]>(`/ai/actions/history?thread_id=${encodeURIComponent(threadId)}`),
   undoAction: (id: string, thread_id: string) =>

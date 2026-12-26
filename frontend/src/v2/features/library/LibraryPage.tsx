@@ -26,6 +26,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../../api";
+import { OrganizationDialog } from "./OrganizationDialog";
+import { useOrganization } from "./useOrganization";
 import type { SourceSummary } from "../../../types";
 import {
   useGraphsQuery,
@@ -302,6 +304,7 @@ export default function LibraryPage() {
   } = libraryPage;
   const { data: allGraphs = [] } = useGraphsQuery(false);
   const invalidateWorkspace = useInvalidateWorkspace();
+  const organization = useOrganization();
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const pushToast = useUiStore((s) => s.pushToast);
   const libraryView = useUiStore((s) => s.libraryView);
@@ -1436,7 +1439,9 @@ export default function LibraryPage() {
     <TooltipProvider>
       <div className="relative flex flex-col flex-1 min-h-0 bg-[var(--bg-surface)]">
         {/* Apple Finder macOS Tahoe 26 Single-Row Unified Toolbar */}
+        <OrganizationDialog {...organization.dialog} />
         <LibraryToolbar
+          onOrganize={organization.show}
           scrolled={headerScrolled}
           activeSpace={activeSpace}
           onSpaceChange={setActiveSpace}

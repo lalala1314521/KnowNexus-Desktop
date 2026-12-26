@@ -2670,6 +2670,18 @@ export default function NotesStudioPage() {
                                     {activeItem.kind === "standalone" ? "随记" : "划线批注"}
                                   </span>
                                 </div>
+                                {activeItem.kind === "standalone" && activeItem.raw.sourceId && (
+                                  <div className="flex items-center justify-between gap-2 py-1.5 border-t border-[var(--border-default)]">
+                                    <span className="shrink-0 text-[var(--ink-muted)]">关联资料</span>
+                                    <button
+                                      type="button"
+                                      className="truncate text-[var(--accent)] hover:underline"
+                                      onClick={() => navigate("/sources/" + encodeURIComponent(activeItem.raw.sourceId ?? ""))}
+                                    >
+                                      {sourceById.get(activeItem.raw.sourceId)?.title || "打开关联资料"}
+                                    </button>
+                                  </div>
+                                )}
                                 <div className="flex items-center justify-between gap-2 py-1.5 border-t border-[var(--border-default)]">
                                   <span className="text-[var(--ink-muted)]">最近更新</span>
                                   <span className="tabular-nums text-[var(--ink-secondary)]">
