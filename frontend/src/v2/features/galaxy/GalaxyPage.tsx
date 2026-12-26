@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -64,7 +64,70 @@ import {
   type CommunitySummary,
   type ConceptInsightTier,
   type GalaxyCanvasHandle,
+  type GalaxyPresentation,
 } from "./GalaxySigmaCanvas";
+
+import { GalaxyCoreList } from "./GalaxyCoreList";
+import { selectCoreIds } from "./galaxyLayout";
+
+const EMPTY_IDS: string[] = [];
+const PAGE_SIZE = 60;
+const EMPTY_VIEW = {
+  communities: [] as CommunitySummary[],
+  conceptCommunityMap: {} as Record<string, CommunitySummary>,
+  ranked: EMPTY_IDS,
+  simplifiedEdges: false,
+};
+
+function RegionChoices({ view, active, choose, list = false }: {
+  view: typeof EMPTY_VIEW;
+  active: string;
+  choose: (id: string) => void;
+  list?: boolean;
+}) {
+  const { communities } = view;
+  const limit = list ? 6 : 10;
+  const [page, setPage] = useState(0);
+  const pages = Math.ceil(communities.length / limit);
+  const current = Math.min(page, Math.max(0, pages - 1));
+  useEffect(() => {
+    const index = communities.findIndex((c) => c.id === active);
+    setPage(index < 0 ? 0 : Math.floor(index / limit));
+  }, [active, communities, limit]);
+  return (
+    <>
+      {communities.slice(current * limit, (current + 1) * limit).map((comm) => (
+        <button
+          key={comm.id}
+          type="button"
+          aria-pressed={active === comm.id}
+          title={comm.label}
+          onClick={() => choose(active === comm.id ? "all" : comm.id)}
+          className={cn(
+            "inline-flex items-center gap-1 px-2 rounded-full text-xs border transition-colors max-w-36",
+            list ? "py-1" : "py-0.5",
+            active === comm.id
+              ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
+              : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+          )}
+        >
+          <i className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: comm.color }} />
+          <span className="truncate">{comm.label}</span>
+          {!list && <span className="text-xs text-[var(--ink-muted)] tabular-nums">{comm.count}</span>}
+        </button>
+      ))}
+      {pages > 1 && (
+        <span className="inline-flex items-center gap-2 text-xs tabular-nums">
+          <button type="button" disabled={!current} className="text-[var(--accent)] disabled:opacity-40"
+            onClick={() => setPage(current - 1)}>上一组星域</button>
+          {current + 1} / {pages}
+          <button type="button" disabled={current + 1 === pages} className="text-[var(--accent)] disabled:opacity-40"
+            onClick={() => setPage(current + 1)}>下一组星域</button>
+        </span>
+      )}
+    </>
+  );
+}
 
 type ConceptWithOptionalSources = Concept & {
   source_count?: number | null;
@@ -231,17 +294,16 @@ export default function GalaxyPage() {
   const [timelapsePlaying, setTimelapsePlaying] = useState(false);
   const [timelapseStep, setTimelapseStep] = useState(0);
   const [timelapseSpeed, setTimelapseSpeed] = useState<0.5 | 1 | 2>(1);
-  const [timelapseAutoFollow, setTimelapseAutoFollow] = useState(true);
+  const [followPreference, setFollowPreference] = useState<boolean | null>(null);
   const [timelapseScrubbing, setTimelapseScrubbing] = useState(false);
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
+  const [presentation, setPresentation] = useState<GalaxyPresentation | null>(null);
+  const [page, setPage] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
   const [viewMode, setViewMode] = useState<"canvas" | "list">("canvas");
   const [listScrolled, setListScrolled] = useState(false);
   const [legendExpanded, setLegendExpanded] = useState(false);
-  const [communities, setCommunities] = useState<CommunitySummary[]>([]);
-  const [conceptCommunityMap, setConceptCommunityMap] = useState<
-    Record<string, { id: string; label: string; color: string }>
-  >({});
-
   const [pathOpen, setPathOpen] = useState(false);
   const [pathStart, setPathStart] = useState("");
   const [pathEnd, setPathEnd] = useState("");
@@ -257,17 +319,20 @@ export default function GalaxyPage() {
 
   const revision = data?.snapshot?.data_revision;
   const pathRequest = useRef(0);
-  useEffect(() => {
+  const clearPath = useCallback(() => {
     pathRequest.current += 1;
     setPathResult(null);
     setPathError("");
     setPathLoading(false);
-  }, [revision]);
+  }, []);
+  useEffect(clearPath, [revision, clearPath]);
+  useEffect(() => { setDomainFilter("all"); }, [revision]);
 
   const concepts = data?.concepts ?? [];
   const links = data?.links ?? [];
   const domains = data?.domains ?? [];
 
+  const byId = useMemo(() => new Map(concepts.map((c) => [c.id, c])), [concepts]);
   const { connectedConceptIds, degreeByConceptId } = useMemo(() => {
     const validIds = new Set(concepts.map((c) => c.id));
     const connected = new Set<string>();
@@ -275,11 +340,12 @@ export default function GalaxyPage() {
     const seenPairs = new Set<string>();
     for (const l of links) {
       if (
-        l.from_concept !== l.to_concept &&
+        l.status !== "rejected" && l.from_concept !== l.to_concept &&
         validIds.has(l.from_concept) &&
         validIds.has(l.to_concept)
       ) {
-        const pairKey = `${l.from_concept}__${l.to_concept}`;
+        const pairKey = JSON.stringify(l.from_concept < l.to_concept
+          ? [l.from_concept, l.to_concept] : [l.to_concept, l.from_concept]);
         if (seenPairs.has(pairKey)) continue;
         seenPairs.add(pairKey);
         connected.add(l.from_concept);
@@ -346,6 +412,8 @@ export default function GalaxyPage() {
   const isolatedCount = Math.max(0, concepts.length - connectedCount);
   const effectiveHideIsolated = hideIsolated && connectedCount > 0 && isolatedCount > 0;
   const visibleConceptCount = effectiveHideIsolated ? connectedCount : concepts.length;
+  // Fast playback on a large map should start with a stable overview.
+  const timelapseAutoFollow = followPreference ?? visibleConceptCount < 400;
   const canvasData = useMemo(() => {
     if (!data) return null;
     if (!effectiveHideIsolated) return data;
@@ -355,9 +423,19 @@ export default function GalaxyPage() {
     };
   }, [data, effectiveHideIsolated, connectedConceptIds]);
 
+  // Keep labels, counts and rankings tied to one exact snapshot, also in list mode.
+  const view = presentation && presentation.data === canvasData ? presentation : EMPTY_VIEW;
+  const { communities, conceptCommunityMap, ranked } = view;
+  useEffect(() => {
+    // A list has no mounted layout worker to replace an obsolete synthetic region.
+    if (domainFilter !== "all" && (viewMode === "list" || view !== EMPTY_VIEW) &&
+        !communities.some((c) => c.id === domainFilter)) {
+      setDomainFilter("all");
+    }
+  }, [view, communities, domainFilter, viewMode]);
   const conceptSelectOptions = useMemo(
-    () => concepts.map((c) => ({ value: c.id, label: c.canonical_label })),
-    [concepts],
+    () => pathOpen ? concepts.map((c) => ({ value: c.id, label: c.canonical_label })) : [],
+    [concepts, pathOpen],
   );
 
   const domainNameById = useMemo(() => {
@@ -367,13 +445,14 @@ export default function GalaxyPage() {
   }, [domains]);
 
   const chronologicalConcepts = useMemo(() => {
-    return [...concepts].sort((a, b) => {
+    if (!timelapseActive) return [];
+    return [...(canvasData?.concepts ?? [])].sort((a, b) => {
       const ta = (a as Concept & { created_at?: string }).created_at || "";
       const tb = (b as Concept & { created_at?: string }).created_at || "";
       if (ta && tb && ta !== tb) return ta.localeCompare(tb);
       return (b.mention_count ?? 0) - (a.mention_count ?? 0);
     });
-  }, [concepts]);
+  }, [timelapseActive, canvasData]);
 
   const chronologicalIds = useMemo(
     () => chronologicalConcepts.map((c) => c.id),
@@ -411,11 +490,6 @@ export default function GalaxyPage() {
     return chronologicalConcepts[safeTimelapseStep - 1] ?? null;
   }, [timelapseActive, chronologicalConcepts, safeTimelapseStep]);
 
-  useEffect(() => {
-    if (!timelapseActive || !timelapseAutoFollow || timelapseScrubbing || !latestLitConcept) return;
-    canvasRef.current?.focus(latestLitConcept.id);
-  }, [timelapseActive, timelapseAutoFollow, timelapseScrubbing, latestLitConcept]);
-
   const latestLitCommunity = useMemo(() => {
     if (!latestLitConcept) return null;
     const fromGraph = conceptCommunityMap[latestLitConcept.id];
@@ -428,8 +502,8 @@ export default function GalaxyPage() {
   }, [latestLitConcept, conceptCommunityMap, domainNameById]);
 
   const selectedConcept = useMemo(
-    () => concepts.find((c) => c.id === selectedId) ?? null,
-    [concepts, selectedId],
+    () => selectedId ? byId.get(selectedId) ?? null : null,
+    [byId, selectedId],
   );
 
   const selectedCommunity = useMemo(() => {
@@ -471,34 +545,53 @@ export default function GalaxyPage() {
   ]);
 
   const filteredConcepts = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return concepts.filter((c) => {
-      if (effectiveHideIsolated && !connectedConceptIds.has(c.id)) {
-        return false;
-      }
-      if (domainFilter !== "all") {
-        if (domainFilter.startsWith("louvain-") || domainFilter.startsWith("isolated-")) {
-          const comm = conceptCommunityMap[c.id];
-          if (!comm || comm.id !== domainFilter) return false;
-        } else if ((c.domain_id || "unassigned") !== domainFilter) {
-          return false;
-        }
-      }
-      if (!needle) return true;
-      return (
-        c.canonical_label.toLowerCase().includes(needle) ||
-        cleanConceptCopy(c.summary || c.description).toLowerCase().includes(needle)
-      );
+    if (viewMode !== "list") return [];
+    const needle = deferredQuery.trim().toLowerCase();
+    return (canvasData?.concepts ?? []).filter((c) => {
+      const region = conceptCommunityMap[c.id]?.id ?? c.domain_id ?? "unassigned";
+      if (domainFilter !== "all" && region !== domainFilter) return false;
+      return !needle || c.canonical_label.toLowerCase().includes(needle) ||
+        cleanConceptCopy(c.summary || c.description).toLowerCase().includes(needle);
     });
-  }, [concepts, conceptCommunityMap, connectedConceptIds, domainFilter, effectiveHideIsolated, query]);
+  }, [viewMode, canvasData, conceptCommunityMap, domainFilter, deferredQuery]);
+
+  const pageCount = Math.ceil(filteredConcepts.length / PAGE_SIZE);
+  const currentPage = Math.max(0, Math.min(page, pageCount - 1));
+  useEffect(() => {
+    setPage(0);
+  }, [deferredQuery, domainFilter, effectiveHideIsolated, revision]);
+  useEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [currentPage, deferredQuery, domainFilter]);
 
   const searchMatches = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return [];
-    return concepts
-      .filter((c) => c.canonical_label.toLowerCase().includes(needle))
-      .slice(0, 6);
-  }, [concepts, query]);
+    const needle = deferredQuery.trim().toLowerCase();
+    const matches: Concept[] = [];
+    if (!needle || viewMode !== "canvas") return matches;
+    for (const c of canvasData?.concepts ?? []) {
+      if (domainFilter !== "all" && conceptCommunityMap[c.id]?.id !== domainFilter) continue;
+      if (c.canonical_label.toLowerCase().includes(needle)) matches.push(c);
+      if (matches.length === 6) break;
+    }
+    return matches;
+  }, [canvasData, conceptCommunityMap, domainFilter, deferredQuery, viewMode]);
+
+  const coreItems = useMemo(() => {
+    if (!legendExpanded || viewMode !== "canvas") return [];
+    const groups: Record<string, string> = Object.create(null);
+    const candidates = ranked.filter((id) => {
+      const region = conceptCommunityMap[id];
+      if (!region || !byId.has(id) || (domainFilter !== "all" && region.id !== domainFilter)) return false;
+      groups[id] = region.id;
+      return true;
+    });
+    return selectCoreIds(candidates, groups).map((id) => {
+      const c = byId.get(id)!;
+      const region = conceptCommunityMap[id];
+      return { id, label: c.canonical_label, communityLabel: region.label, color: region.color,
+        neighbors: degreeByConceptId.get(id) ?? 0, mentions: c.mention_count ?? 0 };
+    });
+  }, [ranked, byId, conceptCommunityMap, domainFilter, degreeByConceptId, legendExpanded, viewMode]);
 
   const selectConcept = useCallback(
     (concept: Concept | null) => {
@@ -506,9 +599,14 @@ export default function GalaxyPage() {
       if (concept) next.set("concept", concept.id);
       else next.delete("concept");
       setParams(next, { replace: true });
-      if (concept) canvasRef.current?.focus(concept.id);
+      clearPath();
+      if (concept) {
+        setTimelapseActive(false);
+        setTimelapsePlaying(false);
+        if (effectiveHideIsolated && !connectedConceptIds.has(concept.id)) setHideIsolated(false);
+      }
     },
-    [params, setParams],
+    [params, setParams, effectiveHideIsolated, connectedConceptIds, clearPath],
   );
 
   // Dismiss right concept detail drawer with Escape when no input or path popover is active.
@@ -529,11 +627,21 @@ export default function GalaxyPage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectedConcept, pathOpen, selectConcept]);
 
+  const chooseRegion = useCallback((id: string) => {
+    setTimelapseActive(false);
+    setTimelapsePlaying(false);
+    if (selectedId) selectConcept(null);
+    else clearPath();
+    setDomainFilter(id);
+  }, [selectedId, selectConcept, clearPath]);
+
   const handleFindPath = async () => {
     if (!pathStart || !pathEnd || pathStart === pathEnd) {
       setPathError("请选择两个不同的起点和终点概念。");
       return;
     }
+    setTimelapseActive(false);
+    setTimelapsePlaying(false);
     const request = ++pathRequest.current;
     setPathLoading(true);
     setPathError("");
@@ -585,7 +693,13 @@ export default function GalaxyPage() {
             concepts.length > 0 ? (
               <AnimatedTabs
                 value={viewMode}
-                onValueChange={setViewMode}
+                onValueChange={(mode) => {
+                  setViewMode(mode);
+                  if (mode === "list") {
+                    setTimelapseActive(false);
+                    setTimelapsePlaying(false);
+                  }
+                }}
                 ariaLabel="切换星图画布或列表视图"
                 items={[
                   { value: "canvas", label: "星图", icon: <Network className="h-3.5 w-3.5" /> },
@@ -632,14 +746,14 @@ export default function GalaxyPage() {
                       <CompactSelect
                         ariaLabel="起点概念"
                         value={concepts.some((c) => c.id === pathStart) ? pathStart : ""}
-                        onValueChange={setPathStart}
+                        onValueChange={(value) => { clearPath(); setPathStart(value); }}
                         options={conceptSelectOptions}
                         placeholder="选择起点概念…"
                       />
                       <CompactSelect
                         ariaLabel="终点概念"
                         value={concepts.some((c) => c.id === pathEnd) ? pathEnd : ""}
-                        onValueChange={setPathEnd}
+                        onValueChange={(value) => { clearPath(); setPathEnd(value); }}
                         options={conceptSelectOptions}
                         placeholder="选择终点概念…"
                       />
@@ -658,10 +772,7 @@ export default function GalaxyPage() {
                         <Button
                           size="sm"
                           variant="ghost"
-                          onClick={() => {
-                            setPathResult(null);
-                            setPathError("");
-                          }}
+                          onClick={clearPath}
                         >
                           清除高亮
                         </Button>
@@ -685,14 +796,13 @@ export default function GalaxyPage() {
                   <Button
                     size="sm"
                     variant={timelapseActive ? "secondary" : "ghost"}
-                    disabled={concepts.length < 2}
+                    disabled={visibleConceptCount < 2 && !timelapseActive}
                     onClick={() => {
                       if (timelapseActive) {
                         setTimelapseActive(false);
                         setTimelapsePlaying(false);
                       } else {
                         selectConcept(null);
-                        setPathResult(null);
                         setTimelapseStep(1);
                         setTimelapseActive(true);
                         setTimelapsePlaying(true);
@@ -874,6 +984,7 @@ export default function GalaxyPage() {
               </div>
             ) : viewMode === "list" ? (
               <div
+                ref={listRef}
                 className="h-full overflow-y-auto"
                 onScroll={(ev) => {
                   const next = ev.currentTarget.scrollTop > 8;
@@ -904,46 +1015,31 @@ export default function GalaxyPage() {
                     </label>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {communities.length > 0 ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setDomainFilter("all")}
-                            className={cn(
-                              "px-2.5 py-1 rounded-full text-xs border transition-colors",
-                              domainFilter === "all"
-                                ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-surface)] font-medium"
-                                : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                            )}
-                          >
-                            全部 {concepts.length}
-                          </button>
-                          {communities.slice(0, 6).map((comm) => {
-                            const active = domainFilter === comm.id;
-                            return (
-                              <button
-                                key={comm.id}
-                                type="button"
-                                onClick={() => setDomainFilter(active ? "all" : comm.id)}
-                                className={cn(
-                                  "inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs border transition-colors max-w-36",
-                                  active
-                                    ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
-                                    : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                                )}
-                              >
-                                <i
-                                  className="h-2 w-2 rounded-full shrink-0"
-                                  style={{ backgroundColor: comm.color }}
-                                />
-                                <span className="truncate">{comm.label}</span>
-                              </button>
-                            );
-                          })}
-                        </>
-                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => chooseRegion("all")}
+                        className={cn(
+                          "px-2.5 py-1 rounded-full text-xs border transition-colors",
+                          domainFilter === "all"
+                            ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-surface)] font-medium"
+                            : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
+                        )}
+                      >
+                        全部 {visibleConceptCount}
+                      </button>
+                      <RegionChoices view={view} active={domainFilter} choose={chooseRegion} list />
                       <span className="text-xs text-[var(--ink-muted)] tabular-nums pl-1">
                         共 {filteredConcepts.length} 项
+                        {pageCount > 1 && (
+                          <span className="ml-3 inline-flex items-center gap-2">
+                            <button type="button" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}
+                              className="text-[var(--accent)] disabled:opacity-40">上一页</button>
+                            {currentPage + 1} / {pageCount}
+                            <button type="button" disabled={currentPage + 1 >= pageCount}
+                              onClick={() => setPage(currentPage + 1)}
+                              className="text-[var(--accent)] disabled:opacity-40">下一页</button>
+                          </span>
+                        )}
                       </span>
                     </div>
                   </div>
@@ -959,7 +1055,7 @@ export default function GalaxyPage() {
                         selectedConcept ? "2xl:grid-cols-2" : "lg:grid-cols-2",
                       )}
                     >
-                      {filteredConcepts.map((c) => {
+                      {filteredConcepts.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((c) => {
                         const active = c.id === selectedId;
                         const degree = degreeByConceptId.get(c.id) ?? 0;
                         const sourceCount = resolveConceptSourceCount(c);
@@ -1024,7 +1120,7 @@ export default function GalaxyPage() {
                                 {cleanedSummary && communityLabel ? communityLabel : "\u00A0"}
                               </span>
                               <span className="tabular-nums shrink-0">
-                                {insight.degree} 连线 · {insight.mentionCount} 次出现
+                                {insight.degree} 个关联概念 · {insight.mentionCount} 次出现
                               </span>
                             </div>
                           </button>
@@ -1043,15 +1139,18 @@ export default function GalaxyPage() {
             edgeKindFilter={edgeKindFilter}
             egoDepth={egoDepth}
             timelapseVisibleIds={timelapseVisibleIds}
+            followReplay={timelapseAutoFollow}
+            scrubbing={timelapseScrubbing}
+            playing={timelapsePlaying}
             timelapseHighlightId={timelapseActive ? (latestLitConcept?.id ?? null) : null}
-            query={query}
+            query={deferredQuery}
             selectedId={selectedId}
-            pathNodeIds={pathResult?.nodeIds ?? []}
-            pathEdgeIds={pathResult?.edgeIds ?? []}
+            pathNodeIds={pathResult?.nodeIds ?? EMPTY_IDS}
+            pathEdgeIds={pathResult?.edgeIds ?? EMPTY_IDS}
             insightTierById={insightTierById}
             onSelect={selectConcept}
-            onCommunitiesChange={setCommunities}
-            onConceptCommunityMapChange={setConceptCommunityMap}
+            onRegionSelect={chooseRegion}
+            onPresentation={setPresentation}
             onFallbackList={() => setViewMode("list")}
           />
         )}
@@ -1065,7 +1164,7 @@ export default function GalaxyPage() {
               legendExpanded ? "w-64 sm:w-72" : "w-56 sm:w-64",
             )}
             style={{
-              maxWidth: "calc(100vw - 1.75rem)",
+              maxWidth: "calc(100% - 1.75rem)",
             }}
           >
             {/* Always-Ready Frosted Search & Filter Trigger Pill */}
@@ -1154,7 +1253,8 @@ export default function GalaxyPage() {
             {legendExpanded ? (
               <div
                 data-glass-container="true"
-                className="mt-2 v2-glass-surface rounded-2xl p-3.5 space-y-3 text-xs v2-spotlight-enter"
+                className="mt-2 v2-glass-surface rounded-2xl p-3.5 space-y-3 text-xs v2-spotlight-enter overflow-y-auto overscroll-contain"
+                style={{ maxHeight: searchMatches.length ? "max(9rem, calc(100dvh - 26rem))" : "max(9rem, calc(100dvh - 15rem))" }}
               >
                 {/* Graph Summary */}
                 <div className="space-y-1">
@@ -1192,6 +1292,11 @@ export default function GalaxyPage() {
                     <strong className="text-[var(--ink-primary)] font-semibold">{links.length}</strong> 条脉络连线与{" "}
                     <strong className="text-[var(--ink-primary)] font-semibold">{communities.length}</strong> 片星域。
                   </p>
+                  {view.simplifiedEdges && (
+                    <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                      远景只显示部分连线，放大或选中概念可查看关联。
+                    </p>
+                  )}
                   {isolatedCount > 0 && connectedCount > 0 ? (
                     <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)] tabular-nums">
                       <span>
@@ -1240,7 +1345,7 @@ export default function GalaxyPage() {
                     <div className="flex flex-wrap gap-1 pt-0.5 max-h-24 overflow-y-auto">
                       <button
                         type="button"
-                        onClick={() => setDomainFilter("all")}
+                        onClick={() => chooseRegion("all")}
                         className={cn(
                           "px-2 py-0.5 rounded-full text-xs border transition-colors",
                           domainFilter === "all"
@@ -1250,34 +1355,22 @@ export default function GalaxyPage() {
                       >
                         全部 {visibleConceptCount}
                       </button>
-                      {communities.slice(0, 10).map((comm) => {
-                        const active = domainFilter === comm.id;
-                        return (
-                          <button
-                            key={comm.id}
-                            type="button"
-                            onClick={() => setDomainFilter(active ? "all" : comm.id)}
-                            className={cn(
-                              "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border transition-colors max-w-36",
-                              active
-                                ? "border-[var(--ink-primary)] bg-[var(--bg-active)] text-[var(--ink-primary)] font-medium"
-                                : "border-[var(--border-default)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
-                            )}
-                          >
-                            <i
-                              className="h-2 w-2 rounded-full shrink-0"
-                              style={{ backgroundColor: comm.color }}
-                            />
-                            <span className="truncate">{comm.label}</span>
-                            <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-                              {comm.count}
-                            </span>
-                          </button>
-                        );
-                      })}
+                      <RegionChoices view={view} active={domainFilter} choose={chooseRegion} />
                     </div>
                   ) : null}
                 </div>
+
+                <GalaxyCoreList
+                  items={coreItems}
+                  selectedId={selectedId}
+                  onSelect={(id) => {
+                    const concept = byId.get(id);
+                    if (!concept) return;
+                    setQuery("");
+                    setLegendExpanded(false);
+                    selectConcept(concept);
+                  }}
+                />
 
                 {/* EDGES Legend (Interactive Filter Toggles) */}
                 <div className="pt-2.5 border-t border-[var(--border-default)] space-y-1.5">
@@ -1384,7 +1477,6 @@ export default function GalaxyPage() {
                           setTimelapseActive(false);
                           setTimelapsePlaying(false);
                           setTimelapseScrubbing(false);
-                          setPathResult(null);
                           selectConcept(null);
                           setDomainFilter("all");
                           canvasRef.current?.fit();
@@ -1545,7 +1637,7 @@ export default function GalaxyPage() {
                     aria-label="镜头跟随"
                     aria-pressed={timelapseAutoFollow}
                     data-active={timelapseAutoFollow ? "true" : "false"}
-                    onClick={() => setTimelapseAutoFollow((v) => !v)}
+                    onClick={() => setFollowPreference(!timelapseAutoFollow)}
                     className="kn-liquid-btn h-8 w-8 p-0 shrink-0"
                   >
                     <Crosshair className="h-3.5 w-3.5" />
@@ -1790,7 +1882,7 @@ export default function GalaxyPage() {
                           {conceptDetail.links.slice(0, 12).map((l) => {
                             const otherId =
                               l.from_concept === selectedConcept.id ? l.to_concept : l.from_concept;
-                            const other = concepts.find((c) => c.id === otherId);
+                            const other = byId.get(otherId);
                             if (!other) return null;
                             return (
                               <button

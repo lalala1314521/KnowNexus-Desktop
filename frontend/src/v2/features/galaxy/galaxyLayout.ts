@@ -1,6 +1,5 @@
 import Graph from "graphology";
 import louvain from "graphology-communities-louvain";
-import forceAtlas2 from "graphology-layout-forceatlas2";
 
 export interface DomainLike {
   id: string;
@@ -43,6 +42,10 @@ function hashSeed(input: string): number {
     h ^= input.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
+  // Finalize short, sequential IDs before using the result as radial jitter.
+  h = Math.imul(h ^ (h >>> 16), 0x7feb352d);
+  h = Math.imul(h ^ (h >>> 15), 0x846ca68b);
+  h ^= h >>> 16;
   return (h >>> 0) / 4294967295;
 }
 
@@ -88,6 +91,7 @@ export function consolidateGalaxyCommunities(
   graph: Graph,
   nodes: ReadonlyArray<NodeLayoutInput>,
   domains: ReadonlyArray<DomainLike>,
+  fallback = false,
 ): ConsolidatedCommunityResult {
   const nodeById = new Map<string, NodeLayoutInput>();
   for (const n of nodes) nodeById.set(n.id, n);
@@ -100,8 +104,8 @@ export function consolidateGalaxyCommunities(
     else isolatedIds.push(n.id);
   }
 
-  const nodeCommunityId: Record<string, string> = {};
-  const nodePaletteIdx: Record<string, number> = {};
+  const nodeCommunityId: Record<string, string> = Object.create(null);
+  const nodePaletteIdx: Record<string, number> = Object.create(null);
   const communities: RawCommunitySeed[] = [];
 
   const useBackend = shouldUseBackendDomains(
@@ -128,11 +132,11 @@ export function consolidateGalaxyCommunities(
     }
 
     const sortedDomains = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-    sortedDomains.forEach(([cid, count], idx) => {
+    sortedDomains.forEach(([cid, count]) => {
       communities.push({
         id: cid,
         label: cid === "unassigned" ? "未归类概念" : (domainNameMap.get(cid) ?? cid),
-        paletteIdx: domainIndexMap.get(cid) ?? idx % 6,
+        paletteIdx: domainIndexMap.get(cid) ?? 5,
         count,
         source: "domain",
         isIsolatedGroup: false,
@@ -150,28 +154,21 @@ export function consolidateGalaxyCommunities(
 
   // 1. Cluster connected nodes via Louvain on the connected-only subgraph.
   if (connectedIds.length > 0) {
-    const connectedSet = new Set(connectedIds);
-    const sub = new Graph({ type: "undirected", multi: false });
-    for (const id of connectedIds) sub.addNode(id);
-    graph.forEachEdge((_edge, _attrs, source, target) => {
-      if (connectedSet.has(source) && connectedSet.has(target) && source !== target) {
-        if (!sub.hasEdge(source, target)) sub.addEdge(source, target);
+    let louvainMap: Record<string, number> = Object.create(null);
+    if (!fallback) {
+      // Production already supplies an undirected layout graph.
+      const sub = graph.type === "undirected" ? graph : new Graph({ type: "undirected" });
+      if (sub !== graph) {
+        for (const id of connectedIds) sub.addNode(id);
+        graph.forEachEdge((_edge, attrs, source, target) => {
+          if (source !== target && !sub.hasEdge(source, target)) sub.addEdge(source, target, attrs);
+        });
       }
-    });
-
-    let louvainMap: Record<string, number> = {};
-    if (sub.size > 0) {
-      try {
-        // Repeatable community assignments keep unchanged snapshots in place.
-        louvainMap = louvain(sub, { resolution: 0.9, randomWalk: false });
-      } catch {
-        louvainMap = {};
-      }
+      louvainMap = louvain(sub, { resolution: 0.9, randomWalk: false });
     }
-
-    const rawGroups = new Map<number, string[]>();
+    const rawGroups = new Map<number | string, string[]>();
     for (const id of connectedIds) {
-      const idx = louvainMap[id] ?? 0;
+      const idx = louvainMap[id] ?? nodeById.get(id)?.sourceGraphId ?? 0;
       const list = rawGroups.get(idx) ?? [];
       list.push(id);
       rawGroups.set(idx, list);
@@ -289,398 +286,303 @@ export function consolidateGalaxyCommunities(
   };
 }
 
-/**
- * Push apart overlapping nodes within a component while keeping overall topology intact.
- */
-function relaxNodeOverlaps(
-  coords: Map<string, { x: number; y: number }>,
-  ids: ReadonlyArray<string>,
-  radiusById: Map<string, number>,
-  iterations = 10,
-): void {
-  if (ids.length < 2) return;
-  // Every pair with intersecting radii lies in the same or an adjacent cell.
-  // Rebuild after each pass because relaxation moves nodes across cell boundaries.
-  const cell = ids.reduce((size, id) => Math.max(size, 2 * (radiusById.get(id) ?? 6)), 1);
-  for (let iter = 0; iter < iterations; iter += 1) {
-    let moved = false;
-    const bins = new Map<number, Map<number, string[]>>();
-    for (const idA of ids) {
-      const a = coords.get(idA)!;
-      const rA = radiusById.get(idA) ?? 6;
-      const x = Math.floor(a.x / cell);
-      const y = Math.floor(a.y / cell);
-      for (let col = x - 1; col <= x + 1; col += 1) {
-        const column = bins.get(col);
-        if (!column) continue;
-        for (let row = y - 1; row <= y + 1; row += 1) {
-          const neighbors = column.get(row);
-          if (!neighbors) continue;
-          for (const idB of neighbors) {
-            const b = coords.get(idB)!;
-            const rB = radiusById.get(idB) ?? 6;
-            const minDist = rA + rB;
-            let dx = b.x - a.x;
-            let dy = b.y - a.y;
-            let distSq = dx * dx + dy * dy;
-            if (distSq >= minDist * minDist) continue;
-            moved = true;
-            if (distSq < 1e-6) {
-              const angle = hashSeed(`${idA}:${idB}`) * Math.PI * 2;
-              dx = Math.cos(angle) * 0.1;
-              dy = Math.sin(angle) * 0.1;
-              distSq = dx * dx + dy * dy;
-            }
-            const dist = Math.sqrt(distSq);
-            const push = (minDist - dist) * 0.48;
-            const ux = dx / dist;
-            const uy = dy / dist;
-            a.x -= ux * push;
-            a.y -= uy * push;
-            b.x += ux * push;
-            b.y += uy * push;
-          }
-        }
-      }
-      let column = bins.get(x);
-      if (!column) bins.set(x, column = new Map());
-      const bucket = column.get(y);
-      if (bucket) bucket.push(idA);
-      else column.set(y, [idA]);
-    }
-    if (!moved) break;
-  }
+type Point = { x: number; y: number };
+type Disk = Point & { radius: number };
+const TURN = Math.PI * 2;
+const GOLDEN = Math.PI * (3 - Math.sqrt(5));
+const compareId = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+// One vote per distinct neighbor, even for reciprocal or parallel links.
+// Keep this independent of mastery, notes, guessed document counts and zoom.
+export function rankGalaxyNodes(graph: Graph, mentions: ReadonlyMap<string, number>) {
+  const rank = new Map<string, { degree: number; score: number }>();
+  graph.forEachNode((id) => {
+    const neighbors = graph.neighbors(id);
+    const confirmed = new Set<string>();
+    graph.forEachEdge(id, (_key, edge, from, to) => {
+      if (edge.confirmed) confirmed.add(id === from ? to : from);
+    });
+    const degree = neighbors.length;
+    const count = Math.max(0, mentions.get(id) ?? 0);
+    const score = (degree ? 2 : 0) + Math.log1p(degree + confirmed.size) + Math.min(1.5, 0.45 * Math.log1p(count));
+    rank.set(id, { degree, score });
+  });
+  const ids = graph.nodes().sort((a, b) => {
+    const left = rank.get(a)!;
+    const right = rank.get(b)!;
+    return right.score - left.score || right.degree - left.degree || compareId(a, b);
+  });
+  return { ids, rank };
 }
 
-/**
- * Compute component-aware spatial coordinates for the galaxy graph:
- * 1. Lay out each connected component independently with tuned ForceAtlas2 + anti-overlap relaxation.
- * 2. Pack connected components tightly around the center using collision-free circle packing.
- * 3. Place isolated (degree 0) nodes in neat, source-grouped outer constellation arcs around the core.
- */
+export function selectCoreIds(
+  ranked: readonly string[], groups: Record<string, string>, budget = 24,
+): string[] {
+  // Reserve one place per leading community before spending the free slots.
+  const selected = new Set<string>();
+  const represented = new Set<string>();
+  for (const id of ranked) {
+    if (selected.size >= Math.min(6, budget)) break;
+    if (represented.has(groups[id])) continue;
+    represented.add(groups[id]);
+    selected.add(id);
+  }
+  for (const id of ranked) {
+    if (selected.size >= budget) break;
+    selected.add(id);
+  }
+  return [...selected];
+}
+
+/** Fit the leading regions by tangency, then fill concentric rings in O(n).
+ * The search is bounded even for thousands of disconnected components. */
+function packRegions(radii: number[]): Disk[] {
+  const placed: Disk[] = [];
+  let outer = 0, ring = 0, slots = 0, cursor = 0;
+  for (const radius of radii) {
+    let x = 0, y = 0;
+    if (placed.length > 0 && placed.length < 12) {
+      let cost = Infinity;
+      for (const anchor of placed) {
+        for (let i = 0; i < 24; i++) {
+          const angle = i * TURN / 24;
+          const dist = anchor.radius + radius + 18;
+          const px = anchor.x + Math.cos(angle) * dist;
+          const py = anchor.y + Math.sin(angle) * dist;
+          const candidate = px * px + 1.5 * py * py;
+          if (candidate >= cost || placed.some((p) =>
+            Math.hypot(px - p.x, py - p.y) < radius + p.radius + 17.99)) continue;
+          x = px;
+          y = py;
+          cost = candidate;
+        }
+      }
+      if (!Number.isFinite(cost)) x = outer + radius + 18;
+    } else if (placed.length >= 12) {
+      if (cursor === slots) {
+        ring = outer + radius + 18;
+        slots = Math.max(1, Math.floor(Math.PI / Math.asin((radius + 9) / ring)));
+        cursor = 0;
+      }
+      const angle = GOLDEN + TURN * cursor++ / slots;
+      x = ring * Math.cos(angle);
+      y = ring * Math.sin(angle);
+    }
+    placed.push({ x, y, radius });
+    outer = Math.max(outer, Math.hypot(x, y) + radius);
+  }
+  return placed;
+}
+
+function regionGroups(graph: Graph, ranked: readonly string[], groups: Record<string, string>) {
+  const byRegion = new Map<string, string[]>();
+  const isolated: string[] = [];
+  const ungrouped = new Map<string, string>();
+  for (const id of ranked) {
+    if (!graph.degree(id)) {
+      isolated.push(id);
+      continue;
+    }
+    // A graph with no communities still needs a separate disk per component.
+    if (!groups[id] && !ungrouped.has(id)) {
+      const queue = [id];
+      ungrouped.set(id, id);
+      for (let i = 0; i < queue.length; i++) {
+        graph.forEachNeighbor(queue[i], (n) => {
+          if (!groups[n] && !ungrouped.has(n)) {
+            ungrouped.set(n, id);
+            queue.push(n);
+          }
+        });
+      }
+    }
+    const key = groups[id] || "component:" + ungrouped.get(id);
+    const members = byRegion.get(key);
+    if (members) members.push(id);
+    else byRegion.set(key, [id]);
+  }
+  const regions = [...byRegion.values()].sort((a, b) => b.length - a.length || compareId(a[0], b[0]));
+  isolated.sort((a, b) => compareId(groups[a] || "", groups[b] || ""));
+  return { regions, isolated };
+}
+
+/** Ranked radial shells. A node faces its closest already placed neighbor,
+ * or the other region on a bridge. Only actual edges influence these angles. */
 export function assignComponentAwareGalaxyLayout(
   graph: Graph,
   nodeCommunityId: Record<string, string>,
+  ranked = rankGalaxyNodes(graph, new Map()).ids,
 ): number {
-  const allIds = graph.nodes();
-  if (allIds.length === 0) return 100;
-  if (allIds.length === 1) {
-    graph.setNodeAttribute(allIds[0], "x", 0);
-    graph.setNodeAttribute(allIds[0], "y", 0);
-    return 60;
-  }
-
-  // 1. Discover connected components (degree > 0) vs isolated nodes (degree === 0).
-  const visited = new Set<string>();
-  const connectedComponents: string[][] = [];
-  const isolatedIds: string[] = [];
-
-  for (const id of allIds) {
-    if (visited.has(id)) continue;
-    if (graph.degree(id) === 0) {
-      visited.add(id);
-      isolatedIds.push(id);
-      continue;
-    }
-    const comp: string[] = [];
-    const queue = [id];
-    visited.add(id);
-    for (let cursor = 0; cursor < queue.length; cursor += 1) {
-      const cur = queue[cursor];
-      comp.push(cur);
-      for (const nb of graph.neighbors(cur)) {
-        if (!visited.has(nb)) {
-          visited.add(nb);
-          queue.push(nb);
-        }
-      }
-    }
-    connectedComponents.push(comp);
-  }
-
-  // Largest components sit closest to the origin.
-  connectedComponents.sort((a, b) => b.length - a.length);
-
-  interface PlacedDisk {
-    cx: number;
-    cy: number;
-    radius: number;
-  }
-  const placedDisks: PlacedDisk[] = [];
-  const finalCoords = new Map<string, { x: number; y: number }>();
-
-  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-
-  // Large sets of small components use disjoint annuli. The chord between
-  // consecutive slots is at least the largest diameter in the ring plus padding.
-  let outer = 0;
-  let ringRadius = 0;
-  let slotRadius = 0;
-  let slotCount = 0;
-  let slot = 0;
-  for (const comp of connectedComponents) {
-    const localCoords = new Map<string, { x: number; y: number }>();
-    const radiusById = new Map<string, number>();
-
-    if (comp.length === 2) {
-      localCoords.set(comp[0], { x: -12, y: 0 });
-      localCoords.set(comp[1], { x: 12, y: 0 });
-    } else {
-      const sub = new Graph({ type: "undirected", multi: false });
-
-      // Seed nodes by community sector + golden spiral so FA2 converges cleanly without tangling.
-      const commOrder = new Map<string, number>();
-      for (const id of comp) {
-        const cid = nodeCommunityId[id] || "default";
-        if (!commOrder.has(cid)) commOrder.set(cid, commOrder.size);
-      }
-      const totalComms = Math.max(1, commOrder.size);
-
-      comp.forEach((id, idx) => {
-        const deg = graph.degree(id);
-        const cid = nodeCommunityId[id] || "default";
-        const cIdx = commOrder.get(cid) ?? 0;
-        const sectorAngle = (cIdx / totalComms) * Math.PI * 2;
-        const r = 10 + Math.sqrt(idx + 1) * 11;
-        const theta = sectorAngle + (idx * goldenAngle) * 0.35 + hashSeed(id) * 0.4;
-        sub.addNode(id, {
-          x: Math.cos(theta) * r,
-          y: Math.sin(theta) * r,
-        });
-        radiusById.set(id, 6.2 + Math.min(8, Math.sqrt(deg) * 2.1));
-      });
-
-      for (const source of comp) {
-        graph.forEachNeighbor(source, (target) => {
-          if (source < target) sub.addEdge(source, target);
-        });
-      }
-
-      const iterations = comp.length >= 500 ? 72 : comp.length > 120 ? 130 : comp.length > 35 ? 160 : 180;
-      forceAtlas2.assign(sub, {
-        iterations,
-        settings: {
-          gravity: comp.length <= 14 ? 1.15 : 0.72,
-          scalingRatio: comp.length <= 14 ? 12 : 15 + Math.sqrt(comp.length) * 1.8,
-          barnesHutOptimize: comp.length > 90,
-          strongGravityMode: false,
-          slowDown: 1.5,
-          adjustSizes: false,
-          outboundAttractionDistribution: true,
-        },
-      });
-
-      sub.forEachNode((id, attrs) => {
-        localCoords.set(id, {
-          x: Number.isFinite(attrs.x) ? attrs.x : 0,
-          y: Number.isFinite(attrs.y) ? attrs.y : 0,
-        });
-      });
-
-      relaxNodeOverlaps(localCoords, comp, radiusById, comp.length > 100 ? 8 : 14);
-    }
-
-    // Center component around (0, 0) and compute bounding disk radius.
-    let sumX = 0;
-    let sumY = 0;
-    for (const p of localCoords.values()) {
-      sumX += p.x;
-      sumY += p.y;
-    }
-    const meanX = sumX / comp.length;
-    const meanY = sumY / comp.length;
-    let compRadius = 14;
-    for (const p of localCoords.values()) {
-      p.x -= meanX;
-      p.y -= meanY;
-      const dist = Math.hypot(p.x, p.y) + 9;
-      if (dist > compRadius) compRadius = dist;
-    }
-
-    // Circle-pack this component against already placed disks using an adaptive golden-angle
-    // Fibonacci spiral guaranteed to find a collision-free 2D slot around the core.
-    let cx = 0;
-    let cy = 0;
-    if (connectedComponents.length >= 64 && placedDisks.length) {
-      if (slot === slotCount || compRadius > slotRadius) {
-        slotRadius = compRadius;
-        ringRadius = outer + slotRadius + 16;
-        slotCount = Math.max(1, Math.floor(Math.PI / Math.asin((slotRadius + 8) / ringRadius)));
-        slot = 0;
-      }
-      const angle = slot++ * 2 * Math.PI / slotCount + goldenAngle;
-      cx = Math.cos(angle) * ringRadius;
-      cy = Math.sin(angle) * ringRadius;
-    } else if (placedDisks.length > 0) {
-      const pad = comp.length <= 2 ? 12 : 16;
-      const anchorRadius = placedDisks[0].radius;
-      const radialStep = Math.max(18, Math.min(34, anchorRadius * 0.14));
-      let placed = false;
-      for (let step = 1; step <= 4500; step += 1) {
-        const angle = step * goldenAngle + placedDisks.length * 0.37;
-        const dist = compRadius + pad + Math.sqrt(step) * radialStep;
-        const candX = Math.cos(angle) * dist;
-        const candY = Math.sin(angle) * dist;
-        let collides = false;
-        for (const d of placedDisks) {
-          const minGap = d.radius + compRadius + pad;
-          if (Math.hypot(candX - d.cx, candY - d.cy) < minGap) {
-            collides = true;
-            break;
+  if (!ranked.length) return 100;
+  const { regions, isolated } = regionGroups(graph, ranked, nodeCommunityId);
+  const shellCount = (size: number) => Math.ceil((Math.sqrt(12 * size - 3) - 3) / 6);
+  const disks = packRegions(regions.map((ids) => 24 + 22 * shellCount(ids.length)));
+  const centers = new Map<string, Disk>();
+  regions.forEach((ids, index) => { for (const id of ids) centers.set(id, disks[index]); });
+  const coords = new Map<string, Point>();
+  regions.forEach((ids, index) => {
+    const center = disks[index];
+    coords.set(ids[0], { x: center.x, y: center.y });
+    const phase = hashSeed(ids[0]) * TURN;
+    let first = 1;
+    for (let layer = 1; first < ids.length; layer++) {
+      const shell = ids.slice(first, first + layer * 6);
+      const order = shell.map((id) => {
+        let bearing = phase + (first + hashSeed(id)) * GOLDEN;
+        let best = Infinity;
+        graph.forEachNeighbor(id, (neighbor) => {
+          const target = centers.get(neighbor) !== center ? centers.get(neighbor) : coords.get(neighbor);
+          if (!target) return;
+          const dx = target.x - center.x, dy = target.y - center.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > 0 && d2 < best) {
+            best = d2;
+            bearing = Math.atan2(dy, dx);
           }
-        }
-        if (!collides) {
-          cx = candX;
-          cy = candY;
-          placed = true;
-          break;
-        }
-      }
-      if (!placed) {
-        let maxOuter = anchorRadius;
-        for (const d of placedDisks) {
-          const edge = Math.hypot(d.cx, d.cy) + d.radius;
-          if (edge > maxOuter) maxOuter = edge;
-        }
-        const fallbackAngle = placedDisks.length * goldenAngle;
-        const fallbackDist = maxOuter + compRadius + pad;
-        cx = Math.cos(fallbackAngle) * fallbackDist;
-        cy = Math.sin(fallbackAngle) * fallbackDist;
-      }
+        });
+        return { id, angle: (bearing + TURN) % TURN };
+      }).sort((a, b) => a.angle - b.angle || compareId(a.id, b.id));
+      const step = TURN / order.length;
+      // Rotate the whole shell toward the desired bearings, preserving gaps.
+      let sin = 0, cos = 0;
+      order.forEach(({ angle }, i) => {
+        sin += Math.sin(angle - i * step);
+        cos += Math.cos(angle - i * step);
+      });
+      const origin = Math.atan2(sin, cos);
+      order.forEach(({ id }, i) => {
+        const angle = origin + (i + 0.44 * (hashSeed("a" + id) - 0.5)) * step;
+        const r = 10 + layer * 22 + (hashSeed("r" + id) - 0.5) * 11;
+        coords.set(id, { x: center.x + r * Math.cos(angle), y: center.y + r * Math.sin(angle) });
+      });
+      first += shell.length;
     }
+  });
 
-    // Orient 2-node pairs tangentially around the constellation center for a harmonious orbital look.
-    if (comp.length === 2 && (cx !== 0 || cy !== 0)) {
-      const tangent = Math.atan2(cy, cx) + Math.PI / 2;
-      localCoords.set(comp[0], { x: Math.cos(tangent) * 10, y: Math.sin(tangent) * 10 });
-      localCoords.set(comp[1], { x: -Math.cos(tangent) * 10, y: -Math.sin(tangent) * 10 });
-    }
-
-    outer = Math.max(outer, Math.hypot(cx, cy) + compRadius);
-    placedDisks.push({ cx, cy, radius: compRadius });
-    for (const [id, p] of localCoords.entries()) {
-      finalCoords.set(id, { x: cx + p.x, y: cy + p.y });
-    }
+  let left = Infinity, right = -Infinity, top = -Infinity, bottom = Infinity;
+  for (const p of coords.values()) {
+    left = Math.min(left, p.x);
+    right = Math.max(right, p.x);
+    top = Math.max(top, p.y);
+    bottom = Math.min(bottom, p.y);
   }
-
-  // Re-center connected core so isolated halo orbits symmetrically around (0, 0).
-  let coreRadius = 0;
-  if (finalCoords.size > 0) {
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const p of finalCoords.values()) {
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
-    }
-    const midX = (minX + maxX) / 2;
-    const midY = (minY + maxY) / 2;
-    for (const p of finalCoords.values()) {
-      p.x -= midX;
-      p.y -= midY;
-      const d = Math.hypot(p.x, p.y);
-      if (d > coreRadius) coreRadius = d;
-    }
+  let radius = 0;
+  for (const p of coords.values()) {
+    p.x -= (left + right) / 2;
+    p.y -= (top + bottom) / 2;
+    radius = Math.max(radius, Math.hypot(p.x, p.y));
   }
-
-  // 3. Arrange isolated nodes in tidy, source-grouped outer constellation rings.
-  if (isolatedIds.length > 0) {
-    const groups = new Map<string, string[]>();
-    for (const id of isolatedIds) {
-      const cid = nodeCommunityId[id] || "isolated-unassigned";
-      const list = groups.get(cid) ?? [];
-      list.push(id);
-      groups.set(cid, list);
-    }
-    const sortedGroups = [...groups.entries()].sort((a, b) => b[1].length - a[1].length);
-
-    if (finalCoords.size === 0) {
-      // Graph has ONLY isolated nodes: pack neatly in a sunflower spiral grouped by angle.
-      let cursor = 0;
-      for (const [, members] of sortedGroups) {
-        for (const id of members) {
-          const r = 14 + Math.sqrt(cursor + 1) * 14;
-          const theta = cursor * goldenAngle;
-          finalCoords.set(id, { x: Math.cos(theta) * r, y: Math.sin(theta) * r });
-          cursor += 1;
-        }
-      }
-    } else {
-      // Place grouped isolated nodes in concentric outer arcs around the connected core.
-      let radius = Math.max(coreRadius + 36, 70);
-      let capacity = Math.floor(Math.PI * 2 * radius / 18);
-      let index = 0;
-      for (const [, members] of sortedGroups) {
-        for (const id of members) {
-          if (index >= capacity) {
-            radius += 18;
-            capacity = Math.floor(Math.PI * 2 * radius / 18);
-            index = 0;
-          }
-          const angle = -Math.PI * 0.75 + index++ * Math.PI * 2 / capacity;
-          finalCoords.set(id, { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius });
-        }
-        index += 1;
+  if (!coords.size) {
+    isolated.forEach((id, i) => {
+      const r = Math.sqrt(i) * 14;
+      coords.set(id, { x: r * Math.cos(i * GOLDEN), y: r * Math.sin(i * GOLDEN) });
+    });
+  } else {
+    let i = 0;
+    for (let ring = radius + 38; i < isolated.length; ring += 19) {
+      const count = Math.min(isolated.length - i, Math.floor(TURN * ring / 19));
+      for (let j = 0; j < count; j++) {
+        const angle = j * TURN / count + GOLDEN;
+        coords.set(isolated[i++], { x: ring * Math.cos(angle), y: ring * Math.sin(angle) });
       }
     }
   }
-
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const [id, p] of finalCoords.entries()) {
-    graph.setNodeAttribute(id, "x", p.x);
-    graph.setNodeAttribute(id, "y", p.y);
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
+  for (const [id, point] of coords) {
+    graph.mergeNodeAttributes(id, point);
+    radius = Math.max(radius, Math.abs(point.x), Math.abs(point.y));
   }
-
-  return Number.isFinite(minX) && Number.isFinite(maxX)
-    ? Math.max(24, maxX - minX, maxY - minY)
-    : 100;
+  return Math.max(32, 2 * radius);
 }
 
-/** Only topology crosses the worker boundary. Labels and source text stay on the UI thread. */
+/** Only opaque identities, numeric counts and endpoints cross the worker boundary. */
 export interface LayoutInput {
   ids: string[];
   groups: string[];
-  edges: [string, string][];
+  edges: Uint32Array;
+  confirmed: Uint8Array;
+  mentions: Uint32Array;
+  sources?: string[];
+  domainIds?: string[];
 }
-
 export interface LayoutResult {
   positions: Float64Array;
   span: number;
+  partition?: ConsolidatedCommunityResult;
+  ranking: string[];
+  scores: Float64Array;
+  degrees: Uint32Array;
 }
 
-export function layoutInput(graph: Graph, communities: Record<string, string>): LayoutInput {
-  const ids = graph.nodes();
-  const edges: [string, string][] = [];
-  graph.forEachEdge((_edge, _attrs, from, to) => edges.push([from, to]));
-  return { ids, groups: ids.map((id) => communities[id] ?? ""), edges };
+export function layoutInput(
+  graph: Graph,
+  communities: Record<string, string>,
+  sourceGraphIds?: ReadonlyMap<string, string>,
+  domainIds?: string[],
+): LayoutInput {
+  const ids = graph.nodes().sort(compareId);
+  const indices = new Map(ids.map((id, index) => [id, index]));
+  const edges = new Uint32Array(graph.size * 2);
+  const confirmed = new Uint8Array(graph.size);
+  const mentions = new Uint32Array(ids.length);
+  ids.forEach((id, i) => { mentions[i] = Math.max(0, graph.getNodeAttribute(id, "mentions") ?? 0); });
+  let i = 0;
+  graph.forEachEdge((_edge, attrs, from, to) => {
+    edges[2 * i] = indices.get(from)!;
+    edges[2 * i + 1] = indices.get(to)!;
+    confirmed[i++] = Number(Boolean(attrs.confirmed));
+  });
+  return {
+    ids, groups: ids.map((id) => communities[id] ?? ""), edges, mentions, confirmed,
+    sources: sourceGraphIds && ids.map((id) => sourceGraphIds.get(id) ?? ""), domainIds,
+  };
 }
 
-export function computeLayout({ ids, groups, edges }: LayoutInput): LayoutResult {
-  const graph = new Graph({ type: "directed", multi: false });
+export function computeLayout(input: LayoutInput, fallback = false): LayoutResult {
+  const { ids, groups, edges, confirmed, mentions, sources, domainIds } = input;
+  const graph = new Graph({ type: "undirected", multi: false });
   const communities: Record<string, string> = Object.create(null);
-  ids.forEach((id, index) => {
+  const counts = new Map<string, number>();
+  ids.forEach((id, i) => {
     graph.addNode(id);
-    communities[id] = groups[index];
+    counts.set(id, mentions[i]);
+    communities[id] = groups[i];
   });
-  for (const [from, to] of edges) graph.addEdge(from, to);
-  const span = assignComponentAwareGalaxyLayout(graph, communities);
+  // Stable traversal and one layout edge per pair. Directed identities stay
+  // on the render graph for selection, evidence and path highlighting.
+  const pairs = new Map<number, boolean>();
+  for (let i = 0; i < edges.length; i += 2) {
+    const a = edges[i], b = edges[i + 1];
+    if (a === b) continue;
+    const key = Math.min(a, b) * ids.length + Math.max(a, b);
+    pairs.set(key, Boolean(confirmed[i / 2]) || pairs.get(key) === true);
+  }
+  for (const key of [...pairs.keys()].sort((a, b) => a - b)) {
+    const strong = pairs.get(key);
+    graph.addEdge(ids[Math.floor(key / ids.length)], ids[key % ids.length], {
+      confirmed: strong, weight: strong ? 4 : 1,
+    });
+  }
+  const { ids: ranking, rank } = rankGalaxyNodes(graph, counts);
+  const partition = sources && domainIds ? consolidateGalaxyCommunities(
+    graph,
+    ids.map((id, index) => ({
+      id, label: "", mentions: mentions[index], domainId: groups[index], sourceGraphId: sources[index],
+    })),
+    domainIds.map((id) => ({ id, name: "" })),
+    fallback,
+  ) : undefined;
+  const span = assignComponentAwareGalaxyLayout(graph, partition?.nodeCommunityId ?? communities, ranking);
   const positions = new Float64Array(ids.length * 2);
-  ids.forEach((id, index) => {
+  const scores = new Float64Array(ids.length);
+  const degrees = new Uint32Array(ids.length);
+  ids.forEach((id, i) => {
     const { x, y } = graph.getNodeAttributes(id);
-    positions[2 * index] = x;
-    positions[2 * index + 1] = y;
+    positions[2 * i] = x;
+    positions[2 * i + 1] = y;
+    scores[i] = rank.get(id)!.score;
+    degrees[i] = rank.get(id)!.degree;
   });
-  return { positions, span };
+  return { positions, span, partition, ranking, scores, degrees };
 }
 
 export function applyLayout(graph: Graph, ids: string[], result: LayoutResult): boolean {
@@ -689,8 +591,7 @@ export function applyLayout(graph: Graph, ids: string[], result: LayoutResult): 
       !result.positions.every(Number.isFinite) || ids.length !== graph.order ||
       !ids.every((id) => graph.hasNode(id))) return false;
   ids.forEach((id, index) => {
-    graph.setNodeAttribute(id, "x", result.positions[2 * index]);
-    graph.setNodeAttribute(id, "y", result.positions[2 * index + 1]);
+    graph.mergeNodeAttributes(id, { x: result.positions[2 * index], y: result.positions[2 * index + 1] });
   });
   return true;
 }

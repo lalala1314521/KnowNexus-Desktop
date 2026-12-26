@@ -77,7 +77,12 @@ import {
   layoutInput,
   consolidateGalaxyCommunities,
   shouldUseBackendDomains,
+  selectCoreIds,
 } from "../src/v2/features/galaxy/galaxyLayout.ts";
+import {
+  applySelectionDelta, displayRelations, emptySelection, frameNodes, neighborhood,
+  overviewEdges, pathSelection, replaySelection,
+} from "../src/v2/features/galaxy/galaxyInteraction.ts";
 import {
   cleanHeadingText,
   extractDocumentSections,
@@ -332,4 +337,183 @@ test("large connected layout keeps every node finite with reversed edges and iso
     seen.add([x, y].join());
   }
   assert.equal(seen.size, g.order);
+});
+
+function makeRegions(reverse = false) {
+  const g = new Graph({ type: "directed" });
+  const domains = {}, sources = new Map(), edges = [];
+  const ids = Array.from({ length: 4 * 32 }, (_, i) => String(i));
+  for (const id of reverse ? [...ids].reverse() : ids) {
+    g.addNode(id, { label: "private title", metaText: "private excerpt", mentions: 1 });
+    domains[id] = "d" + Math.floor(Number(id) / 32);
+    sources.set(id, "source-" + domains[id]);
+    if (Number(id) % 32) edges.push([String(Math.floor(Number(id) / 32) * 32), id]);
+  }
+  edges.push(["31", "33"], ["63", "65"], ["95", "97"], ["2", "0"]);
+  for (const [a, b] of reverse ? edges.reverse() : edges) g.addEdge(a, b);
+  const input = layoutInput(g, domains, sources, ["d0", "d1", "d2", "d3"]);
+  return { g, input };
+}
+
+test("galaxy separates connected domains, centers actual hubs and stays stable under query reordering", () => {
+  const { g, input } = makeRegions();
+  assert.equal(JSON.stringify(input).includes("private"), false);
+  const result = computeLayout(structuredClone(input));
+  const reversed = computeLayout(makeRegions(true).input);
+  assert.deepEqual(result.positions, reversed.positions);
+  assert.deepEqual(result.ranking, reversed.ranking);
+  assert.equal(result.partition.communities.length, 4);
+  assert.equal(result.degrees[input.ids.indexOf("0")], 31);
+  assert.ok(applyLayout(g, input.ids, result));
+  const centers = ["0", "32", "64", "96"].map((id) => g.getNodeAttributes(id));
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  for (let i = 0; i < centers.length; i++) {
+    for (let j = 1; j < 32; j++) {
+      const pt = g.getNodeAttributes(String(i * 32 + j));
+      assert.ok(centers.every((c) => c === centers[i] || dist(c, pt) > dist(centers[i], pt)));
+    }
+  }
+  const core = selectCoreIds(result.ranking, result.partition.nodeCommunityId);
+  assert.equal(core.length, 24);
+  assert.deepEqual(new Set(core.slice(0, 4)), new Set(["0", "32", "64", "96"]));
+  assert.deepEqual(selectCoreIds([], {}), []);
+});
+
+test("large layout fallback and worker preserve all identities, isolated nodes never become hubs", () => {
+  const g = new Graph({ type: "directed" });
+  const sources = new Map();
+  for (let i = 0; i < 10000; i++) {
+    const id = String(i);
+    g.addNode(id, { mentions: i < 9000 ? 1 : 500 });
+    sources.set(id, "s" + Math.floor(i / 200));
+    if (i < 9000 && i % 100) g.addEdge(String(i - 1), id);
+  }
+  const input = layoutInput(g, {}, sources, []);
+  for (const fallback of [false, true]) {
+    const result = computeLayout(input, fallback);
+    assert.ok(applyLayout(g, input.ids, result));
+    assert.equal(result.partition.connectedCount, 9000);
+    assert.equal(result.partition.isolatedCount, 1000);
+    assert.equal(result.ranking.length, 10000);
+    assert.ok(result.ranking.slice(0, 9000).every((id) => Number(id) < 9000));
+    assert.equal(new Set(g.nodes().map((id) => {
+      const { x, y } = g.getNodeAttributes(id);
+      return [x, y].join(",");
+    })).size, g.order);
+  }
+});
+
+test("core priority uses independent neighbors and confirmation, without double voting for reverse links", () => {
+  const g = new Graph({ type: "directed" });
+  for (const id of ["a", "b", "c", "d", "e"]) g.addNode(id, { mentions: 1 });
+  g.addEdge("a", "b");
+  g.addEdge("b", "a");
+  g.addEdge("a", "c");
+  g.addEdge("d", "c", { confirmed: true });
+  g.addEdge("d", "e", { confirmed: true });
+  const input = layoutInput(g, {});
+  const result = computeLayout(input);
+  assert.equal(result.ranking[0], "d");
+  assert.equal(result.degrees[input.ids.indexOf("a")], 2);
+  assert.equal(result.degrees[input.ids.indexOf("b")], 1);
+});
+
+test("hover traverses incident edges only and applies the exact selection difference", () => {
+  const g = new Graph({ type: "directed" });
+  for (let i = 0; i < 10000; i++) {
+    g.addNode(String(i));
+    if (i > 0) g.addEdgeWithKey("e" + i, String(i - 1), String(i), {
+      edgeKind: i === 3 ? "undirected" : "directed",
+    });
+  }
+  const visit = g.forEachEdge.bind(g);
+  let scans = 0;
+  g.forEachEdge = (node, cb) => {
+    assert.equal(typeof node, "string", "must not scan all edges");
+    visit(node, (...args) => { scans++; cb(...args); });
+  };
+  const writes = [];
+  const target = {
+    setNodeState: (id, state) => writes.push([id, state.status, state.isHighlighted]),
+    setEdgeState: (id, state) => writes.push([id, state.status]),
+  };
+  const first = neighborhood(g, "1", 1, "all", "1");
+  assert.deepEqual(first.nodes, new Set(["0", "1", "2"]));
+  applySelectionDelta(target, emptySelection(), first);
+  assert.equal(writes.length, 5);
+  writes.length = 0;
+  applySelectionDelta(target, first, neighborhood(g, "1", 1, "all", "1"));
+  assert.equal(writes.length, 0);
+  const second = neighborhood(g, "2", 1, "all", "1");
+  applySelectionDelta(target, first, second);
+  assert.equal(writes.length, 5);
+  assert.ok(writes.some(([id, status, highlight]) => id === "1" && status === "active" && !highlight));
+  assert.deepEqual(neighborhood(g, "1", 2, "directed", null).nodes, new Set(["0", "1", "2"]));
+  assert.equal(neighborhood(g, "1", 2, "all", null).edges.get("e3"), "indirect");
+  assert.ok(scans < 60);
+});
+
+test("replay respects edge filters and removes stale edges after a reverse scrub", () => {
+  const g = new Graph({ type: "directed" });
+  for (const id of ["a", "b", "c"]) g.addNode(id);
+  g.addEdgeWithKey("ab", "a", "b", { edgeKind: "directed" });
+  g.addEdgeWithKey("bc", "b", "c", { edgeKind: "undirected" });
+  const initial = replaySelection(g, null, new Set(["a"]), "a", "all");
+  const all = replaySelection(g, initial, new Set(["a", "b", "c"]), "c", "all");
+  assert.equal(all.edges.size, 2);
+  assert.equal(initial.edges.size, 0);
+  const back = replaySelection(g, all, new Set(["a", "b"]), "b", "all");
+  assert.deepEqual([...back.edges.keys()], ["ab"]);
+  assert.deepEqual([...back.highlighted], ["b"]);
+  assert.deepEqual([...replaySelection(g, null, all.nodes, "c", "undirected").edges.keys()], ["bc"]);
+});
+
+test("an undirected link survives a parallel directed link, a reverse path and a filtered replay", () => {
+  const g = new Graph({ type: "directed", multi: true });
+  for (const id of ["a", "b", "c"]) g.addNode(id);
+  const link = (id, from, to, directed, status = "confirmed") => ({
+    id, from_concept: from, to_concept: to, directed, status,
+  });
+  const links = [
+    link("direct", "a", "b", true), link("either", "a", "b", false),
+    link("reverse", "b", "a", 0), link("other", "c", "a", 1),
+    link("shortcut", "c", "b", 1), link("missing", "x", "b", 1),
+    link("loop", "a", "a", 0), link("bad", "b", "c", 0, "rejected"),
+  ];
+  for (const { directed, links: group } of displayRelations(g, links)) {
+    const first = group[0];
+    g.addEdgeWithKey(first.id, first.from_concept, first.to_concept, {
+      edgeKind: directed ? "directed" : "undirected", linkIds: group.map((l) => l.id),
+    });
+  }
+  assert.equal(g.size, 4);
+  assert.deepEqual([...neighborhood(g, "b", 1, "undirected", null).edges.keys()], ["either"]);
+  const active = replaySelection(g, null, new Set(g.nodes()), "b", "undirected");
+  assert.deepEqual([...active.edges.keys()], ["either"]);
+  const nodes = ["b", "a", "c"];
+  assert.deepEqual([...pathSelection(g, nodes, ["reverse", "other"]).edges.keys()], ["either", "other"]);
+  assert.ok(!pathSelection(g, nodes, []).edges.has("shortcut"));
+  const request = layoutInput(g, {});
+  assert.equal(computeLayout(request).degrees[request.ids.indexOf("a")], 2);
+});
+
+test("overview preserves a real bridge, limits high-degree spokes and keeps the full neighborhood", () => {
+  const g = new Graph({ type: "directed" });
+  g.addNode("hub", { communityId: "left", rank: 0 });
+  for (let i = 1; i <= 10000; i++) {
+    g.addNode(String(i), { communityId: i === 9999 ? "right" : "left", rank: i });
+    g.addEdgeWithKey("e" + i, "hub", String(i), { confirmed: i === 10000 });
+  }
+  assert.deepEqual(overviewEdges(g, new Set(["hub"])), new Set(["e1", "e2", "e10000", "e9999"]));
+  assert.equal(neighborhood(g, "hub", 1, "all", "hub").edges.size, 10000);
+});
+
+test("framing a core includes distant neighbors, tolerates stale IDs and does not overzoom a singleton", () => {
+  const points = new Map([["a", { x: 0.1, y: 0.25 }], ["b", { x: 0.9, y: 0.75 }]]);
+  const frame = frameNodes(["missing", "a", "b"], (id) => points.get(id), 0.16);
+  assert.equal(frame.x, 0.5);
+  assert.equal(frame.y, 0.5);
+  assert.ok(frame.ratio > 0.8 && frame.ratio < 1);
+  assert.equal(frameNodes(["a"], (id) => points.get(id), 0.32).ratio, 0.32);
+  assert.equal(frameNodes(["missing"], (id) => points.get(id), 0.16), null);
 });

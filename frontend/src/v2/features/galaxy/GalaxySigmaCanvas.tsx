@@ -10,10 +10,10 @@ import Graph from "graphology";
 import Sigma, { DEPTHLESS_STYLES } from "sigma";
 import {
   applyLayout,
-  assignComponentAwareGalaxyLayout,
+  computeLayout,
+  selectCoreIds,
   layoutInput,
   type LayoutResult,
-  consolidateGalaxyCommunities,
 } from "./galaxyLayout";
 import { layerBorder } from "@sigma/node-border";
 import { bindWebGLLayer, createColorLayerProgram } from "@sigma/layer-webgl";
@@ -27,11 +27,14 @@ import {
   sdfDiamond,
 } from "sigma/rendering";
 import type {
-  Coordinates,
   LabelAttachmentContent,
   LabelAttachmentContext,
 } from "sigma/types";
 import type { Concept, GalaxyData } from "../../../types";
+import {
+  applySelectionDelta, displayRelations, emptySelection, frameNodes, neighborhood,
+  overviewEdges, pathSelection, replaySelection, type EdgeStatus,
+} from "./galaxyInteraction";
 import { relationTypeLabel } from "../../lib/format";
 import { motionDuration } from "../../lib/motion";
 
@@ -39,7 +42,6 @@ export interface GalaxyCanvasHandle {
   zoomIn: () => void;
   zoomOut: () => void;
   fit: () => void;
-  focus: (conceptId: string) => void;
 }
 
 export interface CommunitySummary {
@@ -49,9 +51,18 @@ export interface CommunitySummary {
   count: number;
   source: "domain" | "louvain" | "isolated";
   isIsolatedGroup?: boolean;
+  representative?: string;
 }
 
 export type ConceptInsightTier = "hub" | "settled" | "collected";
+
+export interface GalaxyPresentation {
+  data: GalaxyData;
+  communities: CommunitySummary[];
+  conceptCommunityMap: Record<string, CommunitySummary>;
+  ranked: string[];
+  simplifiedEdges: boolean;
+}
 
 interface GalaxySigmaCanvasProps {
   data: GalaxyData;
@@ -60,6 +71,9 @@ interface GalaxySigmaCanvasProps {
   edgeKindFilter?: "all" | "directed" | "undirected";
   egoDepth?: 1 | 2;
   timelapseVisibleIds?: Set<string> | null;
+  followReplay?: boolean;
+  scrubbing?: boolean;
+  playing?: boolean;
   timelapseHighlightId?: string | null;
   query: string;
   selectedId: string | null;
@@ -67,10 +81,8 @@ interface GalaxySigmaCanvasProps {
   pathEdgeIds: string[];
   insightTierById?: Record<string, ConceptInsightTier>;
   onSelect: (concept: Concept | null) => void;
-  onCommunitiesChange?: (communities: CommunitySummary[]) => void;
-  onConceptCommunityMapChange?: (
-    map: Record<string, { id: string; label: string; color: string }>,
-  ) => void;
+  onRegionSelect?: (id: string) => void;
+  onPresentation?: (view: GalaxyPresentation) => void;
   onFallbackList?: () => void;
 }
 
@@ -99,30 +111,6 @@ export const EDGE_PALETTE = {
 } as const;
 
 const FONT_FAMILY = 'Inter, "Noto Sans SC", "PingFang SC", system-ui, sans-serif';
-
-const DIRECTED_RELATIONS = new Set([
-  "prerequisite",
-  "causality",
-  "causal",
-  "depends_on",
-  "depends",
-  "supports",
-  "support",
-  "derives",
-  "extends",
-  "part_of",
-  "contains",
-  "precedes",
-  "leads_to",
-  "explains",
-  "example",
-]);
-
-function isDirectedRelation(relationType: string | undefined, directed?: boolean): boolean {
-  if (typeof directed === "boolean") return directed;
-  if (!relationType) return false;
-  return DIRECTED_RELATIONS.has(relationType.toLowerCase());
-}
 
 function escapeXml(raw: string): string {
   return raw
@@ -232,7 +220,6 @@ function resolveZoomLabelProfile(
 }
 
 type NodeStatus = "normal" | "active";
-type EdgeStatus = "normal" | "direct" | "indirect" | "path";
 
 const INSIGHT_TIER_LABELS: Record<ConceptInsightTier, string> = {
   hub: "跨资料枢纽",
@@ -254,7 +241,7 @@ function buildConceptMetaText(
     sourceTag || undefined,
     INSIGHT_TIER_LABELS[tier],
     `${mentions} 次出现`,
-    degree > 0 ? `${degree} 条连线` : undefined,
+    degree > 0 ? `关联 ${degree} 个概念` : undefined,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -309,7 +296,11 @@ interface NodeAttrs {
   borderSize: number;
 }
 
+const layoutCache = new WeakMap<GalaxyData, LayoutResult>();
+
 interface EdgeAttrs {
+  overview?: boolean;
+  confirmed: boolean;
   edgeKind: "directed" | "undirected";
   relationType: string;
   label: string;
@@ -325,6 +316,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       edgeKindFilter = "all",
       egoDepth = 1,
       timelapseVisibleIds = null,
+      followReplay = false,
+      scrubbing = false,
+      playing = false,
       timelapseHighlightId = null,
       query,
       selectedId,
@@ -332,8 +326,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       pathEdgeIds,
       insightTierById,
       onSelect,
-      onCommunitiesChange,
-      onConceptCommunityMapChange,
+      onRegionSelect,
+      onPresentation,
       onFallbackList,
     },
     ref,
@@ -342,10 +336,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
     const clusterOverlayRef = useRef<HTMLDivElement>(null);
     const sigmaRef = useRef<{
       getCamera: Sigma["getCamera"];
-      getNodeDisplayData: Sigma["getNodeDisplayData"];
+      getNormalizationFunction: Sigma["getNormalizationFunction"];
       setNodeState: (node: string, state: Partial<{ status: NodeStatus; isHighlighted: boolean }>) => void;
       setEdgeState: (edge: string, state: Partial<{ status: EdgeStatus }>) => void;
-      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean; isDark: boolean }>) => void;
+      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean; isDark: boolean; fewActive: boolean }>) => void;
       refresh: (opts?: { skipIndexation?: boolean }) => void;
       kill: () => void;
     } | null>(null);
@@ -374,20 +368,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       return m;
     }, [data.concepts]);
 
-    // Build Graphology graph + consolidated communities + component-aware layout.
-    // Depends ONLY on [data] so toggling dark/light theme never re-runs layout or destroys WebGL.
-    const {
-      graph,
-      rawCommunities,
-      minScore,
-      maxScore,
-      rankedScores,
-      connectedNodeCount,
-      minConnectedScore,
-      initialSpan,
-      layoutGroups,
-    } = useMemo(() => {
-      const g = new Graph<NodeAttrs, EdgeAttrs>({ type: "directed", multi: false });
+    const { graph, input, domainNameMap } = useMemo(() => {
+      const g = new Graph<NodeAttrs, EdgeAttrs>({ type: "directed", multi: true });
       const concepts = data.concepts;
       const links = data.links;
       const domains = data.domains;
@@ -432,26 +414,14 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         });
       });
 
-      // Preserve every source relation while drawing one line per ordered pair.
-      const groups = new Map<string, GalaxyData["links"]>();
-      for (const link of links) {
-        if (!g.hasNode(link.from_concept) || !g.hasNode(link.to_concept)) continue;
-        if (link.from_concept === link.to_concept) continue;
-        const key = JSON.stringify([link.from_concept, link.to_concept]);
-        const group = groups.get(key);
-        if (group) group.push(link);
-        else groups.set(key, [link]);
-      }
-      for (const group of groups.values()) {
+      for (const { links: group, directed } of displayRelations(g, links)) {
         const first = group[0];
-        const directed = group.some((l) => isDirectedRelation(
-          l.relation_type, l.directed == null ? undefined : Boolean(l.directed),
-        ));
         const labels = new Set(group.map((link) => {
           const label = relationTypeLabel(link.relation_type || "related");
           return link.status === "confirmed" ? label : label + "（待确认）";
         }));
         g.addEdgeWithKey(first.id, first.from_concept, first.to_concept, {
+          confirmed: group.some((link) => link.status === "confirmed"),
           edgeKind: directed ? "directed" : "undirected",
           relationType: first.relation_type || "related",
           label: [...labels].join(" / "),
@@ -459,174 +429,153 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         });
       }
 
-      // Consolidate communities cleanly (reject singleton-fragmented domains; cluster connected nodes + group isolated by source graph).
-      const consolidated = consolidateGalaxyCommunities(
-        g,
-        concepts.map((c) => ({
-          id: c.id,
-          label: c.canonical_label,
-          domainId: c.domain_id ?? null,
-          sourceGraphId: c.source_graph_id ?? null,
-          sourceGraphTitle: c.source_graph_title ?? null,
-          mentions: c.mention_count ?? 1,
-        })),
-        domains,
+      const input = layoutInput(
+        g, Object.fromEntries(concepts.map((c) => [c.id, c.domain_id ?? ""])),
+        new Map(concepts.map((c) => [c.id, c.source_graph_id ?? ""])),
+        [...domainNameMap.keys()].sort(),
       );
-
-      g.forEachNode((id) => {
-        const cid = consolidated.nodeCommunityId[id] ?? "unassigned";
-        const modIdx = consolidated.nodePaletteIdx[id] ?? 0;
-        g.setNodeAttribute(id, "communityId", cid);
-        g.setNodeAttribute(id, "modularityClass", modIdx);
-        g.setNodeAttribute(id, "color", initialPalette[modIdx % 6]);
-      });
-
-      // Compute importance score (prioritize connected hubs over isolated dust for crisp visual hierarchy)
-      let sMin = Infinity;
-      let sMax = -Infinity;
-      let connCount = 0;
-      let sMinConnected = Infinity;
-      g.forEachNode((id, attrs) => {
-        const deg = g.degree(id);
-        const sc =
-          (deg > 0 ? 3.5 : 0) +
-          deg * 1.65 +
-          Math.log1p(Math.max(0, attrs.mentions)) * 1.4;
-        const tier = resolveDefaultInsightTier();
-        const border = insightBorderSpec(tier, initialDark);
-        g.setNodeAttribute(id, "degree", deg);
-        g.setNodeAttribute(id, "score", sc);
-        g.setNodeAttribute(id, "insightTier", tier);
-        g.setNodeAttribute(id, "statusDotColor", border.dotColor);
-        g.setNodeAttribute(id, "borderColor", border.borderColor);
-        g.setNodeAttribute(id, "borderSize", border.borderSize);
-        g.setNodeAttribute(
-          id,
-          "metaText",
-          buildConceptMetaText(attrs.sourceTag, tier, attrs.mentions, deg),
-        );
-        if (sc < sMin) sMin = sc;
-        if (sc > sMax) sMax = sc;
-        if (deg > 0) {
-          connCount += 1;
-          if (sc < sMinConnected) sMinConnected = sc;
-        }
-      });
-      if (!Number.isFinite(sMin)) sMin = 0;
-      if (!Number.isFinite(sMax) || sMax <= sMin) sMax = sMin + 1;
-      if (!Number.isFinite(sMinConnected)) sMinConnected = sMin;
-
-      // Rank nodes by structural centrality so progressive zoom LOD reveals connected hubs first.
-      const rankedNodeIds = g.nodes().sort((a, b) => {
-        const na = g.getNodeAttributes(a);
-        const nb = g.getNodeAttributes(b);
-        if ((nb.degree > 0 ? 1 : 0) !== (na.degree > 0 ? 1 : 0)) {
-          return nb.degree > 0 ? 1 : -1;
-        }
-        if (nb.score !== na.score) return nb.score - na.score;
-        if (nb.degree !== na.degree) return nb.degree - na.degree;
-        if (nb.mentions !== na.mentions) return nb.mentions - na.mentions;
-        return a.localeCompare(b);
-      });
-      const sortedScores: number[] = new Array(rankedNodeIds.length);
-      rankedNodeIds.forEach((id, rank) => {
-        g.setNodeAttribute(id, "rank", rank);
-        sortedScores[rank] = g.getNodeAttribute(id, "score");
-      });
-
-      const span = g.order < 400 ? assignComponentAwareGalaxyLayout(g, consolidated.nodeCommunityId) : 0;
-
-      return {
-        graph: g,
-        rawCommunities: consolidated.communities,
-        minScore: sMin,
-        maxScore: sMax,
-        rankedScores: sortedScores,
-        connectedNodeCount: connCount,
-        minConnectedScore: sMinConnected,
-        initialSpan: span,
-        layoutGroups: consolidated.nodeCommunityId,
-      };
+      return { graph: g, input, domainNameMap };
     }, [data]);
 
-    const cachedLayout = useRef<{ key: string; result: LayoutResult } | null>(null);
-    const [finished, setFinished] = useState<{ graph: typeof graph; span: number } | null>(null);
-    const graphSpan = initialSpan || (finished?.graph === graph ? finished.span : 0);
+    const tierRef = useRef(insightTierById);
+    tierRef.current = insightTierById;
+    const appearance = useRef<{ dark: boolean; tiers: typeof insightTierById } | null>(null);
+    const [finished, setFinished] = useState<{ graph: typeof graph; result: LayoutResult } | null>(null);
+    const result = finished?.graph === graph ? finished.result : null;
+    const graphSpan = result?.span ?? 0;
 
     useEffect(() => {
-      if (initialSpan) return;
-      const input = layoutInput(graph, layoutGroups);
-      const key = JSON.stringify(input);
-      const cached = cachedLayout.current;
-      if (cached?.key === key && applyLayout(graph, input.ids, cached.result)) {
-        setFinished({ graph, span: cached.result.span });
-        return;
-      }
       let active = true;
       let worker: Worker | undefined;
+      let timeout: number | undefined;
       const stop = () => {
         active = false;
+        window.clearTimeout(timeout);
         worker?.terminate();
+        worker = undefined;
+      };
+      const accept = (next: LayoutResult) => {
+        if (!active || !next?.partition || next.ranking?.length !== graph.order ||
+            next.scores?.length !== graph.order || next.degrees?.length !== graph.order ||
+            !next.scores.every(Number.isFinite) || !applyLayout(graph, input.ids, next)) return false;
+        stop();
+        const partition = next.partition;
+        const core = new Set(selectCoreIds(next.ranking.slice(0, partition.connectedCount), partition.nodeCommunityId));
+        const ranks = new Map(next.ranking.map((id, i) => [id, i]));
+        const indices = new Map(input.ids.map((id, i) => [id, i]));
+        const peak = next.scores[indices.get(next.ranking[0])!] || 1;
+        const isDark = darkRef.current;
+        appearance.current = { dark: isDark, tiers: tierRef.current };
+        graph.updateEachNodeAttributes((id, attrs) => {
+          const tier = tierRef.current?.[id] ?? resolveDefaultInsightTier();
+          const border = insightBorderSpec(tier, isDark);
+          const index = indices.get(id)!;
+          const mod = partition.nodePaletteIdx[id];
+          return {
+            ...attrs,
+            rank: ranks.get(id)!,
+            degree: next.degrees[index],
+            score: graph.order >= 240
+              ? (core.has(id) ? 8 : 0) + next.scores[index] / peak
+              : next.scores[index] + (core.has(id) ? 1.6 : 0),
+            insightTier: tier, borderColor: border.borderColor, borderSize: border.borderSize,
+            statusDotColor: border.dotColor, surfaceColor: isDark ? "#1b1d23" : "#ffffff",
+            metaText: buildConceptMetaText(attrs.sourceTag, tier, attrs.mentions, next.degrees[index]),
+            communityId: partition.nodeCommunityId[id],
+            modularityClass: mod,
+            color: (darkRef.current ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE)[mod % 6],
+          };
+        });
+        if (graph.size >= 1600) {
+          const overview = overviewEdges(graph, core);
+          graph.updateEachEdgeAttributes((key, attrs) => ({ ...attrs, overview: overview.has(key) }));
+        }
+        layoutCache.set(data, next);
+        setFinished({ graph, result: next });
+        return true;
       };
       const fallback = () => {
         if (!active) return;
-        stop();
-        // Older WebViews can block worker URLs. Use the same deterministic layout.
-        setFinished({ graph, span: assignComponentAwareGalaxyLayout(graph, layoutGroups) });
+        if (!accept(computeLayout(input, true))) {
+          stop();
+          setWebglError("星图布局未能完成，请切换至列表视图");
+        }
       };
+      const cached = layoutCache.get(data);
+      if (cached && accept(cached)) return;
       try {
+        if (graph.order < 400 && graph.size < 1600) {
+          if (!accept(computeLayout(input))) fallback();
+          return;
+        }
         worker = new Worker(new URL("./galaxyLayout.worker.ts", import.meta.url), { type: "module" });
         worker.onerror = fallback;
         worker.onmessageerror = fallback;
-        worker.onmessage = ({ data }: MessageEvent<LayoutResult>) => {
-          if (!active) return;
-          if (!applyLayout(graph, input.ids, data)) {
-            fallback();
-            return;
-          }
-          stop();
-          cachedLayout.current = { key, result: data };
-          setFinished({ graph, span: data.span });
+        worker.onmessage = ({ data: next }: MessageEvent<LayoutResult>) => {
+          if (active && !accept(next)) fallback();
         };
+        timeout = window.setTimeout(fallback, 15000);
+        // Keep the input buffers available for a local fallback after a worker failure.
         worker.postMessage(input);
       } catch {
         fallback();
       }
       return stop;
-    }, [graph, initialSpan, layoutGroups]);
+    }, [data, graph, input]);
+
+    const { minScore, maxScore, rankedScores, minConnectedScore, connectedNodeCount } = useMemo(() => {
+      const scores = result?.ranking.map((id) => graph.getNodeAttribute(id, "score")) ?? [];
+      const connected = result?.partition?.connectedCount ?? 0;
+      scores.sort((a, b) => b - a);
+      const low = scores.at(-1) ?? 0;
+      return {
+        minScore: graph.order >= 240 ? 0 : low,
+        maxScore: Math.max(low + 0.01, scores[0] ?? 0),
+        rankedScores: scores,
+        minConnectedScore: scores[connected - 1] ?? low,
+        connectedNodeCount: connected,
+      };
+    }, [graph, result]);
 
     const { communities, conceptCommunityMap } = useMemo(() => {
-      const summaries: CommunitySummary[] = rawCommunities.map((c) => ({
-        id: c.id,
-        label: c.label,
-        color: palette[c.paletteIdx % 6],
-        count: c.count,
-        source: c.source,
-        isIsolatedGroup: c.isIsolatedGroup,
-      }));
-      const communityById = new Map<string, CommunitySummary>();
-      for (const comm of summaries) {
-        communityById.set(comm.id, comm);
+      const partition = result?.partition;
+      const representative = new Map<string, Concept>();
+      for (const id of result?.ranking ?? []) {
+        const c = conceptMap.get(id);
+        const key = partition?.nodeCommunityId[id];
+        if (key && c && !representative.has(key)) representative.set(key, c);
       }
-      const nodeCommunityMap: Record<string, { id: string; label: string; color: string }> = {};
-      graph.forEachNode((id, attrs) => {
-        const comm = communityById.get(attrs.communityId);
-        if (comm) {
-          nodeCommunityMap[id] = { id: comm.id, label: comm.label, color: comm.color };
-        }
+      const summaries: CommunitySummary[] = (partition?.communities ?? []).map((c) => {
+        const anchor = representative.get(c.id);
+        const source = anchor?.source_graph_title;
+        let label = c.label;
+        if (c.source === "domain") label = domainNameMap.get(c.id) ?? label;
+        else if (c.isIsolatedGroup) label = source ? truncateGalaxyLabel(source, 12) + " · 待连线" : "待连线概念";
+        else if (c.id.startsWith("louvain-micro-")) {
+          label = source ? truncateGalaxyLabel(source, 11) + " · 关联片段" : "关联微簇";
+        } else if (anchor) label = truncateGalaxyLabel(anchor.canonical_label, 12) + " 簇";
+        return { id: c.id, label, color: palette[c.paletteIdx % 6], count: c.count,
+          representative: c.source === "domain" && anchor && label !== anchor.canonical_label
+            ? anchor.canonical_label : undefined,
+          source: c.source, isIsolatedGroup: c.isIsolatedGroup };
+      });
+      const byId = new Map(summaries.map((comm) => [comm.id, comm]));
+      const nodeCommunityMap: Record<string, CommunitySummary> = Object.create(null);
+      if (partition) graph.forEachNode((id, attrs) => {
+        const comm = byId.get(attrs.communityId);
+        if (comm) nodeCommunityMap[id] = comm;
       });
       return { communities: summaries, conceptCommunityMap: nodeCommunityMap };
-    }, [rawCommunities, graph, palette]);
+    }, [result, graph, palette, conceptMap, domainNameMap]);
 
     useEffect(() => {
-      onCommunitiesChange?.(communities);
-    }, [communities, onCommunitiesChange]);
+      if (!result?.partition) return;
+      onPresentation?.({
+        data, communities, conceptCommunityMap, simplifiedEdges: graph.size >= 1600,
+        ranked: result.ranking.slice(0, result.partition.connectedCount),
+      });
+    }, [data, result, communities, conceptCommunityMap, onPresentation, graph]);
 
-    useEffect(() => {
-      onConceptCommunityMapChange?.(conceptCommunityMap);
-    }, [conceptCommunityMap, onConceptCommunityMapChange]);
-
-    // Mount Sigma v4 renderer with official depthLayers + GPU WebGL overlay veil + labelAttachment
     useEffect(() => {
       const container = containerRef.current;
       if (!container || !graphSpan) return;
@@ -661,11 +610,14 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       }
 
       // Calibrate delicate jewel-like diamond sizes & gossamer edge thickness to graph span
-      const densityScale = graph.order > 80 ? 0.78 : graph.order > 30 ? 0.94 : 1.15;
-      const nodeSizeMin = graphSpan * 0.0085 * densityScale;
-      const nodeSizeMax = graphSpan * 0.025 * densityScale;
+      const densityScale = graph.order > 500
+        ? Math.max(0.23, 0.72 * Math.sqrt(500 / graph.order))
+        : graph.order > 80 ? 0.78 : graph.order > 30 ? 0.94 : 1.15;
+      const dense = graph.order >= 240;
+      const nodeSizeMin = graphSpan * (dense ? 0.075 / Math.sqrt(graph.order) : 0.0085 * densityScale);
+      const nodeSizeMax = graphSpan * (dense ? 0.009 : 0.025 * densityScale);
       const edgeBaseWidth = graphSpan * 0.0022 * densityScale;
-      const edgeActiveWidth = graphSpan * 0.0046 * densityScale;
+      const edgeActiveWidth = graphSpan * 0.0046 * Math.max(0.5, densityScale);
 
       const createSigma = () =>
         new Sigma(graph, container, {
@@ -677,6 +629,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           },
           customGraphState: {
             hasActiveSubgraph: false,
+            fewActive: false,
+            overview: graph.size >= 1600,
             isDark: darkRef.current,
           },
           primitives: {
@@ -767,8 +721,12 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                 when: (_attributes, { status }, { hasActiveSubgraph }) =>
                   Boolean(hasActiveSubgraph) && status === "active",
                 then: {
-                  labelVisibility: "visible",
+                  labelVisibility: graph.order > 80 ? "auto" : "visible",
                 },
+              },
+              {
+                when: (_attributes, { status }, { fewActive }) => fewActive && status === "active",
+                then: { labelVisibility: "visible" },
               },
               {
                 when: (_attributes, { isHovered, isHighlighted }) =>
@@ -787,6 +745,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                   labelVisibility: "hidden",
                 },
               },
+              // Each depth rule also resets labelDepth. Override it last so all
+              // glyphs share one text buffer even on an idle redraw.
+              { labelDepth: "focusedNodes" },
             ],
             edges: [
               DEPTHLESS_STYLES.edges,
@@ -795,7 +756,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                 path: "straight",
                 parallelPath: "curved",
                 selfLoopPath: "loop",
-                opacity: 0.3,
+                opacity: graph.size > 2000 ? 0.16 : 0.3,
                 size: edgeBaseWidth,
                 color: {
                   attribute: "edgeKind",
@@ -804,13 +765,18 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
               },
               {
                 when: (_attributes, _state, { isDark }) => Boolean(isDark),
-                then: { opacity: 0.36 },
+                then: { opacity: graph.size > 2000 ? 0.2 : 0.36 },
               },
               {
                 matchData: "edgeKind",
                 cases: {
                   directed: { head: "arrow" },
                 },
+              },
+              {
+                when: (attrs, { status }, { overview, hasActiveSubgraph }) =>
+                  status === "normal" && (hasActiveSubgraph || (overview && !attrs.overview)),
+                then: { visibility: "hidden" },
               },
               {
                 matchState: "status",
@@ -834,12 +800,14 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           settings: {
             itemSizesReference: "positions",
             renderLabels: true,
+            hideEdgesOnMove: graph.size >= 4000,
+            hideLabelsOnMove: graph.order >= 1500,
             renderEdgeLabels: graph.size <= 60,
             labelDensity: graph.order <= 36 ? 1.0 : 0.08,
             labelGridCellSize: resolveLabelGridCellSize(graph.order),
             labelRenderedSizeThreshold: graph.order <= 36 ? 0 : 12,
             stagePadding: 68,
-            minCameraRatio: 0.05,
+            minCameraRatio: graph.order > 2000 ? 0.015 : 0.05,
             maxCameraRatio: 4.5,
             allowInvalidContainer: true,
           },
@@ -864,11 +832,19 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       // Sync progressive zoom-tier label density & viewport-calibrated rendered size threshold.
       // At default overview (75%-100%), only core high-degree hubs display labels with wide
       // grid cell spacing; zooming in smoothly relaxes thresholds so nearby labels emerge naturally.
+      const hasRegionLabels = result?.partition?.communities.some((c) =>
+        !c.isIsolatedGroup && !c.id.startsWith("louvain-micro-") && c.count >= 4);
+      let overview = graph.size >= 1600;
       let lastZoomTier = -1;
       let lastAppliedDensity = -1;
       let lastAppliedThreshold = -1;
       const syncZoomLabelProfile = (force = false) => {
         const ratio = instance.getCamera().getState().ratio;
+        const nextOverview = graph.size >= 1600 && ratio >= 0.42;
+        if (nextOverview !== overview) {
+          overview = nextOverview;
+          instance.setGraphState({ overview });
+        }
         const next = resolveZoomLabelProfile({
           nodeCount: graph.order,
           cameraRatio: ratio,
@@ -881,6 +857,11 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           nodeSizeMax,
           scaleSize: (size, r) => instance.scaleSize(size, r),
         });
+        // Domain chips include the leading concept and own their screen space at distance.
+        if (dense && ratio >= 0.42 && hasRegionLabels) {
+          next.tier = -2;
+          next.labelRenderedSizeThreshold = 10000;
+        }
         if (!force && next.tier === lastZoomTier) return;
         lastZoomTier = next.tier;
         if (
@@ -899,43 +880,25 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
 
       // Precompute static cluster anchors once in graph space to keep afterRender allocation-free.
       interface ClusterAnchor {
-        medianX: number;
-        topY: number;
+        centerX: number;
+        centerY: number;
         count: number;
       }
-      const computeClusterAnchors = (
-        visibleFilter: Set<string> | null,
-      ): Map<string, ClusterAnchor> => {
-        const xsByCluster = new Map<string, number[]>();
-        const ysByCluster = new Map<string, number[]>();
-        graph.forEachNode((id, attrs) => {
-          if (visibleFilter && !visibleFilter.has(id)) return;
-          let xs = xsByCluster.get(attrs.communityId);
-          let ys = ysByCluster.get(attrs.communityId);
-          if (!xs || !ys) {
-            xs = [];
-            ys = [];
-            xsByCluster.set(attrs.communityId, xs);
-            ysByCluster.set(attrs.communityId, ys);
-          }
-          xs.push(attrs.x);
-          ys.push(attrs.y);
-        });
+      const computeClusterAnchors = (visible: Set<string> | null) => {
         const anchors = new Map<string, ClusterAnchor>();
-        xsByCluster.forEach((xs, cid) => {
-          const ys = ysByCluster.get(cid);
-          if (!ys || xs.length < 4) return;
-          xs.sort((a, b) => a - b);
-          ys.sort((a, b) => a - b);
-          anchors.set(cid, {
-            medianX: xs[Math.floor(xs.length / 2)],
-            topY: ys[Math.min(ys.length - 1, Math.floor(ys.length * 0.88))],
-            count: xs.length,
-          });
-        });
+        const add = ({ communityId, x, y }: NodeAttrs) => {
+          const entry = anchors.get(communityId);
+          if (entry) {
+            entry.count++;
+            entry.centerX += (x - entry.centerX) / entry.count;
+            entry.centerY += (y - entry.centerY) / entry.count;
+          } else anchors.set(communityId, { centerX: x, centerY: y, count: 1 });
+        };
+        if (visible) {
+          for (const id of visible) if (graph.hasNode(id)) add(graph.getNodeAttributes(id));
+        } else graph.forEachNode((_id, attrs) => add(attrs));
         return anchors;
       };
-
       const staticClusterAnchors = computeClusterAnchors(null);
       let cachedFilterRef: Set<string> | null = null;
       let activeClusterAnchors = staticClusterAnchors;
@@ -1010,6 +973,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         }
 
         placedBoxes.length = 0;
+        const width = host.clientWidth, height = host.clientHeight;
         const targetOpacity = cam.ratio < 0.6 ? "0.82" : "0.96";
         for (let i = 0; i < cachedWatermarks.length; i += 1) {
           const item = cachedWatermarks[i];
@@ -1017,13 +981,14 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           if (!anchor || anchor.count < 4 || cam.ratio < 0.42) {
             if (item.lastOpacity !== "0") {
               item.el.style.opacity = "0";
+              item.el.style.visibility = "hidden";
               item.lastOpacity = "0";
             }
             continue;
           }
-          const vp = instance.graphToViewport({ x: anchor.medianX, y: anchor.topY });
+          const vp = instance.graphToViewport({ x: anchor.centerX, y: anchor.centerY });
           const cx = Math.round(vp.x);
-          const cy = Math.round(vp.y - 26);
+          const cy = Math.round(vp.y - (dense ? 16 : 38));
           const x1 = cx - item.halfW;
           const y1 = cy - item.h;
           const x2 = cx + item.halfW;
@@ -1036,9 +1001,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
               break;
             }
           }
-          if (overlaps) {
+          if (overlaps || x1 < 0 || x2 > width || y1 < 50 || y2 > height) {
             if (item.lastOpacity !== "0") {
               item.el.style.opacity = "0";
+              item.el.style.visibility = "hidden";
               item.lastOpacity = "0";
             }
             continue;
@@ -1051,6 +1017,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           }
           if (item.lastOpacity !== targetOpacity) {
             item.el.style.opacity = targetOpacity;
+            item.el.style.visibility = "visible";
             item.lastOpacity = targetOpacity;
           }
         }
@@ -1071,13 +1038,22 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         onSelectRef.current(null);
       };
 
+      let hoverFrame = 0;
+      let pendingHover: string | null = null;
+      const scheduleHover = (node: string | null) => {
+        pendingHover = node;
+        if (hoverFrame) return;
+        hoverFrame = requestAnimationFrame(() => {
+          hoverFrame = 0;
+          setHoveredId(pendingHover);
+        });
+      };
       const handleEnterNode = ({ node }: { node: string }) => {
-        setHoveredId(node);
+        scheduleHover(node);
         container.style.cursor = "pointer";
       };
-
       const handleLeaveNode = () => {
-        setHoveredId(null);
+        scheduleHover(null);
         container.style.cursor = "grab";
       };
 
@@ -1108,6 +1084,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
 
       return () => {
         canvases.forEach((c) => c.removeEventListener("webglcontextlost", handleContextLost));
+        cancelAnimationFrame(hoverFrame);
+        setHoveredId(null);
         instance.kill();
         sigmaRef.current = null;
         overlayRef.current = null;
@@ -1123,167 +1101,121 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       conceptMap,
     ]);
 
-    // Hot-swap theme colors & knowledge-graph insight rings without destroying WebGL or re-running ForceAtlas2
+    // Keep the renderer and layout alive when a note or theme changes.
     useEffect(() => {
-      graph.forEachNode((id, attrs) => {
-        const nextTier = insightTierById?.[id] ?? resolveDefaultInsightTier();
-        const border = insightBorderSpec(nextTier, dark);
-        const nextColor = palette[attrs.modularityClass % 6];
-        const nextMeta = buildConceptMetaText(attrs.sourceTag, nextTier, attrs.mentions, attrs.degree);
-        if (attrs.insightTier !== nextTier) graph.setNodeAttribute(id, "insightTier", nextTier);
-        if (attrs.color !== nextColor) graph.setNodeAttribute(id, "color", nextColor);
-        if (attrs.surfaceColor !== surface) graph.setNodeAttribute(id, "surfaceColor", surface);
-        if (attrs.borderColor !== border.borderColor) graph.setNodeAttribute(id, "borderColor", border.borderColor);
-        if (attrs.borderSize !== border.borderSize) graph.setNodeAttribute(id, "borderSize", border.borderSize);
-        if (attrs.statusDotColor !== border.dotColor) {
-          graph.setNodeAttribute(id, "statusDotColor", border.dotColor);
-        }
-        if (attrs.metaText !== nextMeta) graph.setNodeAttribute(id, "metaText", nextMeta);
+      if (!graphSpan || (appearance.current?.dark === dark && appearance.current.tiers === insightTierById)) return;
+      appearance.current = { dark, tiers: insightTierById };
+      graph.updateEachNodeAttributes((id, attrs) => {
+        const tier = insightTierById?.[id] ?? resolveDefaultInsightTier();
+        const border = insightBorderSpec(tier, dark);
+        return {
+          ...attrs, insightTier: tier, color: palette[attrs.modularityClass % 6],
+          surfaceColor: surface, borderColor: border.borderColor, borderSize: border.borderSize,
+          statusDotColor: border.dotColor,
+          metaText: buildConceptMetaText(attrs.sourceTag, tier, attrs.mentions, attrs.degree),
+        };
       });
-      const renderer = sigmaRef.current;
-      if (renderer) {
-        renderer.setGraphState({ isDark: dark });
-        renderer.refresh({ skipIndexation: true });
-      }
-    }, [graph, dark, palette, surface, insightTierById]);
+      sigmaRef.current?.setGraphState({ isDark: dark });
+    }, [graph, graphSpan, dark, palette, surface, insightTierById]);
 
-    // Sync declarative GPU node/edge/graph state & overlay veil whenever focus, filter, search, ego, timelapse, or path changes
+    const selection = useRef(emptySelection());
+    const replayFilter = useRef<string | null>(null);
+    useEffect(() => {
+      selection.current = emptySelection();
+      replayFilter.current = null;
+    }, [graph, graphSpan]);
+
+    const focusId = timelapseVisibleIds || pathNodeIds.length ? null : hoveredId || selectedId;
     useEffect(() => {
       const renderer = sigmaRef.current;
       const overlay = overlayRef.current;
       if (!renderer || !overlay) return;
-
       const needle = query.trim().toLowerCase();
-      const hasPath = pathNodeIds.length > 0;
-      const pathNodeSet = new Set(pathNodeIds);
-      const pathEdgeSet = new Set(pathEdgeIds);
-      const focusId = hoveredId || selectedId;
-
-      const hasDomainFilter = domainFilter !== "all";
-      const hasEdgeFilter = edgeKindFilter !== "all";
-      const hasSearch = Boolean(needle);
-      const hasTimelapse = timelapseVisibleIds !== null;
-      const hasActiveSubgraph = Boolean(
-        focusId || hasPath || hasDomainFilter || hasEdgeFilter || hasSearch || hasTimelapse,
-      );
-
-      if (hasTimelapse && timelapseVisibleIds) {
-        graph.forEachNode((n) => {
-          const visible = timelapseVisibleIds.has(n);
-          renderer.setNodeState(n, {
-            status: visible ? "active" : "normal",
-            isHighlighted: Boolean(timelapseHighlightId && n === timelapseHighlightId && visible),
-          });
-        });
-        graph.forEachEdge((edge, attrs, source, target) => {
-          const edgeAllowed = !hasEdgeFilter || attrs.edgeKind === edgeKindFilter;
-          const visible =
-            edgeAllowed && timelapseVisibleIds.has(source) && timelapseVisibleIds.has(target);
-          renderer.setEdgeState(edge, { status: visible ? "direct" : "normal" });
-        });
-      } else if (hasPath) {
-        graph.forEachNode((n) => {
-          const inPath = pathNodeSet.has(n);
-          renderer.setNodeState(n, {
-            status: inPath ? "active" : "normal",
-            isHighlighted: inPath,
-          });
-        });
-        graph.forEachEdge((edge, attrs, source, target) => {
-          const inPath =
-            attrs.linkIds.some((id) => pathEdgeSet.has(id)) ||
-            (pathEdgeSet.size === 0 && pathNodeSet.has(source) && pathNodeSet.has(target));
-          renderer.setEdgeState(edge, { status: inPath ? "path" : "normal" });
-        });
+      const filterEdges = edgeKindFilter !== "all";
+      let next = emptySelection();
+      if (timelapseVisibleIds) {
+        next = replaySelection(graph, replayFilter.current === edgeKindFilter ? selection.current : null,
+          timelapseVisibleIds, timelapseHighlightId, edgeKindFilter);
+      } else if (pathNodeIds.length) {
+        next = pathSelection(graph, pathNodeIds, pathEdgeIds);
       } else if (focusId && graph.hasNode(focusId)) {
-        const hop1 = new Set<string>(graph.neighbors(focusId));
-        const activeSet = new Set<string>([focusId, ...hop1]);
-        if (egoDepth === 2) {
-          for (const n1 of hop1) {
-            for (const n2 of graph.neighbors(n1)) {
-              activeSet.add(n2);
-            }
-          }
-        }
-        graph.forEachNode((n) => {
-          const isActive = activeSet.has(n);
-          renderer.setNodeState(n, {
-            status: isActive ? "active" : "normal",
-            isHighlighted: n === selectedId,
-          });
+        next = neighborhood(graph, focusId, egoDepth, edgeKindFilter, selectedId);
+      } else if (domainFilter !== "all" || needle || filterEdges) {
+        next.active = true;
+        graph.forEachNode((id, attrs) => {
+          if (domainFilter !== "all" && attrs.communityId !== domainFilter) return;
+          if (needle && !(attrs.fullLabel || attrs.label).toLowerCase().includes(needle)) return;
+          if (filterEdges && !graph.someEdge(id, (_e, edge) => edge.edgeKind === edgeKindFilter)) return;
+          next.nodes.add(id);
+          if (needle && next.highlighted.size < 6) next.highlighted.add(id);
         });
-        graph.forEachEdge((edge, attrs, source, target) => {
-          if (hasEdgeFilter && attrs.edgeKind !== edgeKindFilter) {
-            renderer.setEdgeState(edge, { status: "normal" });
-            return;
-          }
-          let status: EdgeStatus = "normal";
-          if (source === focusId || target === focusId) {
-            status = "direct";
-          } else if (activeSet.has(source) && activeSet.has(target)) {
-            status = "indirect";
-          }
-          renderer.setEdgeState(edge, { status });
-        });
-      } else if (hasDomainFilter || hasSearch || hasEdgeFilter) {
-        const activeNodes = new Set<string>();
-        const edgeNodes = new Set<string>();
-        if (hasEdgeFilter) {
-          graph.forEachEdge((_edge, attrs, source, target) => {
-            if (attrs.edgeKind === edgeKindFilter) {
-              edgeNodes.add(source);
-              edgeNodes.add(target);
-            }
-          });
-        }
-        graph.forEachNode((n, attrs) => {
-          const matchDom =
-            !hasDomainFilter ||
-            attrs.communityId === domainFilter ||
-            attrs.domainId === domainFilter;
-          const matchSearch =
-            !hasSearch || (attrs.fullLabel || attrs.label).toLowerCase().includes(needle);
-          const matchEdge = !hasEdgeFilter || edgeNodes.has(n);
-          const isActive = matchDom && matchSearch && matchEdge;
-          if (isActive) activeNodes.add(n);
-          renderer.setNodeState(n, {
-            status: isActive ? "active" : "normal",
-            isHighlighted: hasSearch && isActive,
-          });
-        });
-        graph.forEachEdge((edge, attrs, source, target) => {
-          const edgeMatch = !hasEdgeFilter || attrs.edgeKind === edgeKindFilter;
-          const bothActive = edgeMatch && activeNodes.has(source) && activeNodes.has(target);
-          renderer.setEdgeState(edge, {
-            status: bothActive ? (hasEdgeFilter ? "direct" : "indirect") : "normal",
-          });
-        });
-      } else {
-        graph.forEachNode((n) => {
-          renderer.setNodeState(n, { status: "normal", isHighlighted: false });
-        });
-        graph.forEachEdge((edge) => {
-          renderer.setEdgeState(edge, { status: "normal" });
+        graph.forEachEdge((edge, attrs, from, to) => {
+          if (filterEdges && attrs.edgeKind !== edgeKindFilter) return;
+          if (next.nodes.has(from) && next.nodes.has(to)) next.edges.set(edge, filterEdges ? "direct" : "indirect");
         });
       }
-
-      overlay.setColor(hasActiveSubgraph ? `${background}cc` : `${background}00`);
-      renderer.setGraphState({ hasActiveSubgraph });
+      replayFilter.current = timelapseVisibleIds ? edgeKindFilter : null;
+      const fewActive = next.active && next.nodes.size <= 12;
+      const toggle = selection.current.active !== next.active ||
+        fewActive !== (selection.current.active && selection.current.nodes.size <= 12);
+      applySelectionDelta(renderer, selection.current, next);
+      selection.current = next;
+      overlay.setColor(next.active ? `${background}cc` : `${background}00`);
+      if (toggle) renderer.setGraphState({ hasActiveSubgraph: next.active, fewActive });
     }, [
-      graph,
-      graphSpan,
-      hoveredId,
-      selectedId,
-      domainFilter,
-      edgeKindFilter,
-      egoDepth,
-      timelapseVisibleIds,
-      timelapseHighlightId,
-      query,
-      pathNodeIds,
-      pathEdgeIds,
-      background,
+      graph, graphSpan, focusId, selectedId, domainFilter, edgeKindFilter, egoDepth,
+      timelapseVisibleIds, timelapseHighlightId, query, pathNodeIds, pathEdgeIds, background,
     ]);
+
+    const replayActive = Boolean(timelapseVisibleIds);
+    // Defer framing until the corresponding graph has coordinates. This also
+    // respects deep links and selections made while the worker was still busy.
+    useEffect(() => {
+      const sigma = sigmaRef.current;
+      if (!sigma || !graphSpan) return;
+      const camera = sigma.getCamera();
+      let ids: Iterable<string>;
+      if (replayActive) {
+        if (!followReplay) void camera.reset({ duration: motionDuration(200) });
+        return;
+      }
+      if (pathNodeIds.length) {
+        ids = pathNodeIds;
+      } else if (selectedId && graph.hasNode(selectedId)) {
+        ids = neighborhood(graph, selectedId, egoDepth, edgeKindFilter, selectedId).nodes;
+      } else if (domainFilter !== "all") {
+        ids = graph.filterNodes((_id, attrs) => attrs.communityId === domainFilter);
+      } else {
+        const { x, y, ratio, angle } = camera.getState();
+        if (x !== 0.5 || y !== 0.5 || ratio !== 1 || angle !== 0) {
+          void camera.reset({ duration: motionDuration(280) });
+        }
+        return;
+      }
+      const normalize = sigma.getNormalizationFunction();
+      const frame = frameNodes(ids, (id) => graph.hasNode(id) ? normalize(graph.getNodeAttributes(id)) : undefined,
+        graph.order > 1500 ? 0.16 : 0.32);
+      if (frame) void camera.animate(frame, { duration: motionDuration(360) });
+    }, [graph, graphSpan, selectedId, domainFilter, pathNodeIds, egoDepth, edgeKindFilter,
+      replayActive, followReplay]);
+
+    const lastFollow = useRef(0);
+    useEffect(() => {
+      const sigma = sigmaRef.current;
+      if (!sigma || !graphSpan || scrubbing || !followReplay || !timelapseHighlightId || !graph.hasNode(timelapseHighlightId)) {
+        lastFollow.current = 0;
+        return;
+      }
+      // Give a camera move time to finish even when playback advances every 95 ms.
+      const now = performance.now();
+      if (playing && lastFollow.current && now - lastFollow.current < 500) return;
+      lastFollow.current = now;
+      const point = sigma.getNormalizationFunction()(graph.getNodeAttributes(timelapseHighlightId));
+      void sigma.getCamera().animate(
+        { x: point.x, y: point.y, ratio: 0.36 },
+        { duration: motionDuration(200) },
+      );
+    }, [graph, graphSpan, followReplay, scrubbing, playing, timelapseHighlightId]);
 
     useImperativeHandle(
       ref,
@@ -1296,16 +1228,6 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         },
         fit: () => {
           void sigmaRef.current?.getCamera().reset({ duration: motionDuration(320) });
-        },
-        focus: (conceptId: string) => {
-          const sigma = sigmaRef.current;
-          if (!sigma) return;
-          const pos = sigma.getNodeDisplayData(conceptId) as Coordinates | undefined;
-          if (!pos) return;
-          void sigma.getCamera().animate(
-            { x: pos.x, y: pos.y, ratio: 0.36 },
-            { duration: motionDuration(420) },
-          );
         },
       }),
       [],
@@ -1349,7 +1271,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         </div>
         <div
           ref={clusterOverlayRef}
-          aria-hidden="true"
+          inert={Boolean(selectedId || pathNodeIds.length || timelapseVisibleIds || query.trim())}
+          style={{ opacity: selectedId || pathNodeIds.length || timelapseVisibleIds || query.trim() ? 0 : 1 }}
           className="pointer-events-none absolute inset-0 overflow-hidden"
         >
           {communities
@@ -1359,14 +1282,19 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                 !comm.id.startsWith("louvain-micro-") &&
                 comm.count >= 4,
             )
-            .slice(0, 7)
+            .slice(0, 12)
             .map((comm) => (
-            <span
+            <button
               key={comm.id}
+              type="button"
+              aria-label={`聚焦星域 ${comm.label}，${comm.count} 个概念`}
+              aria-pressed={domainFilter === comm.id}
+              onClick={() => onRegionSelect?.(domainFilter === comm.id ? "all" : comm.id)}
               data-cluster-wm={comm.id}
-              className="reader-serif pointer-events-none select-none absolute left-0 top-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium tracking-wide whitespace-nowrap transition-opacity duration-200"
+              className="reader-serif pointer-events-auto select-none absolute left-0 top-0 inline-flex flex-col items-center px-2.5 py-1 rounded-xl text-xs font-medium tracking-wide whitespace-nowrap transition-opacity duration-200"
               style={{
                 opacity: 0,
+                visibility: "hidden",
                 backgroundColor: dark ? "rgba(22, 24, 30, 0.90)" : "rgba(255, 255, 255, 0.92)",
                 color: dark ? "#f2f3f6" : "#14171f",
                 border: `1px solid ${comm.color}70`,
@@ -1377,12 +1305,15 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                   : "0 3px 10px rgba(17, 20, 26, 0.10)",
               }}
             >
-              <i
-                className="h-2 w-2 rotate-45 shrink-0"
-                style={{ backgroundColor: comm.color }}
-              />
-              <span>{comm.label}</span>
-            </span>
+              <span className="flex items-center gap-1.5">
+                <i className="h-2 w-2 rotate-45 shrink-0" style={{ backgroundColor: comm.color }} />
+                <span className="max-w-32 truncate">{comm.label}</span>
+                <span className="text-[10px] tabular-nums opacity-70">{comm.count}</span>
+              </span>
+              {graph.order >= 240 && comm.representative && (
+                <span className="max-w-36 truncate text-[11px] opacity-80">{comm.representative}</span>
+              )}
+            </button>
           ))}
         </div>
       </div>
