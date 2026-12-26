@@ -26,6 +26,7 @@ import {
 import { api } from "../../../api";
 import type { Concept } from "../../../types";
 import { useConceptDetailQuery, useGalaxyQuery, useSourcesQuery } from "../../api/queries";
+import { GalaxyCuration } from "./GalaxyCuration";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
 import { LiquidGlassDock } from "../../components/tactile";
 import { Badge, type BadgeVariant } from "../../components/ui/Badge";
@@ -1758,7 +1759,7 @@ export default function GalaxyPage() {
                 >
                   <div className="grid grid-cols-3 gap-2 text-center">
                     <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2 py-1.5">
-                      <p className="text-[11px] text-[var(--ink-muted)]">跨资料频次</p>
+                      <p className="text-[11px] text-[var(--ink-muted)]">{selectedConceptInsight.sourceCount != null ? "来源资料" : "提及次数"}</p>
                       <p className="mt-0.5 text-xs font-semibold tabular-nums text-[var(--ink-primary)]">
                         {selectedConceptInsight.sourceCount != null
                           ? `${selectedConceptInsight.sourceCount} 篇`
@@ -1772,7 +1773,7 @@ export default function GalaxyPage() {
                       </p>
                     </div>
                     <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2 py-1.5">
-                      <p className="text-[11px] text-[var(--ink-muted)]">关联连接度</p>
+                      <p className="text-[11px] text-[var(--ink-muted)]">关联数量</p>
                       <p className="mt-0.5 text-xs font-semibold tabular-nums text-[var(--ink-primary)]">
                         {selectedConceptInsight.degree} 条
                       </p>
@@ -1806,6 +1807,10 @@ export default function GalaxyPage() {
                     ) : null}
                   </div>
                 </section>
+
+                {data?.snapshot?.token && (
+                  <GalaxyCuration key={selectedConcept.id} concept={selectedConcept} snapshot={data.snapshot.token} />
+                )}
 
                 {/* 1-Hop / 2-Hop Ego-Cluster Focus Toggle */}
                 {viewMode === "canvas" ? (

@@ -40,6 +40,8 @@ def _base_output(relations=None):
     }
 
 
+# These cases exercise the independent extractor, not the compact evidence-only path.
+@patch.dict(os.environ, {"LLM_CAPABILITY_TIER": "standard"})
 class GraphGenerationRelationCandidatesTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -60,6 +62,12 @@ class GraphGenerationRelationCandidatesTest(unittest.TestCase):
         ):
             fields = generate_graph_fields(SOURCE, llm=object())
         return fields, generator
+
+    def test_compact_does_not_run_independent_extractor(self):
+        with patch.dict(os.environ, {"LLM_CAPABILITY_TIER": "compact"}):
+            fields, generator = self._generate(None)
+        generator.assert_not_called()
+        self.assertEqual(fields["knowledge_contract"]["relation_generation"]["strategy"], "compact_evidence_only")
 
     def test_source_candidates_merge_and_persist_pending_with_exact_quote(self):
         extraction = {
@@ -93,7 +101,8 @@ class GraphGenerationRelationCandidatesTest(unittest.TestCase):
         self.assertEqual(generator.call_args.args[:2], (SOURCE, BASE_NODES))
         self.assertIsNotNone(generator.call_args.kwargs["llm"])
         self.assertEqual(generator.call_args.kwargs["include_source_endpoints"], True)
-        self.assertEqual(generator.call_args.kwargs["require_explicit_type_cue"], False)
+        self.assertIs(generator.call_args.kwargs["require_explicit_type_cue"], True)
+        self.assertIs(generator.call_args.kwargs["strict_direction"], True)
         contract = fields["knowledge_contract"]
         self.assertEqual({edge["relation_type"] for edge in contract["relations"]}, {"prerequisite", "related"})
         self.assertEqual({edge["review_status"] for edge in contract["relations"]}, {"pending"})

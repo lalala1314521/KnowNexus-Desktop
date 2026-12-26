@@ -257,7 +257,7 @@ def list_concept_link_source_evidence(
                       g.title AS graph_title,
                       g.source_id, g.source_version_id,
                       v.version_number,
-                      d.source_name
+                      COALESCE(NULLIF(trim(d.source_name), ''), d.title) AS source_name
                FROM graph_relations r
                JOIN graph_nodes n_from
                  ON n_from.id = r.from_node_id AND n_from.graph_id = r.graph_id

@@ -177,14 +177,19 @@ def _ensure_current_projection(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_projected_links(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE VIEW IF NOT EXISTS galaxy_projected_links AS " + projected_links_sql())
+
+
+def projected_links_sql(*, review: bool = False) -> str:
     """One read-only edge identity per stored link or current graph relation.
 
     Keep the two write models separate. Unscored document relations have no
     synthetic confidence. Their direction is explicit, even for "related".
     """
     symmetric = ", ".join(f"'{name}'" for name in sorted(SYMMETRIC_RELATION_TYPES))
-    conn.execute(
-        f"""CREATE VIEW IF NOT EXISTS galaxy_projected_links AS
+    # Only the review queue may surface rejected document edges for restoration.
+    visible = "" if review else "r.review_status IS NOT 'rejected' AND "
+    return f"""
             SELECT l.id, l.from_concept, l.to_concept, l.relation_type, l.confidence,
                    l.evidence, l.source, l.status, l.created_at,
                    NULL AS graph_id, NULL AS relation_id,
@@ -223,9 +228,8 @@ def _ensure_projected_links(conn: sqlite3.Connection) -> None:
               JOIN graph_nodes b ON b.id = r.to_node_id AND b.graph_id = g.id
               JOIN concepts ca ON ca.id = a.concept_id
               JOIN concepts cb ON cb.id = b.concept_id
-             WHERE r.review_status IS NOT 'rejected' AND a.concept_id <> b.concept_id
+             WHERE {visible}a.concept_id <> b.concept_id
                AND NOT EXISTS (SELECT 1 FROM concept_links l WHERE l.id = 'gr:' || r.id)"""
-    )
 
 
 def _ensure_domain_columns(conn: sqlite3.Connection) -> None:

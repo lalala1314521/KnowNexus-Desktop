@@ -1,5 +1,10 @@
 import type { Achievement, AppUpdateCheckResult, AskFocus, AskReasoningEffort, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelatedSourceItem, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
 
+import type {
+  GalaxyMergePair, GalaxyMergePreview, GalaxyMergeRecord, GalaxyReviewLink, GalaxyReviewStatus,
+  GalaxySnapshotConcept, GalaxySnapshotPage, GalaxySnapshotSourceEvidence,
+} from "./types";
+
 export const SIDECAR_TOKEN_HEADER = "X-KnowNexus-Token";
 
 let apiRoot = "/api/v1";
@@ -578,6 +583,42 @@ export const api = {
       { method: "DELETE" },
     ),
   galaxy: (signal?: AbortSignal) => request<GalaxyData>("/galaxy", { signal }),
+  galaxyReviews: (id: string, snapshot: string, status: GalaxyReviewStatus | "all", offset: number, signal: AbortSignal) =>
+    request<{ items: GalaxyReviewLink[]; total: number }>(
+      `/galaxy/concepts/${encodeURIComponent(id)}/reviews?${new URLSearchParams({
+        snapshot_token: snapshot, status, offset: String(offset), limit: "10",
+      })}`, { signal }),
+  galaxyEvidence: (id: string, snapshot: string, signal: AbortSignal) =>
+    request<GalaxySnapshotSourceEvidence>(
+      `/galaxy/links/${encodeURIComponent(id)}/source-evidence?${new URLSearchParams({ snapshot_token: snapshot })}`,
+      { signal }),
+  reviewGalaxyLink: (edge: GalaxyReviewLink, conceptId: string, snapshot: string, status: GalaxyReviewStatus) =>
+    requestConceptAlignmentReview<{ id: string; status: GalaxyReviewStatus }>(
+      `/galaxy/links/${encodeURIComponent(edge.id)}/review`, {
+        method: "PATCH", signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS), body: JSON.stringify({
+          snapshot_token: snapshot, concept_id: conceptId, expected_status: edge.status, status,
+        }),
+      }),
+  galaxyMergeCandidates: (snapshot: string, query: string, cursor: string | null, signal: AbortSignal) =>
+    request<GalaxySnapshotPage<GalaxySnapshotConcept>>(
+      `/galaxy/search?${new URLSearchParams({ snapshot_token: snapshot, query, limit: "8", ...(cursor ? { cursor } : {}) })}`,
+      { signal }),
+  galaxyMergePreview: (pair: GalaxyMergePair, signal: AbortSignal) =>
+    requestConceptAlignmentReview<GalaxyMergePreview>("/concepts/merge/preview", {
+      method: "POST", body: JSON.stringify(pair), signal: AbortSignal.any([signal, AbortSignal.timeout(API_REQUEST_TIMEOUT_MS)]),
+    }),
+  galaxyMerge: (pair: GalaxyMergePair, token: string) =>
+    requestConceptAlignmentReview<Pick<GalaxyMergeRecord, "merge_id" | "state">>("/concepts/merge", {
+      method: "POST", body: JSON.stringify({ ...pair, preview_token: token }), signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
+    }),
+  galaxyMerges: (id: string, snapshot: string, offset: number, signal: AbortSignal) =>
+    request<{ items: GalaxyMergeRecord[]; has_more: boolean }>(
+      `/galaxy/concepts/${encodeURIComponent(id)}/merges?${new URLSearchParams({
+        snapshot_token: snapshot, offset: String(offset), limit: "10",
+      })}`, { signal }),
+  undoGalaxyMerge: (mergeId: string) =>
+    requestConceptAlignmentReview<Pick<GalaxyMergeRecord, "merge_id" | "state">>(
+      `/concepts/merges/${encodeURIComponent(mergeId)}/undo`, { method: "POST", signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS) }),
   galaxySnapshotTransport,
   galaxyDomainRefresh: (timeoutSeconds = 180, signal?: AbortSignal) => {
     const clampedSec = Math.max(1, Math.min(1800, Math.floor(timeoutSeconds)));

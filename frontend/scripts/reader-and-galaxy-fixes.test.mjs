@@ -1,11 +1,52 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import Graph from "graphology";
+import { canApplyMerge, evidenceLocator, reviewActions, reviewStatus } from "../src/v2/features/galaxy/curationRules.ts";
+import { sourceLocatorHref } from "../src/v2/features/search/searchUtils.ts";
 import {
   inspectReaderVersionState,
   readerIndexState,
   resolveReaderVersion,
 } from "../src/v2/lib/sourceRevision.ts";
+
+test("galaxy evidence preserves the exact version, chunk, zero start and Unicode quote", () => {
+  const item = {
+    locator_status: "exact", source_id: "s#42", source_version_id: "v+1", chunk_id: "c&1",
+    quote: "甲🪐乙", start: 0, end: 3,
+  };
+  const locator = evidenceLocator(item);
+  const href = new URL(sourceLocatorHref(item.source_id, locator), "http://localhost");
+  assert.equal(href.pathname, "/sources/s%2342");
+  assert.deepEqual(Object.fromEntries(href.searchParams), {
+    version_id: "v+1", chunk: "c&1", start: "0", end: "3", snippet: item.quote,
+  });
+  for (const invalid of [{ locator_status: "approximate" }, { source_version_id: "" }, { chunk_id: "" },
+    { start: -1 }, { end: 0 }, { end: Number.NaN }, { quote: "" }]) {
+    assert.equal(evidenceLocator({ ...item, ...invalid }), null);
+  }
+});
+
+test("galaxy merge only enables a ready collision-free preview of the selected ordered pair", () => {
+  const pair = { winner_id: "a", loser_id: "b", snapshot_token: "signed" };
+  const plan = { winner: { id: "a" }, loser: { id: "b" }, ready: true,
+    preview_token: "1".repeat(64), effects: { link_collisions: [] } };
+  assert.equal(canApplyMerge(pair, plan), true);
+  for (const invalid of [{ winner_id: "b" }, { winner_id: "b", loser_id: "a" },
+    { loser_id: "c" }, { snapshot_token: "" }]) {
+    assert.equal(canApplyMerge({ ...pair, ...invalid }, plan), false);
+  }
+  for (const invalid of [{ ready: false }, { preview_token: "old" }, { effects: { link_collisions: [{}] } }]) {
+    assert.equal(canApplyMerge(pair, { ...plan, ...invalid }), false);
+  }
+});
+
+test("rejected links return to review first and unrecognized legacy states remain read-only", () => {
+  assert.deepEqual(reviewActions.rejected, ["pending"]);
+  assert.deepEqual(reviewActions.pending, ["confirmed", "rejected"]);
+  assert.deepEqual(reviewActions.confirmed, ["pending", "rejected"]);
+  for (const status of Object.keys(reviewActions)) assert.equal(reviewStatus(status), status);
+  for (const status of [null, "awaiting-review", "constructor", ""]) assert.equal(reviewStatus(status), null);
+});
 
 test("explicit references and unsaved drafts stay pinned across version refresh", () => {
   const source = { current_version_id: "v2", versions: [{ id: "v3" }, { id: "v2" }] };

@@ -1,4 +1,4 @@
-"""Version-bound, paged read APIs for the knowledge galaxy."""
+"""Version-bound exploration and curation APIs for the knowledge galaxy."""
 
 from typing import Any, Callable
 
@@ -6,9 +6,10 @@ from fastapi import APIRouter, Path, Query
 from fastapi.responses import JSONResponse
 
 from app.memory.repos.galaxy_snapshot_repo import MAX_SIGNED_TOKEN_CHARS, SnapshotConflict
-from app.services import galaxy_snapshot
+from app.services import galaxy_curation, galaxy_snapshot
 from app.web.dependencies import ensure_database
 from app.web.routers.common import ApiError, ok
+from app.web.schemas import GalaxyRelationReview
 
 router = APIRouter(prefix="/galaxy", tags=["galaxy"])
 
@@ -22,6 +23,38 @@ def _read(call: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dic
         raise ApiError("星图对象不存在", status=404) from exc
     except ValueError as exc:
         raise ApiError(f"星图请求参数不合法：{exc}", status=422) from exc
+
+
+@router.get("/concepts/{concept_id}/reviews")
+def get_galaxy_reviews(
+    concept_id: str,
+    snapshot_token: str = Query(..., min_length=1, max_length=MAX_SIGNED_TOKEN_CHARS),
+    status: str = Query("all", pattern="^(all|pending|confirmed|rejected)$"),
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    limit: int = Query(10, ge=1, le=50),
+):
+    ensure_database()
+    return _read(galaxy_curation.review_queue, concept_id, snapshot_token, status, offset, limit)
+
+
+@router.patch("/links/{link_id}/review")
+def review_galaxy_link(link_id: str, payload: GalaxyRelationReview):
+    ensure_database()
+    try:
+        return _read(galaxy_curation.review_link, link_id, **payload.model_dump())
+    except galaxy_curation.ReviewConflict as exc:
+        raise ApiError({"code": "review_conflict", "message": str(exc), "details": {}}, status=409) from exc
+
+
+@router.get("/concepts/{concept_id}/merges")
+def get_galaxy_merges(
+    concept_id: str,
+    snapshot_token: str = Query(..., min_length=1, max_length=MAX_SIGNED_TOKEN_CHARS),
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    limit: int = Query(10, ge=1, le=50),
+):
+    ensure_database()
+    return _read(galaxy_curation.merge_history, concept_id, snapshot_token, offset, limit)
 
 
 @router.get("/overview")

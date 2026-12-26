@@ -445,7 +445,36 @@ export type GalaxyData = {
   domains: Domain[];
   layers?: GalaxyLayer[];
   totals?: { outdated_graph_count?: number };
-  snapshot?: { data_revision: number };
+  snapshot?: { data_revision: number; token?: string };
+};
+
+export type GalaxyReviewStatus = "pending" | "confirmed" | "rejected";
+export type GalaxyReviewLink = Omit<ConceptLink, "status"> & {
+  from_label: string;
+  to_label: string;
+  graph_id: string | null;
+  status: string | null;
+};
+export type GalaxyMergePair = { winner_id: string; loser_id: string; snapshot_token: string };
+export type GalaxyMergePreview = {
+  winner: Pick<GalaxySnapshotConcept, "id" | "canonical_label" | "summary" | "aliases">;
+  loser: GalaxyMergePreview["winner"];
+  ready: boolean;
+  preview_token: string;
+  effects: {
+    graph_node_count: number;
+    graph_relation_count: number;
+    mapped_links: { id: string }[];
+    self_links_to_collapse: { id: string }[];
+    self_link_support_count: number;
+    link_collisions: { link_ids: string[] }[];
+    quiz_question_count: number;
+    alignment_review_count: number;
+  };
+};
+export type GalaxyMergeRecord = {
+  merge_id: string; state: "applied" | "undone"; merged_at: string;
+  winner_id: string; loser_id: string; winner_label: string; loser_label: string;
 };
 
 export type GalaxySnapshotIdentity = {

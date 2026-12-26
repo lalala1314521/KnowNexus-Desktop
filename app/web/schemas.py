@@ -135,15 +135,21 @@ class ConceptLinkStatusUpdate(BaseModel):
     status: str = Field(..., pattern="^(pending|confirmed|rejected)$")
 
 
-class ConceptMergeRequest(BaseModel):
-    winner_id: str
-    loser_id: str
-    preview_token: str = Field(..., min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+class GalaxyRelationReview(BaseModel):
+    snapshot_token: str = Field(..., min_length=1, max_length=4096)
+    concept_id: str = Field(..., min_length=1, max_length=256)
+    expected_status: str = Field(..., pattern="^(pending|confirmed|rejected)$")
+    status: str = Field(..., pattern="^(pending|confirmed|rejected)$")
 
 
 class ConceptMergePreviewRequest(BaseModel):
     winner_id: str
     loser_id: str
+    snapshot_token: str | None = Field(None, min_length=1, max_length=4096)
+
+
+class ConceptMergeRequest(ConceptMergePreviewRequest):
+    preview_token: str = Field(..., min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
 
 
 class ConceptAlignmentReviewResolveRequest(BaseModel):

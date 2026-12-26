@@ -93,7 +93,8 @@ def merge_concepts(payload: ConceptMergeRequest):
     ensure_database()
     try:
         return ok(apply_concept_merge(
-            payload.winner_id, payload.loser_id, payload.preview_token
+            payload.winner_id, payload.loser_id, payload.preview_token,
+            snapshot_token=payload.snapshot_token,
         ))
     except ConceptMergeConflict as exc:
         raise ApiError({"code": exc.code, "message": str(exc), "details": exc.details}, status=409) from exc
@@ -101,8 +102,11 @@ def merge_concepts(payload: ConceptMergeRequest):
 
 @router.post("/concepts/merge/preview")
 def preview_merge_concepts(payload: ConceptMergePreviewRequest):
+    ensure_database()
     try:
-        return ok(preview_concept_merge(payload.winner_id, payload.loser_id))
+        return ok(preview_concept_merge(
+            payload.winner_id, payload.loser_id, snapshot_token=payload.snapshot_token,
+        ))
     except ConceptMergeConflict as exc:
         raise ApiError({"code": exc.code, "message": str(exc), "details": exc.details}, status=409) from exc
 
