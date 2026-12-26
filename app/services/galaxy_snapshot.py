@@ -162,26 +162,20 @@ def open_overview(
 
 def _exploration_links(
     conn: sqlite3.Connection, *, concept_id: str | None = None,
-) -> tuple[list[dict[str, Any]], bool, int]:
+) -> tuple[list[dict[str, Any]], bool]:
     """Keep source relation identities. Only the renderer groups parallel lines."""
     limit = LEGACY_GALAXY_LINK_LIMIT
-    stored = repo.fetch_legacy_links(
+    links = repo.fetch_legacy_links(
         conn, limit=limit + 1, min_confidence=_validate_confidence(None), concept_id=concept_id,
     )
-    if len(stored) > limit:
-        return stored[:limit], True, 0
-    remaining = limit - len(stored)
-    derived = repo.fetch_derived_graph_relation_links(
-        conn, limit=remaining + 1, concept_id=concept_id,
-    )
-    return stored + derived[:remaining], len(derived) > remaining, len(derived)
+    return links[:limit], len(links) > limit
 
 
 @contextmanager
 def exploration_snapshot(concept_id: str | None = None):
     """Read labels, mentions and paths at the same revision as the links."""
     with _read_transaction() as conn:
-        links, truncated, _ = _exploration_links(conn, concept_id=concept_id)
+        links, truncated = _exploration_links(conn, concept_id=concept_id)
         yield conn, links, truncated
 
 
@@ -228,11 +222,11 @@ def legacy_galaxy(
                 if pair:
                     item["source_graph_id"] = pair[0]
                     item["source_graph_title"] = pair[1]
-        links, links_truncated, derived_count = _exploration_links(conn)
+        links, links_truncated = _exploration_links(conn)
         domains = repo.fetch_legacy_domains(conn)
         mastery = {str(item["id"]): item["mastery"] for item in concepts}
         concept_total = int(totals["explorable_concepts"])
-        link_total = int(totals["explorable_links"]) + derived_count
+        link_total = int(totals["explorable_links"])
         domain_total = int(totals["stored_domains"])
         truncated = concepts_truncated or links_truncated
         truncation = {
@@ -492,6 +486,12 @@ def page_links(
         )
 
 
+def _is_symmetric(row: dict[str, Any]) -> bool:
+    if "directed" in row:
+        return not row["directed"]
+    return str(row.get("relation_type") or "related").strip().lower() in repo.SYMMETRIC_RELATION_TYPES
+
+
 def _traversed_link(
     row: dict[str, Any],
     *,
@@ -499,7 +499,7 @@ def _traversed_link(
     to_id: str,
     traversal_direction: str | None = None,
 ) -> dict[str, Any]:
-    symmetric = str(row.get("relation_type") or "related").strip().lower() in repo.SYMMETRIC_RELATION_TYPES
+    symmetric = _is_symmetric(row)
     return {
         **row,
         "stored_from": row["from_concept"],
@@ -564,7 +564,7 @@ def _bounded_bfs(
             examined_edges += 1
             stored_from = str(row["from_concept"])
             stored_to = str(row["to_concept"])
-            symmetric = str(row.get("relation_type") or "related").strip().lower() in repo.SYMMETRIC_RELATION_TYPES
+            symmetric = _is_symmetric(row)
             if stored_from in current:
                 traverse_from, traverse_to = stored_from, stored_to
                 direction = "forward"

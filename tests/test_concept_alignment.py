@@ -220,11 +220,8 @@ class ConceptAlignmentTestCase(ConceptDbTestCase):
         self.assertEqual(repository.list_concept_link_source_evidence(link_id), [])
 
     def test_concept_mentions_include_fixed_source_identity(self):
-        graph = repository.create_graph(
-            title="版本绑定的脉络",
-            graph_type="markdown",
-            source_id="source-fixture",
-            source_version_id="source-version-fixture",
+        source, version, graph = self._create_source_graph(
+            "版本绑定的脉络", "隔离测试中的提及",
         )
         repository.add_node(graph, "证据定位概念", note="隔离测试中的提及")
         align_graph_nodes(graph)
@@ -236,8 +233,8 @@ class ConceptAlignmentTestCase(ConceptDbTestCase):
         self.assertEqual(len(detail["mentions"]), 1)
         mention = detail["mentions"][0]
         self.assertEqual(mention["graph_id"], graph)
-        self.assertEqual(mention["source_id"], "source-fixture")
-        self.assertEqual(mention["source_version_id"], "source-version-fixture")
+        self.assertEqual(mention["source_id"], source["id"])
+        self.assertEqual(mention["source_version_id"], version["id"])
 
     def test_duplicate_labels_align_to_same_concept(self):
         graph_a = repository.create_graph(title="笔记A", graph_type="markdown")

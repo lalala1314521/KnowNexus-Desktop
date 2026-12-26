@@ -468,6 +468,42 @@ class GalaxySnapshotApiContracts(unittest.TestCase):
             409,
         )
 
+    def test_graph_relation_evidence_is_addressable_then_stale_and_hidden(self):
+        self._seed()
+        with closing(self._connect()) as conn:
+            conn.execute("""INSERT INTO source_documents(id,canonical_key,title,source_type)
+                            VALUES('s','test:source','Source','file')""")
+            conn.execute("""INSERT INTO source_versions(id,source_id,version_number,content_hash,parsed_content)
+                            VALUES('v','s',1,'hash','Alpha supports Beta')""")
+            conn.execute("UPDATE source_documents SET current_version_id='v' WHERE id='s'")
+            conn.execute("""INSERT INTO knowledge_graphs(id,title,raw_content,source_id,source_version_id)
+                            VALUES('g','Graph','Alpha supports Beta','s','v')""")
+            conn.execute("""INSERT INTO source_version_chunks
+                            (source_version_id,legacy_chunk_id,graph_id,chunk_index,text,char_start,char_end,locator_status)
+                            VALUES('v','chunk','g',0,'Alpha supports Beta',0,19,'exact')""")
+            conn.execute("""INSERT INTO graph_nodes(id,graph_id,label,concept_id)
+                            VALUES('a','g','Alpha','c-a'), ('b','g','Beta','c-b')""")
+            conn.execute("""INSERT INTO graph_relations
+                            (id,graph_id,from_node_id,to_node_id,relation_type,evidence)
+                            VALUES('r','g','a','b','supports',?)""",
+                         ('[{"quote":"Alpha supports Beta","start":0,"end":19,"valid":true}]',))
+            conn.commit()
+        url = "/api/v1/galaxy/links/gr%3Ar/source-evidence"
+        params = {"snapshot_token": self.client.get("/api/v1/galaxy/overview").json()["data"]["snapshot"]["token"]}
+        response = self.client.get(url, params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        evidence = response.json()["data"]
+        self.assertEqual((evidence["link_id"], evidence["status"]), ("gr:r", "exact"))
+        item, = evidence["items"]
+        self.assertEqual((item["relation_id"], item["source_version_id"], item["quote"]),
+                         ("r", "v", "Alpha supports Beta"))
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE source_documents SET archived_at=CURRENT_TIMESTAMP WHERE id='s'")
+            conn.commit()
+        self._assert_error_envelope(self.client.get(url, params=params), 409)
+        params["snapshot_token"] = self.client.get("/api/v1/galaxy/overview").json()["data"]["snapshot"]["token"]
+        self._assert_error_envelope(self.client.get(url, params=params), 404)
+
     def test_tampered_expired_cross_query_cross_database_and_stale_tokens_return_409(self):
         self._seed()
         overview = self.client.get("/api/v1/galaxy/overview").json()["data"]

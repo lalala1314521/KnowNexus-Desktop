@@ -83,9 +83,165 @@ class ConceptMergeIdentityTests(unittest.TestCase):
                    FROM concept_merges WHERE id = ?""",
                 (merge_id,),
             ).fetchone()
-            return {"concepts": concepts, "aliases": aliases, "merge": tuple(merge)}
+            links = [
+                tuple(row)
+                for row in conn.execute(
+                    """SELECT id, from_concept, to_concept, relation_type, confidence,
+                              evidence, source, status
+                       FROM concept_links ORDER BY id"""
+                )
+            ]
+            link_supports = [
+                tuple(row)
+                for row in conn.execute(
+                    """SELECT link_id, from_graph_id, from_node_id, to_graph_id, to_node_id
+                       FROM concept_link_supports
+                       ORDER BY link_id, from_graph_id, from_node_id, to_graph_id, to_node_id"""
+                )
+            ]
+            return {
+                "concepts": concepts,
+                "aliases": aliases,
+                "links": links,
+                "link_supports": link_supports,
+                "merge": tuple(merge),
+            }
         finally:
             conn.close()
+
+    def _insert_graph_and_node(
+        self, graph_id: str, node_id: str, concept_id: str, label: str
+    ) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO knowledge_graphs (id, title) VALUES (?, ?)",
+                (graph_id, f"Graph {graph_id}"),
+            )
+            conn.execute(
+                """INSERT INTO graph_nodes (id, graph_id, label, concept_id)
+                   VALUES (?, ?, ?, ?)""",
+                (node_id, graph_id, label, concept_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _insert_link(
+        self,
+        link_id: str,
+        from_concept: str,
+        to_concept: str,
+        *,
+        relation_type: str = "related",
+        source: str = "embedding_similarity",
+        status: str = "confirmed",
+    ) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO concept_links
+                   (id, from_concept, to_concept, relation_type, confidence, evidence, source, status)
+                   VALUES (?, ?, ?, ?, 0.9, 'verbatim support', ?, ?)""",
+                (link_id, from_concept, to_concept, relation_type, source, status),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _insert_link_support(
+        self,
+        link_id: str,
+        from_graph_id: str,
+        from_node_id: str,
+        to_graph_id: str,
+        to_node_id: str,
+    ) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO concept_link_supports
+                   (link_id, from_graph_id, from_node_id, to_graph_id, to_node_id)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (link_id, from_graph_id, from_node_id, to_graph_id, to_node_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _delete_link_support(
+        self,
+        link_id: str,
+        from_graph_id: str,
+        from_node_id: str,
+        to_graph_id: str,
+        to_node_id: str,
+    ) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """DELETE FROM concept_link_supports
+                   WHERE link_id = ? AND from_graph_id = ? AND from_node_id = ?
+                     AND to_graph_id = ? AND to_node_id = ?""",
+                (link_id, from_graph_id, from_node_id, to_graph_id, to_node_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _all_link_supports(self) -> list[tuple]:
+        conn = get_connection()
+        try:
+            return [
+                tuple(row)
+                for row in conn.execute(
+                    """SELECT link_id, from_graph_id, from_node_id, to_graph_id, to_node_id
+                       FROM concept_link_supports
+                       ORDER BY link_id, from_graph_id, from_node_id, to_graph_id, to_node_id"""
+                )
+            ]
+        finally:
+            conn.close()
+
+    def _all_links(self) -> list[tuple]:
+        conn = get_connection()
+        try:
+            return [
+                tuple(row)
+                for row in conn.execute(
+                    """SELECT id, from_concept, to_concept, relation_type, confidence,
+                              evidence, source, status
+                       FROM concept_links ORDER BY id"""
+                )
+            ]
+        finally:
+            conn.close()
+
+    def _current_link_ids(self) -> set[str]:
+        conn = get_connection()
+        try:
+            return {
+                str(row["id"])
+                for row in conn.execute("SELECT id FROM galaxy_current_links")
+            }
+        finally:
+            conn.close()
+
+    def _pre_support_legacy_merge(self, winner_id: str, loser_id: str) -> str:
+        original_capture = concept_merge_repo._capture_before
+
+        def capture_without_link_supports(conn, current_winner_id, current_loser_id):
+            snapshot = original_capture(conn, current_winner_id, current_loser_id)
+            snapshot.pop("link_supports", None)
+            snapshot.pop("winner_link_supports", None)
+            return snapshot
+
+        with patch.object(
+            concept_merge_repo,
+            "_capture_before",
+            side_effect=capture_without_link_supports,
+        ):
+            return self._merge(winner_id, loser_id)
 
     def _replace_identity_policy(self, merge_id: str, value) -> None:
         conn = get_connection()
@@ -260,6 +416,204 @@ class ConceptMergeIdentityTests(unittest.TestCase):
                     state_before_rejected_undo,
                 )
                 self.assertIsNone(concept_repo.get_concept(unknown_loser_id))
+
+    def test_self_link_cascade_delete_restores_links_and_supports_on_undo(self):
+        winner_id = concept_repo.create_concept("Winner Concept", summary="Winner")
+        loser_id = concept_repo.create_concept("Loser Concept", summary="Loser")
+        peer_id = concept_repo.create_concept("Peer Concept", summary="Peer")
+        other_id = concept_repo.create_concept("Other Concept", summary="Other")
+
+        self._insert_graph_and_node("g1", "n-win-1", winner_id, "Winner")
+        self._insert_graph_and_node("g2", "n-win-2", winner_id, "Winner")
+        self._insert_graph_and_node("g1", "n-lose-1", loser_id, "Loser")
+        self._insert_graph_and_node("g2", "n-lose-2", loser_id, "Loser")
+        self._insert_graph_and_node("g1", "n-peer-1", peer_id, "Peer")
+        self._insert_graph_and_node("g2", "n-other-1", other_id, "Other")
+
+        self._insert_link("link-self", winner_id, loser_id, relation_type="related")
+        self._insert_link("link-map", loser_id, peer_id, relation_type="depends_on")
+        self._insert_link("link-win", winner_id, other_id, relation_type="supports")
+
+        self._insert_link_support("link-self", "g1", "n-win-1", "g1", "n-lose-1")
+        self._insert_link_support("link-self", "g2", "n-win-2", "g2", "n-lose-2")
+        self._insert_link_support("link-map", "g1", "n-lose-1", "g1", "n-peer-1")
+        self._insert_link_support("link-win", "g2", "n-win-2", "g2", "n-other-1")
+
+        links_before = self._all_links()
+        supports_before = self._all_link_supports()
+        self.assertEqual(
+            self._current_link_ids(),
+            {"link-self", "link-map", "link-win"},
+        )
+
+        preview = concept_merge_repo.preview_concept_merge(winner_id, loser_id)
+        self.assertEqual(preview["effects"]["self_link_support_count"], 2)
+        self.assertEqual(preview["effects"]["link_support_count"], 3)
+
+        applied = concept_merge_repo.apply_concept_merge(
+            winner_id, loser_id, preview["preview_token"]
+        )
+        merge_id = applied["merge_id"]
+
+        # Self-loop deletion cascades its concept_link_supports rows; mapped and
+        # winner links retain their supports.
+        self.assertEqual(
+            [row[0] for row in self._all_links()],
+            ["link-map", "link-win"],
+        )
+        self.assertEqual(
+            self._all_link_supports(),
+            [
+                ("link-map", "g1", "n-lose-1", "g1", "n-peer-1"),
+                ("link-win", "g2", "n-win-2", "g2", "n-other-1"),
+            ],
+        )
+        self.assertNotIn("link-self", self._current_link_ids())
+
+        undone = concept_merge_repo.undo_concept_merge(merge_id)
+        self.assertEqual(undone["state"], "undone")
+        self.assertEqual(self._all_links(), links_before)
+        self.assertEqual(self._all_link_supports(), supports_before)
+        self.assertEqual(
+            self._current_link_ids(),
+            {"link-self", "link-map", "link-win"},
+        )
+
+    def test_preview_token_becomes_stale_when_link_supports_change(self):
+        winner_id = concept_repo.create_concept("Preview Winner", summary="Winner")
+        loser_id = concept_repo.create_concept("Preview Loser", summary="Loser")
+        peer_id = concept_repo.create_concept("Preview Peer", summary="Peer")
+        other_id = concept_repo.create_concept("Preview Other", summary="Other")
+
+        self._insert_link("link-self", winner_id, loser_id, relation_type="related")
+        self._insert_link("link-map", loser_id, peer_id, relation_type="depends_on")
+        self._insert_link("link-win", winner_id, other_id, relation_type="supports")
+
+        cases = (
+            ("self_link_support", "link-self", "g1", "n1", "g1", "n2"),
+            ("mapped_link_support", "link-map", "g1", "n3", "g1", "n4"),
+            ("winner_link_support", "link-win", "g2", "n5", "g2", "n6"),
+        )
+        for label, link_id, fg, fn, tg, tn in cases:
+            with self.subTest(case=label):
+                preview = concept_merge_repo.preview_concept_merge(winner_id, loser_id)
+                self._insert_link_support(link_id, fg, fn, tg, tn)
+                with self.assertRaises(concept_merge_repo.ConceptMergeConflict) as caught:
+                    concept_merge_repo.apply_concept_merge(
+                        winner_id, loser_id, preview["preview_token"]
+                    )
+                self.assertEqual(caught.exception.code, "preview_stale")
+                self.assertIsNotNone(concept_repo.get_concept(loser_id))
+
+    def test_undo_rejects_post_merge_link_support_mutations_without_overwriting(self):
+        # Case 1: adding a new support row to a remapped loser link blocks undo.
+        winner_id = concept_repo.create_concept("Fence Winner 1", summary="Winner")
+        loser_id = concept_repo.create_concept("Fence Loser 1", summary="Loser")
+        peer_id = concept_repo.create_concept("Fence Peer 1", summary="Peer")
+        self._insert_link("link-map-1", loser_id, peer_id, relation_type="depends_on")
+        self._insert_link_support("link-map-1", "g1", "n1", "g1", "n2")
+
+        merge_id = self._merge(winner_id, loser_id)
+        self._insert_link_support("link-map-1", "g2", "n3", "g2", "n4")
+        state_before_rejected_undo = self._merge_snapshot(merge_id)
+
+        with self.assertRaises(concept_merge_repo.ConceptMergeConflict) as caught:
+            concept_merge_repo.undo_concept_merge(merge_id)
+        self.assertEqual(caught.exception.code, "merge_after_state_changed")
+        self.assertEqual(self._merge_snapshot(merge_id), state_before_rejected_undo)
+        self.assertIsNone(concept_repo.get_concept(loser_id))
+        self.assertIn(
+            ("link-map-1", "g2", "n3", "g2", "n4"),
+            self._all_link_supports(),
+        )
+
+        # Case 2: deleting a support row on a remapped link blocks undo.
+        winner2_id = concept_repo.create_concept("Fence Winner 2", summary="Winner")
+        loser2_id = concept_repo.create_concept("Fence Loser 2", summary="Loser")
+        peer2_id = concept_repo.create_concept("Fence Peer 2", summary="Peer")
+        self._insert_link("link-map-2", loser2_id, peer2_id, relation_type="depends_on")
+        self._insert_link_support("link-map-2", "g1", "n10", "g1", "n11")
+
+        merge2_id = self._merge(winner2_id, loser2_id)
+        self._delete_link_support("link-map-2", "g1", "n10", "g1", "n11")
+        state2_before = self._merge_snapshot(merge2_id)
+
+        with self.assertRaises(concept_merge_repo.ConceptMergeConflict) as caught:
+            concept_merge_repo.undo_concept_merge(merge2_id)
+        self.assertEqual(caught.exception.code, "merge_after_state_changed")
+        self.assertEqual(self._merge_snapshot(merge2_id), state2_before)
+        self.assertIsNone(concept_repo.get_concept(loser2_id))
+
+        # Case 3: mutating supports on a surviving winner link blocks undo.
+        winner3_id = concept_repo.create_concept("Fence Winner 3", summary="Winner")
+        loser3_id = concept_repo.create_concept("Fence Loser 3", summary="Loser")
+        other3_id = concept_repo.create_concept("Fence Other 3", summary="Other")
+        self._insert_link("link-win-3", winner3_id, other3_id, relation_type="supports")
+        self._insert_link_support("link-win-3", "g3", "n20", "g3", "n21")
+
+        merge3_id = self._merge(winner3_id, loser3_id)
+        self._insert_link_support("link-win-3", "g4", "n22", "g4", "n23")
+        state3_before = self._merge_snapshot(merge3_id)
+
+        with self.assertRaises(concept_merge_repo.ConceptMergeConflict) as caught:
+            concept_merge_repo.undo_concept_merge(merge3_id)
+        self.assertEqual(caught.exception.code, "merge_after_state_changed")
+        self.assertEqual(self._merge_snapshot(merge3_id), state3_before)
+        self.assertIsNone(concept_repo.get_concept(loser3_id))
+        self.assertIn(
+            ("link-win-3", "g4", "n22", "g4", "n23"),
+            self._all_link_supports(),
+        )
+
+    def test_legacy_snapshot_without_link_supports_remains_undoable(self):
+        winner_id = concept_repo.create_concept("PreSupport Winner", summary="Winner")
+        loser_id = concept_repo.create_concept("PreSupport Loser", summary="Loser")
+        peer_id = concept_repo.create_concept("PreSupport Peer", summary="Peer")
+
+        self._insert_link("link-legacy-self", winner_id, loser_id, relation_type="related")
+        self._insert_link("link-legacy-map", loser_id, peer_id, relation_type="depends_on")
+        self._insert_link_support("link-legacy-self", "g1", "n1", "g1", "n2")
+        self._insert_link_support("link-legacy-map", "g1", "n2", "g1", "n3")
+
+        merge_id = self._pre_support_legacy_merge(winner_id, loser_id)
+
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT before_snapshot_json, after_sha256 FROM concept_merges WHERE id = ?",
+                (merge_id,),
+            ).fetchone()
+            stored = json.loads(row["before_snapshot_json"])
+            self.assertNotIn("link_supports", stored)
+            self.assertNotIn("winner_link_supports", stored)
+            snapshot = {key: value for key, value in stored.items() if key != "apply_metadata"}
+            created_alias_id = (stored.get("apply_metadata") or {}).get(
+                "created_canonical_alias_id"
+            )
+            legacy_after = concept_merge_repo._capture_after(
+                conn, snapshot, created_alias_id
+            )
+            self.assertNotIn("link_supports", legacy_after)
+            self.assertNotIn("winner_link_supports", legacy_after)
+            self.assertEqual(
+                concept_merge_repo._stable_sha(legacy_after),
+                row["after_sha256"],
+            )
+        finally:
+            conn.close()
+
+        undone = concept_merge_repo.undo_concept_merge(merge_id)
+        self.assertEqual(undone["state"], "undone")
+        self.assertIsNotNone(concept_repo.get_concept(loser_id))
+        self.assertEqual(
+            [row[0] for row in self._all_links()],
+            ["link-legacy-map", "link-legacy-self"],
+        )
+        # Existing mapped support stays intact; legacy snapshot had no self-link support saved.
+        self.assertEqual(
+            self._all_link_supports(),
+            [("link-legacy-map", "g1", "n2", "g1", "n3")],
+        )
 
 
 if not ISOLATION_READY:

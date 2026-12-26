@@ -1136,7 +1136,15 @@ print(json.dumps({"ids":[x["id"] for x in result["items"]], "db_uuid":result["sn
         snapshot = self.service.open_overview(self.db_path)["snapshot"]
         focus = self.service.focus_concept(snapshot["token"], "c-alpha", database_path=self.db_path)
         self.assertEqual([item["id"] for item in focus["concepts"]], ["c-beta"])
-        self.assertEqual([item["id"] for item in focus["links"]], ["link-1"])
+        expected = ["gr:relation-1", *(f"gr:relation-repeat-{i:02d}" for i in range(4)), "link-1"]
+        self.assertEqual([item["id"] for item in focus["links"]], expected)
+        exact = self.service.link_source_evidence(
+            snapshot["token"], "gr:relation-repeat-02", database_path=self.db_path,
+        )
+        self.assertEqual(exact["status"], "exact")
+        self.assertEqual(exact["coverage"]["candidates_scanned"], 1)
+        self.assertEqual(len(exact["items"]), 2)
+        self.assertEqual({item["relation_id"] for item in exact["items"]}, {"relation-repeat-02"})
         traced_statements = []
         original_get_connection = self.service.get_connection
 
@@ -1213,6 +1221,17 @@ print(json.dumps({"ids":[x["id"] for x in result["items"]], "db_uuid":result["sn
             {key: after_reads[key] for key in ("data", "semantic", "input")},
         )
 
+        # The other four parallel rows still have valid evidence. Never borrow it.
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE graph_relations SET evidence='broken' WHERE id='relation-repeat-02'")
+            conn.commit()
+        next_token = self.service.open_overview(self.db_path)["snapshot"]["token"]
+        isolated = self.service.link_source_evidence(next_token, "gr:relation-repeat-02", database_path=self.db_path)
+        self.assertEqual(isolated["status"], "no_exact_evidence")
+        self.assertEqual(isolated["coverage"]["candidates_scanned"], 1)
+        self.assertEqual(self.service.link_source_evidence(next_token, "gr:relation-1", database_path=self.db_path)
+                         ["status"], "exact")
+
         with closing(self._connect()) as conn:
             conn.execute(
                 "UPDATE source_version_chunks SET char_start=0.5 WHERE legacy_chunk_id='chunk-1'"
@@ -1239,6 +1258,145 @@ print(json.dumps({"ids":[x["id"] for x in result["items"]], "db_uuid":result["sn
         self.assertIs(incomplete["coverage"]["candidate_scan_truncated"], True)
         self.assertIs(incomplete["coverage"]["truncated"], True)
         self.assertIs(incomplete["coverage"]["complete"], False)
+
+    def test_projected_graph_edges_share_paging_counts_direction_and_review_visibility(self):
+        with closing(self._connect()) as conn:
+            conn.execute("INSERT INTO knowledge_graphs(id,title) VALUES('g','Graph')")
+            for name in ("a", "b", "c"):
+                self._insert_concept(conn, name, name.upper())
+                conn.execute("INSERT INTO graph_nodes(id, graph_id, label, concept_id) VALUES(?, 'g', ?, ?)",
+                             ("n" + name, name.upper(), name))
+            conn.executemany(
+                """INSERT INTO graph_relations
+                   (id,graph_id,from_node_id,to_node_id,relation_type,directed,review_status)
+                   VALUES(?,'g',?,?,?,?,?)""",
+                [("ab", "na", "nb", "related", 1, "confirmed"),
+                 ("bc", "nb", "nc", "supports", 0, "pending"),
+                 ("ac", "na", "nc", "related", 0, "rejected")],
+            )
+            conn.commit()
+
+        legacy = self.service.legacy_galaxy(self.db_path)
+        token = legacy["snapshot"]["token"]
+        self.assertEqual(legacy["coverage"]["links_total"], 2)
+        self.assertEqual(legacy["totals"]["explorable_links"], 2)
+        self.assertEqual(legacy["totals"]["stored_links"], 0)
+        self.assertEqual([row["id"] for row in legacy["links"]], ["gr:ab", "gr:bc"])
+        first = self.service.page_links(token, limit=1, min_confidence=1, database_path=self.db_path)
+        second = self.service.page_links(token, limit=1, min_confidence=1, cursor=first["next_cursor"],
+                                         database_path=self.db_path)
+        self.assertEqual([row["id"] for row in first["items"] + second["items"]], ["gr:ab", "gr:bc"])
+        self.assertIsNone(first["items"][0]["confidence"])
+        self.assertIs(first["items"][0]["directed"], True)
+        self.assertIs(second["items"][0]["directed"], False)
+        detail = self.service.concept_detail(token, "b", database_path=self.db_path)
+        self.assertEqual(detail["coverage"]["links_total"], 2)
+        self.assertEqual({row["id"] for row in detail["links"]}, {"gr:ab", "gr:bc"})
+        self.assertEqual(self.service.find_path(token, "b", "a", database_path=self.db_path)
+                         ["coverage"]["state"], "unreachable")
+        self.assertEqual(self.service.find_path(token, "c", "b", database_path=self.db_path)
+                         ["relations"][0]["traversal_direction"], "reverse_symmetric")
+        self.assertEqual(self.service.find_path(token, "c", "b", include_pending=False,
+                                               database_path=self.db_path)["coverage"]["state"], "unreachable")
+        self.assertEqual(self.service.link_source_evidence(token, "gr:ab", database_path=self.db_path)
+                         ["status"], "no_exact_evidence")
+        with self.assertRaises(self.service.GalaxyResourceNotFound):
+            self.service.link_source_evidence(token, "gr:ac", database_path=self.db_path)
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE graph_relations SET review_status='rejected' WHERE id='ab'")
+            conn.commit()
+        with self.assertRaises(self.repo.SnapshotConflict):
+            self.service.page_links(token, database_path=self.db_path)
+        self.assertEqual([r["id"] for r in self.service.legacy_galaxy(self.db_path)["links"]], ["gr:bc"])
+
+    def test_version_switch_hides_old_graph_even_when_both_concepts_still_exist(self):
+        with closing(self._connect()) as conn:
+            conn.execute("""INSERT INTO source_documents(id, canonical_key, title, source_type)
+                            VALUES('src', 'test:p3', 'Source', 'file')""")
+            for i in (1, 2):
+                conn.execute("""INSERT INTO source_versions(id,source_id,version_number,content_hash,parsed_content)
+                                VALUES(?,'src',?,?,?)""", (f"v{i}", i, f"hash{i}", f"text{i}"))
+                conn.execute("""INSERT INTO knowledge_graphs(id,title,raw_content,source_id,source_version_id)
+                                VALUES(?,'Graph',?,'src',?)""", (f"g{i}", f"text{i}", f"v{i}"))
+                for name in ("a", "b"):
+                    if i == 1:
+                        self._insert_concept(conn, name, name.upper())
+                    conn.execute("INSERT INTO graph_nodes(id,graph_id,label,concept_id) VALUES(?,?,?,?)",
+                                 (f"{name}{i}", f"g{i}", name.upper(), name))
+                conn.execute("""INSERT INTO graph_relations(id,graph_id,from_node_id,to_node_id,relation_type)
+                                VALUES(?,?,?,?,'supports')""", (f"r{i}", f"g{i}", f"a{i}", f"b{i}"))
+            conn.execute("UPDATE source_documents SET current_version_id='v1' WHERE id='src'")
+            conn.commit()
+        for change, before_ids, after_ids in (
+            ("UPDATE source_documents SET current_version_id='v2'", ["gr:r1"], ["gr:r2"]),
+            ("UPDATE source_documents SET archived_at=CURRENT_TIMESTAMP", ["gr:r2"], []),
+            ("UPDATE source_documents SET archived_at=NULL", [], ["gr:r2"]),
+            ("UPDATE knowledge_graphs SET archived_at=CURRENT_TIMESTAMP WHERE id='g2'", ["gr:r2"], []),
+            ("UPDATE knowledge_graphs SET archived_at=NULL WHERE id='g2'", [], ["gr:r2"]),
+            ("UPDATE source_documents SET deleted_at=CURRENT_TIMESTAMP", ["gr:r2"], []),
+        ):
+            with self.subTest(change=change):
+                old = self.service.legacy_galaxy(self.db_path)
+                self.assertEqual([row["id"] for row in old["links"]], before_ids)
+                with closing(self._connect()) as conn:
+                    conn.execute(change)
+                    conn.commit()
+                with self.assertRaises(self.repo.SnapshotConflict):
+                    self.service.link_source_evidence(old["snapshot"]["token"], "gr:r1", database_path=self.db_path)
+                new = self.service.open_overview(self.db_path)
+                for key in ("data_revision", "semantic_revision", "domain_input_revision"):
+                    self.assertGreater(new["snapshot"][key], old["snapshot"][key])
+                token = new["snapshot"]["token"]
+                page = self.service.page_links(token, database_path=self.db_path)
+                self.assertEqual([row["id"] for row in page["items"]], after_ids)
+                with self.assertRaises(self.service.GalaxyResourceNotFound):
+                    self.service.link_source_evidence(token, "gr:r1", database_path=self.db_path)
+        with closing(self._connect()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM graph_relations").fetchone()[0], 2)
+
+        from app.memory.repos import concept_repo, source_repo
+
+        self.assertEqual(source_repo.purge_deleted_sources(source_id="src"), 1)
+        purged = self.service.legacy_galaxy(self.db_path)
+        self.assertEqual(purged["links"], [])
+        self.assertEqual(purged["totals"]["explorable_concepts"], 0)
+        with closing(self._connect()) as conn:
+            self.assertEqual(concept_repo.list_concept_mentions("a", conn=conn), [])
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM knowledge_graphs WHERE source_detached_at IS NOT NULL"
+            ).fetchone()[0], 2)
+
+    def test_projection_upgrade_hides_detached_graph_and_inherits_legacy_chapter_visibility(self):
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DROP VIEW galaxy_current_graphs")
+            conn.execute("CREATE VIEW galaxy_current_graphs AS SELECT * FROM knowledge_graphs WHERE archived_at IS NULL")
+            conn.execute("INSERT INTO knowledge_graphs(id,title) VALUES('root','Root')")
+            conn.execute("""INSERT INTO knowledge_graphs(id,title,source_type,parent_graph_id)
+                            VALUES('child','Chapter','long_text','root'),
+                                  ('grandchild','Subchapter','long_text','child')""")
+            conn.execute("""INSERT INTO knowledge_graphs(id,title,source_detached_at)
+                            VALUES('purged','Retained outline',CURRENT_TIMESTAMP)""")
+            previous = self.repo.create_snapshot(conn)
+            self.repo.ensure_schema(conn)
+            with self.assertRaises(self.repo.SnapshotConflict):
+                self.repo.verify_snapshot(conn, previous["token"])
+            upgraded = self.repo.create_snapshot(conn)
+            self.repo.ensure_schema(conn)
+            self.repo.verify_snapshot(conn, upgraded["token"])
+
+            def visible():
+                return {row["id"] for row in conn.execute("SELECT id FROM galaxy_current_graphs")}
+
+            self.assertEqual(visible(), {"root", "child", "grandchild"})
+            conn.execute("UPDATE knowledge_graphs SET deleted_at=CURRENT_TIMESTAMP WHERE id='root'")
+            self.assertEqual(visible(), set())
+            with self.assertRaises(self.repo.SnapshotConflict):
+                self.repo.verify_snapshot(conn, upgraded["token"])
+            conn.execute("UPDATE knowledge_graphs SET deleted_at=NULL WHERE id='root'")
+            self.assertEqual(visible(), {"root", "child", "grandchild"})
+            conn.execute("UPDATE knowledge_graphs SET parent_graph_id='grandchild' WHERE id='child'")
+            self.assertEqual(visible(), {"root"})
 
     def test_missing_snapshot_resources_and_bad_budgets_fail_closed(self):
         snapshot = self.service.open_overview(self.db_path)["snapshot"]

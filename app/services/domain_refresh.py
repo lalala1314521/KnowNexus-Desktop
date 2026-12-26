@@ -40,25 +40,29 @@ def capture_domain_input(database_path: str | Path) -> DomainInputSnapshot:
 
 
 def compute_domain_plan(snapshot: DomainInputSnapshot) -> DomainRefreshPlan:
-    """Pure deterministic 24-round in-place, unweighted label propagation."""
+    """Pure deterministic 24-round in-place, quality-weighted label propagation."""
     repo._validate_snapshot(snapshot)
     concept_by_id = {item.id: item for item in snapshot.concepts}
     concept_ids = sorted(concept_by_id)
-    adjacency: dict[str, set[str]] = {concept_id: set() for concept_id in concept_ids}
+    adjacency: dict[str, dict[str, int]] = {concept_id: {} for concept_id in concept_ids}
     for link in snapshot.links:
         if link.from_concept not in adjacency or link.to_concept not in adjacency:
             raise DomainRefreshPlanInvalid("captured link references a non-eligible concept")
-        adjacency[link.from_concept].add(link.to_concept)
-        adjacency[link.to_concept].add(link.from_concept)
+        # Parallel edges and reverse duplicates are one vote per neighbor.
+        # A repeated extraction must never outweigh an explicit confirmation.
+        a, b = link.from_concept, link.to_concept
+        if a != b and link.weight > adjacency[a].get(b, 0):
+            adjacency[a][b] = adjacency[b][a] = link.weight
 
     labels = {concept_id: concept_id for concept_id in concept_ids}
     for _ in range(24):
         changed = False
         for concept_id in concept_ids:
-            neighbor_labels = [labels[neighbor] for neighbor in sorted(adjacency[concept_id])]
-            if not neighbor_labels:
+            if not adjacency[concept_id]:
                 continue
-            counts = Counter(neighbor_labels)
+            counts: Counter[str] = Counter()
+            for neighbor, weight in adjacency[concept_id].items():
+                counts[labels[neighbor]] += weight
             largest = max(counts.values())
             chosen = min(label for label, count in counts.items() if count == largest)
             if labels[concept_id] != chosen:
@@ -79,7 +83,7 @@ def compute_domain_plan(snapshot: DomainInputSnapshot) -> DomainRefreshPlan:
         representative = min(
             members,
             key=lambda concept_id: (
-                -len(adjacency[concept_id]),
+                -sum(adjacency[concept_id].values()),
                 -int(concept_by_id[concept_id].mention_count),
                 concept_id,
             ),

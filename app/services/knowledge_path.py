@@ -46,7 +46,10 @@ def _path_ids(start_id: str, end_id: str, max_depth: int, links: list[dict], tru
     for link in links:
         source, target = link["from_concept"], link["to_concept"]
         adjacency.setdefault(source, []).append((target, link))
-        if link.get("directed") is False or (link.get("relation_type") or "related").lower() in symmetric:
+        directed = link.get("directed")
+        if directed is None:
+            directed = (link.get("relation_type") or "related").lower() not in symmetric
+        if not directed:
             adjacency.setdefault(target, []).append((source, link))
     queue = deque([(start_id, [start_id], [])])
     visited = {start_id}

@@ -19,6 +19,7 @@ from typing import Any
 
 
 SNAPSHOT_TTL_SECONDS = 300
+_TOKEN_VERSION = 2  # v1 cursors enumerate stored links only
 MAX_SIGNED_TOKEN_CHARS = 8192
 SYMMETRIC_RELATION_TYPES = frozenset({
     "related", "similar", "contrast", "same", "同义", "对比", "相关",
@@ -80,17 +81,49 @@ def _ensure_current_projection(conn: sqlite3.Connection) -> None:
     # Keep obsolete supports after graph deletion. Otherwise the link would
     # silently revert to the pre-migration policy for links of unknown origin.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_galaxy_mentions ON graph_nodes(concept_id, graph_id)")
+    # init_db holds BEGIN IMMEDIATE. Replace only the previous definition,
+    # never a user's graphs or any dependent rows, on an existing database.
+    previous = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='view' AND name='galaxy_current_graphs'"
+    ).fetchone()
+    if previous and "galaxy_graph_visibility" not in previous["sql"]:
+        conn.execute("DROP VIEW galaxy_current_graphs")
+        conn.execute(
+            """UPDATE knowledge_db_metadata SET data_revision = data_revision + 1,
+                      semantic_revision = semantic_revision + 1,
+                      domain_input_revision = domain_input_revision + 1 WHERE singleton_id = 1"""
+        )
+    # Source purging retains user outlines but clears the binding. Detached
+    # graphs must not re-enter exploration as newly independent documents.
     conn.execute(
-        """CREATE VIEW IF NOT EXISTS galaxy_current_graphs AS
-           SELECT g.* FROM knowledge_graphs g
-           WHERE g.archived_at IS NULL AND (
-               (COALESCE(g.source_id, '') = '' AND COALESCE(g.source_version_id, '') = '')
+        """CREATE VIEW IF NOT EXISTS galaxy_graph_visibility AS
+           SELECT g.id, g.parent_graph_id,
+                  (g.source_type IS 'long_text' AND g.parent_graph_id IS NOT NULL
+                   AND g.source_id IS NULL AND g.source_version_id IS NULL) AS inherits_parent
+           FROM knowledge_graphs g
+           WHERE g.archived_at IS NULL AND g.deleted_at IS NULL AND g.source_detached_at IS NULL
+             AND ((COALESCE(g.source_id, '') = '' AND COALESCE(g.source_version_id, '') = '')
                OR EXISTS (
                    SELECT 1 FROM source_documents d
                    JOIN source_versions v ON v.id = d.current_version_id AND v.source_id = d.id
                    WHERE d.id = g.source_id AND d.archived_at IS NULL AND d.deleted_at IS NULL
                      AND v.id = g.source_version_id
+               ))"""
+    )
+    # Older chapters without their own binding inherit the parent's version.
+    # UNION terminates even on a malformed parent cycle, which has no visible root.
+    conn.execute(
+        """CREATE VIEW IF NOT EXISTS galaxy_current_graphs AS
+           SELECT g.* FROM knowledge_graphs g JOIN galaxy_graph_visibility v ON v.id = g.id
+           WHERE NOT v.inherits_parent OR EXISTS (
+               WITH RECURSIVE lineage(id) AS (
+                   SELECT v.parent_graph_id
+                   UNION
+                   SELECT p.parent_graph_id FROM lineage l JOIN galaxy_graph_visibility p ON p.id = l.id
+                   WHERE p.inherits_parent
                )
+               SELECT 1 FROM lineage l JOIN galaxy_graph_visibility root ON root.id = l.id
+               WHERE NOT root.inherits_parent
            )"""
     )
     conn.execute(
@@ -128,6 +161,7 @@ def _ensure_current_projection(conn: sqlite3.Connection) -> None:
                         AND NOT EXISTS (SELECT 1 FROM galaxy_current_graphs g WHERE g.id = n.graph_id)
                   ))"""
     )
+    _ensure_projected_links(conn)
     # Separate trigger also upgrades installations with the original data trigger.
     conn.execute(
         """CREATE TRIGGER IF NOT EXISTS tr_galaxy_source_visibility
@@ -139,6 +173,58 @@ def _ensure_current_projection(conn: sqlite3.Connection) -> None:
                     semantic_revision = semantic_revision + 1,
                     domain_input_revision = domain_input_revision + 1 WHERE singleton_id = 1;
            END"""
+    )
+
+
+def _ensure_projected_links(conn: sqlite3.Connection) -> None:
+    """One read-only edge identity per stored link or current graph relation.
+
+    Keep the two write models separate. Unscored document relations have no
+    synthetic confidence. Their direction is explicit, even for "related".
+    """
+    symmetric = ", ".join(f"'{name}'" for name in sorted(SYMMETRIC_RELATION_TYPES))
+    conn.execute(
+        f"""CREATE VIEW IF NOT EXISTS galaxy_projected_links AS
+            SELECT l.id, l.from_concept, l.to_concept, l.relation_type, l.confidence,
+                   l.evidence, l.source, l.status, l.created_at,
+                   NULL AS graph_id, NULL AS relation_id,
+                   lower(trim(COALESCE(l.relation_type, 'related'))) NOT IN ({symmetric}) AS directed,
+                   CASE WHEN l.status = 'confirmed' THEN 4
+                        WHEN l.source IN ('embedding_similarity', 'shared_label_fragment') THEN 0
+                        WHEN l.status = 'pending' THEN 1 ELSE 0 END AS cluster_weight
+              FROM galaxy_current_links l
+            UNION ALL
+            SELECT 'gr:' || r.id, a.concept_id, b.concept_id, r.relation_type, NULL,
+                   r.evidence, 'graph_relation', COALESCE(r.review_status, 'pending'), r.created_at,
+                   r.graph_id, r.id, r.directed,
+                   CASE WHEN r.review_status = 'confirmed' THEN 4
+                        WHEN COALESCE(r.review_status, 'pending') <> 'pending' THEN 0
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each(
+                                CASE WHEN json_valid(r.evidence) THEN r.evidence ELSE '[]' END
+                            ) e
+                            WHERE CASE WHEN e.type = 'object' THEN
+                                json_type(r.evidence) = 'array'
+                                AND json_type(e.value, '$.valid') = 'true'
+                                AND json_type(e.value, '$.start') = 'integer'
+                                AND json_type(e.value, '$.end') = 'integer'
+                                AND e.value ->> '$.start' >= 0
+                                AND e.value ->> '$.end' > e.value ->> '$.start'
+                                AND e.value ->> '$.end' <= length(g.raw_content)
+                                AND trim(COALESCE(e.value ->> '$.quote', e.value ->> '$.text', '')) <> ''
+                                AND substr(g.raw_content, (e.value ->> '$.start') + 1,
+                                           (e.value ->> '$.end') - (e.value ->> '$.start'))
+                                    = COALESCE(e.value ->> '$.quote', e.value ->> '$.text')
+                            END
+                        ) THEN 2 ELSE 1 END
+              FROM graph_relations r
+              JOIN galaxy_current_graphs g ON g.id = r.graph_id
+              JOIN graph_nodes a ON a.id = r.from_node_id AND a.graph_id = g.id
+              JOIN graph_nodes b ON b.id = r.to_node_id AND b.graph_id = g.id
+              JOIN concepts ca ON ca.id = a.concept_id
+              JOIN concepts cb ON cb.id = b.concept_id
+             WHERE r.review_status IS NOT 'rejected' AND a.concept_id <> b.concept_id
+               AND NOT EXISTS (SELECT 1 FROM concept_links l WHERE l.id = 'gr:' || r.id)"""
     )
 
 
@@ -204,6 +290,7 @@ def _install_projection_triggers(conn: sqlite3.Connection) -> None:
                          "relation_status", "evidence", "related_nodes", "order_index", "concept_id"),
         },
         "graph_relations": {
+            "domain_input": ("graph_id", "from_node_id", "to_node_id", "review_status", "evidence"),
             "data": ("graph_id", "from_node_id", "to_node_id", "relation_type", "directed",
                      "review_status", "evidence", "review_note"),
             "semantic": ("graph_id", "from_node_id", "to_node_id", "relation_type", "directed",
@@ -267,6 +354,7 @@ def _install_projection_triggers(conn: sqlite3.Connection) -> None:
     _install_simple_revision(conn, "knowledge_graphs", ("source_id", "source_version_id", "archived_at"), "domain_input")
     _install_concept_domain_input_triggers(conn)
     _install_link_triggers(conn)
+    _install_quality_triggers(conn)
     _install_domain_eligibility_triggers(conn)
 
 
@@ -330,9 +418,6 @@ def _install_link_triggers(conn: sqlite3.Connection) -> None:
         f"WHERE a.id = {a}.from_concept AND {_concept_eligible('a')}) "
         f"AND EXISTS (SELECT 1 FROM concepts b WHERE b.id = {a}.to_concept AND {_concept_eligible('b')}))"
     )
-    # Links that participate in the frozen clustering input are identity and
-    # endpoints plus their non-rejected status; confidence/type/evidence affect
-    # the displayed edge but are not clustering inputs in this version.
     for action, alias in (("INSERT", "NEW"), ("DELETE", "OLD")):
         _install_conditional_revision(conn, "concept_links", "domain_input", action, eligible(alias))
     conn.execute(
@@ -343,6 +428,35 @@ def _install_link_triggers(conn: sqlite3.Connection) -> None:
              AND ({eligible('OLD')} OR {eligible('NEW')})
             BEGIN UPDATE knowledge_db_metadata SET domain_input_revision = domain_input_revision + 1
                   WHERE singleton_id = 1; END"""
+    )
+
+
+def _install_quality_triggers(conn: sqlite3.Connection) -> None:
+    # Install distinct triggers so existing databases also pick up the new
+    # visibility and weight inputs without dropping their original triggers.
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS tr_galaxy_graph_visibility
+           AFTER UPDATE OF deleted_at, source_detached_at, parent_graph_id, source_type ON knowledge_graphs
+           WHEN OLD.deleted_at IS NOT NEW.deleted_at OR OLD.source_detached_at IS NOT NEW.source_detached_at
+             OR OLD.parent_graph_id IS NOT NEW.parent_graph_id OR OLD.source_type IS NOT NEW.source_type
+           BEGIN UPDATE knowledge_db_metadata SET
+                 data_revision = data_revision + 1, semantic_revision = semantic_revision + 1,
+                 domain_input_revision = domain_input_revision + 1 WHERE singleton_id = 1; END"""
+    )
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS tr_galaxy_link_origin
+           AFTER UPDATE OF source ON concept_links WHEN OLD.source IS NOT NEW.source
+           BEGIN UPDATE knowledge_db_metadata SET semantic_revision = semantic_revision + 1,
+                 domain_input_revision = domain_input_revision + 1 WHERE singleton_id = 1; END"""
+    )
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS tr_galaxy_graph_quote_input
+           AFTER UPDATE OF raw_content ON knowledge_graphs
+           WHEN OLD.raw_content IS NOT NEW.raw_content AND EXISTS (
+               SELECT 1 FROM graph_relations WHERE graph_id = NEW.id AND review_status = 'pending'
+           )
+           BEGIN UPDATE knowledge_db_metadata SET domain_input_revision = domain_input_revision + 1
+                 WHERE singleton_id = 1; END"""
     )
 
 
@@ -480,7 +594,7 @@ def _unseal(conn: sqlite3.Connection, token: str, *, expected_kind: str) -> dict
         not isinstance(payload, dict)
         or payload.get("kind") != expected_kind
         or type(payload.get("v")) is not int
-        or payload.get("v") != 1
+        or payload.get("v") != _TOKEN_VERSION
     ):
         raise SnapshotConflict("unsupported signed token")
     return payload
@@ -495,7 +609,7 @@ def create_snapshot(conn: sqlite3.Connection, *, now: datetime | None = None) ->
     issued_at = _iso_utc(now_utc)
     expires_at = _iso_utc(now_utc + timedelta(seconds=SNAPSHOT_TTL_SECONDS))
     payload = {
-        "v": 1,
+        "v": _TOKEN_VERSION,
         "kind": "snapshot",
         "db_uuid": str(meta["db_uuid"]),
         "data_revision": int(meta["data_revision"]),
@@ -565,7 +679,7 @@ def create_cursor(
     last: dict[str, Any],
 ) -> str:
     payload = {
-        "v": 1,
+        "v": _TOKEN_VERSION,
         "kind": "cursor",
         "db_uuid": snapshot["db_uuid"],
         "snapshot_sha256": hashlib.sha256(snapshot["token"].encode("ascii")).hexdigest(),
@@ -625,7 +739,8 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
     row = conn.execute(
         """SELECT (SELECT COUNT(*) FROM concepts) AS stored_concepts,
                    (SELECT COUNT(*) FROM knowledge_graphs g JOIN source_documents d ON d.id = g.source_id
-                    WHERE g.archived_at IS NULL AND d.archived_at IS NULL AND d.deleted_at IS NULL
+                    WHERE g.archived_at IS NULL AND g.deleted_at IS NULL AND g.source_detached_at IS NULL
+                      AND d.archived_at IS NULL AND d.deleted_at IS NULL
                       AND g.source_version_id IS NOT d.current_version_id) AS outdated_graph_count,
                    COUNT(*) AS explorable_concepts,
                    SUM(CASE WHEN c.domain_id IS NULL OR gd.owner_kind = 'generated' THEN 1 ELSE 0 END)
@@ -661,8 +776,8 @@ def global_totals(conn: sqlite3.Connection, *, min_confidence: float) -> dict[st
     types: dict[str | None, int] = {}
     for group in conn.execute(
         """SELECT status, relation_type, COUNT(*) AS total,
-                  COUNT(*) FILTER (WHERE confidence >= ?) AS visible
-             FROM galaxy_current_links
+                  COUNT(*) FILTER (WHERE relation_id IS NOT NULL OR confidence >= ?) AS visible
+             FROM galaxy_projected_links
             WHERE status IS NOT 'rejected'
             GROUP BY status, relation_type""",
         (min_confidence,),
@@ -760,83 +875,21 @@ def fetch_legacy_links(
         endpoint_filter = "AND (l.from_concept = ? OR l.to_concept = ?)"
         params.extend((concept_id, concept_id))
     rows = conn.execute(
-        f"""SELECT l.*, a.canonical_label AS from_label, b.canonical_label AS to_label
-             FROM galaxy_current_links l
+        f"""SELECT l.id, l.from_concept, l.to_concept, l.relation_type, l.confidence,
+                   l.evidence, l.source, l.status, l.created_at, l.graph_id, l.directed,
+                   a.canonical_label AS from_label, b.canonical_label AS to_label
+             FROM galaxy_projected_links l
              JOIN concepts a ON a.id = l.from_concept
              JOIN concepts b ON b.id = l.to_concept
-            WHERE l.confidence >= ? AND l.status IS NOT 'rejected'
+            WHERE (l.relation_id IS NOT NULL OR l.confidence >= ?) AND l.status IS NOT 'rejected'
               {endpoint_filter}
-            ORDER BY l.confidence DESC, l.created_at DESC, l.id ASC
+            ORDER BY l.confidence DESC,
+                     CASE WHEN l.relation_id IS NOT NULL AND l.status = 'confirmed' THEN 0 ELSE 1 END,
+                     l.created_at DESC, l.id ASC
             LIMIT ?""",
         (*params, limit),
     ).fetchall()
-    return [dict(row) for row in rows]
-
-
-def fetch_derived_graph_relation_links(
-    conn: sqlite3.Connection,
-    *,
-    limit: int,
-    concept_id: str | None = None,
-) -> list[dict[str, Any]]:
-    """Project non-rejected intra-graph semantic relations into concept-level edges.
-
-    Ensures single-document and newly generated graphs immediately display their
-    real extracted concept relations in the Galaxy without mutating stored rows.
-    """
-    if limit <= 0:
-        return []
-    endpoint_filter = ""
-    params: list[Any] = []
-    if concept_id is not None:
-        endpoint_filter = "AND (na.concept_id = ? OR nb.concept_id = ?)"
-        params.extend((concept_id, concept_id))
-    rows = conn.execute(
-        f"""SELECT r.id, r.graph_id, r.relation_type, r.directed,
-                  r.review_status, r.evidence, r.created_at,
-                  na.concept_id AS from_concept, nb.concept_id AS to_concept,
-                  ca.canonical_label AS from_label, cb.canonical_label AS to_label,
-                  g.title AS graph_title
-             FROM graph_relations r
-             JOIN galaxy_current_graphs g ON g.id = r.graph_id
-             JOIN graph_nodes na ON na.id = r.from_node_id AND na.graph_id = r.graph_id
-             JOIN graph_nodes nb ON nb.id = r.to_node_id AND nb.graph_id = r.graph_id
-             JOIN concepts ca ON ca.id = na.concept_id
-             JOIN concepts cb ON cb.id = nb.concept_id
-            WHERE (r.review_status IS NULL OR r.review_status != 'rejected')
-              {endpoint_filter}
-              AND na.concept_id IS NOT NULL
-              AND nb.concept_id IS NOT NULL
-              AND na.concept_id != nb.concept_id
-            ORDER BY CASE WHEN r.review_status = 'confirmed' THEN 0 ELSE 1 END,
-                     r.created_at DESC, r.id ASC
-            LIMIT ?""",
-        (*params, limit),
-    ).fetchall()
-    derived: list[dict[str, Any]] = []
-    for row in rows:
-        item = dict(row)
-        from_c = str(item["from_concept"])
-        to_c = str(item["to_concept"])
-        rel_type = str(item.get("relation_type") or "related")
-        status = str(item.get("review_status") or "pending")
-        derived.append({
-            "id": f"gr:{item['id']}",
-            "from_concept": from_c,
-            "to_concept": to_c,
-            "from_label": item["from_label"],
-            "to_label": item["to_label"],
-            "relation_type": rel_type,
-            "directed": bool(item.get("directed", 1)),
-            "evidence": str(item.get("evidence") or f"来自脉络《{item.get('graph_title') or ''}》"),
-            "source": "graph_relation",
-            "status": status,
-            "graph_id": item["graph_id"],
-            "created_at": item.get("created_at"),
-        })
-        if len(derived) >= limit:
-            break
-    return derived
+    return [_link_dto(row) for row in rows]
 
 
 def fetch_legacy_domains(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -1337,7 +1390,7 @@ def concept_page_totals(conn: sqlite3.Connection, **filters: Any) -> dict[str, i
 def link_filter_sql(
     *, domain_id: str | None, min_confidence: float, include_pending: bool,
 ) -> tuple[str, list[Any]]:
-    clauses = ["l.confidence >= ?", "l.status IS NOT 'rejected'"]
+    clauses = ["(l.relation_id IS NOT NULL OR l.confidence >= ?)", "l.status IS NOT 'rejected'"]
     args: list[Any] = [min_confidence]
     if not include_pending:
         clauses.append("l.status = 'confirmed'")
@@ -1350,7 +1403,7 @@ def link_filter_sql(
 def count_links(conn: sqlite3.Connection, **filters: Any) -> int:
     where, args = link_filter_sql(**filters)
     return int(conn.execute(
-        f"""SELECT COUNT(*) FROM galaxy_current_links l
+        f"""SELECT COUNT(*) FROM galaxy_projected_links l
             JOIN concepts a ON a.id = l.from_concept
             JOIN concepts b ON b.id = l.to_concept
             LEFT JOIN domains da ON da.id = a.domain_id
@@ -1370,11 +1423,11 @@ def fetch_links(
         args.append(last["id"])
     rows = conn.execute(
         f"""SELECT l.id, l.from_concept, l.to_concept, l.relation_type, l.confidence,
-                   l.evidence, l.source, l.status, l.created_at,
+                   l.evidence, l.source, l.status, l.created_at, l.graph_id, l.directed, l.cluster_weight,
                    a.canonical_label AS from_label, b.canonical_label AS to_label,
                    a.domain_id AS from_domain_id, b.domain_id AS to_domain_id,
                    da.owner_kind AS from_domain_owner_kind, db.owner_kind AS to_domain_owner_kind
-            FROM galaxy_current_links l
+            FROM galaxy_projected_links l
             JOIN concepts a ON a.id = l.from_concept
             JOIN concepts b ON b.id = l.to_concept
             LEFT JOIN domains da ON da.id = a.domain_id
@@ -1387,13 +1440,24 @@ def fetch_links(
     return _decorate_link_rows(rows)
 
 
+def _link_dto(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    item = dict(row)
+    if item["graph_id"] is None:
+        # Stored links have no explicit direction. Preserve their legacy DTO.
+        del item["graph_id"], item["directed"]
+    else:
+        item["directed"] = bool(item["directed"])
+    return item
+
+
 def _decorate_link_rows(rows: Any) -> list[dict[str, Any]]:
     items = []
     for row in rows:
-        item = dict(row)
+        item = _link_dto(row)
         item["explorable"] = item["status"] != "rejected"
+        weight = item.pop("cluster_weight")
         item["clustering_eligible"] = (
-            item["status"] != "rejected"
+            weight > 0
             and (item["from_domain_id"] is None or item["from_domain_owner_kind"] == "generated")
             and (item["to_domain_id"] is None or item["to_domain_owner_kind"] == "generated")
         )
@@ -1422,21 +1486,17 @@ def fetch_traversal_links(
         return [], False
     if type(limit) is not int or limit < 1:
         raise ValueError("traversal link limit must be positive")
-    symmetric = tuple(sorted(SYMMETRIC_RELATION_TYPES))
-    symmetric_slots = ",".join("?" for _ in symmetric)
     if include_incoming:
         adjacency_predicate = (
             "(l.from_concept IN (SELECT id FROM frontier) "
             "OR l.to_concept IN (SELECT id FROM frontier))"
         )
-        adjacency_args: list[Any] = []
     else:
         adjacency_predicate = (
             "(l.from_concept IN (SELECT id FROM frontier) "
-            f"OR (lower(trim(COALESCE(l.relation_type, 'related'))) IN ({symmetric_slots}) "
+            "OR (l.directed = 0 "
             "AND l.to_concept IN (SELECT id FROM frontier)))"
         )
-        adjacency_args = list(symmetric)
     excluded_json = json.dumps(sorted(exclude_link_ids), ensure_ascii=False) if exclude_link_ids else None
     exclude_sql = " AND l.id NOT IN (SELECT CAST(value AS TEXT) FROM json_each(?))" if excluded_json else ""
     collected: dict[str, dict[str, Any]] = {}
@@ -1447,22 +1507,22 @@ def fetch_traversal_links(
         rows = conn.execute(
             f"""WITH frontier(id) AS (VALUES {values_sql})
                 SELECT l.id, l.from_concept, l.to_concept, l.relation_type, l.confidence,
-                       l.evidence, l.source, l.status, l.created_at,
+                       l.evidence, l.source, l.status, l.created_at, l.graph_id, l.directed, l.cluster_weight,
                        a.canonical_label AS from_label, b.canonical_label AS to_label,
                        a.domain_id AS from_domain_id, b.domain_id AS to_domain_id,
                        da.owner_kind AS from_domain_owner_kind,
                        db.owner_kind AS to_domain_owner_kind
-                FROM galaxy_current_links l
+                FROM galaxy_projected_links l
                 JOIN concepts a ON a.id = l.from_concept
                 JOIN concepts b ON b.id = l.to_concept
                 LEFT JOIN domains da ON da.id = a.domain_id
                 LEFT JOIN domains db ON db.id = b.domain_id
-                WHERE l.confidence >= ? AND l.status IS NOT 'rejected'
+                WHERE (l.relation_id IS NOT NULL OR l.confidence >= ?) AND l.status IS NOT 'rejected'
                   AND (? = 1 OR l.status = 'confirmed')
                   AND {adjacency_predicate}{exclude_sql}
                 ORDER BY l.id ASC
                 LIMIT ?""",
-            [*batch, min_confidence, int(include_pending), *adjacency_args,
+            [*batch, min_confidence, int(include_pending),
              *([excluded_json] if excluded_json is not None else []), limit + 1],
         ).fetchall()
         if len(rows) > limit:
@@ -1493,7 +1553,7 @@ def count_incident_links(
         domain_id=None, min_confidence=min_confidence, include_pending=include_pending,
     )
     return int(conn.execute(
-        f"""SELECT COUNT(*) FROM galaxy_current_links l
+        f"""SELECT COUNT(*) FROM galaxy_projected_links l
             JOIN concepts a ON a.id = l.from_concept
             JOIN concepts b ON b.id = l.to_concept
             LEFT JOIN domains da ON da.id = a.domain_id
@@ -1516,11 +1576,11 @@ def fetch_incident_links(
     )
     rows = conn.execute(
         f"""SELECT l.id, l.from_concept, l.to_concept, l.relation_type, l.confidence,
-                   l.evidence, l.source, l.status, l.created_at,
+                   l.evidence, l.source, l.status, l.created_at, l.graph_id, l.directed, l.cluster_weight,
                    a.canonical_label AS from_label, b.canonical_label AS to_label,
                    a.domain_id AS from_domain_id, b.domain_id AS to_domain_id,
                    da.owner_kind AS from_domain_owner_kind, db.owner_kind AS to_domain_owner_kind
-            FROM galaxy_current_links l
+            FROM galaxy_projected_links l
             JOIN concepts a ON a.id = l.from_concept
             JOIN concepts b ON b.id = l.to_concept
             LEFT JOIN domains da ON da.id = a.domain_id
@@ -1535,12 +1595,12 @@ def fetch_incident_links(
 def fetch_link_by_id(conn: sqlite3.Connection, link_id: str) -> dict[str, Any] | None:
     row = conn.execute(
         """SELECT l.id, l.from_concept, l.to_concept, l.relation_type, l.confidence,
-                  l.evidence, l.source, l.status, l.created_at,
+                  l.evidence, l.source, l.status, l.created_at, l.graph_id, l.directed, l.cluster_weight,
                   a.canonical_label AS from_label, b.canonical_label AS to_label,
                   a.domain_id AS from_domain_id, b.domain_id AS to_domain_id,
                   da.owner_kind AS from_domain_owner_kind,
                   db.owner_kind AS to_domain_owner_kind
-           FROM galaxy_current_links l
+           FROM galaxy_projected_links l
            LEFT JOIN concepts a ON a.id = l.from_concept
            LEFT JOIN concepts b ON b.id = l.to_concept
            LEFT JOIN domains da ON da.id = a.domain_id
