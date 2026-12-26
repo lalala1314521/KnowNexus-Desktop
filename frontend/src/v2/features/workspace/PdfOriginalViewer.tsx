@@ -542,15 +542,36 @@ export function PdfOriginalViewer({
   const wheelCooldownUntilRef = useRef(0);
   const pendingZoomScrollRatioRef = useRef<number | null>(null);
 
+  // The observer includes 200 px of prefetch space. Only the actual viewport
+  // determines which page belongs in the toolbar and the reading bookmark.
+  const syncReadingPage = useCallback(() => {
+    const stage = stageRef.current;
+    if (!stage || restoringPageRef.current) return;
+    const viewport = stage.getBoundingClientRect();
+    let largest = 0;
+    let selected = 0;
+    for (const page of visiblePagesRef.current) {
+      const rect = pageElsRef.current.get(page)?.getBoundingClientRect();
+      if (!rect) continue;
+      const overlap = Math.min(rect.bottom, viewport.bottom) - Math.max(rect.top, viewport.top);
+      if (overlap > largest) {
+        largest = overlap;
+        selected = page;
+      }
+    }
+    if (selected) setCurrentPage(selected);
+  }, []);
+
   const handleStageScroll = useCallback(() => {
     const stage = stageRef.current;
     if (!stage) return;
+    syncReadingPage();
     const next = stage.scrollTop > 8;
     if (next !== stageScrolledRef.current) {
       stageScrolledRef.current = next;
       onScrolledChange?.(next);
     }
-  }, [onScrolledChange]);
+  }, [onScrolledChange, syncReadingPage]);
 
   useEffect(() => {
     stageScrolledRef.current = false;
@@ -790,6 +811,7 @@ export function PdfOriginalViewer({
   useEffect(() => {
     const root = stageRef.current;
     if (!root || numPages === 0 || forceIframe || fallbackReason) return;
+    visiblePagesRef.current.clear();
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -804,7 +826,7 @@ export function PdfOriginalViewer({
           const pages = Array.from(visiblePagesRef.current).sort((a, b) => a - b);
           const minVis = pages[0];
           const maxVis = pages[pages.length - 1];
-          setCurrentPage(minVis);
+          syncReadingPage();
           setVisibleRange({
             min: Math.max(1, minVis - 1),
             max: Math.min(numPages, maxVis + 1),
@@ -818,17 +840,16 @@ export function PdfOriginalViewer({
       observer.observe(el);
     }
     return () => observer.disconnect();
-  }, [numPages, forceIframe, fallbackReason]);
+  }, [numPages, forceIframe, fallbackReason, loading, syncReadingPage]);
 
   // Restore saved per-source PDF page scroll position cleanly once pages mount.
   useEffect(() => {
-    if (numPages <= 0 || forceIframe || fallbackReason) return;
-    if (restoredPageKeyRef.current === docKey) return;
+    if (loading || numPages <= 0 || forceIframe || fallbackReason) return;
+    if (!jumpToPageSignal && restoredPageKeyRef.current === docKey) return;
     restoredPageKeyRef.current = docKey;
 
-    if (jumpToPageSignal?.page) return;
-    const savedPage = readSavedPdfPage(sourceId, versionId);
-    if (!savedPage || savedPage <= 1 || savedPage > numPages) return;
+    const savedPage = jumpToPageSignal?.page ?? readSavedPdfPage(sourceId, versionId);
+    if (!savedPage || savedPage > numPages || (savedPage === 1 && !jumpToPageSignal)) return;
 
     restoringPageRef.current = true;
     setCurrentPage(savedPage);
@@ -844,11 +865,10 @@ export function PdfOriginalViewer({
       target.scrollIntoView({ block: "start", behavior: "auto" });
     };
 
+    let f2 = 0;
     const f1 = window.requestAnimationFrame(() => {
       alignSavedPage();
-      window.requestAnimationFrame(() => {
-        alignSavedPage();
-      });
+      f2 = window.requestAnimationFrame(alignSavedPage);
     });
     const releaseTimer = window.setTimeout(() => {
       alignSavedPage();
@@ -857,10 +877,11 @@ export function PdfOriginalViewer({
 
     return () => {
       window.cancelAnimationFrame(f1);
+      window.cancelAnimationFrame(f2);
       window.clearTimeout(releaseTimer);
       restoringPageRef.current = false;
     };
-  }, [docKey, sourceId, versionId, numPages, forceIframe, fallbackReason, jumpToPageSignal]);
+  }, [docKey, sourceId, versionId, numPages, forceIframe, fallbackReason, jumpToPageSignal, loading]);
 
   // Debounce persist exact per-source PDF page number whenever currentPage changes after restore.
   useEffect(() => {
@@ -905,11 +926,6 @@ export function PdfOriginalViewer({
     },
     [numPages],
   );
-
-  useEffect(() => {
-    if (!jumpToPageSignal?.page || numPages <= 0) return;
-    scrollToPage(jumpToPageSignal.page);
-  }, [jumpToPageSignal, numPages, scrollToPage]);
 
   const handleFitWidth = useCallback(() => {
     if (!pdfDoc) return;
@@ -1048,7 +1064,8 @@ export function PdfOriginalViewer({
 
   return (
     <TooltipProvider>
-      <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden"
+        data-reader-pdf-page={numPages && !forceIframe && !fallbackReason ? currentPage : undefined}>
       {/* Scanned PDF Notice */}
       {isLikelyScanned ? (
         <div className="px-4 py-2 bg-[var(--warn-soft)] border-b border-[var(--border-default)] flex items-center justify-between gap-3 text-xs text-[var(--ink-primary)] shrink-0">

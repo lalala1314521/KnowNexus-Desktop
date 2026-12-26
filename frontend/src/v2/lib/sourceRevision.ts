@@ -23,7 +23,7 @@ export type ReaderVersionState = {
  * Resolve reader version metadata while distinguishing:
  * 1) Current latest version
  * 2) Explicit valid historical version (read-only)
- * 3) Missing/unavailable requested citation version (explicit fallback to available version)
+ * 3) Missing version: withhold content until the reader explicitly chooses a replacement.
  */
 export function inspectReaderVersionState(
   source: SourceDetail | undefined,
@@ -73,17 +73,14 @@ export function inspectReaderVersionState(
         latestVersion,
       };
     }
-    if (latestVersionId) {
-      return {
-        effectiveVersionId: latestVersionId,
-        latestVersionId,
-        requestedVersionId: cleanRequested,
-        requestedMissing: true,
-        isHistorical: false,
-        activeVersion: latestVersion,
-        latestVersion,
-      };
-    }
+    return {
+      effectiveVersionId: "",
+      latestVersionId,
+      requestedVersionId: cleanRequested,
+      requestedMissing: true,
+      isHistorical: false,
+      latestVersion,
+    };
   }
 
   return {

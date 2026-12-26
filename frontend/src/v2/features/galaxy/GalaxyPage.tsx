@@ -1,5 +1,5 @@
 import { useDeferredValue, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   ArrowRight,
@@ -275,6 +275,7 @@ function describeConceptInsight(input: {
 
 export default function GalaxyPage() {
   const [params, setParams] = useSearchParams();
+  const routeState = useLocation().state;
   const { data, isLoading, isError, error, refetch, isFetching } = useGalaxyQuery();
   const { data: librarySources = [] } = useSourcesQuery(false);
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
@@ -599,7 +600,7 @@ export default function GalaxyPage() {
       const next = new URLSearchParams(params);
       if (concept) next.set("concept", concept.id);
       else next.delete("concept");
-      setParams(next, { replace: true });
+      setParams(next, { replace: true, state: routeState });
       clearPath();
       if (concept) {
         setTimelapseActive(false);
@@ -607,7 +608,7 @@ export default function GalaxyPage() {
         if (effectiveHideIsolated && !connectedConceptIds.has(concept.id)) setHideIsolated(false);
       }
     },
-    [params, setParams, effectiveHideIsolated, connectedConceptIds, clearPath],
+    [params, setParams, routeState, effectiveHideIsolated, connectedConceptIds, clearPath],
   );
 
   // Dismiss right concept detail drawer with Escape when no input or path popover is active.
@@ -684,11 +685,13 @@ export default function GalaxyPage() {
           title="概念星图"
           scrolled={viewMode === "list" && listScrolled}
           subtitle={
-            concepts.length > 0
-              ? effectiveHideIsolated
-                ? `已聚焦 ${connectedCount} 关联概念 · ${links.length} 连线（已折叠 ${isolatedCount} 待连线）`
-                : `${concepts.length} 概念 · ${links.length} 连线`
-              : undefined
+            selectedId && data && !selectedConcept && !isFetching
+              ? "该引用概念不在当前星图中"
+              : concepts.length > 0
+                ? effectiveHideIsolated
+                  ? `已聚焦 ${connectedCount} 关联概念 · ${links.length} 连线（已折叠 ${isolatedCount} 待连线）`
+                  : `${concepts.length} 概念 · ${links.length} 连线`
+                : undefined
           }
           center={
             concepts.length > 0 ? (

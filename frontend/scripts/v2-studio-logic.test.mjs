@@ -1,10 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { buildCitationDeepLink, formatThreadCitationMarkdown } from "../src/v2/lib/readerViews.ts";
 import {
-  buildCitationDeepLink,
   buildStudyHeatmap,
   classifyReadingFlow,
-  formatThreadCitationMarkdown,
   matchesReadingFlow,
   parseInternalWorkspaceHref,
   resolveCompareCaptureForSource,
@@ -355,6 +354,16 @@ test("cleanPlainSummary strips markdown images, truncated CDN URLs, anchor links
   assert.equal(meta.excerpt, "内存模型与垃圾回收机制详解");
 });
 
+test("archived citations keep board and concept routes, but never reuse unverified offsets", () => {
+  const ref = { title: "来源", sourceId: "src", versionId: "v1", start: 0, end: 3, snippet: "abc" };
+  assert.equal(buildCitationDeepLink({ ...ref, graphId: "g", nodeId: "n" }), "/knowledge?graph=g&focus=n");
+  assert.equal(buildCitationDeepLink({ title: "星图", conceptId: "c&1" }), "/galaxy?concept=c%261");
+  assert.equal(buildCitationDeepLink({ ...ref, versionId: undefined }), "/sources/src");
+  assert.equal(buildCitationDeepLink({ ...ref, locatorStatus: "unverified" }), "/sources/src?version_id=v1");
+  assert.equal(buildCitationDeepLink({ ...ref, start: undefined, end: undefined,
+    locatorKind: "source_annotation", snippet: "批注 — 原文" }), "/sources/src?version_id=v1");
+});
+
 test("formatThreadCitationMarkdown preserves clickable internal/external links without fabricating ungrounded coords", () => {
   const internalLink = buildCitationDeepLink({
     title: "Spring面试题",
@@ -421,4 +430,6 @@ test("resolveCompareCaptureForSource binds excerpts to sourceId across swaps and
   assert.equal(resolveCompareCaptureForSource(captures, "srcA")?.text, "A 的核心观点");
   // Switching right pane to uncaptured srcC yields null instead of leaking srcB's excerpt
   assert.equal(resolveCompareCaptureForSource(captures, "srcC"), null);
+  assert.equal(resolveCompareCaptureForSource(captures, "srcA", "v1")?.text, "A 的核心观点");
+  assert.equal(resolveCompareCaptureForSource(captures, "srcA", "v2"), null);
 });

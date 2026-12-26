@@ -8,6 +8,78 @@ import {
   readerIndexState,
   resolveReaderVersion,
 } from "../src/v2/lib/sourceRevision.ts";
+import {
+  citationDocument, citationView, comparisonItems, matchingPosition, originHref, readTarget, readerHref, withReaderTarget,
+} from "../src/v2/lib/readerViews.ts";
+
+test("comparison binds each side's version, chunk, zero offset and Unicode snippet through a complete swap", () => {
+  const left = { sourceId: "左#1", versionId: "v+1", locator: { chunkId: "a&b", start: 0, end: 3, snippet: "甲🪐乙" } };
+  const right = { sourceId: "右&2", versionId: "v#4", locator: { chunkId: "c=d", start: 9, end: 12, snippet: "丙+丁" } };
+  for (const [a, b] of [[left, right], [right, left]]) {
+    const url = new URL(readerHref(a, b), "https://local.invalid");
+    assert.equal(decodeURIComponent(url.pathname.split("/").at(-1)), a.sourceId);
+    assert.equal(url.searchParams.get("compare"), b.sourceId);
+    assert.equal(url.searchParams.get("compare_version_id"), b.versionId);
+    assert.deepEqual(readTarget(a.sourceId, url.searchParams, "left"), a);
+    assert.deepEqual(readTarget(b.sourceId, url.searchParams, "right"), b);
+  }
+});
+
+test("replacement and closing discard all comparison coordinates but preserve left context", () => {
+  const q = new URLSearchParams("version_id=v1&thread=t&chunk=l&compare=s&compare_version_id=r&compare_chunk=c&compare_start=0&compare_end=3&compare_snippet=abc");
+  assert.equal(withReaderTarget(q, "right", null).toString(), "version_id=v1&thread=t&chunk=l");
+  assert.equal(withReaderTarget(q, "right", { sourceId: "new" }).toString(), "version_id=v1&thread=t&chunk=l&compare=new");
+  const changed = withReaderTarget(q, "left", { sourceId: "l", versionId: "v2" });
+  assert.equal(changed.has("chunk"), false);
+  assert.equal(changed.get("compare_version_id"), "r");
+  assert.equal(q.get("chunk"), "l");
+  assert.equal(readerHref({ sourceId: "s" }, { sourceId: "s", versionId: "r" }), "/sources/s");
+});
+
+test("partial, negative, inverted and unsafe ranges do not turn into zero or bogus locators", () => {
+  for (const pair of ["start=4", "start=-1&end=2", "start=&end=1", "start=2&end=1", "start=1&end=9007199254740993"]) {
+    assert.equal(readTarget("s", new URLSearchParams(pair), "left").locator, null);
+  }
+});
+
+test("only versioned source evidence enters the picker and preserves original citation indices", () => {
+  const a = { sourceId: "a", versionId: "v1", snippet: "甲", start: 0, end: 1 };
+  const b = { ...a, sourceId: "b", chunkId: "b1" };
+  const missing = { ...a, versionId: undefined };
+  const unsafe = { ...a, locatorStatus: "unverified" };
+  const node = { ...b, nodeId: "n", graphId: "g", conceptId: "c" };
+  assert.deepEqual(comparisonItems([missing, a, unsafe, node, b, a]).map(x => x.index), [1, 4, 5]);
+  assert.equal(citationDocument(missing).locator, undefined);
+  assert.equal(citationDocument(unsafe).locator, undefined);
+  assert.equal(citationDocument(a).locator.start, 0);
+  assert.deepEqual(citationView(node), { kind: "board", graph: "g", focus: "n" });
+  const graph = { ...a, graphId: "g", locatorKind: "graph" };
+  assert.equal(citationView(graph).kind, "board");
+  assert.equal(comparisonItems([graph]).length, 0);
+  const chunk = { ...graph, locatorKind: "source_version_chunk", locatorStatus: "exact" };
+  assert.equal(citationView(chunk).kind, "reader");
+  assert.equal(comparisonItems([chunk]).length, 1);
+  assert.equal(citationView({ conceptId: "c" }).kind, "concept");
+  assert.equal(citationView({ snippet: "/galaxy?concept=c" }), null);
+  assert.equal(citationView({ external: true, url: "file:///private" }), null);
+});
+
+test("PDF page and top-of-document restoration are bound to one exact source version", () => {
+  const point = { sourceId: "p", versionId: "v1", pdfPage: 3 };
+  assert.equal(matchingPosition(point, "p", "v1").pdfPage, 3);
+  assert.equal(matchingPosition(point, "p", "v2"), undefined);
+  assert.equal(matchingPosition(point, "x", "v1"), undefined);
+  assert.equal(matchingPosition(point, "p", ""), undefined);
+  assert.equal(matchingPosition({ sourceId: "p", versionId: "v1", ratio: 0 }, "p", "v1").ratio, 0);
+});
+
+test("return restores both version IDs and thread without replaying question or citation", () => {
+  const left = { sourceId: "l", versionId: "v1", ratio: 0 };
+  const right = { sourceId: "r", versionId: "v2", ratio: 0.8 };
+  const origin = { mode: "source", left, right, threadId: "t&question=q" };
+  assert.equal(originHref(origin), "/sources/l?version_id=v1&compare=r&compare_version_id=v2&thread=t%26question%3Dq");
+  assert.equal(originHref({ ...origin, mode: "ask" }), "/ask?thread=t%26question%3Dq");
+});
 
 test("galaxy evidence preserves the exact version, chunk, zero start and Unicode quote", () => {
   const item = {
@@ -56,7 +128,7 @@ test("explicit references and unsaved drafts stay pinned across version refresh"
   assert.equal(resolveReaderVersion(undefined, "missing"), "missing");
 });
 
-test("inspectReaderVersionState distinguishes latest, valid historical, and missing citation version fallback", () => {
+test("inspectReaderVersionState distinguishes latest, valid historical, and missing citation without substituting latest", () => {
   const source = {
     current_version_id: "v2",
     versions: [
@@ -81,7 +153,10 @@ test("inspectReaderVersionState distinguishes latest, valid historical, and miss
 
   // Missing citation version falls back explicitly to available version without silent failure
   const missing = inspectReaderVersionState(source, "deleted-v0");
-  assert.equal(missing.effectiveVersionId, "v2");
+  assert.equal(missing.effectiveVersionId, "");
+  assert.equal(missing.activeVersion, undefined);
+  assert.equal(missing.latestVersionId, "v2");
+  assert.equal(inspectReaderVersionState({ versions: [] }, "gone").requestedMissing, true);
   assert.equal(missing.requestedMissing, true);
   assert.equal(missing.isHistorical, false);
   assert.equal(missing.requestedVersionId, "deleted-v0");

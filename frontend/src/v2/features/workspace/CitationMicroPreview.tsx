@@ -4,6 +4,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { BookOpenText, ExternalLink } from "lucide-react";
 import { api } from "../../../api";
 import type { SourceDetail, SourceSummary } from "../../../types";
+import { citationDocument, citationView, type ThreadCitationInput } from "../../lib/readerViews";
 import { queryKeys } from "../../api/queries";
 import type {
   CitationContextPreview,
@@ -26,6 +27,7 @@ function resolveCitationSpineColor(citation: V2Citation): string {
 }
 
 function formatCitationCoord(citation: V2Citation): string | null {
+  if (!citationDocument(citation)?.locator) return null;
   if (
     typeof citation.start === "number" &&
     typeof citation.end === "number" &&
@@ -237,7 +239,7 @@ function buildFallbackPreview(snippet?: string): CitationContextPreview | null {
   };
 }
 
-function citationCacheKey(citation: MarkdownCitation, versionId: string): string {
+function citationCacheKey(citation: ThreadCitationInput, versionId: string): string {
   return `${citation.sourceId ?? ""}:${versionId}:${citation.chunkId ?? ""}:${citation.start ?? ""}:${citation.end ?? ""}:${(citation.snippet ?? "").slice(0, 40)}`;
 }
 
@@ -251,16 +253,14 @@ type SourceContentCacheEntry = {
  * falling back to fetching sourceContent / sourceChunk on hover/focus.
  */
 export function resolveWorkspaceCitationContext(
-  citation: MarkdownCitation,
-  sources: SourceSummary[],
+  citation: ThreadCitationInput,
   queryClient: QueryClient,
 ): Promise<CitationContextPreview | null> | CitationContextPreview | null {
-  if (citation.external || !citation.sourceId) {
+  if (!citationDocument(citation)?.locator || !citation.sourceId) {
     return buildFallbackPreview(citation.snippet);
   }
   const sourceId = citation.sourceId;
-  const versionId =
-    citation.versionId || sources.find((s) => s.id === sourceId)?.latest_version_id || "";
+  const versionId = citation.versionId;
   if (!versionId) {
     return buildFallbackPreview(citation.snippet);
   }
@@ -274,7 +274,7 @@ export function resolveWorkspaceCitationContext(
   const cachedDoc = queryClient.getQueryData<SourceContentCacheEntry>(
     queryKeys.sourceContent(sourceId, versionId),
   );
-  const cachedText = cachedDoc?.version?.parsed_content;
+  const cachedText = cachedDoc?.version?.id === versionId ? cachedDoc.version.parsed_content : undefined;
   if (typeof cachedText === "string" && cachedText.length > 0) {
     const extracted =
       extractSurroundingContext(cachedText, citation) ?? buildFallbackPreview(citation.snippet);
@@ -289,7 +289,8 @@ export function resolveWorkspaceCitationContext(
         queryFn: ({ signal }) => api.sourceContent(sourceId, versionId, signal),
         staleTime: 60_000,
       });
-      const fullText = contentData?.version?.parsed_content ?? "";
+      if (contentData?.version?.id !== versionId) return buildFallbackPreview(citation.snippet);
+      const fullText = contentData.version.parsed_content ?? "";
       let start = citation.start;
       let end = citation.end;
       let snippet = citation.snippet;
@@ -400,6 +401,7 @@ export function CitationChipWithPreview({
   const shortPreview = useMemo(() => cleanCitationPreview(citation.snippet), [citation.snippet]);
   const spineColor = useMemo(() => resolveCitationSpineColor(citation), [citation]);
   const coordLabel = useMemo(() => formatCitationCoord(citation), [citation]);
+  const view = citationView(citation);
 
   const handleJump = () => {
     clearTimer();
@@ -412,7 +414,10 @@ export function CitationChipWithPreview({
       <Popover.Trigger asChild>
         <button
           type="button"
-          onMouseEnter={openNow}
+          onMouseMove={() => {
+            // Scrolling a citation underneath a stationary pointer must not cover the compare action.
+            if (!open || closeTimerRef.current !== null) openNow();
+          }}
           onMouseLeave={scheduleClose}
           onFocus={openNow}
           onBlur={scheduleClose}
@@ -530,12 +535,12 @@ export function CitationChipWithPreview({
               <p className="text-[11px] text-[var(--ink-muted)]">正在载入原文上下文…</p>
             ) : null}
 
-            <button
+            {view ? <button
               type="button"
               onClick={handleJump}
               className="w-full h-7 px-2.5 rounded-xl bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] text-[var(--accent)] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
             >
-              {citation.external ? (
+              {view.kind === "web" ? (
                 <>
                   <ExternalLink className="h-3 w-3" />
                   打开外部来源
@@ -543,10 +548,11 @@ export function CitationChipWithPreview({
               ) : (
                 <>
                   <BookOpenText className="h-3 w-3" />
-                  跳至原文位置
+                  {view.kind === "concept" ? "星图聚焦" : view.kind === "board" ? "打开引用白板"
+                    : view.target.locator ? "跳至原文位置" : "打开关联资料"}
                 </>
               )}
-            </button>
+            </button> : null}
           </div>
         </Popover.Content>
       </Popover.Portal>

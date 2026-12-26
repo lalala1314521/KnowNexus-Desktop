@@ -884,7 +884,7 @@ export type AskResult = {
   reasoning_effort?: AskReasoningEffort;
   context_usage?: AskContextUsage | null;
   trace?: AskTraceStep[];
-  sources: Array<{ type?: string; id?: string; graph_id?: string; source_id?: string; source_version_id?: string; version_number?: number; title?: string; label?: string; snippet?: string; source_name?: string; summary?: string; url?: string; node_id?: string; generation_id?: string; locator?: { kind?: string; graph_id?: string; node_id?: string; memory_id?: string; url?: string; chunk_id?: string; generation_id?: string; locator_status?: string; chunk_index?: number; char_start?: number | null; char_end?: number | null } }>;
+  sources: Array<{ type?: string; id?: string; graph_id?: string; source_id?: string; source_version_id?: string; version_number?: number; title?: string; label?: string; snippet?: string; source_name?: string; summary?: string; url?: string; node_id?: string; concept_id?: string | null; generation_id?: string; locator?: { kind?: string; graph_id?: string; node_id?: string; memory_id?: string; url?: string; chunk_id?: string; generation_id?: string; locator_status?: string; chunk_index?: number; char_start?: number | null; char_end?: number | null } }>;
   has_sources: boolean;
   web_fallback_used?: boolean;
   thread_id?: string;

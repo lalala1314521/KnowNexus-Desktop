@@ -62,6 +62,8 @@ import {
   CitationChipWithPreview,
   resolveWorkspaceCitationContext,
 } from "./CitationMicroPreview";
+import { CitationComparePicker } from "./CitationComparePicker";
+import { comparisonItems, formatThreadCitationMarkdown, isBoardCitation } from "../../lib/readerViews";
 import {
   computeAutoTextareaHeight,
   resolveComposerMaxHeight,
@@ -69,7 +71,6 @@ import {
 import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cleanDisplayTitle, cleanPlainSummary, sourceTypeTint } from "../../lib/format";
-import { formatThreadCitationMarkdown } from "../../lib/studioLogic";
 import { scrollIntoViewSafe } from "../../lib/motion";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
@@ -358,6 +359,8 @@ type AskTurnRowProps = {
   onCopy: (turn: V2AskTurn) => void;
   onObjectClick: (embed: NoteObjectEmbed) => void;
   onOpenCitation: (citation: V2Citation) => void;
+  onCompareCitations: (left: V2Citation, right: V2Citation) => void;
+  onFocusConcept: (conceptId: string) => void;
   resolveCitationContext: (
     citation: MarkdownCitation,
     index: number,
@@ -383,6 +386,8 @@ const AskTurnRow = memo(function AskTurnRow({
   onCopy,
   onObjectClick,
   onOpenCitation,
+  onCompareCitations,
+  onFocusConcept,
   resolveCitationContext,
 }: AskTurnRowProps) {
   const [citationsExpanded, setCitationsExpanded] = useState(false);
@@ -598,20 +603,41 @@ const AskTurnRow = memo(function AskTurnRow({
                   style={{ color: "var(--ink-muted)" }}
                 />
               </button>
+              <CitationComparePicker
+                items={comparisonItems(sanitizedCitations)}
+                onCompare={(i, j) => {
+                  const left = turn.citations?.[i];
+                  const right = turn.citations?.[j];
+                  if (left && right) onCompareCitations(left, right);
+                }}
+              />
 
               {citationsExpanded ? (
                 <div className="grid grid-cols-1 gap-1.5">
                   {sanitizedCitations.map((cite, index) => (
-                    <CitationChipWithPreview
-                      key={cite.id}
-                      citation={cite}
-                      index={index}
-                      onOpenCitation={() => {
-                        const rawCite = turn.citations?.[index] ?? cite;
-                        onOpenCitation(rawCite);
-                      }}
-                      resolveCitationContext={resolveSanitizedCitationContext}
-                    />
+                    <div key={cite.id} className="min-w-0">
+                      <CitationChipWithPreview
+                        citation={cite}
+                        index={index}
+                        onOpenCitation={() => onOpenCitation(turn.citations?.[index] ?? cite)}
+                        resolveCitationContext={resolveSanitizedCitationContext}
+                      />
+                      {isBoardCitation(cite) ? (
+                        <div className="flex gap-3 px-3 py-1 text-xs text-[var(--accent)]">
+                          <button type="button" onClick={() => onOpenCitation(cite)}>
+                            {cite.nodeId ? "定位白板节点" : "打开白板"}
+                          </button>
+                          {cite.conceptId ? (
+                            <button type="button" onClick={() => cite.conceptId && onFocusConcept(cite.conceptId)}>星图聚焦</button>
+                          ) : null}
+                          {cite.sourceId && cite.versionId ? (
+                            <button type="button" onClick={() => onOpenCitation({
+                              ...cite, graphId: undefined, nodeId: undefined, snippet: "", locatorStatus: "unverified",
+                            })}>查看关联资料</button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
                   ))}
                 </div>
               ) : null}
@@ -630,6 +656,8 @@ export function AskPane({
   onSelectSession,
   onNewSession,
   onOpenCitation,
+  onCompareCitations,
+  onFocusConcept,
   incomingPrompt,
   onConsumeIncomingPrompt,
   showSourceToggle,
@@ -646,6 +674,8 @@ export function AskPane({
   onSelectSession: (threadId: string) => void;
   onNewSession: (scope: V2AskScope) => void;
   onOpenCitation: (citation: V2Citation) => void;
+  onCompareCitations: (left: V2Citation, right: V2Citation) => void;
+  onFocusConcept: (conceptId: string) => void;
   incomingPrompt?: { id: number; prompt: string; focus?: AskFocus } | null;
   onConsumeIncomingPrompt?: () => void;
   showSourceToggle?: boolean;
@@ -1241,8 +1271,8 @@ export function AskPane({
 
   const handleResolveCitationContext = useCallback(
     (citation: MarkdownCitation) =>
-      resolveWorkspaceCitationContext(citation, sources, queryClient),
-    [sources, queryClient],
+      resolveWorkspaceCitationContext(citation, queryClient),
+    [queryClient],
   );
 
   const handleObjectClick = useCallback(
@@ -1805,6 +1835,8 @@ export function AskPane({
                   onCopy={handleCopy}
                   onObjectClick={handleObjectClick}
                   onOpenCitation={onOpenCitation}
+                  onCompareCitations={onCompareCitations}
+                  onFocusConcept={onFocusConcept}
                   resolveCitationContext={handleResolveCitationContext}
                 />
               ))

@@ -39,6 +39,9 @@ export type V2Citation = {
   end?: number;
   graphId?: string;
   nodeId?: string;
+  conceptId?: string;
+  locatorKind?: string;
+  locatorStatus?: string;
   url?: string;
   external?: boolean;
 };
@@ -417,6 +420,9 @@ export function citationsFromAskResult(result: AskResult, threadId: string): V2C
       end: loc?.char_end ?? undefined,
       graphId: src.graph_id || loc?.graph_id,
       nodeId: src.node_id || loc?.node_id,
+      conceptId: src.concept_id || undefined,
+      locatorKind: loc?.kind ?? src.type,
+      locatorStatus: loc?.locator_status,
       url: src.url,
       external: isExternal,
     };
