@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { WorkspaceStandaloneNoteRecord } from "../../types";
 import { api, ApiHttpError } from "../../api";
 import { desktopBridge } from "../lib/desktopBridge";
 import { remapAnnotationReferences } from "../lib/noteSyntax";
@@ -229,6 +230,7 @@ type NotesExtensionState = PersistedExtensions & {
   toggleAnnotationPinned: (id: string) => void;
   setAnnotationPinned: (id: string, pinned: boolean) => void;
   removeAnnotationMetadata: (id: string, options?: { persist?: boolean }) => void;
+  acceptStandaloneNote: (saved: WorkspaceStandaloneNoteRecord) => void;
   addStandaloneNote: (input: {
     title?: string;
     body: string;
@@ -305,6 +307,18 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
 
   return {
     ...initial,
+    acceptStandaloneNote: (saved) => {
+      const note: StandaloneNote = {
+        id: saved.id, title: saved.title, body: saved.content, color: saved.color,
+        tags: saved.tags, pinned: saved.pinned, sourceId: saved.source_id ?? undefined,
+        createdAt: saved.created_at, updatedAt: saved.updated_at,
+      };
+      const { extensionsById, standaloneNotes, links } = get();
+      const next = [note, ...standaloneNotes.filter((x) => x.id !== saved.id)];
+      savePersisted({ extensionsById, standaloneNotes: next, links });
+      set({ standaloneNotes: next });
+      desktopBridge.window.emitStateSync("notes", saved.id);
+    },
 
     setAnnotationStyle: (id, style) => {
       const { extensionsById, standaloneNotes, links } = get();

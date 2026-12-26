@@ -196,7 +196,7 @@ class GenerationCancellationTest(unittest.TestCase):
         builder.set_entry_point("tools")
         builder.add_edge("tools", END)
         graph = builder.compile()
-        state = build_initial_state("Synthetic source material for cancellation tests.")
+        state = build_initial_state("Synthetic source material for cancellation tests.", action="generate_graph")
         state["messages"] = [AIMessage(
             content="",
             tool_calls=[{

@@ -221,7 +221,12 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   }
 
   // Parallel Spatial Whiteboard + Dual-Document Compare + Gravitational Bézier Tether
-  const [parallelBoardOpen, setParallelBoardOpen] = useState(false);
+  const openSourceBoard = mode === "source" && Boolean(routeSourceId && versionParam) && !compareSourceId
+    && params.get("board_id") === `source-board:${routeSourceId}`;
+  const [parallelBoardOpen, setParallelBoardOpen] = useState(openSourceBoard);
+  useEffect(() => {
+    if (openSourceBoard) setParallelBoardOpen(true);
+  }, [openSourceBoard, location.key]);
   const [dockOpen, setDockOpen] = useState(true);
   const [activeDockPanel, setActiveDockPanel] = useState<IslandPluginId | null>(null);
   const compareTriggerRef = useRef<HTMLButtonElement>(null);
@@ -285,15 +290,21 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   }, [params, changeTarget, compareReaderMeta?.editing, canLeaveReader]);
 
   const openParallelBoard = useCallback(() => {
-    if (compareReaderMeta?.editing && !canLeaveReader()) return;
+    if (compareReaderMeta?.editing && !canLeaveReader()) return false;
     closeCompareSource();
     setParallelBoardOpen(true);
+    return true;
   }, [closeCompareSource, compareReaderMeta?.editing, canLeaveReader]);
 
   const closeParallelBoard = useCallback(() => {
     setParallelBoardOpen(false);
     setPendingBoardExcerpt(null);
-  }, []);
+    if (openSourceBoard) {
+      const next = new URLSearchParams(params);
+      next.delete("board_id");
+      setParams(next, { replace: true, state: location.state });
+    }
+  }, [openSourceBoard, params, setParams, location.state]);
 
   const swapCompareSources = useCallback(() => {
     if (!compareTarget || !docTarget || !canLeaveReader()) return;
@@ -471,9 +482,14 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const graphsQuery = useGraphsQuery();
   const graphsList = graphsQuery.data;
   const boardSourceId = docTarget?.sourceId || routeSourceId;
+  const readerVersionId = docTarget?.versionId
+    || (readerMeta?.sourceId === routeSourceId ? readerMeta?.versionId : undefined)
+    || sources.find((source) => source.id === routeSourceId)?.latest_version_id
+    || versionParam;
   const matchedSourceGraph = useMemo(
-    () => boardSourceId ? graphsList?.find((g) => g.source_id === boardSourceId && g.id) : undefined,
-    [graphsList, boardSourceId],
+    () => boardSourceId && !openSourceBoard ? graphsList?.find((g) => g.source_id === boardSourceId && g.id
+      && !g.archived_at && (!readerVersionId || g.source_version_id === readerVersionId)) : undefined,
+    [graphsList, boardSourceId, readerVersionId, openSourceBoard],
   );
   const graphQuery = useGraphDetailQuery(
     parallelBoardOpen && matchedSourceGraph ? matchedSourceGraph.id : null,
@@ -701,10 +717,6 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     }
   }, [location.state, createSession, navigate]);
 
-  const readerVersionId = docTarget?.versionId
-    || (readerMeta?.sourceId === routeSourceId ? readerMeta?.versionId : undefined)
-    || sources.find((source) => source.id === routeSourceId)?.latest_version_id
-    || versionParam;
 
   const activeSession = useMemo(() => {
     const compatible = (id: string | null) => {
@@ -1253,7 +1265,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             }
             activeSectionContext={askSectionContext}
             activeSelectionText={askSelectionText}
-            onBoardCardsCreated={openParallelBoard}
+            onBoardCardsCreated={(id, version) => {
+              // 资料白板跨版本共用 ID，始终通过带具体版本的跳转打开。
+              if (id.startsWith("source-board:") || id !== parallelBoardId || version !== readerVersionId) return false;
+              return openParallelBoard();
+            }}
           />
         </ErrorBoundary>
       ) : null;

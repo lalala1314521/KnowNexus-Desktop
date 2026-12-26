@@ -362,7 +362,33 @@ export function createJobResumeRequestId(): string {
     ?? `resume_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
+export type ActionIntent = { thread_id: string; turn_id: string } & (
+  | { action: "save_note"; title: string; content: string }
+  | { action: "save_annotation"; source_id: string; source_version_id: string;
+      quote: string; note: string; start?: number; end?: number }
+  | { action: "create_cards"; source_id: string; source_version_id: string; graph_id: string;
+      expected_version: number; cards: { title: string; body: string; color: string; x: number; y: number; width: number }[] }
+);
+export type ActionPreview = {
+  id: string; token: string; level: "L2"; title: string; destination: string;
+  changes: { label: string; content: string }[]; expires_at: number;
+};
+export type ActionResult =
+  | { action: "save_note"; record: WorkspaceStandaloneNoteRecord }
+  | { action: "save_annotation"; record: SourceAnnotation }
+  | { action: "create_cards"; record: WorkspaceBoardOverlayRecord };
+
 export const api = {
+  previewAction: (intent: ActionIntent) =>
+    request<ActionPreview>("/ai/actions/preview", { method: "POST", body: JSON.stringify(intent) }),
+  cancelAction: (id: string, thread_id: string, token: string) =>
+    request<{ cancelled: true }>(`/ai/actions/${encodeURIComponent(id)}/cancel`, {
+      method: "POST", body: JSON.stringify({ thread_id, token }),
+    }),
+  confirmAction: (id: string, thread_id: string, token: string) =>
+    request<ActionResult>(`/ai/actions/${encodeURIComponent(id)}/confirm`, {
+      method: "POST", body: JSON.stringify({ thread_id, token, confirmed: true }),
+    }),
   conceptAlignmentReviews: (options: { limit?: number; afterId?: string; graphId?: string; state?: ConceptAlignmentReviewState } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     query.set("limit", String(Math.max(1, Math.min(50, options.limit ?? 50))));

@@ -6,6 +6,7 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+from collections.abc import Callable
 from typing import Any
 
 from app.memory.database import (
@@ -488,6 +489,7 @@ def create_standalone_note(
     source_id: str | None = None,
     space_id: str | None = None,
     note_id: str | None = None,
+    before_write: Callable[[sqlite3.Connection], None] | None = None,
 ) -> dict[str, Any]:
     clean_content = (content or "").strip()
     clean_title = (title or "").strip()
@@ -501,6 +503,8 @@ def create_standalone_note(
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if before_write is not None:
+            before_write(conn)
         if clean_space:
             space_row = conn.execute(
                 "SELECT id FROM spaces WHERE id = ? AND deleted_at IS NULL",
@@ -998,6 +1002,7 @@ def upsert_board_overlay(
     payload: dict[str, Any],
     *,
     expected_version: int | None = None,
+    before_write: Callable[[sqlite3.Connection], None] | None = None,
 ) -> dict[str, Any]:
     clean_gid = (graph_id or "").strip()
     if not clean_gid:
@@ -1007,6 +1012,8 @@ def upsert_board_overlay(
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if before_write is not None:
+            before_write(conn)
         if conn.execute(
             "SELECT 1 FROM knowledge_graphs WHERE id = ? AND deleted_at IS NOT NULL", (clean_gid,),
         ).fetchone():

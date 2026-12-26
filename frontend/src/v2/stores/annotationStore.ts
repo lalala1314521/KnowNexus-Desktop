@@ -100,6 +100,7 @@ export const HIGHLIGHT_COLORS: Array<{
 
 type AnnotationState = {
   byDoc: Record<string, DocumentAnnotation[]>;
+  acceptAnnotation: (saved: SourceAnnotation) => void;
   syncingDocs: Record<string, boolean>;
   loadFromServer: (sourceId: string, versionId: string) => Promise<void>;
   hydrateAllFromServer: () => Promise<void>;
@@ -296,6 +297,15 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
 
   return {
   byDoc: typeof window !== "undefined" ? loadAll() : {},
+  acceptAnnotation: (saved) => {
+    const item = fromServer(saved);
+    const key = docKey(item.sourceId, item.versionId);
+    const { byDoc } = get();
+    const next = { ...byDoc, [key]: [item, ...(byDoc[key] ?? []).filter((x) => x.id !== item.id)] };
+    saveAll(next);
+    set({ byDoc: next });
+    desktopBridge.window.emitStateSync("notes", item.sourceId);
+  },
   syncingDocs: {},
 
   loadFromServer: async (sourceId, versionId) => {

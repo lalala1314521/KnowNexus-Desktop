@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { WorkspaceBoardOverlayRecord } from "../../types";
 import { api, ApiHttpError } from "../../api";
 import {
   BOARD_SCHEMA_VERSION,
@@ -117,6 +118,7 @@ export function hasPendingBoardSync(graphId: string): boolean {
 }
 
 type BoardStoreState = {
+  acceptConfirmedBoard: (saved: WorkspaceBoardOverlayRecord) => boolean;
   byGraph: Record<string, GraphBoardOverlay>;
   versionByGraph: Record<string, number>;
   historyByGraph: Record<string, BoardHistory>;
@@ -367,36 +369,18 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
         desktopBridge.window.emitStateSync("boards", graphId);
       } catch (err) {
         if (err instanceof ApiHttpError && err.status === 409) {
-          try {
-            const latest = await api.workspaceGetBoardOverlay(graphId);
-            if (latest) {
-              if (dirtyGraphs.has(graphId)) {
-                set((state) => ({
-                  versionByGraph: { ...state.versionByGraph, [graphId]: latest.version },
-                }));
-              } else {
-                const merged = normalizeBoardOverlay(latest.payload);
-                set((state) => {
-                  const nextByGraph = { ...state.byGraph, [graphId]: merged };
-                  saveBoards(nextByGraph);
-                  return {
-                    byGraph: nextByGraph,
-                    versionByGraph: { ...state.versionByGraph, [graphId]: latest.version },
-                  };
-                });
-              }
-              failedGraphs.delete(graphId);
-            }
-          } catch (readErr) {
-            failedGraphs.add(graphId);
-            reportWriteFailure({
-              scope: `board:${graphId}`,
-              title: "白板版本冲突恢复失败",
-              error: readErr,
-              onRetry: () => flushSync(graphId),
-            });
-            if (rethrow) throw readErr;
-          }
+          // 保留本地画布及其真实基线。禁止拿到新版本号后用旧内容整体重试。
+          failedGraphs.add(graphId);
+          dirtyGraphs.delete(graphId);
+          const timer = syncTimers.get(graphId);
+          if (timer) clearTimeout(timer);
+          syncTimers.delete(graphId);
+          reportWriteFailure({
+            scope: `board:${graphId}`,
+            title: "其他窗口已更新白板，本地改动已保留",
+            error: "请先导出本地改动，再重新载入白板。",
+          });
+          if (rethrow) throw err;
         } else {
           failedGraphs.add(graphId);
           reportWriteFailure({
@@ -461,6 +445,23 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
     byGraph: loadBoards(),
     versionByGraph: {},
     historyByGraph: {},
+    acceptConfirmedBoard: ({ graph_id: id, payload, version }) => {
+      const { byGraph, versionByGraph, historyByGraph } = get();
+      const current = versionByGraph[id] ?? 0;
+      if (hasPendingBoardSync(id)) return false;
+      if (current === version) return true;
+      if (current !== version - 1) return false;
+      const previous = normalizeBoardOverlay(byGraph[id] ?? emptyOverlay());
+      const next = { ...byGraph, [id]: normalizeBoardOverlay(payload) };
+      saveBoards(next);
+      set({
+        byGraph: next,
+        versionByGraph: { ...versionByGraph, [id]: version },
+        historyByGraph: { ...historyByGraph, [id]: pushBoardHistory(historyByGraph[id], previous) },
+      });
+      desktopBridge.window.emitStateSync("boards", id);
+      return true;
+    },
 
     setNodePosition: (graphId, nodeId, pos) => {
       if (!graphId || !nodeId) return;
@@ -1445,10 +1446,10 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       const nextByGraph: Record<string, GraphBoardOverlay> = {};
       const nextVersions: Record<string, number> = { ...current.versionByGraph };
       for (const [graphId, entry] of Object.entries(boards)) {
-        nextVersions[graphId] = entry.version;
         if (hasPendingBoardSync(graphId) && current.byGraph[graphId]) {
           nextByGraph[graphId] = current.byGraph[graphId];
         } else {
+          nextVersions[graphId] = entry.version;
           nextByGraph[graphId] = normalizeBoardOverlay(entry.overlay);
         }
       }

@@ -252,6 +252,49 @@ function withMockBrowserGlobals(fn) {
     });
 }
 
+test("P4-B: confirmed card groups use one undo step and never overwrite concurrent edits", async () => {
+  await withMockBrowserGlobals(async () => {
+    const mod = await loadTsModule("frontend/src/v2/stores/boardStore.ts", {
+      "../../api": `
+        export class ApiHttpError extends Error { status = 409; }
+        export const api = {
+          workspaceUpsertBoardOverlay: async (id, payload, version) => {
+            globalThis.__boardVersions.push(version);
+            throw new ApiHttpError("conflict");
+          },
+        };
+      `,
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+      "../lib/flushRegistry": "export function registerPendingFlush() {}",
+      "./uiStore": "export function reportWriteFailure() {}",
+    });
+    const get = mod.useBoardStore.getState;
+    const card = { id: "pnote-1", title: "中心", body: "内容", x: 20, y: 30, color: "#2563eb" };
+    const payload = { schema_version: 4, pinnedNotes: [card, { ...card, id: "pnote-2" }] };
+    const result = { graph_id: "g", version: 1, payload };
+    globalThis.__boardVersions = [];
+    try {
+      assert.ok(get().acceptConfirmedBoard(result));
+      assert.ok(get().acceptConfirmedBoard(result));
+      assert.equal(get().byGraph.g.pinnedNotes.length, 2);
+      assert.equal(get().historyByGraph.g.past.length, 1);
+      assert.equal(mod.hasPendingBoardSync("g"), false);
+      assert.ok(get().undo("g"));
+      assert.equal(get().byGraph.g.pinnedNotes.length, 0);
+      assert.equal(get().acceptConfirmedBoard({ ...result, version: 2 }), false);
+      get().hydrateFromWorkspace({ g: { version: 2, overlay: payload } });
+      assert.equal(get().versionByGraph.g, 1);
+      await assert.rejects(get().flushPendingSync());
+      assert.deepEqual(globalThis.__boardVersions, [1]);
+      assert.equal(get().versionByGraph.g, 1);
+      assert.equal(get().byGraph.g.pinnedNotes.length, 0);
+      assert.equal(mod.hasPendingBoardSync("g"), true);
+    } finally {
+      delete globalThis.__boardVersions;
+    }
+  });
+});
+
 test("Audit #9 & #24: islandStore normalizes zIndex into [30..34] and defers localStorage writes during drag", async () => {
   await withMockBrowserGlobals(async ({ storage }) => {
     const mod = await loadTsModule("frontend/src/v2/stores/islandStore.ts", {

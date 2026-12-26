@@ -74,9 +74,10 @@ import { cleanDisplayTitle, cleanPlainSummary, sourceTypeTint } from "../../lib/
 import { scrollIntoViewSafe } from "../../lib/motion";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
-import { useAnnotationStore } from "../../stores/annotationStore";
+import { Dialog, DialogContent } from "../../components/ui/Dialog";
+import { ActionProposalDialog } from "./ActionProposalDialog";
+import { useActionProposal } from "./useActionProposal";
 import { CARD_COLOR_PALETTE, useBoardStore } from "../../stores/boardStore";
-import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import {
   buildAllScope,
   buildSourceScope,
@@ -513,7 +514,8 @@ const AskTurnRow = memo(function AskTurnRow({
             <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
               <button
                 type="button"
-                title="提炼中心主题与要点，一键生成连线白板卡片组"
+                title="预览中心主题和要点，确认后写入白板"
+                disabled={isBoardExported || isRunning}
                 onClick={() => onExportToBoard(turn, turnIdx)}
                 className={cn(
                   "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] transition-colors",
@@ -528,6 +530,7 @@ const AskTurnRow = memo(function AskTurnRow({
               {canSaveNote ? (
                 <button
                   type="button"
+                  disabled={isSavedNote || isRunning}
                   onClick={() => onSaveAsNote(turn, turnIdx)}
                   className={cn(
                     "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] transition-colors",
@@ -684,7 +687,7 @@ export function AskPane({
   activeDoc?: { sourceId: string; versionId?: string } | null;
   activeSectionContext?: { title: string; content: string; start?: number; versionId: string } | null;
   activeSelectionText?: string | null;
-  onBoardCardsCreated?: (boardId: string) => void;
+  onBoardCardsCreated?: (boardId: string, versionId: string) => boolean;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -698,8 +701,6 @@ export function AskPane({
   const deleteSession = useAskSessionStore((s) => s.deleteSession);
   const storeSubmitQuestion = useAskSessionStore((s) => s.submitQuestion);
   const storeCancelQuestion = useAskSessionStore((s) => s.cancelQuestion);
-  const addAnnotation = useAnnotationStore((s) => s.addAnnotation);
-  const addStandaloneNote = useNotesExtensionStore((s) => s.addStandaloneNote);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const { data: modelState } = useModelsQuery();
@@ -722,6 +723,7 @@ export function AskPane({
   const [contextOpen, setContextOpen] = useState(false);
 
   const runStatus = runtime.status;
+  const isRunning = runStatus === "running" || runStatus === "cancelling";
   const stageText = runtime.stageText;
   const liveTrace = runtime.liveTrace;
   const liveReasoning = runtime.liveReasoning;
@@ -1091,174 +1093,93 @@ export function AskPane({
         "";
       if (sid && vid) return { sourceId: sid, versionId: vid };
     }
-    if (activeDoc?.sourceId) {
-      const vid =
-        activeDoc.versionId ||
-        sources.find((s) => s.id === activeDoc.sourceId)?.latest_version_id ||
-        "";
-      if (vid) return { sourceId: activeDoc.sourceId, versionId: vid };
-    }
     return null;
   }, [session.scope, activeDoc, sources]);
 
   const turnsRef = useRef(session.turns);
   turnsRef.current = session.turns;
 
-  const handleSaveAsNote = useCallback(
-    (turn: V2AskTurn, turnIdx: number) => {
-      if (!noteTarget) return;
-      const prevTurn = turnIdx > 0 ? turnsRef.current[turnIdx - 1] : null;
-      const prevQuestion = prevTurn?.role === "user" ? (prevTurn.text ?? "").trim() : "";
-      const cleanAnswer = (turn.text ?? "")
-        .replace(/\[(\d+(?:\s*[,，、]\s*\d+)*)\]/g, "")
-        .replace(/[#*`>]+/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!cleanAnswer) return;
-
-      const matchingCite = turn.citations?.find(
-        (c) => c.sourceId === noteTarget.sourceId && (c.snippet ?? "").trim().length >= 8,
-      );
-      const quote = matchingCite ? (matchingCite.snippet ?? "").trim().slice(0, 260) : cleanAnswer.slice(0, 260);
-      const note = matchingCite
-        ? `伴读要点：${cleanAnswer.slice(0, 500)}`
-        : prevQuestion
-          ? `提问：${prevQuestion.slice(0, 120)}${cleanAnswer.length > 260 ? `\n${cleanAnswer.slice(260, 620)}` : ""}`
-          : "来自伴读摘录";
-
-      addAnnotation({
-        sourceId: noteTarget.sourceId,
-        versionId: noteTarget.versionId,
-        quote,
-        note,
-        color: "emerald",
-        charStart: matchingCite?.start ?? null,
-        charEnd: matchingCite?.end ?? null,
-      });
-      setSavedNoteIds((prev) => ({ ...prev, [turn.id]: true }));
-      pushToast({ kind: "success", title: "已收入本文随记库" });
-    },
-    [noteTarget, addAnnotation, pushToast],
-  );
-
-  const handleExportToBoard = useCallback(
-    (turn: V2AskTurn, turnIdx: number) => {
-      const answerText = (turn.text ?? "").trim();
-      if (!answerText) return;
-      const prevTurn = turnIdx > 0 ? turnsRef.current[turnIdx - 1] : null;
-      const prevQuestion = prevTurn?.role === "user" ? (prevTurn.text ?? "").trim() : "";
-      const group = extractAnswerKeyPoints(answerText, prevQuestion);
-
-      const primarySourceId =
-        scopedSourceId || activeDoc?.sourceId || session.scope.sourceIds[0] || null;
-      const matchedGraph =
-        linkedGraph ??
-        (primarySourceId ? allGraphs.find((g) => g.source_id === primarySourceId) ?? null : null);
-      const targetBoardId =
-        matchedGraph?.id ||
-        (primarySourceId ? `source-board:${primarySourceId}` : allGraphs[0]?.id || "ask-board:default");
-
-      const boardStore = useBoardStore.getState();
-      const existingNotes = boardStore.byGraph[targetBoardId]?.pinnedNotes ?? [];
-      const maxExistingY = existingNotes.reduce((acc, n) => Math.max(acc, n.y + 180), 0);
-      const originY = existingNotes.length > 0 ? maxExistingY + 48 : 80;
-
-      const layout = computeBoardCardGroupLayout(group.points.length, { x: 80, y: originY });
-      const primarySourceObj = primarySourceId
-        ? sources.find((s) => s.id === primarySourceId) ?? null
-        : null;
-      const primarySourceTitle = primarySourceObj
-        ? cleanDisplayTitle(primarySourceObj.title || primarySourceObj.source_name, "当前资料")
-        : cleanDisplayTitle(session.scope.label, "伴读");
-
-      const centerCard = boardStore.addPinnedNote(targetBoardId, {
-        title: group.center.title,
-        body: group.center.body,
-        color: CARD_COLOR_PALETTE[2].value, // 晴空蓝中心主题卡
-        x: layout.center.x,
-        y: layout.center.y,
-        width: layout.center.width,
-        heading: "h2",
-        kind: "note",
-        ...(primarySourceId
-          ? {
-              sourceAnchor: {
-                sourceId: primarySourceId,
-                versionId: activeDoc?.versionId || primarySourceObj?.latest_version_id || undefined,
-                sourceTitle: primarySourceTitle,
-                quote: group.center.body.slice(0, 180),
-              },
-            }
-          : {}),
-      });
-
-      group.points.forEach((pt, idx) => {
-        const slot = layout.points[idx];
-        const pointCard = boardStore.addPinnedNote(targetBoardId, {
-          title: pt.title,
-          body: pt.body,
-          color: BOARD_POINT_CARD_COLORS[idx % BOARD_POINT_CARD_COLORS.length],
-          x: slot?.x,
-          y: slot?.y,
-          width: slot?.width ?? 256,
-          kind: "note",
-        });
-        boardStore.addCustomEdge(targetBoardId, {
-          from: centerCard.id,
-          to: pointCard.id,
-          label: "要点",
-          color: "#2563eb",
-          curve: "bezier",
-          directed: true,
-        });
-      });
-
-      const totalCards = 1 + group.points.length;
-      setExportedBoardIds((prev) => ({ ...prev, [turn.id]: true }));
-      onBoardCardsCreated?.(targetBoardId);
-
-      const canJumpGraph = Boolean(
-        matchedGraph || allGraphs.some((g) => g.id === targetBoardId),
-      );
+  const [savedThreadTurn, setSavedThreadTurn] = useState("");
+  const [selectBoardFor, setSelectBoardFor] = useState<V2AskTurn | null>(null);
+  const actionContext = JSON.stringify([
+    session.threadId, session.scope.kind, session.scope.sourceIds, session.scope.sourceVersionIds,
+    noteTarget?.sourceId, noteTarget?.versionId, activeDoc?.sourceId, activeDoc?.versionId,
+    session.turns.map((t) => t.id), isRunning,
+  ]);
+  useEffect(() => setSelectBoardFor(null), [actionContext]);
+  const { propose, dialog } = useActionProposal(actionContext, (result, intent) => {
+    const turnId = intent.turn_id;
+    if (result.action === "save_note") {
+      setSavedThreadTurn(turnId);
       pushToast({
         kind: "success",
-        title: `已拆成 ${totalCards} 张白板卡片组并连线`,
-        description: onBoardCardsCreated
-          ? "已生成 1 张中心主题卡与要点卡，并在白板中展开。"
-          : "已生成 1 张中心主题卡与要点卡，并自动连接脉络。",
-        ...(onBoardCardsCreated
-          ? {}
-          : canJumpGraph
-            ? {
-                action: {
-                  label: "前往白板",
-                  onClick: () => navigate(buildKnowledgeHref({ graph: targetBoardId })),
-                },
-              }
-            : primarySourceId
-              ? {
-                  action: {
-                    label: "打开资料白板",
-                    onClick: () => navigate(`/sources/${encodeURIComponent(primarySourceId)}`),
-                  },
-                }
-              : {}),
+        title: "已将整段伴读沉淀为随记",
+        action: { label: "打开随记", onClick: () => navigate(`/notes?id=${encodeURIComponent(result.record.id)}`) },
       });
-    },
-    [
-      scopedSourceId,
-      activeDoc?.sourceId,
-      activeDoc?.versionId,
-      session.scope.sourceIds,
-      session.scope.label,
-      linkedGraph,
-      allGraphs,
-      sources,
-      onBoardCardsCreated,
-      pushToast,
-      navigate,
-    ],
-  );
+    } else if (result.action === "save_annotation") {
+      setSavedNoteIds((prev) => ({ ...prev, [turnId]: true }));
+      pushToast({ kind: "success", title: "已收入本文随记库" });
+    } else {
+      setExportedBoardIds((prev) => ({ ...prev, [turnId]: true }));
+      const id = result.record.graph_id;
+      const opened = intent.action === "create_cards" && onBoardCardsCreated?.(id, intent.source_version_id);
+      const href = intent.action === "create_cards" && id === `source-board:${intent.source_id}`
+        ? `/sources/${encodeURIComponent(intent.source_id)}?${new URLSearchParams({
+            version_id: intent.source_version_id, board_id: id,
+          })}`
+        : buildKnowledgeHref({ graph: id });
+      pushToast({
+        kind: "success", title: "已生成白板卡片组",
+        action: opened ? undefined : {
+          label: "前往白板",
+          onClick: () => navigate(href),
+        },
+      });
+    }
+  });
+
+  const handleSaveAsNote = useCallback((turn: V2AskTurn) => {
+    if (!noteTarget || !turn.text.trim() || turn.role !== "assistant") return;
+    const cite = turn.citations?.find((c) =>
+      c.sourceId === noteTarget.sourceId && c.versionId === noteTarget.versionId && c.snippet?.trim(),
+    );
+    void propose({
+      action: "save_annotation", thread_id: session.threadId, turn_id: turn.id,
+      source_id: noteTarget.sourceId, source_version_id: noteTarget.versionId,
+      quote: cite?.snippet?.trim() ?? "", start: cite?.start, end: cite?.end,
+      note: `伴读要点：${turn.text.trim()}`,
+    });
+  }, [noteTarget, session.threadId, propose]);
+
+  const handleExportToBoard = useCallback((turn: V2AskTurn, turnIdx: number, target = noteTarget) => {
+    if (turnIdx < 0 || turnsRef.current[turnIdx]?.id !== turn.id || !turn.text.trim() || turn.role !== "assistant") return;
+    if (!target) {
+      setSelectBoardFor(turn);
+      return;
+    }
+    const prev = turnsRef.current[turnIdx - 1];
+    const group = extractAnswerKeyPoints(turn.text.trim(), prev?.role === "user" ? prev.text.trim() : "");
+    const { sourceId, versionId } = target;
+    const graph = allGraphs.find((g) =>
+      g.source_id === sourceId && g.source_version_id === versionId && !g.archived_at,
+    );
+    const id = graph?.id ?? `source-board:${sourceId}`;
+    const board = useBoardStore.getState();
+    const notes = board.byGraph[id]?.pinnedNotes ?? [];
+    const originY = notes.reduce((y, n) => Math.max(y, n.y + 228), 80);
+    const layout = computeBoardCardGroupLayout(group.points.length, { x: 80, y: originY });
+    void propose({
+      action: "create_cards", thread_id: session.threadId, turn_id: turn.id,
+      source_id: sourceId, source_version_id: versionId,
+      graph_id: id, expected_version: board.versionByGraph[id] ?? 0,
+      cards: [
+        { ...group.center, ...layout.center, color: CARD_COLOR_PALETTE[2].value },
+        ...group.points.map((pt, i) => ({
+          ...pt, ...layout.points[i], color: BOARD_POINT_CARD_COLORS[i % BOARD_POINT_CARD_COLORS.length],
+        })),
+      ],
+    });
+  }, [noteTarget, allGraphs, session.threadId, propose]);
 
   const handleCopy = useCallback((turn: V2AskTurn) => {
     void copyPlainText(turn.text).then((ok) => {
@@ -1329,19 +1250,10 @@ export function AskPane({
         }
       }
     }
-    const created = addStandaloneNote({
-      title: noteTitle,
-      body: lines.join("\n").trim(),
-      tags: ["伴读"],
-      color: "sky",
-    });
-    pushToast({
-      kind: "success",
-      title: "已将整段伴读沉淀为随记",
-      action: {
-        label: "打开随记",
-        onClick: () => navigate(`/notes?id=${encodeURIComponent(created.id)}`),
-      },
+    void propose({
+      action: "save_note", thread_id: session.threadId,
+      turn_id: session.turns[session.turns.length - 1].id,
+      title: noteTitle, content: lines.join("\n").trim(),
     });
   };
 
@@ -1543,7 +1455,6 @@ export function AskPane({
     </>
   );
 
-  const isRunning = runStatus === "running" || runStatus === "cancelling";
   const cleanScopeLabel =
     session.scope.kind === "all"
       ? "全部资料"
@@ -1605,12 +1516,15 @@ export function AskPane({
                 <Button
                   size="sm"
                   variant="ghost"
+                  disabled={dialog.busy || isRunning || savedThreadTurn === session.turns.at(-1)?.id}
                   onClick={handleSaveThreadAsNote}
                   title="将整段伴读对话整理沉淀为一篇随记"
                   className="h-7 px-2.5 text-xs"
                 >
                   <StickyNote className="h-3.5 w-3.5 text-[var(--warm)]" />
-                  <span className="hidden sm:inline">沉淀为随记</span>
+                  <span className="hidden sm:inline">
+                    {savedThreadTurn === session.turns.at(-1)?.id ? "已沉淀为随记" : "沉淀为随记"}
+                  </span>
                 </Button>
               ) : null}
               <Button
@@ -1819,7 +1733,7 @@ export function AskPane({
                   key={turn.id}
                   turn={turn}
                   turnIdx={turnIdx}
-                  isRunning={isRunning}
+                  isRunning={isRunning || dialog.busy}
                   isEditing={editingTurnId === turn.id}
                   editingDraft={editingTurnId === turn.id ? editingTurnDraft : ""}
                   canSaveNote={Boolean(noteTarget)}
@@ -2307,6 +2221,39 @@ export function AskPane({
         </div>
         </div>
       </div>
+      <Dialog open={Boolean(selectBoardFor)} onOpenChange={(open) => { if (!open) setSelectBoardFor(null); }}>
+        <DialogContent title="选择目标白板" description="选择资料后预览卡片，不会切换当前会话。">
+          <div className="max-h-[50vh] overflow-y-auto">
+            {sources.filter((s) => s.latest_version_id && !s.archived_at).length === 0 ? (
+              <p className="text-sm text-[var(--ink-muted)]">暂无可用资料，请先导入资料。</p>
+            ) : null}
+            {sources.map((s) => {
+              if (s.archived_at || !s.latest_version_id) return null;
+              const index = session.scope.sourceIds.indexOf(s.id);
+              const versionId = session.scope.sourceVersionIds[index] || s.latest_version_id;
+              return (
+                <button
+                  type="button"
+                  key={s.id}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg p-3 text-left text-sm hover:bg-[var(--bg-hover)]"
+                  onClick={() => {
+                    if (!selectBoardFor) return;
+                    setSelectBoardFor(null);
+                    handleExportToBoard(selectBoardFor, session.turns.findIndex((t) => t.id === selectBoardFor.id),
+                      { sourceId: s.id, versionId });
+                  }}
+                >
+                  <span className="truncate">{cleanDisplayTitle(s.title || s.source_name, s.id)}</span>
+                  <span className="shrink-0 text-xs text-[var(--ink-muted)]">
+                    {versionId === s.latest_version_id ? `版本 ${s.version}` : "会话引用版本"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </DialogContent>
+      </Dialog>
+      <ActionProposalDialog {...dialog} />
     </section>
   );
 }

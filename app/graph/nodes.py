@@ -34,21 +34,14 @@ _RULE_ROUTES: list[tuple[tuple[str, ...], str]] = [
     (("urls:", "批量网址:", "url:", "网址:", "http://", "https://", "/url "), "parse_url"),
 ]
 
-_INTENT_ACTIONS = {
-    "list_graphs", "search_graphs", "get_graph", "manage_graph",
-    "parse_file", "parse_url", "generate_graph", "chat",
-}
+_INTENT_ACTIONS = {"list_graphs", "search_graphs", "get_graph", "chat"}
 
 _INTENT_PROMPT = """你是意图分类器。判断用户想做什么，只输出 JSON：{{"action": "<action>"}}
 可选 action（只能选一个）：
 - list_graphs：列出/查看所有脉络图
 - search_graphs：搜索、检索、回顾、复习已有脉络
 - get_graph：打开、查看某一张指定的脉络图
-- manage_graph：添加/删除/更新节点，或删除脉络图
-- parse_file：解析本地文件
-- parse_url：抓取并解析一个网页
-- generate_graph：把提供的内容整理生成一张新脉络图
-- chat：闲聊、求助、或基于知识库的知识问答
+- chat：其余请求，包括闲聊、知识问答及需要用户从工作区明确发起的操作
 
 用户输入：{user_input}"""
 
@@ -77,7 +70,7 @@ def _rule_route(user_input: str) -> tuple[str, str] | None:
 
 
 def _llm_intent(user_input: str) -> str:
-    """轻量 LLM 意图分类；失败返回空字符串（由调用方降级到默认）。"""
+    """模型只能选择查询或聊天。未配置分类服务时沿用 CLI 原有正文模式。"""
     if not config.DEEPSEEK_API_KEY:
         return ""
     data = invoke_structured(
@@ -85,14 +78,16 @@ def _llm_intent(user_input: str) -> str:
         retries=0,
     )
     if not isinstance(data, dict):
-        return ""
+        return "chat"
     action = str(data.get("action") or "").strip()
-    return action if action in _INTENT_ACTIONS else ""
+    return action if action in _INTENT_ACTIONS else "chat"
 
 
 def router_node(state: AgentState) -> dict:
     """入口路由节点：规则快速路径优先，其次轻量 LLM 意图分类，默认走 ReAct。"""
     # An explicit generation request carries material, even when it looks like a command.
+    if state.get("action") == "chat":
+        return {"action": "chat", "input_type": "text"}
     if state.get("action") == "generate_graph":
         return {"action": "generate_graph", "input_type": "text", "parsed_content": state.get("user_input", "")}
     user_input = state.get("user_input", "").strip()
@@ -108,13 +103,10 @@ def router_node(state: AgentState) -> dict:
         return {"action": "generate_graph", "input_type": "text"}
 
     action = _llm_intent(user_input)
-    if action in ("list_graphs", "search_graphs", "get_graph", "manage_graph"):
+    if action in ("list_graphs", "search_graphs", "get_graph"):
         return {"action": action, "input_type": "manage"}
-    if action == "parse_file":
-        return {"action": "parse_file", "input_type": "file"}
-    if action == "parse_url":
-        return {"action": "parse_url", "input_type": "url"}
-    if action == "chat":
+    # 模型分类不能提升为管理、路径解析或创建权限。无分类时保留 CLI 正文默认行为。
+    if action:
         return {"action": "chat", "input_type": "text"}
     return {"action": "generate_graph", "input_type": "text"}
 
