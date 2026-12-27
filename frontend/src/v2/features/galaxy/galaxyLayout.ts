@@ -296,15 +296,29 @@ const compareId = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 // Keep this independent of mastery, notes, guessed document counts and zoom.
 export function rankGalaxyNodes(graph: Graph, mentions: ReadonlyMap<string, number>) {
   const rank = new Map<string, { degree: number; score: number }>();
+  const simpleUndirected = graph.type === "undirected" && !graph.multi;
   graph.forEachNode((id) => {
-    const neighbors = graph.neighbors(id);
-    const confirmed = new Set<string>();
-    graph.forEachEdge(id, (_key, edge, from, to) => {
-      if (edge.confirmed) confirmed.add(id === from ? to : from);
-    });
-    const degree = neighbors.length;
+    let degree: number;
+    let confirmedCount: number;
+    if (simpleUndirected) {
+      degree = graph.degree(id);
+      confirmedCount = 0;
+      if (degree > 0) {
+        graph.forEachEdge(id, (_key, edge) => {
+          if (edge.confirmed) confirmedCount += 1;
+        });
+      }
+    } else {
+      const neighbors = graph.neighbors(id);
+      const confirmed = new Set<string>();
+      graph.forEachEdge(id, (_key, edge, from, to) => {
+        if (edge.confirmed) confirmed.add(id === from ? to : from);
+      });
+      degree = neighbors.length;
+      confirmedCount = confirmed.size;
+    }
     const count = Math.max(0, mentions.get(id) ?? 0);
-    const score = (degree ? 2 : 0) + Math.log1p(degree + confirmed.size) + Math.min(1.5, 0.45 * Math.log1p(count));
+    const score = (degree ? 2 : 0) + Math.log1p(degree + confirmedCount) + Math.min(1.5, 0.45 * Math.log1p(count));
     rank.set(id, { degree, score });
   });
   const ids = graph.nodes().sort((a, b) => {

@@ -527,6 +527,66 @@ export function resolveGalaxySelectionState(
   };
 }
 
+export interface PendingConceptSelection {
+  requestedId: string | null;
+  baseUrlConceptId: string | null;
+  baseLocationKey: string;
+}
+
+export interface PendingSelectionResolution {
+  effectiveRequestedId: string | null;
+  shouldClearPending: boolean;
+  needsUrlSync: boolean;
+}
+
+/**
+ * Reconcile an urgent local concept selection against the router URL `?concept=` param.
+ * - Immediately reflects clicks inside `GalaxyPage` without waiting for a full-app router
+ *   transition (`V2App`/`AppShell`/`DesktopSidebar`), while still syncing the real deep link.
+ * - Clears once the router URL catches up, or yields immediately to external navigations
+ *   (Back/Forward, external `<Link>`, Tauri window navigation).
+ * - Ignores stale self-dispatched URL echoes when the user switches concepts rapidly.
+ */
+export function resolvePendingConceptSelection(
+  urlConceptId: string | null,
+  pending: PendingConceptSelection | null,
+  selfDispatchedUrlIds?: ReadonlySet<string | null>,
+  locationKey?: string,
+): PendingSelectionResolution {
+  if (!pending) {
+    return {
+      effectiveRequestedId: urlConceptId,
+      shouldClearPending: false,
+      needsUrlSync: false,
+    };
+  }
+  if (pending.requestedId === urlConceptId) {
+    // A -> B -> A can occur before B reaches the router. A still showing
+    // in the original location is not an acknowledgement of the second click.
+    const awaitingReplace = locationKey !== undefined && locationKey === pending.baseLocationKey;
+    return {
+      effectiveRequestedId: urlConceptId,
+      shouldClearPending: !awaitingReplace,
+      needsUrlSync: awaitingReplace,
+    };
+  }
+  const isExternalNavigation =
+    urlConceptId !== pending.baseUrlConceptId &&
+    !(selfDispatchedUrlIds && selfDispatchedUrlIds.has(urlConceptId));
+  if (isExternalNavigation) {
+    return {
+      effectiveRequestedId: urlConceptId,
+      shouldClearPending: true,
+      needsUrlSync: false,
+    };
+  }
+  return {
+    effectiveRequestedId: pending.requestedId,
+    shouldClearPending: false,
+    needsUrlSync: true,
+  };
+}
+
 /**
  * Compute updated URLSearchParams when selecting or clearing a concept,
  * returning `changed: false` when the URL already reflects the target selection.

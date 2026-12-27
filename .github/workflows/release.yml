@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.2)"
+        description: "Release tag (e.g. v0.6.3)"
         required: false
-        default: "v0.6.2"
+        default: "v0.6.3"
 
 permissions:
   contents: write
@@ -48,6 +48,8 @@ jobs:
         run: |
           uv sync --frozen
           uv run python -m unittest tests.test_generation_postprocess tests.test_search_snippets -v
+          uv run python -m unittest tests.test_note_field_conflict -v
+          uv run python -m unittest tests.test_desktop_concurrent_writes -v
           uv run python -m unittest tests.test_long_doc_rag_and_galaxy tests.test_generation_frozen_and_web_search tests.test_audit_backend_fixes tests.test_web_fetcher_and_images tests.test_ask_reasoning_telemetry tests.test_search tests.test_doc_parser_and_models tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v
 
       - name: Install frontend dependencies & verify budgets

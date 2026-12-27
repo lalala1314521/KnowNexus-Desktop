@@ -928,6 +928,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+  workspaceGetNote: (noteId: string) =>
+    request<WorkspaceStandaloneNoteRecord>(`/workspace/notes/${encodeURIComponent(noteId)}`),
   workspaceUpdateNote: (
     noteId: string,
     patch: {
@@ -936,6 +938,7 @@ export const api = {
       color?: SourceAnnotationColor;
       tags?: string[];
       pinned?: boolean;
+      expected?: Partial<Pick<WorkspaceStandaloneNoteRecord, "title" | "content" | "color" | "tags" | "pinned">>;
     },
   ) =>
     request<WorkspaceStandaloneNoteRecord>(`/workspace/notes/${encodeURIComponent(noteId)}`, {

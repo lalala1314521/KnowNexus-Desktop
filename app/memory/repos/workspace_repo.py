@@ -27,6 +27,10 @@ _VALID_SPACE_ITEM_TYPES = frozenset({"source", "graph", "note", "annotation"})
 _VALID_LINK_TYPES = frozenset({"annotation", "note", "concept", "source", "graph"})
 
 
+class NoteFieldConflictError(RuntimeError):
+    """A field being edited changed since it was read."""
+
+
 class BoardVersionConflictError(RuntimeError):
     """Raised when board_overlays optimistic concurrency version check fails."""
 
@@ -576,6 +580,14 @@ def create_standalone_note(
         return result
 
 
+def get_standalone_note(note_id: str) -> dict[str, Any] | None:
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            "SELECT * FROM standalone_notes WHERE id = ? AND deleted_at IS NULL", (note_id,),
+        ).fetchone()
+        return _note_row_to_dict(row) if row else None
+
+
 def update_standalone_note(
     note_id: str,
     *,
@@ -584,6 +596,7 @@ def update_standalone_note(
     color: str | None = None,
     tags: list[str] | None = None,
     pinned: bool | None = None,
+    expected: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     with write_transaction() as conn:
         row = conn.execute(
@@ -595,8 +608,6 @@ def update_standalone_note(
             return None
         next_title = title.strip() if title is not None else row["title"]
         next_content = content.strip() if content is not None else row["content"]
-        if not next_title and not next_content:
-            raise ValueError("笔记标题与内容不能同时为空")
         next_color = (
             color if color in _VALID_NOTE_COLORS else row["color"]
         ) if color is not None else row["color"]
@@ -606,6 +617,26 @@ def update_standalone_note(
             else row["tags_json"]
         )
         next_pinned = (1 if pinned else 0) if pinned is not None else int(row["pinned"])
+        if expected is not None:
+            changed = {"title": title, "content": content, "color": color, "tags": tags, "pinned": pinned}
+            if not expected or expected.keys() != {k for k, v in changed.items() if v is not None}:
+                raise ValueError("笔记原值必须与本次修改的字段一一对应")
+            current = _note_row_to_dict(row)
+            target = {
+                "title": next_title, "content": next_content, "color": next_color,
+                "tags": _parse_json(next_tags_json, []), "pinned": bool(next_pinned),
+            }
+            # Compare under the same write lock as the note and FTS updates. A
+            # replay after a lost response is safe when the intent already holds.
+            labels = {"title": "标题", "content": "正文", "color": "颜色", "tags": "标签", "pinned": "置顶"}
+            conflicts = [labels[k] for k, old in expected.items()
+                         if current[k] != old and current[k] != target[k]]
+            if conflicts:
+                raise NoteFieldConflictError(f"笔记的{'、'.join(conflicts)}已在其他窗口修改")
+            if all(current[k] == target[k] for k in expected):
+                return current
+        if not next_title and not next_content:
+            raise ValueError("笔记标题与内容不能同时为空")
         now = _now()
         conn.execute(
             """UPDATE standalone_notes

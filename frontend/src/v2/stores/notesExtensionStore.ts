@@ -13,7 +13,7 @@ import {
   type StandaloneNotePatch,
 } from "../lib/noteSyncQueue";
 import { registerAnnotationIdReconciler, type HighlightColor } from "./annotationStore";
-import { reportWriteFailure } from "./uiStore";
+import { reportWriteFailure, useUiStore } from "./uiStore";
 
 export type HighlightStyle =
   | "highlight"
@@ -159,6 +159,11 @@ function syncAnnotationExtension(id: string, ext: AnnotationExtension): void {
 const dirtyStandaloneNoteIds = new Set<string>();
 const unpersistedCreateIds = new Set<string>();
 const noteSyncQueue = new StandaloneNoteSyncQueue();
+// Remember what this editor actually saw before an optimistic write. A response
+// to a different field must never rebase another, already queued, edit.
+const editBases = new Map<string, StandaloneNote>();
+const unsavedFields = new Map<string, StandaloneNotePatch>();
+const draftChanges = new Map<string, number>();
 const recentCommitsById = new Map<string, RecentNoteCommitRecord>();
 
 export function hasPendingNoteEdit(id: string): boolean {
@@ -385,6 +390,11 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
   ): Promise<boolean> => {
     const currentBeforeSend = get().standaloneNotes.find((n) => n.id === id);
     if (!currentBeforeSend) return false;
+    const base = editBases.get(id) ?? currentBeforeSend;
+    const draftChange = draftChanges.get(id);
+    patch = { ...unsavedFields.get(id), ...patch };
+    // A queued retry can outlive the failed batch it was meant to recover.
+    if (!Object.keys(patch).length) return true;
 
     const mergedTitle = patch.title !== undefined ? patch.title : currentBeforeSend.title;
     const mergedBody = patch.body !== undefined ? patch.body : currentBeforeSend.body;
@@ -393,18 +403,49 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
 
     try {
       let saved: Partial<WorkspaceStandaloneNoteRecord> | undefined;
+      let forked = false;
+      const sendsTitle = patch.title !== undefined || safeTitle !== mergedTitle;
       try {
         saved = await api.workspaceUpdateNote(id, {
-          ...(patch.title !== undefined || safeTitle !== mergedTitle ? { title: safeTitle } : {}),
+          ...(sendsTitle ? { title: safeTitle } : {}),
           ...(patch.body !== undefined ? { content: patch.body } : {}),
           ...(patch.color !== undefined ? { color: patch.color } : {}),
           ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
           ...(patch.pinned !== undefined ? { pinned: Boolean(patch.pinned) } : {}),
+          expected: {
+            ...(sendsTitle ? { title: base.title } : {}),
+            ...(patch.body !== undefined ? { content: base.body } : {}),
+            ...(patch.color !== undefined ? { color: base.color } : {}),
+            ...(patch.tags !== undefined ? { tags: base.tags } : {}),
+            ...(patch.pinned !== undefined ? { pinned: Boolean(base.pinned) } : {}),
+          },
         });
       } catch (err) {
         // Recover cleanly if a note was created while Sidecar was temporarily unavailable.
         // A persisted note can also be missing because another window deleted it.
-        if (err instanceof ApiHttpError && err.status === 404 && unpersistedCreateIds.has(id)) {
+        if (err instanceof ApiHttpError && err.status === 409) {
+          // Never replay a losing PATCH against the winner. Persist the local
+          // variant before replacing the displayed original, even on close.
+          saved = await api.workspaceGetNote(id);
+          const draft = get().standaloneNotes.find((n) => n.id === id);
+          if (!draft) return false;
+          if (noteSyncQueue.hasQueuedFollowUp(id)) {
+            unsavedFields.set(id, patch);
+            return false;
+          }
+          const suffix = "（冲突副本）";
+          const copy = await get().addStandaloneNoteAsync({
+            ...draft,
+            title: draft.title.length + suffix.length <= 200 ? draft.title + suffix : draft.title,
+          });
+          forked = true;
+          useUiStore.getState().pushToast({
+            kind: "info",
+            title: "其他窗口已修改同一字段",
+            description: `已保留原笔记，本窗口的修改另存为「${copy.title}」。`,
+            timeoutMs: 9000,
+          });
+        } else if (err instanceof ApiHttpError && err.status === 404 && unpersistedCreateIds.has(id)) {
           const latestLocal = get().standaloneNotes.find((n) => n.id === id);
           if (!latestLocal) {
             throw err;
@@ -424,12 +465,43 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
         }
       }
 
-      if (!noteSyncQueue.hasQueuedFollowUp(id)) {
+      unsavedFields.delete(id);
+      if (noteSyncQueue.hasQueuedFollowUp(id)) {
+        if (!forked) {
+          const acknowledged = mergeSavedStandaloneNote(currentBeforeSend, saved);
+          editBases.set(id, {
+            ...base,
+            ...(sendsTitle ? { title: acknowledged.title } : {}),
+            ...(patch.body !== undefined ? { body: acknowledged.body } : {}),
+            ...(patch.tags !== undefined ? { tags: acknowledged.tags } : {}),
+            ...(patch.color !== undefined ? { color: acknowledged.color } : {}),
+            ...(patch.pinned !== undefined ? { pinned: acknowledged.pinned } : {}),
+          });
+        }
+      } else {
+        const newerDraft = draftChanges.get(id) !== draftChange && dirtyStandaloneNoteIds.has(id);
+        if (!newerDraft) editBases.delete(id);
         const cur = get();
         const curNote = cur.standaloneNotes.find((n) => n.id === id);
         if (curNote) {
           const merged = mergeSavedStandaloneNote(curNote, saved);
-          const nextNote: StandaloneNote = dirtyStandaloneNoteIds.has(id)
+          const textAcknowledged = (sendsTitle || patch.body !== undefined)
+            && (!sendsTitle || merged.title === safeTitle.trim())
+            && (patch.body === undefined || merged.body === patch.body.trim());
+          if (newerDraft) {
+            editBases.set(id, {
+              ...merged,
+              title: sendsTitle && !forked ? merged.title : base.title,
+              body: patch.body !== undefined && !forked ? merged.body : base.body,
+            });
+          }
+          // A metadata conflict saves only the visible store snapshot. Text
+          // still in the editor has not been submitted or copied yet. Keep
+          // the original values as the basis for its next conditional write.
+          const textCopied = forked && (sendsTitle || patch.body !== undefined);
+          const protectDraft = newerDraft
+            || (dirtyStandaloneNoteIds.has(id) && !textCopied && !textAcknowledged);
+          const nextNote: StandaloneNote = protectDraft
             ? { ...merged, title: curNote.title, body: curNote.body }
             : merged;
           const nextNotes = cur.standaloneNotes.map((n) => (n.id === id ? nextNote : n));
@@ -450,6 +522,7 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       desktopBridge.window.emitStateSync("notes", id);
       return true;
     } catch (err) {
+      unsavedFields.set(id, patch);
       const failedKeys = Object.keys(patch) as Array<keyof StandaloneNotePatch>;
       reportWriteFailure({
         scope: `notes:update:${id}`,
@@ -491,6 +564,9 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
           });
           if (saved.id === noteId) unpersistedCreateIds.delete(noteId);
           else unpersistedCreateIds.add(noteId);
+          if (noteSyncQueue.hasQueuedFollowUp(noteId)) {
+            editBases.set(noteId, mergeSavedStandaloneNote(latest, saved));
+          }
           if (!noteSyncQueue.hasQueuedFollowUp(noteId) && !dirtyStandaloneNoteIds.has(noteId)) {
             const cur = get();
             const curNote = cur.standaloneNotes.find((n) => n.id === noteId);
@@ -666,14 +742,32 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
 
     setStandaloneNoteDirty: (id, dirty) => {
       if (!id) return;
-      if (dirty) dirtyStandaloneNoteIds.add(id);
-      else dirtyStandaloneNoteIds.delete(id);
+      if (dirty) {
+        dirtyStandaloneNoteIds.add(id);
+        draftChanges.set(id, (draftChanges.get(id) ?? 0) + 1);
+      } else {
+        dirtyStandaloneNoteIds.delete(id);
+        draftChanges.delete(id);
+      }
     },
 
     updateStandaloneNote: async (id, patch) => {
       const { extensionsById, standaloneNotes, links } = get();
       const target = standaloneNotes.find((n) => n.id === id);
       if (!target) return false;
+      // The editor flushes both text fields. Do not claim an unchanged sibling
+      // field when another window can legitimately edit it at the same time.
+      patch = { ...patch };
+      if (patch.title === target.title) delete patch.title;
+      if (patch.body === target.body) delete patch.body;
+      if (!Object.keys(patch).length) {
+        if (noteSyncQueue.hasPending(id)) {
+          await noteSyncQueue.waitForIdle(id);
+          return !unsavedFields.has(id);
+        }
+        if (!unsavedFields.has(id)) return true;
+      }
+      if (!editBases.has(id)) editBases.set(id, target);
       const prevFingerprint = standaloneNoteFingerprint(target);
       const mergedTitle = patch.title !== undefined ? patch.title : target.title;
       const mergedBody = patch.body !== undefined ? patch.body : target.body;
@@ -720,6 +814,9 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
             return false;
           }
           dirtyStandaloneNoteIds.delete(id);
+          editBases.delete(id);
+          unsavedFields.delete(id);
+          draftChanges.delete(id);
           unpersistedCreateIds.delete(id);
           recentCommitsById.delete(id);
           const { extensionsById, standaloneNotes, links } = get();
@@ -798,6 +895,7 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       const current = get();
       const localById = new Map(current.standaloneNotes.map((n) => [n.id, n]));
       const protectedIds = new Set<string>([
+        ...unsavedFields.keys(),
         ...dirtyStandaloneNoteIds.values(),
         ...unpersistedCreateIds.values(),
         ...noteSyncQueue.pendingIds(),
@@ -809,7 +907,7 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
         }
         const local = localById.get(srv.id);
         if (!local) return srv;
-        if (noteSyncQueue.hasPending(srv.id) || isStaleHydratedNote(recentCommitsById, srv.id, srv, nowMs)) {
+        if (unsavedFields.has(srv.id) || noteSyncQueue.hasPending(srv.id) || isStaleHydratedNote(recentCommitsById, srv.id, srv, nowMs)) {
           return { ...local, sourceId: srv.sourceId };
         }
         // A text draft does not own another window's tags, pin, color or source.

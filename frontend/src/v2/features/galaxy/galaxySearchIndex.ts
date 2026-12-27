@@ -65,7 +65,8 @@ export interface GalaxySearchIndex {
  */
 export function foldSearchText(raw: string): string {
   if (!raw) return "";
-  return raw.toLowerCase().replace(/ß/g, "ss");
+  const lower = raw.toLowerCase();
+  return lower.includes("ß") ? lower.replace(/ß/g, "ss") : lower;
 }
 
 // Conservative trigger guard: if none of these characters/patterns appear and

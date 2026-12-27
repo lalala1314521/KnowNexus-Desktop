@@ -76,7 +76,9 @@ import {
   isSnapshotConflictError,
   resolveEffectiveCanvasQuery,
   resolveGalaxySelectionState,
+  resolvePendingConceptSelection,
   type GalaxyDataWithOptionalMeta,
+  type PendingConceptSelection,
 } from "./galaxySearchController";
 import {
   buildGalaxySearchIndex,
@@ -369,7 +371,7 @@ function describeConceptInsight(input: {
 export default function GalaxyPage() {
   const queryClient = useQueryClient();
   const [params, setParams] = useSearchParams();
-  const routeState = useLocation().state;
+  const { state: routeState, key: locationKey } = useLocation();
   const { data, isLoading, isError, error, refetch, isFetching } = useGalaxyQuery();
   const galaxyData = data as GalaxyDataWithOptionalMeta | undefined;
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
@@ -378,7 +380,16 @@ export default function GalaxyPage() {
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const boardsByGraph = useBoardStore((s) => s.byGraph);
 
-  const requestedId = params.get("concept");
+  const urlConceptId = params.get("concept");
+  const [pendingSelection, setPendingSelection] = useState<PendingConceptSelection | null>(null);
+  const selfDispatchedUrlIdsRef = useRef<Set<string | null>>(new Set());
+  const pendingResolution = resolvePendingConceptSelection(
+    urlConceptId,
+    pendingSelection,
+    selfDispatchedUrlIdsRef.current,
+    locationKey,
+  );
+  const requestedId = pendingResolution.effectiveRequestedId;
   const merged = useMemo(() => new Map(Object.entries(galaxyData?.merged_into ?? {})), [galaxyData?.merged_into]);
 
   const canvasRef = useRef<GalaxyCanvasHandle>(null);
@@ -482,7 +493,14 @@ export default function GalaxyPage() {
   const links = galaxyData?.links ?? EMPTY_LINKS;
   const domains = galaxyData?.domains ?? EMPTY_DOMAINS;
 
-  const byId = useMemo(() => new Map(concepts.map((c) => [c.id, c])), [concepts]);
+  const byId = useMemo(() => {
+    const map = new Map<string, SearchableConcept>();
+    for (let i = 0; i < concepts.length; i += 1) {
+      const c = concepts[i];
+      map.set(c.id, c);
+    }
+    return map;
+  }, [concepts]);
   const { connectedConceptIds, degreeByConceptId } = useMemo(
     () => computeConceptConnectivity(byId, links),
     [byId, links],
@@ -507,17 +525,20 @@ export default function GalaxyPage() {
   );
   const selectionState = useMemo(
     () =>
-      resolveGalaxySelectionState({
-        requestedId,
-        data: galaxyData,
-        mergedInto: merged,
-        byId,
-        remoteConceptById,
-        detailConceptFallback: conceptDetail?.concept ?? null,
-        isFetchingGalaxy: isFetching,
-        isLoadingDetail: detailLoading,
-      }),
+      selectionDraft.selectedConcept
+        ? selectionDraft
+        : resolveGalaxySelectionState({
+            requestedId,
+            data: galaxyData,
+            mergedInto: merged,
+            byId,
+            remoteConceptById,
+            detailConceptFallback: conceptDetail?.concept ?? null,
+            isFetchingGalaxy: isFetching,
+            isLoadingDetail: detailLoading,
+          }),
     [
+      selectionDraft,
       requestedId,
       galaxyData,
       merged,
@@ -880,7 +901,10 @@ export default function GalaxyPage() {
 
   const selectionEnvRef = useRef({
     params,
+    setParams,
     routeState,
+    urlConceptId,
+    locationKey,
     effectiveHideIsolated,
     connectedConceptIds,
     selectedId,
@@ -888,16 +912,41 @@ export default function GalaxyPage() {
   });
   selectionEnvRef.current = {
     params,
+    setParams,
     routeState,
+    urlConceptId,
+    locationKey,
     effectiveHideIsolated,
     connectedConceptIds,
     selectedId,
     byId,
   };
 
+  useEffect(() => {
+    if (!pendingSelection) return;
+    if (pendingResolution.shouldClearPending) {
+      selfDispatchedUrlIdsRef.current.clear();
+      setPendingSelection(null);
+      return;
+    }
+    if (!pendingResolution.needsUrlSync) return;
+    const env = selectionEnvRef.current;
+    const { nextParams } = buildConceptSelectionParams(
+      env.params,
+      pendingSelection.requestedId,
+    );
+    selfDispatchedUrlIdsRef.current.add(pendingSelection.requestedId);
+    env.setParams(nextParams, { replace: true, state: env.routeState });
+  }, [
+    pendingSelection,
+    pendingResolution.shouldClearPending,
+    pendingResolution.needsUrlSync,
+  ]);
+
   const selectConcept = useCallback(
     (concept: SearchableConcept | null) => {
       const env = selectionEnvRef.current;
+      const nextId = concept ? concept.id : null;
       if (concept && !env.byId.has(concept.id)) {
         setRemoteConceptById((prev) => {
           if (prev.get(concept.id) === concept) return prev;
@@ -906,12 +955,14 @@ export default function GalaxyPage() {
           return nextMap;
         });
       }
-      const { nextParams, changed } = buildConceptSelectionParams(
-        env.params,
-        concept ? concept.id : null,
-      );
-      if (changed) {
-        setParams(nextParams, { replace: true, state: env.routeState });
+      if (nextId !== env.urlConceptId || selfDispatchedUrlIdsRef.current.size > 0) {
+        setPendingSelection({
+          requestedId: nextId,
+          baseUrlConceptId: env.urlConceptId,
+          baseLocationKey: env.locationKey,
+        });
+      } else {
+        setPendingSelection(null);
       }
       clearPath();
       if (concept) {
@@ -922,7 +973,7 @@ export default function GalaxyPage() {
         }
       }
     },
-    [setParams, clearPath],
+    [clearPath],
   );
 
   // Dismiss right concept detail drawer with Escape when no input or path popover is active.
@@ -2080,9 +2131,9 @@ export default function GalaxyPage() {
                 ) : null}
 
                 {(() => {
-                  const cleanedDetailSummary = cleanConceptCopy(
-                    selectedConcept.summary || selectedConcept.description,
-                  );
+                  const cleanedDetailSummary = searchIndex.byId.has(selectedConcept.id)
+                    ? searchIndex.getCleanedSummary(selectedConcept.id)
+                    : cleanConceptCopy(selectedConcept.summary || selectedConcept.description);
                   return cleanedDetailSummary ? (
                     <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
                       {cleanedDetailSummary}

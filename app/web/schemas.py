@@ -277,12 +277,30 @@ class StandaloneNoteCreateRequest(BaseModel):
     space_id: Optional[str] = Field(None, max_length=64)
 
 
-class StandaloneNoteUpdateRequest(BaseModel):
+class StandaloneNoteFields(BaseModel):
     title: Optional[str] = Field(None, max_length=200)
     content: Optional[str] = Field(None, max_length=50000)
     color: Optional[str] = Field(None, pattern="^(amber|emerald|sky|rose)$")
     tags: Optional[list[str]] = Field(None, max_length=64)
     pinned: Optional[bool] = None
+
+
+class StandaloneNoteExpected(StandaloneNoteFields, extra="forbid", strict=True):
+    """The last observed values, restricted to the fields being changed."""
+
+
+class StandaloneNoteUpdateRequest(StandaloneNoteFields):
+    expected: StandaloneNoteExpected | None = None
+
+    @model_validator(mode="after")
+    def check_expected_fields(self):
+        if "expected" in self.model_fields_set:
+            expected = self.expected
+            keys = self.model_fields_set - {"expected"}
+            if (not keys or expected is None or keys != expected.model_fields_set
+                    or any(getattr(expected, k) is None or getattr(self, k) is None for k in keys)):
+                raise ValueError("笔记原值必须与本次修改的字段一一对应")
+        return self
 
 
 class AnnotationExtensionUpsertRequest(BaseModel):

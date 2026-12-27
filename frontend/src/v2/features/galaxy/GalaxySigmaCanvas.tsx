@@ -9,7 +9,6 @@ import {
 import Graph from "graphology";
 import Sigma, { DEPTHLESS_STYLES } from "sigma";
 import {
-  applyLayout,
   computeLayout,
   selectCoreIds,
   layoutInput,
@@ -31,9 +30,10 @@ import type {
 } from "sigma/types";
 import type { Concept, GalaxyData } from "../../../types";
 import {
-  applySelectionDelta, displayRelations, edgeVisibility, emptySelection, frameNodes, neighborhood,
-  labelStateDelta, needsCurvedEdges, selectionLabelMode,
-  overviewEdges, pathSelection, replaySelection, type EdgeStatus,
+  applySelectionDelta, displayRelations, edgeVisibility, emptySelection, frameNodes,
+  initialCanvasLabelProfile, labelStateDelta, needsCurvedEdges, neighborhood,
+  overviewEdges, pathSelection, replaySelection, selectionLabelMode,
+  shouldSuppressAutoLabels, SUPPRESSED_LABEL_PROFILE, type EdgeStatus,
 } from "./galaxyInteraction";
 import { relationTypeLabel } from "../../lib/format";
 import { motionDuration } from "../../lib/motion";
@@ -238,14 +238,9 @@ function buildConceptMetaText(
   mentions: number,
   degree: number,
 ): string {
-  return [
-    sourceTag || undefined,
-    INSIGHT_TIER_LABELS[tier],
-    `${mentions} 次出现`,
-    degree > 0 ? `关联 ${degree} 个概念` : undefined,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const base = `${INSIGHT_TIER_LABELS[tier]} · ${mentions} 次出现`;
+  const withSource = sourceTag ? `${sourceTag} · ${base}` : base;
+  return degree > 0 ? `${withSource} · 关联 ${degree} 个概念` : withSource;
 }
 
 function insightBorderSpec(
@@ -350,7 +345,13 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
     } | null>(null);
     const visibilityRef = useRef<ReturnType<typeof edgeVisibility> | null>(null);
     const syncLabelsRef = useRef<((force: boolean) => void) | null>(null);
+    const syncWatermarksRef = useRef<((force: boolean) => void) | null>(null);
     const overlayRef = useRef<{ setColor: (color: string) => void } | null>(null);
+    const watermarksHidden = Boolean(
+      selectedId || pathNodeIds.length || timelapseVisibleIds || query.trim(),
+    );
+    const watermarksHiddenRef = useRef(watermarksHidden);
+    watermarksHiddenRef.current = watermarksHidden;
 
     const [hoveredId, setHoveredId] = useState<string | null>(null);
     const [webglError, setWebglError] = useState<string | null>(null);
@@ -375,28 +376,34 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       return m;
     }, [data.concepts]);
 
-    const { graph, input, domainNameMap } = useMemo(() => {
+    const { graph, input, domainNameMap, initialEdgeDark } = useMemo(() => {
       const g = new Graph<NodeAttrs, EdgeAttrs>({ type: "directed", multi: true });
       const concepts = data.concepts;
       const links = data.links;
       const domains = data.domains;
 
       const domainNameMap = new Map<string, string>();
-      domains.forEach((d) => {
-        domainNameMap.set(d.id, d.name);
-      });
+      for (let i = 0; i < domains.length; i += 1) {
+        domainNameMap.set(domains[i].id, domains[i].name);
+      }
 
       const initialDark = darkRef.current;
       const initialPalette = initialDark ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE;
       const initialSurface = initialDark ? "#1b1d23" : "#ffffff";
       const labelMaxChars = concepts.length > 120 ? 14 : 18;
+      const initialTier = resolveDefaultInsightTier();
+      const border = insightBorderSpec(initialTier, initialDark);
+      const defaultColor = initialPalette[0];
+      const domainByConcept: Record<string, string> = Object.create(null);
+      const sourceGraphByConcept = new Map<string, string>();
 
-      concepts.forEach((c, idx) => {
+      for (let idx = 0; idx < concepts.length; idx += 1) {
+        const c = concepts[idx];
         const mentions = c.mention_count ?? 1;
         const sourceTag =
           c.source_graph_title || (c.domain_id ? domainNameMap.get(c.domain_id) : undefined) || "";
-        const initialTier = resolveDefaultInsightTier();
-        const border = insightBorderSpec(initialTier, initialDark);
+        domainByConcept[c.id] = c.domain_id ?? "";
+        sourceGraphByConcept.set(c.id, c.source_graph_id ?? "");
 
         g.addNode(c.id, {
           dark: initialDark,
@@ -407,43 +414,67 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           label: truncateGalaxyLabel(c.canonical_label, labelMaxChars),
           fullLabel: c.canonical_label,
           sourceTag,
-          metaText: buildConceptMetaText(sourceTag, initialTier, mentions, 0),
+          metaText: "",
           modularityClass: 0,
           communityId: c.domain_id || "unassigned",
           domainId: c.domain_id || "unassigned",
           degree: 0,
           mentions,
           insightTier: initialTier,
-          color: initialPalette[0],
+          color: defaultColor,
           surfaceColor: initialSurface,
           statusDotColor: border.dotColor,
           borderColor: border.borderColor,
           borderSize: border.borderSize,
         });
-      });
+      }
 
-      for (const { links: group, directed } of displayRelations(g, links)) {
+      const relationGroups = displayRelations(g, links);
+      const simplified = relationGroups.length >= 1600;
+      const initialOverview = simplified ? false : undefined;
+      for (let i = 0; i < relationGroups.length; i += 1) {
+        const { links: group, directed } = relationGroups[i];
         const first = group[0];
-        const labels = new Set(group.map((link) => {
-          const label = relationTypeLabel(link.relation_type || "related");
-          return link.status === "confirmed" ? label : label + "（待确认）";
-        }));
+        let confirmed: boolean;
+        let label: string;
+        let linkIds: string[];
+        if (group.length === 1) {
+          const base = relationTypeLabel(first.relation_type || "related");
+          confirmed = first.status === "confirmed";
+          label = confirmed ? base : base + "（待确认）";
+          linkIds = [first.id];
+        } else {
+          const labels = new Set<string>();
+          confirmed = false;
+          linkIds = new Array<string>(group.length);
+          for (let j = 0; j < group.length; j += 1) {
+            const link = group[j];
+            const base = relationTypeLabel(link.relation_type || "related");
+            const isConfirmed = link.status === "confirmed";
+            if (isConfirmed) confirmed = true;
+            labels.add(isConfirmed ? base : base + "（待确认）");
+            linkIds[j] = link.id;
+          }
+          label = [...labels].join(" / ");
+        }
         g.addEdgeWithKey(first.id, first.from_concept, first.to_concept, {
           dark: initialDark,
-          confirmed: group.some((link) => link.status === "confirmed"),
+          overview: initialOverview,
+          confirmed,
           edgeKind: directed ? "directed" : "undirected",
           relationType: first.relation_type || "related",
-          label: [...labels].join(" / "),
-          linkIds: group.map((link) => link.id),
+          label,
+          linkIds,
         });
       }
 
       const input = layoutInput(
-        g, Object.fromEntries(concepts.map((c) => [c.id, c.domain_id ?? ""])),
-        new Map(concepts.map((c) => [c.id, c.source_graph_id ?? ""])),
+        g,
+        domainByConcept,
+        sourceGraphByConcept,
         [...domainNameMap.keys()].sort(),
       );
-      return { graph: g, input, domainNameMap };
+      return { graph: g, input, domainNameMap, initialEdgeDark: initialDark };
     }, [data]);
 
     const tierRef = useRef(insightTierById);
@@ -464,42 +495,72 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         worker = undefined;
       };
       const accept = (next: LayoutResult) => {
-        if (!active || !next?.partition || next.ranking?.length !== graph.order ||
+        if (!active || !next?.partition ||
+            !Number.isFinite(next.span) || next.span <= 0 ||
+            !(next.positions instanceof Float64Array) || next.positions.length !== input.ids.length * 2 ||
+            !next.positions.every(Number.isFinite) || input.ids.length !== graph.order ||
+            next.ranking?.length !== graph.order ||
             next.scores?.length !== graph.order || next.degrees?.length !== graph.order ||
-            !next.scores.every(Number.isFinite) || !applyLayout(graph, input.ids, next)) return false;
+            !next.scores.every(Number.isFinite) ||
+            !input.ids.every((id) => graph.hasNode(id))) return false;
         stop();
         const partition = next.partition;
         const core = new Set(selectCoreIds(next.ranking.slice(0, partition.connectedCount), partition.nodeCommunityId));
-        const ranks = new Map(next.ranking.map((id, i) => [id, i]));
-        const indices = new Map(input.ids.map((id, i) => [id, i]));
+        const ranks = new Map<string, number>();
+        for (let i = 0; i < next.ranking.length; i += 1) ranks.set(next.ranking[i], i);
+        const indices = new Map<string, number>();
+        for (let i = 0; i < input.ids.length; i += 1) indices.set(input.ids[i], i);
         const peak = next.scores[indices.get(next.ranking[0])!] || 1;
         const isDark = darkRef.current;
-        appearance.current = { dark: isDark, tiers: tierRef.current };
+        const activePalette = isDark ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE;
+        const activeSurface = isDark ? "#1b1d23" : "#ffffff";
+        const activeTiers = tierRef.current;
+        const borderByTier = {
+          hub: insightBorderSpec("hub", isDark),
+          settled: insightBorderSpec("settled", isDark),
+          collected: insightBorderSpec("collected", isDark),
+        };
+        const denseOrder = graph.order >= 240;
+        appearance.current = { dark: isDark, tiers: activeTiers };
         graph.updateEachNodeAttributes((id, attrs) => {
-          const tier = tierRef.current?.[id] ?? resolveDefaultInsightTier();
-          const border = insightBorderSpec(tier, isDark);
+          const tier = activeTiers?.[id] ?? resolveDefaultInsightTier();
+          const border = borderByTier[tier];
           const index = indices.get(id)!;
           const mod = partition.nodePaletteIdx[id];
+          const deg = next.degrees[index];
           return {
             ...attrs,
+            x: next.positions[2 * index],
+            y: next.positions[2 * index + 1],
             dark: isDark,
             rank: ranks.get(id)!,
-            degree: next.degrees[index],
-            score: graph.order >= 240
+            degree: deg,
+            score: denseOrder
               ? (core.has(id) ? 8 : 0) + next.scores[index] / peak
               : next.scores[index] + (core.has(id) ? 1.6 : 0),
-            insightTier: tier, borderColor: border.borderColor, borderSize: border.borderSize,
-            statusDotColor: border.dotColor, surfaceColor: isDark ? "#1b1d23" : "#ffffff",
-            metaText: buildConceptMetaText(attrs.sourceTag, tier, attrs.mentions, next.degrees[index]),
+            insightTier: tier,
+            borderColor: border.borderColor,
+            borderSize: border.borderSize,
+            statusDotColor: border.dotColor,
+            surfaceColor: activeSurface,
+            metaText: buildConceptMetaText(attrs.sourceTag, tier, attrs.mentions, deg),
             communityId: partition.nodeCommunityId[id],
             modularityClass: mod,
-            color: (darkRef.current ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE)[mod % 6],
+            color: activePalette[mod % 6],
           };
         });
         const overview = graph.size >= 1600 ? overviewEdges(graph, core) : null;
-        graph.updateEachEdgeAttributes((key, attrs) => ({
-          ...attrs, dark: isDark, overview: overview?.has(key),
-        }));
+        if (isDark === initialEdgeDark) {
+          if (overview) {
+            for (const key of overview) {
+              graph.setEdgeAttribute(key, "overview", true);
+            }
+          }
+        } else {
+          graph.updateEachEdgeAttributes((key, attrs) => ({
+            ...attrs, dark: isDark, overview: overview?.has(key),
+          }));
+        }
         layoutCache.set(data, next);
         setFinished({ graph, result: next });
         return true;
@@ -531,7 +592,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         fallback();
       }
       return stop;
-    }, [data, graph, input]);
+    }, [data, graph, input, initialEdgeDark]);
 
     const { minScore, maxScore, rankedScores, minConnectedScore, connectedNodeCount } = useMemo(() => {
       const scores = result?.ranking.map((id) => graph.getNodeAttribute(id, "score")) ?? [];
@@ -628,6 +689,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       const nodeSizeMax = graphSpan * (dense ? 0.009 : 0.025 * densityScale);
       const edgeBaseWidth = graphSpan * 0.0022 * densityScale;
       const edgeActiveWidth = graphSpan * 0.0046 * Math.max(0.5, densityScale);
+
+      const hasRegionLabels = Boolean(result?.partition?.communities.some((c) =>
+        !c.isIsolatedGroup && !c.id.startsWith("louvain-micro-") && c.count >= 4));
+      const initialLabelProfile = initialCanvasLabelProfile(graph.order, hasRegionLabels);
 
       // Sigma treats any function predicate as depending on the entire graph.
       // Its internal isZooming flag would then restyle every node and edge at
@@ -794,9 +859,9 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             hideEdgesOnMove: graph.size >= 4000,
             hideLabelsOnMove: graph.order >= 1500,
             renderEdgeLabels: graph.size <= 60,
-            labelDensity: graph.order <= 36 ? 1.0 : 0.08,
+            labelDensity: initialLabelProfile.labelDensity,
             labelGridCellSize: resolveLabelGridCellSize(graph.order),
-            labelRenderedSizeThreshold: graph.order <= 36 ? 0 : 12,
+            labelRenderedSizeThreshold: initialLabelProfile.labelRenderedSizeThreshold,
             stagePadding: 68,
             minCameraRatio: graph.order > 2000 ? 0.015 : 0.05,
             maxCameraRatio: 4.5,
@@ -823,34 +888,37 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       // Sync progressive zoom-tier label density & viewport-calibrated rendered size threshold.
       // At default overview (75%-100%), only core high-degree hubs display labels with wide
       // grid cell spacing; zooming in smoothly relaxes thresholds so nearby labels emerge naturally.
-      const hasRegionLabels = result?.partition?.communities.some((c) =>
-        !c.isIsolatedGroup && !c.id.startsWith("louvain-micro-") && c.count >= 4);
       const visibility = edgeVisibility(graph);
       visibilityRef.current = visibility;
-      let lastZoomTier = -1;
-      let lastAppliedDensity = -1;
-      let lastAppliedThreshold = -1;
+      let lastZoomTier = initialLabelProfile.tier;
+      let lastAppliedDensity = initialLabelProfile.labelDensity;
+      let lastAppliedThreshold = initialLabelProfile.labelRenderedSizeThreshold;
       const syncZoomLabelProfile = (force = false) => {
         const ratio = instance.getCamera().getState().ratio;
         const change = visibility.update(ratio, selection.current.active);
         if (change) instance.setEdgesState(change.keys, { detail: change.visible });
-        const next = resolveZoomLabelProfile({
-          nodeCount: graph.order,
+        // Domain chips include the leading concept and own their screen space at distance;
+        // focused selections force only the active neighborhood labels so auto labels stay off
+        // with a stable density/threshold pair (avoiding full-graph setSettings refreshes).
+        const next = shouldSuppressAutoLabels({
+          selectionMode: selectionLabelMode(selection.current),
+          dense,
           cameraRatio: ratio,
-          rankedScores,
-          connectedNodeCount,
-          minConnectedScore,
-          minScore,
-          maxScore,
-          nodeSizeMin,
-          nodeSizeMax,
-          scaleSize: (size, r) => instance.scaleSize(size, r),
-        });
-        // Domain chips include the leading concept and own their screen space at distance.
-        if (selectionLabelMode(selection.current) === "focused" || (dense && ratio >= 0.42 && hasRegionLabels)) {
-          next.tier = -2;
-          next.labelRenderedSizeThreshold = 10000;
-        }
+          hasRegionLabels,
+        })
+          ? SUPPRESSED_LABEL_PROFILE
+          : resolveZoomLabelProfile({
+              nodeCount: graph.order,
+              cameraRatio: ratio,
+              rankedScores,
+              connectedNodeCount,
+              minConnectedScore,
+              minScore,
+              maxScore,
+              nodeSizeMin,
+              nodeSizeMax,
+              scaleSize: (size, r) => instance.scaleSize(size, r),
+            });
         if (!force && next.tier === lastZoomTier) return;
         lastZoomTier = next.tier;
         if (
@@ -929,6 +997,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
 
       // Sync lightweight cluster watermark labels on camera changes (0 React re-renders, 0 per-frame layout reads)
       const syncClusterWatermarks = (force = false) => {
+        if (watermarksHiddenRef.current) return;
         const host = clusterOverlayRef.current;
         if (!host) return;
         const cam = instance.getCamera().getState();
@@ -1066,6 +1135,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       instance.on("resize", handleResize);
       instance.getCamera().on("updated", handleCameraUpdated);
       syncLabelsRef.current = syncZoomLabelProfile;
+      syncWatermarksRef.current = syncClusterWatermarks;
       syncZoomLabelProfile(true);
       syncClusterWatermarks(true);
 
@@ -1081,6 +1151,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         overlayRef.current = null;
         visibilityRef.current = null;
         syncLabelsRef.current = null;
+        syncWatermarksRef.current = null;
       };
     }, [
       graph,
@@ -1113,11 +1184,26 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
     }, [graph, graphSpan, dark, palette, surface, insightTierById]);
 
     const selection = useRef(emptySelection());
+    const selectionFocusRef = useRef<{
+      focusId: string | null;
+      depth: 1 | 2;
+      edgeKind: "all" | "directed" | "undirected";
+    }>({ focusId: null, depth: 1, edgeKind: "all" });
     const replayFilter = useRef<string | null>(null);
     useEffect(() => {
       selection.current = emptySelection();
+      selectionFocusRef.current = { focusId: null, depth: 1, edgeKind: "all" };
       replayFilter.current = null;
     }, [graph, graphSpan]);
+
+    const prevWatermarksHiddenRef = useRef(watermarksHidden);
+    useEffect(() => {
+      const wasHidden = prevWatermarksHiddenRef.current;
+      prevWatermarksHiddenRef.current = watermarksHidden;
+      if (wasHidden && !watermarksHidden) {
+        syncWatermarksRef.current?.(true);
+      }
+    }, [watermarksHidden]);
 
     const focusId = timelapseVisibleIds || pathNodeIds.length ? null : hoveredId || selectedId;
     useEffect(() => {
@@ -1127,6 +1213,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       const needle = query.trim().toLowerCase();
       const filterEdges = edgeKindFilter !== "all";
       let next = emptySelection();
+      let focusedForFraming: string | null = null;
       if (timelapseVisibleIds) {
         next = replaySelection(graph, replayFilter.current === edgeKindFilter ? selection.current : null,
           timelapseVisibleIds, timelapseHighlightId, edgeKindFilter);
@@ -1134,6 +1221,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         next = pathSelection(graph, pathNodeIds, pathEdgeIds);
       } else if (focusId && graph.hasNode(focusId)) {
         next = neighborhood(graph, focusId, egoDepth, edgeKindFilter, selectedId);
+        focusedForFraming = focusId;
       } else if (domainFilter !== "all" || needle || filterEdges) {
         next.active = true;
         const include = (id: string, attrs: NodeAttrs) => {
@@ -1156,6 +1244,11 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         } else graph.forEachEdge(connect);
       }
       replayFilter.current = timelapseVisibleIds ? edgeKindFilter : null;
+      selectionFocusRef.current = {
+        focusId: focusedForFraming,
+        depth: egoDepth,
+        edgeKind: edgeKindFilter,
+      };
       const previous = selection.current;
       const maskChanged = previous.active !== next.active;
       applySelectionDelta(renderer, previous, next);
@@ -1191,7 +1284,13 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       if (pathNodeIds.length) {
         ids = pathNodeIds;
       } else if (selectedId && graph.hasNode(selectedId)) {
-        ids = neighborhood(graph, selectedId, egoDepth, edgeKindFilter, selectedId).nodes;
+        const currentFocus = selectionFocusRef.current;
+        ids =
+          currentFocus.focusId === selectedId &&
+          currentFocus.depth === egoDepth &&
+          currentFocus.edgeKind === edgeKindFilter
+            ? selection.current.nodes
+            : neighborhood(graph, selectedId, egoDepth, edgeKindFilter, selectedId).nodes;
       } else if (domainFilter !== "all") {
         ids = graph.filterNodes((_id, attrs) => attrs.communityId === domainFilter);
       } else {
@@ -1280,8 +1379,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         </div>
         <div
           ref={clusterOverlayRef}
-          inert={Boolean(selectedId || pathNodeIds.length || timelapseVisibleIds || query.trim())}
-          style={{ opacity: selectedId || pathNodeIds.length || timelapseVisibleIds || query.trim() ? 0 : 1 }}
+          inert={watermarksHidden}
+          style={{ opacity: watermarksHidden ? 0 : 1 }}
           className="pointer-events-none absolute inset-0 overflow-hidden"
         >
           {communities

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import Graph from "graphology";
 import {
   buildGalaxySearchIndex,
   canvasMatchIds,
@@ -16,7 +17,15 @@ import {
   GalaxySnapshotStaleError,
   resolveEffectiveCanvasQuery,
   resolveGalaxySelectionState,
+  resolvePendingConceptSelection,
 } from "../src/v2/features/galaxy/galaxySearchController.ts";
+import {
+  displayRelations,
+  initialCanvasLabelProfile,
+  needsCurvedEdges,
+  shouldSuppressAutoLabels,
+  SUPPRESSED_LABEL_PROFILE,
+} from "../src/v2/features/galaxy/galaxyInteraction.ts";
 import { cleanKnowledgeNodePreview } from "../src/v2/lib/boardOverlayUtils.ts";
 import { cleanPlainSummary } from "../src/v2/lib/format.ts";
 
@@ -572,15 +581,184 @@ test("GalaxyPage & search components isolate typing state, memoize Sigma canvas,
   assert.match(curationSrc, /sharedGalaxySearchClient\.search\(/);
 
   // No raw <select>, no `any`, no `@ts-ignore` across all modified/added galaxy search modules.
+  const sigmaSrc = readFileSync(new URL("../src/v2/features/galaxy/GalaxySigmaCanvas.tsx", import.meta.url), "utf8");
+  const interactionSrc = readFileSync(new URL("../src/v2/features/galaxy/galaxyInteraction.ts", import.meta.url), "utf8");
+  const layoutSrc = readFileSync(new URL("../src/v2/features/galaxy/galaxyLayout.ts", import.meta.url), "utf8");
+
   for (const [name, src] of [
     ["GalaxyPage.tsx", pageSrc],
     ["GalaxySearchControls.tsx", controlsSrc],
     ["galaxySearchIndex.ts", indexSrc],
     ["galaxySearchController.ts", ctrlSrc],
     ["galaxySearchApi.ts", apiSrc],
+    ["GalaxySigmaCanvas.tsx", sigmaSrc],
+    ["galaxyInteraction.ts", interactionSrc],
+    ["galaxyLayout.ts", layoutSrc],
   ]) {
     assert.doesNotMatch(src, /<select\b/, `${name} must not use raw <select>`);
     assert.doesNotMatch(src, /@ts-ignore/, `${name} must not use @ts-ignore`);
     assert.doesNotMatch(src, /:\s*any\b|\bas\s+any\b/, `${name} must not use any`);
   }
+
+  // Click-to-detail path decouples urgent local detail rendering from router transition
+  // and keeps selectConcept referentially stable across URL syncs.
+  assert.match(pageSrc, /resolvePendingConceptSelection\(/);
+  assert.match(pageSrc, /const selectConcept = useCallback\([\s\S]*?\[clearPath\]\s*,?\s*\);/);
+  assert.match(sigmaSrc, /initialCanvasLabelProfile\(graph\.order,\s*hasRegionLabels\)/);
+  assert.match(sigmaSrc, /shouldSuppressAutoLabels\(/);
+  assert.match(sigmaSrc, /if\s*\(watermarksHiddenRef\.current\)\s*return;/);
+  assert.match(controlsSrc, /mountedWithQueryRef\.current/);
+});
+
+test("A to B back to A waits for a new location before clearing the pending selection", () => {
+  const pending = { requestedId: "A", baseUrlConceptId: "A", baseLocationKey: "initial" };
+  const echoes = new Set(["B", "A"]);
+  const resolve = (id, key) => resolvePendingConceptSelection(id, pending, echoes, key);
+  assert.deepEqual(resolve("A", "initial"), {
+    effectiveRequestedId: "A", shouldClearPending: false, needsUrlSync: true,
+  });
+  assert.deepEqual(resolve("B", "stale"), resolve("A", "initial"));
+  assert.deepEqual(resolve("A", "returned"), {
+    effectiveRequestedId: "A", shouldClearPending: true, needsUrlSync: false,
+  });
+  assert.equal(resolve("external", "link").effectiveRequestedId, "external");
+});
+
+test("resolvePendingConceptSelection renders clicked concept immediately without router blocking, preserves deep links, and yields to external navigation", () => {
+  // 1. Cold deep link with no pending local click -> URL is authoritative.
+  assert.deepEqual(resolvePendingConceptSelection("c09981", null), {
+    effectiveRequestedId: "c09981",
+    shouldClearPending: false,
+    needsUrlSync: false,
+  });
+
+  // 2. Click c09981 while URL is still null -> immediate local selection + URL sync requested.
+  const pending1 = { requestedId: "c09981", baseUrlConceptId: null };
+  assert.deepEqual(resolvePendingConceptSelection(null, pending1, new Set()), {
+    effectiveRequestedId: "c09981",
+    shouldClearPending: false,
+    needsUrlSync: true,
+  });
+
+  // 3. Router catches up to c09981 -> keeps c09981 seamlessly and clears pending state.
+  assert.deepEqual(resolvePendingConceptSelection("c09981", pending1, new Set(["c09981"])), {
+    effectiveRequestedId: "c09981",
+    shouldClearPending: true,
+    needsUrlSync: false,
+  });
+
+  // 4. Rapid click c09981 -> c00042 before router settles: stale self-dispatched echo "c09981"
+  // must NOT flicker selection back to c09981.
+  const pending2 = { requestedId: "c00042", baseUrlConceptId: null };
+  const dispatched = new Set(["c09981", "c00042"]);
+  assert.deepEqual(resolvePendingConceptSelection("c09981", pending2, dispatched), {
+    effectiveRequestedId: "c00042",
+    shouldClearPending: false,
+    needsUrlSync: true,
+  });
+  assert.deepEqual(resolvePendingConceptSelection("c00042", pending2, dispatched), {
+    effectiveRequestedId: "c00042",
+    shouldClearPending: true,
+    needsUrlSync: false,
+  });
+
+  // 5. External navigation (Back/Forward/Link/Tauri navigate to c77777) immediately overrides pending click.
+  assert.deepEqual(resolvePendingConceptSelection("c77777", pending2, dispatched), {
+    effectiveRequestedId: "c77777",
+    shouldClearPending: true,
+    needsUrlSync: false,
+  });
+
+  // 6. Closing drawer (requestedId: null) while URL still holds c09981 closes immediately and syncs URL removal.
+  const closing = { requestedId: null, baseUrlConceptId: "c09981" };
+  assert.deepEqual(resolvePendingConceptSelection("c09981", closing, new Set()), {
+    effectiveRequestedId: null,
+    shouldClearPending: false,
+    needsUrlSync: true,
+  });
+  assert.deepEqual(resolvePendingConceptSelection(null, closing, new Set([null])), {
+    effectiveRequestedId: null,
+    shouldClearPending: true,
+    needsUrlSync: false,
+  });
+});
+
+test("dense canvas label profile avoids redundant Sigma setSettings refreshes on mount and focused selection zoom/resize", () => {
+  // 10k-node graph with region chips starts with suppressed auto-label profile matching overview.
+  const initial10k = initialCanvasLabelProfile(10_000, true);
+  assert.deepEqual(initial10k, SUPPRESSED_LABEL_PROFILE);
+
+  // Small graphs keep full automatic labels on mount.
+  assert.deepEqual(initialCanvasLabelProfile(20, true), {
+    tier: 0,
+    labelDensity: 1.0,
+    labelRenderedSizeThreshold: 0,
+  });
+
+  // During focused selection (clicking Concept 09981 -> drawer resize + camera zoom 1.0 -> 0.16),
+  // auto-label suppression stays true across every zoom ratio with identical density/threshold.
+  for (const ratio of [1.0, 0.85, 0.65, 0.41, 0.23, 0.16]) {
+    assert.equal(
+      shouldSuppressAutoLabels({
+        selectionMode: "focused",
+        dense: true,
+        cameraRatio: ratio,
+        hasRegionLabels: true,
+      }),
+      true,
+      `focused selection must keep auto-labels suppressed at ratio=${ratio}`,
+    );
+  }
+
+  // Once selection closes while zoomed in (< 0.42), automatic zoom-tier labels resume.
+  assert.equal(
+    shouldSuppressAutoLabels({
+      selectionMode: "idle",
+      dense: true,
+      cameraRatio: 0.2,
+      hasRegionLabels: true,
+    }),
+    false,
+  );
+  // At overview (>= 0.42) with region chips, idle dense canvas stays suppressed (matches initial10k).
+  assert.equal(
+    shouldSuppressAutoLabels({
+      selectionMode: "idle",
+      dense: true,
+      cameraRatio: 1.0,
+      hasRegionLabels: true,
+    }),
+    true,
+  );
+});
+
+test("displayRelations groups directed/undirected links collision-free across delimiter IDs and needsCurvedEdges matches topology", () => {
+  const g = new Graph({ type: "directed", multi: true });
+  for (const id of ['a"b', "a", 'b"a', "c,d", "c\0d"]) g.addNode(id);
+
+  const links = [
+    { id: "l1", from_concept: 'a"b', to_concept: "a", relation_type: "related", directed: false, status: "confirmed" },
+    { id: "l2", from_concept: "a", to_concept: 'a"b', relation_type: "related", directed: false, status: "pending" },
+    { id: "l3", from_concept: 'a"b', to_concept: "a", relation_type: "supports", directed: true, status: "confirmed" },
+    { id: "l4", from_concept: "c,d", to_concept: "c\0d", relation_type: "supports", directed: true, status: "confirmed" },
+    { id: "l5", from_concept: "c,d", to_concept: "c,d", relation_type: "supports", directed: true, status: "confirmed" }, // loop dropped
+    { id: "l6", from_concept: "a", to_concept: 'b"a', relation_type: "related", directed: false, status: "rejected" }, // rejected dropped
+  ];
+
+  const groups = [...displayRelations(g, links)];
+  assert.equal(groups.length, 3);
+  assert.deepEqual(groups[0].links.map((l) => l.id), ["l1", "l2"]);
+  assert.equal(groups[0].directed, false);
+  assert.deepEqual(groups[1].links.map((l) => l.id), ["l3"]);
+  assert.equal(groups[1].directed, true);
+  assert.deepEqual(groups[2].links.map((l) => l.id), ["l4"]);
+  assert.equal(groups[2].directed, true);
+
+  // Add non-overlapping directed edge first -> straight path suffices.
+  g.addEdgeWithKey("l4", "c,d", "c\0d");
+  assert.equal(needsCurvedEdges(g), false);
+  // Add parallel directed + undirected pair between same endpoints -> curved lanes required.
+  g.addEdgeWithKey("l1", 'a"b', "a");
+  g.addEdgeWithKey("l3", 'a"b', "a");
+  assert.equal(needsCurvedEdges(g), true);
 });

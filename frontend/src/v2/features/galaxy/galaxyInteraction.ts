@@ -31,25 +31,50 @@ function isDirectedRelation(relationType: string | undefined, directed?: boolean
 /** Display parallel directed and symmetric relationships separately. Only
  * the layout projection collapses directions to a single neighbor vote. */
 export function displayRelations(graph: Graph, links: readonly ConceptLink[]) {
-  const groups = new Map<string, { directed: boolean; links: ConceptLink[] }>();
-  for (const link of links) {
+  const directedGroups = new Map<string, Map<string, { directed: boolean; links: ConceptLink[] }>>();
+  const undirectedGroups = new Map<string, Map<string, { directed: boolean; links: ConceptLink[] }>>();
+  const result: Array<{ directed: boolean; links: ConceptLink[] }> = [];
+
+  for (let i = 0; i < links.length; i += 1) {
+    const link = links[i];
     const { from_concept: from, to_concept: to } = link;
     if (link.status === "rejected" || from === to || !graph.hasNode(from) || !graph.hasNode(to)) continue;
-    const directed = isDirectedRelation(link.relation_type,
-      link.directed == null ? undefined : Boolean(link.directed));
-    const key = JSON.stringify(!directed && from > to ? [to, from, false] : [from, to, directed]);
-    const group = groups.get(key);
-    if (group) group.links.push(link);
-    else groups.set(key, { directed, links: [link] });
+    const directed = isDirectedRelation(
+      link.relation_type,
+      link.directed == null ? undefined : Boolean(link.directed),
+    );
+    const a = !directed && from > to ? to : from;
+    const b = !directed && from > to ? from : to;
+    const outer = directed ? directedGroups : undirectedGroups;
+    let inner = outer.get(a);
+    if (!inner) {
+      inner = new Map();
+      outer.set(a, inner);
+    }
+    const existing = inner.get(b);
+    if (existing) {
+      existing.links.push(link);
+    } else {
+      const group = { directed, links: [link] };
+      inner.set(b, group);
+      result.push(group);
+    }
   }
-  return groups.values();
+  return result;
 }
 
 /** displayRelations removes loops. Opposite or mixed directed/symmetric pairs
  * still need separate lanes, even when one of them is hidden at overview. */
 export function needsCurvedEdges(graph: Graph): boolean {
-  return graph.someEdge((_id, _attrs, from, to) =>
-    graph.hasDirectedEdge(to, from) || graph.directedEdges(from, to).length > 1);
+  return graph.someEdge((_id, _attrs, from, to) => {
+    if (graph.hasDirectedEdge(to, from)) return true;
+    if (graph.outDegree(from) <= 1) return false;
+    let count = 0;
+    graph.forEachDirectedEdge(from, to, () => {
+      count += 1;
+    });
+    return count > 1;
+  });
 }
 
 /** A selection hides background edges. Detail edges already start hidden,
@@ -81,6 +106,55 @@ export interface GalaxySelection {
 
 export function emptySelection(): GalaxySelection {
   return { nodes: new Set(), highlighted: new Set(), edges: new Map(), active: false };
+}
+
+export interface CanvasLabelProfile {
+  tier: number;
+  labelDensity: number;
+  labelRenderedSizeThreshold: number;
+}
+
+export const SUPPRESSED_LABEL_PROFILE: CanvasLabelProfile = {
+  tier: -2,
+  labelDensity: 0.08,
+  labelRenderedSizeThreshold: 10000,
+};
+
+/**
+ * Determine whether automatic background labels should be suppressed so only
+ * forced labels (focused selection) or region chips (dense overview) occupy
+ * screen space. Keeping a single constant `{ labelDensity, labelRenderedSizeThreshold }`
+ * avoids Sigma v4's full-graph `setSettings()` refresh on mount, drawer resize,
+ * and selection zoom animations.
+ */
+export function shouldSuppressAutoLabels(input: {
+  selectionMode: ReturnType<typeof selectionLabelMode>;
+  dense: boolean;
+  cameraRatio: number;
+  hasRegionLabels: boolean;
+}): boolean {
+  return (
+    input.selectionMode === "focused" ||
+    (input.dense && input.cameraRatio >= 0.42 && input.hasRegionLabels)
+  );
+}
+
+/**
+ * Compute initial Sigma `settings` label profile before constructing `new Sigma(...)`
+ * so the first `syncZoomLabelProfile(true)` on mount matches without scheduling a
+ * redundant second 10k-node / 30k-edge refresh.
+ */
+export function initialCanvasLabelProfile(
+  nodeCount: number,
+  hasRegionLabels: boolean,
+): CanvasLabelProfile {
+  if (nodeCount <= 36) {
+    return { tier: 0, labelDensity: 1.0, labelRenderedSizeThreshold: 0 };
+  }
+  if (nodeCount >= 240 && hasRegionLabels) {
+    return SUPPRESSED_LABEL_PROFILE;
+  }
+  return { tier: -1, labelDensity: 0.08, labelRenderedSizeThreshold: 12 };
 }
 
 /** With a short selection, only the selected labels are forced on. The

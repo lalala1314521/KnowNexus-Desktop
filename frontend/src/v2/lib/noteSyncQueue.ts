@@ -353,6 +353,13 @@ export class StandaloneNoteSyncQueue {
     return out;
   }
 
+  async waitForIdle(id: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (entry && this.hasPending(id)) {
+      await new Promise<void>((resolve) => entry.idleWaiters.push(resolve));
+    }
+  }
+
   async flushAll(): Promise<void> {
     while (this.entries.size > 0) {
       const waits: Array<Promise<void>> = [];

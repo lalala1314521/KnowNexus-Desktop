@@ -1294,6 +1294,8 @@ fn build_sidecar_command(
     };
 
     cmd.env("KNOWNEXUS_DATA_DIR", data_dir)
+        // Inherited paths must not override the workspace selected by the shell.
+        .env_remove("DATABASE_PATH")
         .env("KNOWNEXUS_BACKUP_DIR", backup_dir)
         .env("KNOWNEXUS_LOG_DIR", log_dir)
         .env("KNOWNEXUS_SIDECAR_TOKEN", token)

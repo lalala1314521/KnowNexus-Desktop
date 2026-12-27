@@ -130,6 +130,7 @@ async function createIsolatedNotesWindow(tag, hooks) {
         }
       }
       export const api = {
+        workspaceGetNote: (...args) => globalThis[${JSON.stringify(globalKey)}].api.workspaceGetNote(...args),
         workspaceCreateNote: (...args) => globalThis[${JSON.stringify(globalKey)}].api.workspaceCreateNote(...args),
         workspaceUpdateNote: (...args) => globalThis[${JSON.stringify(globalKey)}].api.workspaceUpdateNote(...args).catch((err) => {
           if (err && typeof err.status === "number") throw new ApiHttpError(err.message, err.status);
@@ -153,6 +154,7 @@ async function createIsolatedNotesWindow(tag, hooks) {
       export const registerAnnotationIdReconciler = () => {};
     `,
     "./uiStore": `
+      export const useUiStore = { getState: () => ({pushToast: (item) => globalThis[${JSON.stringify(globalKey)}].notify?.(item)}) };
       export const reportWriteFailure = (opts) => globalThis[${JSON.stringify(globalKey)}].reportWriteFailure?.(opts);
     `,
   });
@@ -733,6 +735,127 @@ test("dirty text preserves metadata edited from another window during hydrate an
     } finally {
       win.cleanup();
     }
+  });
+});
+
+test("metadata conflict cannot rebase unsent editor text on another window's newer body", async () => {
+  await withMockBrowserGlobals(async () => {
+    const row = { id: "dirty-meta", title: "shared", content: "base", color: "amber", tags: [], pinned: false };
+    const patches = [], copies = [];
+    const win = await createIsolatedNotesWindow("metadata-race", {
+      notify: () => {},
+      api: {
+        workspaceUpdateNote: async (_, p) => {
+          patches.push(p);
+          throw Object.assign(new Error("conflict"), { status: 409 });
+        },
+        workspaceGetNote: async () => ({ ...row, content: "remote", color: "rose" }),
+        workspaceCreateNote: async input => { copies.push(input); return input; },
+      },
+    });
+    try {
+      const state = win.store.getState();
+      state.acceptStandaloneNote(row);
+      state.setStandaloneNoteDirty(row.id, true);
+      assert.equal(await state.updateStandaloneNote(row.id, { color: "sky" }), true);
+      const current = () => win.store.getState().standaloneNotes.find(n => n.id === row.id);
+      assert.equal(current().body, "base");
+      assert.equal(current().color, "rose");
+      assert.equal(await state.updateStandaloneNote(row.id, { body: "local" }), true);
+      assert.deepEqual(patches[1], { content: "local", expected: { content: "base" } });
+      assert.equal(copies.at(-1).content, "local");
+      assert.equal(current().body, "remote");
+    } finally { win.cleanup(); }
+  });
+});
+
+test("duplicate flush during recovery waits for the in-flight save without sending an empty patch", async () => {
+  await withMockBrowserGlobals(async () => {
+    const row = { id: "retry-flush", title: "title", content: "base", color: "rose", tags: [], pinned: false };
+    const gate = deferred(), started = deferred(), patches = [];
+    const win = await createIsolatedNotesWindow("retry-flush", {
+      api: {
+        workspaceUpdateNote: async (_, p) => {
+          patches.push(p);
+          if (patches.length === 1) throw new Error("offline");
+          started.resolve();
+          await gate.promise;
+          return { ...row, content: "second" };
+        },
+      },
+    });
+    try {
+      const state = win.store.getState();
+      state.acceptStandaloneNote(row);
+      const save = body => state.updateStandaloneNote(row.id, { body });
+      assert.equal(await save("first"), false);
+      const retry = save("second");
+      await started.promise;
+      const duplicate = save("second");
+      gate.resolve();
+      assert.deepEqual(await Promise.all([retry, duplicate]), [true, true]);
+      assert.equal(patches.length, 2);
+      assert.deepEqual(patches[1], { content: "second", expected: { content: "base" } });
+      assert.equal(win.mod.hasPendingNoteEdit(row.id), false);
+    } finally { gate.resolve(); win.cleanup(); }
+  });
+});
+
+test("simultaneous edits keep the winner and preserve the losing text in one independent note", async () => {
+  await withMockBrowserGlobals(async () => {
+    const notices = [], patches = [], copies = [];
+    const row = { id: "note-cas", title: "shared", content: "base", color: "rose",
+      tags: ["保留"], pinned: true, source_id: "s-1", created_at: "", updated_at: "" };
+    const win = await createIsolatedNotesWindow("race", {
+      notify: n => notices.push(n),
+      api: {
+        workspaceUpdateNote: async (_, p) => {
+          patches.push(p);
+          throw Object.assign(new Error("正文冲突"), { status: 409 });
+        },
+        workspaceGetNote: async () => ({ ...row, content: "winning" }),
+        workspaceCreateNote: async input => { copies.push(input); return input; },
+      },
+    });
+    try {
+      const state = win.store.getState();
+      state.acceptStandaloneNote(row);
+      state.setStandaloneNoteDirty(row.id, true);
+      assert.equal(await state.updateStandaloneNote(row.id, { title: row.title, body: "mine" }), true);
+      assert.deepEqual(patches, [{ content: "mine", expected: { content: "base" } }]);
+      assert.equal(copies.length, 1);
+      assert.notEqual(copies[0].id, row.id);
+      assert.deepEqual([copies[0].content, copies[0].source_id, copies[0].tags], ["mine", "s-1", row.tags]);
+      assert.match(copies[0].title, /冲突副本/);
+      assert.equal(notices.length, 1);
+      assert.equal(win.store.getState().standaloneNotes.find(n => n.id === row.id).body, "winning");
+    } finally { win.cleanup(); }
+  });
+});
+
+test("queued writes only advance the baseline of fields acknowledged by this window", async () => {
+  await withMockBrowserGlobals(async () => {
+    const started = deferred(), gate = deferred(), expected = [];
+    const win = await createIsolatedNotesWindow("rebase", {
+      api: {
+        workspaceUpdateNote: async (id, p) => {
+          expected.push(p.expected);
+          if (expected.length === 1) { started.resolve(); await gate.promise; }
+          return { id, content: p.content, title: "other-window" };
+        },
+      },
+    });
+    try {
+      const state = win.store.getState();
+      const id = "note-cas-queued";
+      state.acceptStandaloneNote({ id, title: "old", content: "first", color: "sky", tags: [] });
+      const a = state.updateStandaloneNote(id, { title: "old", body: "second" });
+      await started.promise;
+      const b = state.updateStandaloneNote(id, { title: "changed", body: "third" });
+      gate.resolve();
+      await Promise.all([a, b]);
+      assert.deepEqual(expected, [{ content: "first" }, { title: "old", content: "second" }]);
+    } finally { win.cleanup(); }
   });
 });
 

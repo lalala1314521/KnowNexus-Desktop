@@ -79,7 +79,10 @@ class Page:
           };
           return c.dataDir;
         })()""")
-        require(actual and Path(actual).resolve() == data_dir.resolve(), "Unexpected desktop data directory")
+        if not actual:
+            return False  # WebView2 can be ready before the Sidecar handshake.
+        require(Path(actual).resolve() == data_dir.resolve(), "Unexpected desktop data directory")
+        return True
 
     def notes(self):
         return self.js("probeRequest('GET','snapshot').then(s=>s.standalone_notes.map(n=>[n.id,n.title,n.content]))")
@@ -132,12 +135,13 @@ def launch(exe, root):
 
     def get(label):
         page = until(lambda: find(label), f"Missing window {label}")
-        page.attach(data)
+        until(lambda: page.attach(data), f"Sidecar not ready for {label}", 45)
         return page
 
     main = None
     try:
-        main = get("main")
+        main = until(lambda: find("main"), "Missing main window")
+        until(lambda: main.attach(data), "Sidecar not ready for main", 45)
         frozen = exe.parent / "sidecar" / "knownexus-sidecar.exe"
         require(any(Path(p.exe()).samefile(frozen) for p in owner.children()), "Missing bundled Sidecar")
         yield main, get, owner.pid
@@ -245,6 +249,40 @@ def concurrent_editors(quick, notes, original_id):
     print("Concurrent editor blur + double capture and notes list refresh passed", flush=True)
 
 
+def conflicting_titles(main, notes, peer, shared):
+    """Both real editors start from the same title and submit different drafts."""
+    require(peer not in (main, notes), "Expected two independent note editors")
+    for page in (notes, peer):
+        until(lambda: page.js("""(() => {
+          const card = [...document.querySelectorAll('.ns-note-card')]
+            .find(n => n.innerText.includes('独立笔记窗口'));
+          if (!card) return false;
+          card.click();
+          return true;
+        })()"""), "Shared card missing")
+        until(lambda: page.js("""document.querySelector('input[aria-label="笔记标题"]')?.value
+                                  ==='独立笔记窗口'"""), "Missing shared baseline")
+    start = int(time.time() * 1000) + 500
+    for page, value in ((notes, "甲窗修订"), (peer, "乙窗修订")):
+        page.js("""setTimeout(() => {
+          const title = document.querySelector('input[aria-label="笔记标题"]');
+          title.focus();
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(title,%s);
+          title.dispatchEvent(new Event('input', {bubbles:true}));
+        }, %d-Date.now());true""" % (json.dumps(value), start))
+
+    def both_saved():
+        rows = main.notes()
+        require(len(rows) <= 3, "Unexpected duplicate copies")
+        titles = [title for _, title, content in rows if content == "验收 · 快捷捕获"]
+        return (len(titles) == 2 and sum(t.endswith("（冲突副本）") for t in titles) == 1
+                and {t.removesuffix("（冲突副本）") for t in titles} == {"甲窗修订", "乙窗修订"}
+                and any(key == shared and title in ("甲窗修订", "乙窗修订") for key, title, _ in rows))
+
+    until(both_saved, "Simultaneous title edits lost a draft or lacked a conflict copy")
+    print("Two editor windows retained both titles and one conflict copy", flush=True)
+
+
 def exercise(exe, root):
     with launch(exe, root) as (main, get, pid):
         require(not main.notes(), "Expected empty acceptance workspace")
@@ -277,6 +315,9 @@ def exercise(exe, root):
         require(quick.notes() == notes.notes() == main.notes(), "Windows disagree on saved capture")
         shared = captured[0][0]
         concurrent_editors(quick, notes, shared)
+        peer = get(main.js("window.__TAURI__.core.invoke('open_workspace_window',"
+                           "{route:'/notes',title:'验收笔记副窗',label:'acceptance-peer'})"))
+        conflicting_titles(main, notes, peer, shared)
         expected = main.notes()
         original = next(row for row in expected if row[0] == shared)
         overlaps = 0
@@ -291,7 +332,7 @@ def exercise(exe, root):
                                         ({"title": "主窗口改标题"}, {"content": "副窗口改正文"})])
         require(all(row[2] == shared for row in results), "PATCH returned another note")
         original[1:] = ["主窗口改标题", "副窗口改正文"]
-        for page in (main, notes, quick):
+        for page in (main, notes, quick, peer):
             require(sorted(page.notes()) == sorted(expected), "Lost or duplicated writes")
         print(f"Concurrent creates: {overlaps}/8 overlapping HTTP pairs, same-note PATCH passed", flush=True)
 

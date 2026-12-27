@@ -212,15 +212,23 @@ export const GalaxyCanvasSearchBox = memo(function GalaxyCanvasSearchBox({
       ? remoteState.items
       : null;
 
+  const mountedWithQueryRef = useRef(Boolean(initialQuery.trim()));
   // A cached server result may beat the local timer. Never overwrite its
   // alias matches with an older local-only selection.
   useEffect(() => {
     if (!trimmedQuery) {
+      mountedWithQueryRef.current = false;
       onCanvasQueryChange("");
       return;
     }
     if (effectiveRemoteItems) {
+      mountedWithQueryRef.current = false;
       onCanvasQueryChange(trimmedQuery, canvasMatchIds(searchIndex, localResult, effectiveRemoteItems));
+      return;
+    }
+    if (mountedWithQueryRef.current) {
+      mountedWithQueryRef.current = false;
+      onCanvasQueryChange(trimmedQuery, canvasMatchIds(searchIndex, localResult, []));
       return;
     }
     const timer = window.setTimeout(() => {
