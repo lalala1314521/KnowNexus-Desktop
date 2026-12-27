@@ -215,8 +215,7 @@ def update_space(
     description: str | None = None,
     sort_order: int | None = None,
 ) -> dict[str, Any] | None:
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         row = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ? AND deleted_at IS NULL",
             (space_id,),
@@ -238,7 +237,6 @@ def update_space(
             (next_name, next_icon, next_color, next_desc, next_order, now, space_id),
         )
         upsert_workspace_fts(conn, "space", space_id, next_name, "")
-        conn.commit()
         updated = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
             (space_id,),
@@ -257,8 +255,6 @@ def update_space(
             ).fetchall()
         ]
         return _space_row_to_dict(updated, items)
-    finally:
-        conn.close()
 
 
 def reorder_spaces(space_ids: list[str]) -> list[dict[str, Any]]:
@@ -524,6 +520,14 @@ def create_standalone_note(
     nid = (note_id or "").strip() or f"note_{uuid.uuid4().hex[:12]}"
     now = _now()
     with write_transaction(connection) as conn:
+        if note_id:
+            existing = conn.execute(
+                "SELECT deleted_at FROM standalone_notes WHERE id = ?", (nid,)
+            ).fetchone()
+            if existing:
+                if existing["deleted_at"] is not None:
+                    raise ValueError("笔记已移至回收站，请先恢复")
+                raise ValueError("笔记 ID 已存在，请刷新后再编辑")
         if clean_space:
             space_row = conn.execute(
                 "SELECT id FROM spaces WHERE id = ? AND deleted_at IS NULL",
@@ -799,8 +803,7 @@ def upsert_annotation_extension(
     tags: list[str] | None = None,
     pinned: bool | None = None,
 ) -> dict[str, Any] | None:
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         ann = conn.execute(
             "SELECT id FROM source_annotations WHERE id = ? AND deleted_at IS NULL",
             (annotation_id,),
@@ -841,7 +844,6 @@ def upsert_annotation_extension(
                 now,
             ),
         )
-        conn.commit()
         return {
             "annotation_id": annotation_id,
             "style": next_style,
@@ -849,8 +851,6 @@ def upsert_annotation_extension(
             "pinned": next_pinned,
             "updated_at": now,
         }
-    finally:
-        conn.close()
 
 
 def delete_annotation_extension(annotation_id: str) -> bool:
@@ -920,8 +920,7 @@ def create_note_link(
 
     lid = (link_id or "").strip() or f"nlnk_{uuid.uuid4().hex[:12]}"
     now = _now()
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         existing = conn.execute(
             """SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
                FROM note_links
@@ -934,27 +933,25 @@ def create_note_link(
                     "UPDATE note_links SET relation_label = ? WHERE id = ?",
                     (relation_label.strip(), existing["id"]),
                 )
-                conn.commit()
                 existing = conn.execute(
                     "SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at FROM note_links WHERE id = ?",
                     (existing["id"],),
                 ).fetchone()
             return _link_row_to_dict(existing)
 
+        if link_id and conn.execute("SELECT 1 FROM note_links WHERE id = ?", (lid,)).fetchone():
+            raise ValueError("链接 ID 已用于其他关联")
         conn.execute(
             """INSERT INTO note_links
                    (id, from_type, from_id, to_type, to_id, relation_label, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (lid, from_type, clean_from, to_type, clean_to, (relation_label or "").strip(), now),
         )
-        conn.commit()
         row = conn.execute(
             "SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at FROM note_links WHERE id = ?",
             (lid,),
         ).fetchone()
         return _link_row_to_dict(row)
-    finally:
-        conn.close()
 
 
 def delete_note_link(link_id: str) -> bool:
@@ -1180,8 +1177,7 @@ def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str,
     if not clean_path:
         raise ValueError("文件夹路径不能为空")
     now = _now()
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         existing = conn.execute(
             "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE folder_path = ?",
             (clean_path,),
@@ -1191,7 +1187,6 @@ def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str,
                 "UPDATE watched_vaults SET enabled = ? WHERE id = ?",
                 (1 if enabled else 0, existing["id"]),
             )
-            conn.commit()
             updated = conn.execute(
                 "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE id = ?",
                 (existing["id"],),
@@ -1204,14 +1199,11 @@ def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str,
                VALUES (?, ?, ?, ?)""",
             (vid, clean_path, 1 if enabled else 0, now),
         )
-        conn.commit()
         row = conn.execute(
             "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE id = ?",
             (vid,),
         ).fetchone()
         return _vault_row_to_dict(row)
-    finally:
-        conn.close()
 
 
 def delete_watched_vault(vault_id: str) -> bool:

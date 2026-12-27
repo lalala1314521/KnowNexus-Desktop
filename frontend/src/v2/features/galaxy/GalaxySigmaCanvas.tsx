@@ -23,7 +23,6 @@ import {
   layerPlain,
   pathCurved,
   pathLine,
-  pathLoop,
   sdfDiamond,
 } from "sigma/rendering";
 import type {
@@ -32,7 +31,8 @@ import type {
 } from "sigma/types";
 import type { Concept, GalaxyData } from "../../../types";
 import {
-  applySelectionDelta, displayRelations, emptySelection, frameNodes, neighborhood,
+  applySelectionDelta, displayRelations, edgeVisibility, emptySelection, frameNodes, neighborhood,
+  labelStateDelta, needsCurvedEdges, selectionLabelMode,
   overviewEdges, pathSelection, replaySelection, type EdgeStatus,
 } from "./galaxyInteraction";
 import { relationTypeLabel } from "../../lib/format";
@@ -76,6 +76,7 @@ interface GalaxySigmaCanvasProps {
   playing?: boolean;
   timelapseHighlightId?: string | null;
   query: string;
+  queryIds?: ReadonlySet<string>;
   selectedId: string | null;
   pathNodeIds: string[];
   pathEdgeIds: string[];
@@ -323,6 +324,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       playing = false,
       timelapseHighlightId = null,
       query,
+      queryIds,
       selectedId,
       pathNodeIds,
       pathEdgeIds,
@@ -342,10 +344,12 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       setNodeState: (node: string, state: Partial<{ status: NodeStatus; isHighlighted: boolean }>) => void;
       setEdgeState: (edge: string, state: Partial<{ status: EdgeStatus }>) => void;
       setNodesState: (keys: string[], state: { dimmed: boolean; fewActive: boolean }) => void;
-      setEdgesState: (keys: string[], state: { muted: boolean }) => void;
+      setEdgesState: (keys: string[], state: { muted: boolean } | { detail: boolean }) => void;
       refresh: (opts?: { skipIndexation?: boolean }) => void;
       kill: () => void;
     } | null>(null);
+    const visibilityRef = useRef<ReturnType<typeof edgeVisibility> | null>(null);
+    const syncLabelsRef = useRef<((force: boolean) => void) | null>(null);
     const overlayRef = useRef<{ setColor: (color: string) => void } | null>(null);
 
     const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -632,6 +636,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         depth: "focusedNodes", labelVisibility: "visible",
         labelAttachment: "conceptMeta", backdropVisibility: "visible",
       } as const;
+      // Sigma compiles every registered path into the WebGL edge shaders.
+      const curved = needsCurvedEdges(graph);
       const createSigma = () =>
         new Sigma(graph, container, {
           customNodeState: {
@@ -675,7 +681,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
               },
             },
             edges: {
-              paths: [pathLine(), pathCurved(), pathLoop()],
+              paths: curved ? [pathLine(), pathCurved()] : [pathLine()],
               extremities: [extremityArrow({ lengthRatio: 6, widthRatio: 4 })],
               layers: [layerPlain()],
             },
@@ -743,8 +749,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
               {
                 depth: "edges",
                 path: "straight",
-                parallelPath: "curved",
-                selfLoopPath: "loop",
+                parallelPath: curved ? "curved" : "straight",
                 opacity: graph.size > 2000 ? 0.16 : 0.3,
                 size: edgeBaseWidth,
                 color: {
@@ -820,18 +825,15 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       // grid cell spacing; zooming in smoothly relaxes thresholds so nearby labels emerge naturally.
       const hasRegionLabels = result?.partition?.communities.some((c) =>
         !c.isIsolatedGroup && !c.id.startsWith("louvain-micro-") && c.count >= 4);
-      let overview = graph.size >= 1600;
-      const detailEdges = overview ? graph.filterEdges((_key, attrs) => attrs.overview === false) : [];
+      const visibility = edgeVisibility(graph);
+      visibilityRef.current = visibility;
       let lastZoomTier = -1;
       let lastAppliedDensity = -1;
       let lastAppliedThreshold = -1;
       const syncZoomLabelProfile = (force = false) => {
         const ratio = instance.getCamera().getState().ratio;
-        const nextOverview = graph.size >= 1600 && ratio >= 0.42;
-        if (nextOverview !== overview) {
-          overview = nextOverview;
-          instance.setEdgesState(detailEdges, { detail: !overview });
-        }
+        const change = visibility.update(ratio, selection.current.active);
+        if (change) instance.setEdgesState(change.keys, { detail: change.visible });
         const next = resolveZoomLabelProfile({
           nodeCount: graph.order,
           cameraRatio: ratio,
@@ -845,7 +847,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           scaleSize: (size, r) => instance.scaleSize(size, r),
         });
         // Domain chips include the leading concept and own their screen space at distance.
-        if (dense && ratio >= 0.42 && hasRegionLabels) {
+        if (selectionLabelMode(selection.current) === "focused" || (dense && ratio >= 0.42 && hasRegionLabels)) {
           next.tier = -2;
           next.labelRenderedSizeThreshold = 10000;
         }
@@ -1063,6 +1065,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       instance.on("afterRender", handleAfterRender);
       instance.on("resize", handleResize);
       instance.getCamera().on("updated", handleCameraUpdated);
+      syncLabelsRef.current = syncZoomLabelProfile;
       syncZoomLabelProfile(true);
       syncClusterWatermarks(true);
 
@@ -1076,6 +1079,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         instance.kill();
         sigmaRef.current = null;
         overlayRef.current = null;
+        visibilityRef.current = null;
+        syncLabelsRef.current = null;
       };
     }, [
       graph,
@@ -1131,33 +1136,44 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         next = neighborhood(graph, focusId, egoDepth, edgeKindFilter, selectedId);
       } else if (domainFilter !== "all" || needle || filterEdges) {
         next.active = true;
-        graph.forEachNode((id, attrs) => {
+        const include = (id: string, attrs: NodeAttrs) => {
           if (domainFilter !== "all" && attrs.communityId !== domainFilter) return;
-          if (needle && !(attrs.fullLabel || attrs.label).toLowerCase().includes(needle)) return;
           if (filterEdges && !graph.someEdge(id, (_e, edge) => edge.edgeKind === edgeKindFilter)) return;
           next.nodes.add(id);
           if (needle && next.highlighted.size < 6) next.highlighted.add(id);
-        });
-        graph.forEachEdge((edge, attrs, from, to) => {
+        };
+        if (needle && queryIds) {
+          for (const id of queryIds) if (graph.hasNode(id)) include(id, graph.getNodeAttributes(id));
+        } else if (!needle) {
+          graph.forEachNode(include);
+        }
+        const connect = (edge: string, attrs: EdgeAttrs, from: string, to: string) => {
           if (filterEdges && attrs.edgeKind !== edgeKindFilter) return;
           if (next.nodes.has(from) && next.nodes.has(to)) next.edges.set(edge, filterEdges ? "direct" : "indirect");
-        });
+        };
+        if (next.nodes.size < graph.order / 4) {
+          for (const id of next.nodes) graph.forEachOutEdge(id, connect);
+        } else graph.forEachEdge(connect);
       }
       replayFilter.current = timelapseVisibleIds ? edgeKindFilter : null;
-      const fewActive = next.active && next.nodes.size <= 12;
-      const maskChanged = selection.current.active !== next.active;
-      const toggle = maskChanged ||
-        fewActive !== (selection.current.active && selection.current.nodes.size <= 12);
-      applySelectionDelta(renderer, selection.current, next);
+      const previous = selection.current;
+      const maskChanged = previous.active !== next.active;
+      applySelectionDelta(renderer, previous, next);
       selection.current = next;
       overlay.setColor(next.active ? `${background}cc` : `${background}00`);
-      // Synchronous graph attribute updates would overwrite the previous depths
-      // before Sigma moves the new selection above the overlay in its state pass.
-      if (toggle) renderer.setNodesState(graph.nodes(), { dimmed: next.active, fewActive });
-      if (maskChanged) renderer.setEdgesState(graph.edges(), { muted: next.active });
+      for (const { keys, dimmed, fewActive } of labelStateDelta(previous, next, () => graph.nodes())) {
+        renderer.setNodesState(keys, { dimmed, fewActive });
+      }
+      if (selectionLabelMode(previous) !== selectionLabelMode(next)) syncLabelsRef.current?.(true);
+      const visibility = visibilityRef.current;
+      if (maskChanged && visibility) {
+        renderer.setEdgesState(visibility.background, { muted: next.active });
+        const change = visibility.update(renderer.getCamera().getState().ratio, next.active);
+        if (change) renderer.setEdgesState(change.keys, { detail: change.visible });
+      }
     }, [
       graph, graphSpan, focusId, selectedId, domainFilter, edgeKindFilter, egoDepth,
-      timelapseVisibleIds, timelapseHighlightId, query, pathNodeIds, pathEdgeIds, background,
+      timelapseVisibleIds, timelapseHighlightId, query, queryIds, pathNodeIds, pathEdgeIds, background,
     ]);
 
     const replayActive = Boolean(timelapseVisibleIds);

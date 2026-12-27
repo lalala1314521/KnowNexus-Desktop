@@ -235,8 +235,48 @@ import {
 } from "../src/v2/features/galaxy/galaxyLayout.ts";
 import {
   applySelectionDelta, displayRelations, emptySelection, frameNodes, neighborhood,
-  overviewEdges, pathSelection, replaySelection,
+  overviewEdges, pathSelection, replaySelection, needsCurvedEdges, edgeVisibility, labelStateDelta,
 } from "../src/v2/features/galaxy/galaxyInteraction.ts";
+
+test("dense visibility only rebinds detail edges on effective zoom or mask transitions", () => {
+  const graph = new Graph({ type: "directed", multi: true });
+  for (const id of ["a", "b", "c"]) graph.addNode(id);
+  graph.addEdgeWithKey("hub", "a", "b", { overview: true });
+  graph.addEdgeWithKey("side", "b", "c", { overview: false });
+  assert.equal(needsCurvedEdges(graph), false);
+  const view = edgeVisibility(graph);
+  assert.deepEqual(view.background, ["hub"]);
+  assert.equal(view.update(0.42, false), null);
+  assert.equal(view.update(0.2, true), null);
+  assert.deepEqual(view.update(0.2, false), { keys: ["side"], visible: true });
+  assert.equal(view.update(0.1, false), null);
+  assert.deepEqual(view.update(0.1, true), { keys: ["side"], visible: false });
+  assert.equal(view.update(1, false), null);
+  graph.addEdgeWithKey("back", "b", "a");
+  assert.equal(needsCurvedEdges(graph), true);
+  graph.dropEdge("back");
+  graph.addEdgeWithKey("mixed", "a", "b");
+  assert.equal(needsCurvedEdges(graph), true);
+});
+
+test("focused labels update by difference and restore the full group on transitions", () => {
+  const idle = emptySelection();
+  const focus = { ...emptySelection(), active: true, nodes: new Set(["a", "b"]) };
+  const next = { ...focus, nodes: new Set(["b", "c"]) };
+  const group = { ...focus, nodes: new Set(Array.from({ length: 13 }, (_, i) => String(i))) };
+  const never = () => assert.fail("must not scan every node");
+  assert.deepEqual(labelStateDelta(idle, focus, never), [{ keys: ["a", "b"], dimmed: false, fewActive: true }]);
+  assert.deepEqual(labelStateDelta(focus, next, never), [
+    { keys: ["a"], dimmed: false, fewActive: false },
+    { keys: ["c"], dimmed: false, fewActive: true },
+  ]);
+  assert.deepEqual(labelStateDelta(next, idle, never)[0].keys, ["b", "c"]);
+  assert.equal(labelStateDelta(focus, group, () => ["all"])[0].dimmed, true);
+  assert.deepEqual(labelStateDelta(group, next, () => ["all"]), [
+    { keys: ["all"], dimmed: false, fewActive: false },
+    { keys: ["b", "c"], dimmed: false, fewActive: true },
+  ]);
+});
 import {
   cleanHeadingText,
   extractDocumentSections,

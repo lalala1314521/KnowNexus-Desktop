@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
+from collections import OrderedDict
+from copy import deepcopy
+from threading import Lock
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Iterator
@@ -103,8 +107,35 @@ def _validated_snapshot(conn: sqlite3.Connection, snapshot_token: str | dict[str
     return repo.verify_snapshot(conn, _token_text(snapshot_token), now=now)
 
 
-def _global_totals(conn: sqlite3.Connection, min_confidence: float) -> dict[str, Any]:
-    return repo.global_totals(conn, min_confidence=min_confidence)
+# Search and pagination share an already-issued snapshot. Never cache rows,
+# connection handles, cursor checks or token verification across transactions.
+_totals_cache: OrderedDict[tuple[str, int, int, str, float], dict[str, Any]] = OrderedDict()
+_totals_lock = Lock()
+
+
+def _global_totals(
+    conn: sqlite3.Connection, min_confidence: float, snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Only call after minting or verifying the snapshot inside this read."""
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    try:
+        identity = os.stat(path)
+    except OSError:  # Memory databases and files replaced during an open read.
+        return repo.global_totals(conn, min_confidence=min_confidence)
+    # Copies restored to different files can have identical signed metadata.
+    key = (path, identity.st_dev, identity.st_ino, snapshot["token"], min_confidence)
+    with _totals_lock:
+        cached = _totals_cache.get(key)
+        if cached is not None:
+            _totals_cache.move_to_end(key)
+    if cached is not None:
+        return deepcopy(cached)
+    totals = repo.global_totals(conn, min_confidence=min_confidence)
+    with _totals_lock:
+        _totals_cache[key] = deepcopy(totals)
+        if len(_totals_cache) > 8:
+            _totals_cache.popitem(last=False)
+    return totals
 
 
 def _page_result(
@@ -145,7 +176,7 @@ def open_overview(
     min_confidence = _validate_confidence(None)
     with _read_transaction(database_path) as conn:
         snapshot = repo.create_snapshot(conn, now=_now)
-        totals = _global_totals(conn, min_confidence)
+        totals = _global_totals(conn, min_confidence, snapshot)
         domains = repo.list_domain_overview(conn)
         return {
             "snapshot": snapshot,
@@ -227,7 +258,7 @@ def legacy_galaxy(
     with _read_transaction(database_path) as conn:
         snapshot = repo.create_snapshot(conn, now=_now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
-        totals = _global_totals(conn, min_confidence)
+        totals = _global_totals(conn, min_confidence, snapshot)
         concepts_page = repo.fetch_legacy_concepts(
             conn, limit=LEGACY_GALAXY_CONCEPT_LIMIT + 1,
             as_of=as_of, include_mastery=True,
@@ -324,7 +355,7 @@ def experience_overview(
     with _read_transaction(database_path) as conn:
         snapshot = repo.create_snapshot(conn, now=_now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
-        totals = _global_totals(conn, min_confidence)
+        totals = _global_totals(conn, min_confidence, snapshot)
         graph_total = repo.count_legacy_graphs(conn)
         graphs_page = repo.fetch_legacy_graphs(conn, limit=EXPERIENCE_GRAPH_LIMIT + 1)
         graphs_truncated = len(graphs_page) > EXPERIENCE_GRAPH_LIMIT
@@ -433,7 +464,7 @@ def page_concepts(
         last_key = {"id": str(items[-1]["id"])} if items else None
         return _page_result(
             snapshot=snapshot, items=items, total=total,
-            global_counts=_global_totals(conn, _validate_confidence(None)),
+            global_counts=_global_totals(conn, _validate_confidence(None), snapshot),
             has_more=has_more, last_key=last_key, filters=filters, order=order, conn=conn,
             match_field="matching_concepts",
         )
@@ -472,7 +503,7 @@ def search_concepts(
         last_key = {"id": str(items[-1]["id"])} if items else None
         result = _page_result(
             snapshot=snapshot, items=items, total=total,
-            global_counts=_global_totals(conn, _validate_confidence(None)),
+            global_counts=_global_totals(conn, _validate_confidence(None), snapshot),
             has_more=has_more, last_key=last_key, filters=filters, order=order, conn=conn,
             match_field="matching_concepts",
         )
@@ -514,7 +545,7 @@ def page_links(
         last_key = {"id": str(items[-1]["id"])} if items else None
         return _page_result(
             snapshot=snapshot, items=items, total=total,
-            global_counts=_global_totals(conn, confidence), has_more=has_more,
+            global_counts=_global_totals(conn, confidence, snapshot), has_more=has_more,
             last_key=last_key, filters=filters, order=order, conn=conn,
             match_field="matching_links",
         )
@@ -710,7 +741,7 @@ def focus_concept(
             {key: value for key, value in link.items() if key not in traversal_fields}
             for link in traversal["links"]
         ]
-        totals = _global_totals(conn, confidence)
+        totals = _global_totals(conn, confidence, snapshot)
         totals.update({
             "matching_focus_concepts": len(neighbor_ids),
             "matching_focus_links": len(links),

@@ -1024,7 +1024,18 @@ test("Audit #6, #10, #18 & #19: recursive tag filter, stable job key, WCAG AA mu
   // Audit #18: GalaxySigmaCanvas layout depends only on [data] & search matches fullLabel
   const galaxySrc = read("frontend/src/v2/features/galaxy/GalaxySigmaCanvas.tsx");
   assert.match(galaxySrc, /\}, \[data\]\);/);
-  assert.match(galaxySrc, /\(attrs\.fullLabel \|\| attrs\.label\)\.toLowerCase\(\)\.includes\(needle\)/);
+  // The canvas consumes the search index's IDs. Search past the display truncation
+  // boundary, including a second item with exactly the same visible prefix.
+  const { buildGalaxySearchIndex, queryGalaxySearchIndex, canvasMatchIds } =
+    await import("../src/v2/features/galaxy/galaxySearchIndex.ts");
+  const prefix = "very long shared prefix ".repeat(3);
+  const index = buildGalaxySearchIndex([
+    { id: "one", canonical_label: prefix + "Needle" },
+    { id: "two", canonical_label: prefix + "Other" },
+  ], {});
+  const result = queryGalaxySearchIndex(index, { mode: "canvas", domainFilter: "all", query: "needle" });
+  assert.deepEqual(canvasMatchIds(index, result, []), new Set(["one"]));
+  assert.match(galaxySrc, /for \(const id of queryIds\) if \(graph\.hasNode\(id\)\) include\(id,/);
 });
 
 test("Slice B: flushRegistry runs handlers concurrently, isolates errors, and honors timeout ceiling", async () => {

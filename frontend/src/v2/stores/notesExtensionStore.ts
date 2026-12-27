@@ -2,7 +2,16 @@ import { create } from "zustand";
 import type { WorkspaceStandaloneNoteRecord } from "../../types";
 import { api, ApiHttpError } from "../../api";
 import { desktopBridge } from "../lib/desktopBridge";
+import { registerPendingFlush } from "../lib/flushRegistry";
 import { remapAnnotationReferences } from "../lib/noteSyntax";
+import {
+  isStaleHydratedNote,
+  recordRecentNoteCommit,
+  standaloneNoteFingerprint,
+  StandaloneNoteSyncQueue,
+  type RecentNoteCommitRecord,
+  type StandaloneNotePatch,
+} from "../lib/noteSyncQueue";
 import { registerAnnotationIdReconciler, type HighlightColor } from "./annotationStore";
 import { reportWriteFailure } from "./uiStore";
 
@@ -148,10 +157,57 @@ function syncAnnotationExtension(id: string, ext: AnnotationExtension): void {
 }
 
 const dirtyStandaloneNoteIds = new Set<string>();
-const pendingStandaloneSaves = new Map<string, number>();
+const unpersistedCreateIds = new Set<string>();
+const noteSyncQueue = new StandaloneNoteSyncQueue();
+const recentCommitsById = new Map<string, RecentNoteCommitRecord>();
 
 export function hasPendingNoteEdit(id: string): boolean {
-  return dirtyStandaloneNoteIds.has(id) || pendingStandaloneSaves.has(id);
+  return (
+    dirtyStandaloneNoteIds.has(id) ||
+    unpersistedCreateIds.has(id) ||
+    noteSyncQueue.hasPending(id)
+  );
+}
+
+function makeLocalNoteId(): string {
+  const suffix =
+    globalThis.crypto?.randomUUID?.().slice(0, 8) ??
+    Math.random().toString(36).slice(2, 8);
+  return `note-${Date.now()}-${suffix}`;
+}
+
+function mergeSavedStandaloneNote(
+  fallback: StandaloneNote,
+  saved: Partial<WorkspaceStandaloneNoteRecord> | null | undefined,
+): StandaloneNote {
+  if (!saved || typeof saved !== "object") return fallback;
+  const nextColor: HighlightColor =
+    saved.color === "amber" ||
+    saved.color === "emerald" ||
+    saved.color === "sky" ||
+    saved.color === "rose"
+      ? saved.color
+      : fallback.color;
+  return {
+    id: typeof saved.id === "string" && saved.id ? saved.id : fallback.id,
+    title: typeof saved.title === "string" ? saved.title : fallback.title,
+    body: typeof saved.content === "string" ? saved.content : fallback.body,
+    color: nextColor,
+    tags: Array.isArray(saved.tags) ? saved.tags : fallback.tags,
+    pinned: typeof saved.pinned === "boolean" ? saved.pinned : fallback.pinned,
+    sourceId:
+      saved.source_id !== undefined
+        ? (saved.source_id ?? undefined)
+        : fallback.sourceId,
+    createdAt:
+      typeof saved.created_at === "string" && saved.created_at
+        ? saved.created_at
+        : fallback.createdAt,
+    updatedAt:
+      typeof saved.updated_at === "string" && saved.updated_at
+        ? saved.updated_at
+        : fallback.updatedAt,
+  };
 }
 const inFlightTempLinkIds = new Set<string>();
 
@@ -269,12 +325,13 @@ type NotesExtensionState = PersistedExtensions & {
   removeNoteLink: (linkId: string) => void;
   reconcileAnnotationId: (tempId: string, serverId: string) => void;
   hydrateFromWorkspace: (data: PersistedExtensions) => void;
+  flushPendingSync: () => Promise<void>;
 };
 
 const initial = loadPersisted();
 
 export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => {
-  const createLocalNote = ({
+  const buildLocalNote = ({
     title = "",
     body,
     color = "sky",
@@ -292,8 +349,8 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
     const now = new Date().toISOString();
     const cleanTitle = title.trim();
     const cleanBody = body.trim();
-    const note: StandaloneNote = {
-      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    return {
+      id: makeLocalNoteId(),
       title: cleanTitle || cleanBody ? cleanTitle : "未命名笔记",
       body: cleanBody,
       color,
@@ -303,11 +360,168 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       createdAt: now,
       updatedAt: now,
     };
+  };
+
+  const createLocalNote = (input: {
+    title?: string;
+    body: string;
+    color?: HighlightColor;
+    tags?: string[];
+    pinned?: boolean;
+    sourceId?: string;
+  }): StandaloneNote => {
+    const note = buildLocalNote(input);
     const { extensionsById, standaloneNotes, links } = get();
     const nextNotes = [note, ...standaloneNotes];
     savePersisted({ extensionsById, standaloneNotes: nextNotes, links });
     set({ standaloneNotes: nextNotes });
     return note;
+  };
+
+  const runSerializedPatch = async (
+    id: string,
+    patch: StandaloneNotePatch,
+    prevFingerprints: Set<string>,
+  ): Promise<boolean> => {
+    const currentBeforeSend = get().standaloneNotes.find((n) => n.id === id);
+    if (!currentBeforeSend) return false;
+
+    const mergedTitle = patch.title !== undefined ? patch.title : currentBeforeSend.title;
+    const mergedBody = patch.body !== undefined ? patch.body : currentBeforeSend.body;
+    const safeTitle =
+      !mergedTitle.trim() && !mergedBody.trim() ? "未命名笔记" : mergedTitle;
+
+    try {
+      let saved: Partial<WorkspaceStandaloneNoteRecord> | undefined;
+      try {
+        saved = await api.workspaceUpdateNote(id, {
+          ...(patch.title !== undefined || safeTitle !== mergedTitle ? { title: safeTitle } : {}),
+          ...(patch.body !== undefined ? { content: patch.body } : {}),
+          ...(patch.color !== undefined ? { color: patch.color } : {}),
+          ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+          ...(patch.pinned !== undefined ? { pinned: Boolean(patch.pinned) } : {}),
+        });
+      } catch (err) {
+        // Recover cleanly if a note was created while Sidecar was temporarily unavailable.
+        // A persisted note can also be missing because another window deleted it.
+        if (err instanceof ApiHttpError && err.status === 404 && unpersistedCreateIds.has(id)) {
+          const latestLocal = get().standaloneNotes.find((n) => n.id === id);
+          if (!latestLocal) {
+            throw err;
+          }
+          saved = await api.workspaceCreateNote({
+            id: latestLocal.id,
+            title: latestLocal.title,
+            content: latestLocal.body,
+            color: latestLocal.color,
+            tags: latestLocal.tags,
+            pinned: Boolean(latestLocal.pinned),
+            source_id: latestLocal.sourceId ?? null,
+          });
+          unpersistedCreateIds.delete(id);
+        } else {
+          throw err;
+        }
+      }
+
+      if (!noteSyncQueue.hasQueuedFollowUp(id)) {
+        const cur = get();
+        const curNote = cur.standaloneNotes.find((n) => n.id === id);
+        if (curNote) {
+          const merged = mergeSavedStandaloneNote(curNote, saved);
+          const nextNote: StandaloneNote = dirtyStandaloneNoteIds.has(id)
+            ? { ...merged, title: curNote.title, body: curNote.body }
+            : merged;
+          const nextNotes = cur.standaloneNotes.map((n) => (n.id === id ? nextNote : n));
+          savePersisted({
+            extensionsById: cur.extensionsById,
+            standaloneNotes: nextNotes,
+            links: cur.links,
+          });
+          set({ standaloneNotes: nextNotes });
+          recordRecentNoteCommit(recentCommitsById, id, {
+            prevFingerprints,
+            committedNote: nextNote,
+            serverUpdatedAt: saved?.updated_at ?? null,
+          });
+        }
+      }
+
+      desktopBridge.window.emitStateSync("notes", id);
+      return true;
+    } catch (err) {
+      const failedKeys = Object.keys(patch) as Array<keyof StandaloneNotePatch>;
+      reportWriteFailure({
+        scope: `notes:update:${id}`,
+        title: "保存笔记修改失败",
+        error: err,
+        onRetry: () => {
+          const latest = get().standaloneNotes.find((n) => n.id === id);
+          if (!latest) return;
+          const retryPatch: StandaloneNotePatch = {};
+          for (const key of failedKeys) {
+            if (key === "title") retryPatch.title = latest.title;
+            else if (key === "body") retryPatch.body = latest.body;
+            else if (key === "color") retryPatch.color = latest.color;
+            else if (key === "tags") retryPatch.tags = latest.tags;
+            else if (key === "pinned") retryPatch.pinned = latest.pinned;
+          }
+          void get().updateStandaloneNote(id, retryPatch);
+        },
+      });
+      return false;
+    }
+  };
+
+  const enqueuePersistLocalCreate = (noteId: string): void => {
+    noteSyncQueue.enqueueCreate(
+      noteId,
+      async () => {
+        const latest = get().standaloneNotes.find((n) => n.id === noteId);
+        if (!latest) return;
+        try {
+          const saved = await api.workspaceCreateNote({
+            id: latest.id,
+            title: latest.title,
+            content: latest.body,
+            color: latest.color,
+            tags: latest.tags,
+            pinned: Boolean(latest.pinned),
+            source_id: latest.sourceId ?? null,
+          });
+          if (saved.id === noteId) unpersistedCreateIds.delete(noteId);
+          else unpersistedCreateIds.add(noteId);
+          if (!noteSyncQueue.hasQueuedFollowUp(noteId) && !dirtyStandaloneNoteIds.has(noteId)) {
+            const cur = get();
+            const curNote = cur.standaloneNotes.find((n) => n.id === noteId);
+            if (curNote) {
+              const synced = mergeSavedStandaloneNote(curNote, saved);
+              const nextNotes = cur.standaloneNotes.map((n) => (n.id === noteId ? synced : n));
+              savePersisted({
+                extensionsById: cur.extensionsById,
+                standaloneNotes: nextNotes,
+                links: cur.links,
+              });
+              set({ standaloneNotes: nextNotes });
+            }
+          }
+          desktopBridge.window.emitStateSync("notes", noteId);
+        } catch (err) {
+          unpersistedCreateIds.add(noteId);
+          reportWriteFailure({
+            scope: "notes:create",
+            title: "保存新建笔记失败",
+            error: err,
+            onRetry: () => {
+              if (!unpersistedCreateIds.has(noteId)) return;
+              if (!get().standaloneNotes.some((n) => n.id === noteId)) return;
+              enqueuePersistLocalCreate(noteId);
+            },
+          });
+        }
+      },
+      runSerializedPatch,
+    );
   };
 
   return {
@@ -415,59 +629,39 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
 
     addStandaloneNote: (input) => {
       const note = createLocalNote(input);
-      const persistCreated = (): Promise<void> =>
-        api
-          .workspaceCreateNote({
-            id: note.id,
-            title: note.title,
-            content: note.body,
-            color: note.color,
-            tags: note.tags,
-            pinned: Boolean(note.pinned),
-            source_id: note.sourceId ?? null,
-          })
-          .then(() => {
-            desktopBridge.window.emitStateSync("notes", note.id);
-          })
-          .catch((err) => {
-            reportWriteFailure({
-              scope: "notes:create",
-              title: "保存新建笔记失败",
-              error: err,
-              onRetry: () => persistCreated(),
-            });
-          });
-      void persistCreated();
+      enqueuePersistLocalCreate(note.id);
       return note;
     },
 
     addStandaloneNoteAsync: async (input) => {
-      const note = createLocalNote(input);
+      const localNote = buildLocalNote(input);
       const createPayload = {
-        id: note.id,
-        title: note.title,
-        content: note.body,
-        color: note.color,
-        tags: note.tags,
-        pinned: Boolean(note.pinned),
-        source_id: note.sourceId ?? null,
+        id: localNote.id,
+        title: localNote.title,
+        content: localNote.body,
+        color: localNote.color,
+        tags: localNote.tags,
+        pinned: Boolean(localNote.pinned),
+        source_id: localNote.sourceId ?? null,
         ...(input.spaceId ? { space_id: input.spaceId } : {}),
       };
       try {
-        await api.workspaceCreateNote(createPayload);
+        const saved = await api.workspaceCreateNote(createPayload);
+        const note = mergeSavedStandaloneNote(localNote, saved);
+        const { extensionsById, standaloneNotes, links } = get();
+        const nextNotes = [note, ...standaloneNotes.filter((n) => n.id !== note.id)];
+        savePersisted({ extensionsById, standaloneNotes: nextNotes, links });
+        set({ standaloneNotes: nextNotes });
         desktopBridge.window.emitStateSync(input.spaceId ? "all" : "notes", note.id);
+        return note;
       } catch (err) {
         reportWriteFailure({
           scope: "notes:create",
           title: "保存新建笔记失败",
           error: err,
-          onRetry: async () => {
-            await api.workspaceCreateNote(createPayload);
-            desktopBridge.window.emitStateSync(input.spaceId ? "all" : "notes", note.id);
-          },
         });
+        throw err;
       }
-      return note;
     },
 
     setStandaloneNoteDirty: (id, dirty) => {
@@ -480,6 +674,7 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       const { extensionsById, standaloneNotes, links } = get();
       const target = standaloneNotes.find((n) => n.id === id);
       if (!target) return false;
+      const prevFingerprint = standaloneNoteFingerprint(target);
       const mergedTitle = patch.title !== undefined ? patch.title : target.title;
       const mergedBody = patch.body !== undefined ? patch.body : target.body;
       const safeTitle =
@@ -494,47 +689,12 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       savePersisted({ extensionsById, standaloneNotes: nextNotes, links });
       set({ standaloneNotes: nextNotes });
 
-      pendingStandaloneSaves.set(id, (pendingStandaloneSaves.get(id) ?? 0) + 1);
-      try {
-        try {
-          await api.workspaceUpdateNote(id, {
-            ...(patch.title !== undefined || safeTitle !== mergedTitle ? { title: safeTitle } : {}),
-            ...(patch.body !== undefined ? { content: patch.body } : {}),
-            ...(patch.color !== undefined ? { color: patch.color } : {}),
-            ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
-            ...(patch.pinned !== undefined ? { pinned: Boolean(patch.pinned) } : {}),
-          });
-        } catch (err) {
-          // Recover cleanly if a note was created while Sidecar was temporarily unavailable.
-          if (err instanceof ApiHttpError && err.status === 404 && id.startsWith("note-")) {
-            await api.workspaceCreateNote({
-              id: updatedNote.id,
-              title: updatedNote.title,
-              content: updatedNote.body,
-              color: updatedNote.color,
-              tags: updatedNote.tags,
-              pinned: Boolean(updatedNote.pinned),
-              source_id: updatedNote.sourceId ?? null,
-            });
-          } else {
-            throw err;
-          }
-        }
-        desktopBridge.window.emitStateSync("notes", id);
-        return true;
-      } catch (err) {
-        reportWriteFailure({
-          scope: `notes:update:${id}`,
-          title: "保存笔记修改失败",
-          error: err,
-          onRetry: () => void get().updateStandaloneNote(id, patch),
-        });
-        return false;
-      } finally {
-        const remaining = (pendingStandaloneSaves.get(id) ?? 1) - 1;
-        if (remaining <= 0) pendingStandaloneSaves.delete(id);
-        else pendingStandaloneSaves.set(id, remaining);
-      }
+      const effectivePatch: StandaloneNotePatch = {
+        ...patch,
+        ...(patch.title !== undefined || safeTitle !== mergedTitle ? { title: safeTitle } : {}),
+      };
+
+      return noteSyncQueue.enqueuePatch(id, effectivePatch, prevFingerprint, runSerializedPatch);
     },
 
     toggleStandalonePinned: (id) => {
@@ -543,29 +703,37 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       void get().updateStandaloneNote(id, { pinned: !target.pinned });
     },
 
-    removeStandaloneNote: async (id) => {
-      // Persist first: a failed request must not make the note vanish locally.
-      try {
-        await api.workspaceDeleteNote(id);
-      } catch (err) {
-        reportWriteFailure({
-          scope: "notes:delete",
-          title: "删除笔记失败",
-          error: err,
-          onRetry: () => void get().removeStandaloneNote(id),
-        });
-        return false;
-      }
-      const { extensionsById, standaloneNotes, links } = get();
-      const nextNotes = standaloneNotes.filter((n) => n.id !== id);
-      const nextLinks = links.filter((l) => l.fromId !== id && l.toId !== id);
-      savePersisted({ extensionsById, standaloneNotes: nextNotes, links: nextLinks });
-      set({ standaloneNotes: nextNotes, links: nextLinks });
-      desktopBridge.window.emitStateSync("notes", id);
-      // Note links are kept server-side so a restore brings them back; active
-      // link reads already filter links whose endpoint is soft-deleted.
-      return true;
-    },
+    removeStandaloneNote: async (id) =>
+      noteSyncQueue.enqueueDelete(
+        id,
+        async () => {
+          // Persist first: a failed request must not make the note vanish locally.
+          try {
+            await api.workspaceDeleteNote(id);
+          } catch (err) {
+            reportWriteFailure({
+              scope: "notes:delete",
+              title: "删除笔记失败",
+              error: err,
+              onRetry: () => void get().removeStandaloneNote(id),
+            });
+            return false;
+          }
+          dirtyStandaloneNoteIds.delete(id);
+          unpersistedCreateIds.delete(id);
+          recentCommitsById.delete(id);
+          const { extensionsById, standaloneNotes, links } = get();
+          const nextNotes = standaloneNotes.filter((n) => n.id !== id);
+          const nextLinks = links.filter((l) => l.fromId !== id && l.toId !== id);
+          savePersisted({ extensionsById, standaloneNotes: nextNotes, links: nextLinks });
+          set({ standaloneNotes: nextNotes, links: nextLinks });
+          desktopBridge.window.emitStateSync("notes", id);
+          // Note links are kept server-side so a restore brings them back; active
+          // link reads already filter links whose endpoint is soft-deleted.
+          return true;
+        },
+        runSerializedPatch,
+      ),
 
     addNoteLink: ({ fromId, toId, kind, label }) => {
       if (!fromId || !toId || fromId === toId) return null;
@@ -631,13 +799,23 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       const localById = new Map(current.standaloneNotes.map((n) => [n.id, n]));
       const protectedIds = new Set<string>([
         ...dirtyStandaloneNoteIds.values(),
-        ...pendingStandaloneSaves.keys(),
+        ...unpersistedCreateIds.values(),
+        ...noteSyncQueue.pendingIds(),
       ]);
+      const nowMs = Date.now();
       const mergedNotes = data.standaloneNotes.map((srv) => {
-        const local = protectedIds.has(srv.id) && localById.get(srv.id);
-        // A draft owns editable fields only. Organization may link or unlink
-        // the note in another window while its body is still being typed.
-        return local ? { ...local, sourceId: srv.sourceId } : srv;
+        if (unpersistedCreateIds.has(srv.id)) {
+          unpersistedCreateIds.delete(srv.id);
+        }
+        const local = localById.get(srv.id);
+        if (!local) return srv;
+        if (noteSyncQueue.hasPending(srv.id) || isStaleHydratedNote(recentCommitsById, srv.id, srv, nowMs)) {
+          return { ...local, sourceId: srv.sourceId };
+        }
+        // A text draft does not own another window's tags, pin, color or source.
+        return dirtyStandaloneNoteIds.has(srv.id)
+          ? { ...srv, title: local.title, body: local.body }
+          : srv;
       });
       const serverNoteIds = new Set(data.standaloneNotes.map((n) => n.id));
       for (const localNote of current.standaloneNotes) {
@@ -669,8 +847,15 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       savePersisted(nextData);
       set(nextData);
     },
+
+    flushPendingSync: () => noteSyncQueue.flushAll(),
   };
 });
+
+// Flush queued standalone note writes before detached/main desktop window close completes.
+registerPendingFlush("notes-extension-store", () =>
+  useNotesExtensionStore.getState().flushPendingSync(),
+);
 
 // Keep styles and LiquidText cross-note links synchronized when optimistic annotations receive server UUIDs.
 registerAnnotationIdReconciler((tempId, serverId) => {

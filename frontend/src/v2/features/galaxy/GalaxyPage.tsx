@@ -1,9 +1,9 @@
-import { useDeferredValue, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   ArrowRight,
-  ChevronUp,
   Crosshair,
   ExternalLink,
   List,
@@ -18,13 +18,12 @@ import {
   RefreshCw,
   RotateCcw,
   Route as RouteIcon,
-  Search,
   SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
 import { api } from "../../../api";
-import type { Concept } from "../../../types";
+import type { Concept, ConceptLink, Domain, GalaxySnapshotConcept } from "../../../types";
 import { useConceptDetailQuery, useGalaxyQuery, useSourcesQuery } from "../../api/queries";
 import { GalaxyCuration } from "./GalaxyCuration";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
@@ -42,7 +41,6 @@ import {
 import { GalaxyEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
-import { CompactSelect } from "../../components/ui/Select";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cleanKnowledgeNodePreview } from "../../lib/boardOverlayUtils";
@@ -54,6 +52,7 @@ import {
   formatShortDate,
   relationTypeLabel,
 } from "../../lib/format";
+import { refreshGalaxyViews } from "../../lib/galaxySync";
 import { buildKnowledgeHref } from "../../lib/navigation";
 import { extractObjectEmbeds } from "../../lib/noteSyntax";
 import { useBoardStore } from "../../stores/boardStore";
@@ -70,9 +69,39 @@ import {
 
 import { GalaxyCoreList } from "./GalaxyCoreList";
 import { selectCoreIds } from "./galaxyLayout";
+import { sharedGalaxySearchClient } from "./galaxySearchApi";
+import {
+  buildConceptSelectionParams,
+  isAbortError,
+  isSnapshotConflictError,
+  resolveEffectiveCanvasQuery,
+  resolveGalaxySelectionState,
+  type GalaxyDataWithOptionalMeta,
+} from "./galaxySearchController";
+import {
+  buildGalaxySearchIndex,
+  computeConceptConnectivity,
+  createConceptCopyCleaner,
+  mergeLocalAndRemoteGalaxyMatches,
+  queryGalaxySearchIndex,
+  type LocalGalaxySearchResult,
+  type SearchableConcept,
+} from "./galaxySearchIndex";
+import {
+  GalaxyCanvasSearchBox,
+  GalaxyListSearchBar,
+  GalaxyPathConceptPicker,
+} from "./GalaxySearchControls";
 
 const EMPTY_IDS: string[] = [];
+const EMPTY_CONCEPTS: SearchableConcept[] = [];
+const EMPTY_LINKS: ConceptLink[] = [];
+const EMPTY_DOMAINS: Domain[] = [];
 const PAGE_SIZE = 60;
+const LIST_REMOTE_SEARCH_LIMIT = 50;
+const LIST_REMOTE_DEBOUNCE_MS = 160;
+const MemoGalaxySigmaCanvas = memo(GalaxySigmaCanvas);
+const cleanConceptCopy = createConceptCopyCleaner(cleanPlainSummary, cleanKnowledgeNodePreview);
 const EMPTY_VIEW = {
   communities: [] as CommunitySummary[],
   conceptCommunityMap: {} as Record<string, CommunitySummary>,
@@ -150,16 +179,80 @@ function resolveConceptSourceCount(concept: Concept): number | null {
   return null;
 }
 
-function cleanConceptCopy(raw?: string | null): string {
-  if (!raw) return "";
-  const cleaned = cleanKnowledgeNodePreview(cleanPlainSummary(raw));
-  if (!cleaned) return "";
-  return cleaned
-    .replace(/(?:关系)?命题\s*claim-[\w-]+[^。；;]*[。；;\s]*/giu, "")
-    .replace(/\bclaim-\d+\b/giu, "")
-    .replace(/^[\s;；，,。:：·-]+/, "")
-    .replace(/\s+/g, " ")
-    .trim();
+function resolveConceptInsightTier(input: {
+  sourceCount: number | null;
+  noteCiteCount: number;
+  inCuratedBoard: boolean;
+}): ConceptInsightTier {
+  if (input.noteCiteCount > 0 || input.inCuratedBoard) return "settled";
+  if (input.sourceCount !== null && input.sourceCount >= 2) return "hub";
+  return "collected";
+}
+
+function GalaxyEmptyStatePanel({ onOpenImport }: { onOpenImport: () => void }) {
+  const { data: librarySources = [] } = useSourcesQuery(false);
+  return (
+    <div className="h-full flex items-center justify-center p-6">
+      <EmptyState
+        illustration={<GalaxyEmptyArt />}
+        title={librarySources.length > 0 ? "概念星图尚未点亮" : "还没有全局概念"}
+        description={
+          librarySources.length > 0
+            ? `资料库已有 ${librarySources.length} 份资料，尚未提取跨资料概念脉络。打开任意资料并点击顶栏「提取线索」，即可将核心概念与跨资料关联汇聚到星图中。`
+            : "导入资料并生成知识脉络后，跨资料的概念网络会自动在这里汇聚成概念星图。"
+        }
+        action={
+          <div className="flex flex-col items-center gap-3.5 max-w-xl">
+            {librarySources.length > 0 ? (
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {librarySources.slice(0, 5).map((src) => {
+                  const meta = extractSourceDisplayMeta(src);
+                  return (
+                    <Link
+                      key={src.id}
+                      to={`/sources/${encodeURIComponent(src.id)}`}
+                      className="inline-flex items-center gap-1.5 max-w-48 h-7 px-2.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
+                    >
+                      <Sparkles className="h-3 w-3 text-[var(--accent)] shrink-0" />
+                      <span className="truncate">{meta.displayTitle}</span>
+                    </Link>
+                  );
+                })}
+              </div>
+            ) : null}
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {librarySources.length > 0 ? (
+                <Link
+                  to={`/sources/${encodeURIComponent(librarySources[0].id)}`}
+                  className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium hover:opacity-90 transition-opacity"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  打开资料并提取线索
+                </Link>
+              ) : (
+                <Button variant="primary" size="sm" onClick={onOpenImport}>
+                  <Plus className="h-3.5 w-3.5" />
+                  导入资料
+                </Button>
+              )}
+              <Link
+                to="/sources"
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                前往资料库{librarySources.length > 0 ? ` (${librarySources.length})` : ""}
+              </Link>
+              <Link
+                to="/knowledge"
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                前往线索白板
+              </Link>
+            </div>
+          </div>
+        }
+      />
+    </div>
+  );
 }
 
 function buildConceptFallbackSubtitle(input: {
@@ -274,10 +367,11 @@ function describeConceptInsight(input: {
 }
 
 export default function GalaxyPage() {
+  const queryClient = useQueryClient();
   const [params, setParams] = useSearchParams();
   const routeState = useLocation().state;
   const { data, isLoading, isError, error, refetch, isFetching } = useGalaxyQuery();
-  const { data: librarySources = [] } = useSourcesQuery(false);
+  const galaxyData = data as GalaxyDataWithOptionalMeta | undefined;
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -285,10 +379,7 @@ export default function GalaxyPage() {
   const boardsByGraph = useBoardStore((s) => s.byGraph);
 
   const requestedId = params.get("concept");
-  const merged = useMemo(() => new Map(Object.entries(data?.merged_into ?? {})), [data?.merged_into]);
-  // Keep the original URL so undo restores the selected concept without replacing the note.
-  const selectedId = requestedId ? merged.get(requestedId) ?? requestedId : null;
-  const { data: conceptDetail, isLoading: detailLoading } = useConceptDetailQuery(selectedId);
+  const merged = useMemo(() => new Map(Object.entries(galaxyData?.merged_into ?? {})), [galaxyData?.merged_into]);
 
   const canvasRef = useRef<GalaxyCanvasHandle>(null);
   const [domainFilter, setDomainFilter] = useState("all");
@@ -301,8 +392,18 @@ export default function GalaxyPage() {
   const [timelapseSpeed, setTimelapseSpeed] = useState<0.5 | 1 | 2>(1);
   const [followPreference, setFollowPreference] = useState<boolean | null>(null);
   const [timelapseScrubbing, setTimelapseScrubbing] = useState(false);
-  const [query, setQuery] = useState("");
-  const deferredQuery = useDeferredValue(query);
+  const searchQueryMirrorRef = useRef("");
+  const [canvasSettledQuery, setCanvasSettledQuery] = useState("");
+  const [canvasMatches, setCanvasMatches] = useState<ReadonlySet<string>>();
+  const applyCanvasQuery = useCallback((query: string, ids?: ReadonlySet<string>) => {
+    setCanvasSettledQuery(query);
+    setCanvasMatches(ids);
+  }, []);
+  const [listSettledQuery, setListSettledQuery] = useState("");
+  const [searchResetVersion, setSearchResetVersion] = useState(0);
+  const [remoteConceptById, setRemoteConceptById] = useState<Map<string, SearchableConcept>>(
+    () => new Map(),
+  );
   const [presentation, setPresentation] = useState<GalaxyPresentation | null>(null);
   const [page, setPage] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
@@ -321,9 +422,25 @@ export default function GalaxyPage() {
     explanation: string;
   } | null>(null);
   const [refreshingDomains, setRefreshingDomains] = useState(false);
+  const [listRemoteState, setListRemoteState] = useState<{
+    query: string;
+    snapshotToken: string | null;
+    domainId: string | null;
+    items: GalaxySnapshotConcept[];
+    stale: boolean;
+  }>({
+    query: "",
+    snapshotToken: null,
+    domainId: null,
+    items: [],
+    stale: false,
+  });
 
-  const revision = data?.snapshot?.data_revision;
+  const revision = galaxyData?.snapshot?.data_revision;
+  const snapshotToken = galaxyData?.snapshot?.token ?? null;
+  const dataTruncated = Boolean(galaxyData?.truncated || galaxyData?.coverage?.complete === false);
   const pathRequest = useRef(0);
+  const staleRefreshTokenRef = useRef<string | null>(null);
   const clearPath = useCallback(() => {
     pathRequest.current += 1;
     setPathResult(null);
@@ -331,36 +448,88 @@ export default function GalaxyPage() {
     setPathLoading(false);
   }, []);
   useEffect(clearPath, [revision, clearPath]);
-  useEffect(() => { setDomainFilter("all"); }, [revision]);
+  useEffect(() => {
+    setDomainFilter("all");
+    setRemoteConceptById((prev) => (prev.size > 0 ? new Map() : prev));
+  }, [revision]);
+  useEffect(() => {
+    sharedGalaxySearchClient.syncSnapshot(snapshotToken);
+    if (staleRefreshTokenRef.current && staleRefreshTokenRef.current !== snapshotToken) {
+      staleRefreshTokenRef.current = null;
+    }
+  }, [snapshotToken]);
 
-  const concepts = data?.concepts ?? [];
-  const links = data?.links ?? [];
-  const domains = data?.domains ?? [];
+  const handleSnapshotStale = useCallback(
+    (staleToken: string) => {
+      if (!staleToken || staleRefreshTokenRef.current === staleToken) return;
+      staleRefreshTokenRef.current = staleToken;
+      void refreshGalaxyViews(queryClient).catch(() => {
+        void refetch();
+      });
+    },
+    [queryClient, refetch],
+  );
+
+  const handleManualRefresh = useCallback(() => {
+    sharedGalaxySearchClient.invalidate(snapshotToken);
+    staleRefreshTokenRef.current = null;
+    void refreshGalaxyViews(queryClient).catch(() => {
+      void refetch();
+    });
+  }, [queryClient, refetch, snapshotToken]);
+
+  const concepts = (galaxyData?.concepts as SearchableConcept[] | undefined) ?? EMPTY_CONCEPTS;
+  const links = galaxyData?.links ?? EMPTY_LINKS;
+  const domains = galaxyData?.domains ?? EMPTY_DOMAINS;
 
   const byId = useMemo(() => new Map(concepts.map((c) => [c.id, c])), [concepts]);
-  const { connectedConceptIds, degreeByConceptId } = useMemo(() => {
-    const validIds = new Set(concepts.map((c) => c.id));
-    const connected = new Set<string>();
-    const degrees = new Map<string, number>();
-    const seenPairs = new Set<string>();
-    for (const l of links) {
-      if (
-        l.status !== "rejected" && l.from_concept !== l.to_concept &&
-        validIds.has(l.from_concept) &&
-        validIds.has(l.to_concept)
-      ) {
-        const pairKey = JSON.stringify(l.from_concept < l.to_concept
-          ? [l.from_concept, l.to_concept] : [l.to_concept, l.from_concept]);
-        if (seenPairs.has(pairKey)) continue;
-        seenPairs.add(pairKey);
-        connected.add(l.from_concept);
-        connected.add(l.to_concept);
-        degrees.set(l.from_concept, (degrees.get(l.from_concept) ?? 0) + 1);
-        degrees.set(l.to_concept, (degrees.get(l.to_concept) ?? 0) + 1);
-      }
-    }
-    return { connectedConceptIds: connected, degreeByConceptId: degrees };
-  }, [concepts, links]);
+  const { connectedConceptIds, degreeByConceptId } = useMemo(
+    () => computeConceptConnectivity(byId, links),
+    [byId, links],
+  );
+
+  // Resolve selection & detail query ID before invoking `useConceptDetailQuery`
+  // so merged deep links wait for `merged_into` and missing IDs skip 404 requests.
+  const selectionDraft = useMemo(
+    () =>
+      resolveGalaxySelectionState({
+        requestedId,
+        data: galaxyData,
+        mergedInto: merged,
+        byId,
+        remoteConceptById,
+        isFetchingGalaxy: isFetching,
+      }),
+    [requestedId, galaxyData, merged, byId, remoteConceptById, isFetching],
+  );
+  const { data: conceptDetail, isLoading: detailLoading } = useConceptDetailQuery(
+    selectionDraft.detailQueryId,
+  );
+  const selectionState = useMemo(
+    () =>
+      resolveGalaxySelectionState({
+        requestedId,
+        data: galaxyData,
+        mergedInto: merged,
+        byId,
+        remoteConceptById,
+        detailConceptFallback: conceptDetail?.concept ?? null,
+        isFetchingGalaxy: isFetching,
+        isLoadingDetail: detailLoading,
+      }),
+    [
+      requestedId,
+      galaxyData,
+      merged,
+      byId,
+      remoteConceptById,
+      conceptDetail?.concept,
+      isFetching,
+      detailLoading,
+    ],
+  );
+  const selectedId = selectionState.resolvedId;
+  const selectedConcept = selectionState.selectedConcept;
 
   const { noteCiteCountByConceptId, boardCitedConceptIds, curatedGraphIds } = useMemo(() => {
     const noteCounts = new Map<string, number>();
@@ -399,19 +568,16 @@ export default function GalaxyPage() {
   const insightTierById = useMemo<Record<string, ConceptInsightTier>>(() => {
     const tiers: Record<string, ConceptInsightTier> = {};
     for (const c of concepts) {
-      const info = describeConceptInsight({
-        mentionCount: c.mention_count ?? 1,
+      tiers[c.id] = resolveConceptInsightTier({
         sourceCount: resolveConceptSourceCount(c),
-        degree: degreeByConceptId.get(c.id) ?? 0,
         noteCiteCount: noteCiteCountByConceptId.get(c.id) ?? 0,
         inCuratedBoard:
           boardCitedConceptIds.has(c.id) ||
           Boolean(c.source_graph_id && curatedGraphIds.has(c.source_graph_id)),
       });
-      tiers[c.id] = info.tier;
     }
     return tiers;
-  }, [concepts, degreeByConceptId, noteCiteCountByConceptId, boardCitedConceptIds, curatedGraphIds]);
+  }, [concepts, noteCiteCountByConceptId, boardCitedConceptIds, curatedGraphIds]);
 
   const connectedCount = connectedConceptIds.size;
   const isolatedCount = Math.max(0, concepts.length - connectedCount);
@@ -438,9 +604,27 @@ export default function GalaxyPage() {
       setDomainFilter("all");
     }
   }, [view, communities, domainFilter, viewMode]);
-  const conceptSelectOptions = useMemo(
-    () => pathOpen ? concepts.map((c) => ({ value: c.id, label: c.canonical_label })) : [],
-    [concepts, pathOpen],
+  const visibleConcepts = (canvasData?.concepts as SearchableConcept[] | undefined) ?? EMPTY_CONCEPTS;
+  const visibleConceptsById = useMemo(
+    () => (effectiveHideIsolated ? new Map(visibleConcepts.map((c) => [c.id, c])) : byId),
+    [effectiveHideIsolated, visibleConcepts, byId],
+  );
+  const searchIndex = useMemo(
+    () => buildGalaxySearchIndex(visibleConcepts, conceptCommunityMap, cleanConceptCopy),
+    [visibleConcepts, conceptCommunityMap],
+  );
+  const allSearchIndex = useMemo(
+    () =>
+      effectiveHideIsolated
+        ? buildGalaxySearchIndex(concepts, conceptCommunityMap, cleanConceptCopy)
+        : searchIndex,
+    [effectiveHideIsolated, concepts, conceptCommunityMap, searchIndex],
+  );
+  const isBackendDomainFilter = useMemo(
+    () =>
+      domainFilter !== "all" &&
+      communities.some((c) => c.id === domainFilter && c.source === "domain"),
+    [communities, domainFilter],
   );
 
   const domainNameById = useMemo(() => {
@@ -506,11 +690,6 @@ export default function GalaxyPage() {
     return null;
   }, [latestLitConcept, conceptCommunityMap, domainNameById]);
 
-  const selectedConcept = useMemo(
-    () => selectedId ? byId.get(selectedId) ?? null : null,
-    [byId, selectedId],
-  );
-
   const selectedCommunity = useMemo(() => {
     if (!selectedConcept) return null;
     const fromGraph = conceptCommunityMap[selectedConcept.id];
@@ -549,37 +728,138 @@ export default function GalaxyPage() {
     curatedGraphIds,
   ]);
 
-  const filteredConcepts = useMemo(() => {
-    if (viewMode !== "list") return [];
-    const needle = deferredQuery.trim().toLowerCase();
-    return (canvasData?.concepts ?? []).filter((c) => {
-      const region = conceptCommunityMap[c.id]?.id ?? c.domain_id ?? "unassigned";
-      if (domainFilter !== "all" && region !== domainFilter) return false;
-      return !needle || c.canonical_label.toLowerCase().includes(needle) ||
-        cleanConceptCopy(c.summary || c.description).toLowerCase().includes(needle);
-    });
-  }, [viewMode, canvasData, conceptCommunityMap, domainFilter, deferredQuery]);
+  const lastListResultRef = useRef<LocalGalaxySearchResult | null>(null);
+  const lastListIndexRef = useRef(searchIndex);
+  if (lastListIndexRef.current !== searchIndex) {
+    lastListIndexRef.current = searchIndex;
+    lastListResultRef.current = null;
+  }
 
-  const pageCount = Math.ceil(filteredConcepts.length / PAGE_SIZE);
+  const listRemoteDomainId =
+    domainFilter !== "all" && isBackendDomainFilter ? domainFilter : null;
+
+  useEffect(() => {
+    if (viewMode !== "list") return;
+    const trimmed = listSettledQuery.trim();
+    if (!trimmed || !snapshotToken || trimmed.length > 256) {
+      setListRemoteState((prev) =>
+        prev.items.length > 0 || prev.stale
+          ? { query: "", snapshotToken, domainId: listRemoteDomainId, items: [], stale: false }
+          : prev,
+      );
+      return;
+    }
+    if (sharedGalaxySearchClient.isSnapshotStale(snapshotToken)) {
+      setListRemoteState({
+        query: trimmed,
+        snapshotToken,
+        domainId: listRemoteDomainId,
+        items: [],
+        stale: true,
+      });
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      sharedGalaxySearchClient
+        .search(
+          {
+            snapshotToken,
+            query: trimmed,
+            limit: LIST_REMOTE_SEARCH_LIMIT,
+            domainId: listRemoteDomainId,
+          },
+          controller.signal,
+        )
+        .then((pageRes) => {
+          if (cancelled) return;
+          setListRemoteState({
+            query: trimmed,
+            snapshotToken,
+            domainId: listRemoteDomainId,
+            items: pageRes.items,
+            stale: false,
+          });
+        })
+        .catch((err: unknown) => {
+          if (cancelled || isAbortError(err)) return;
+          if (isSnapshotConflictError(err)) {
+            setListRemoteState({
+              query: trimmed,
+              snapshotToken,
+              domainId: listRemoteDomainId,
+              items: [],
+              stale: true,
+            });
+            handleSnapshotStale(snapshotToken);
+          }
+        });
+    }, LIST_REMOTE_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [viewMode, listSettledQuery, snapshotToken, listRemoteDomainId, handleSnapshotStale]);
+
+  const localListResult = useMemo(() => {
+    if (viewMode !== "list") return null;
+    const res = queryGalaxySearchIndex(searchIndex, {
+      query: listSettledQuery,
+      domainFilter,
+      mode: "list",
+      previous: lastListResultRef.current,
+    });
+    lastListResultRef.current = res;
+    return res;
+  }, [viewMode, searchIndex, listSettledQuery, domainFilter]);
+
+  const effectiveListRemoteItems =
+    listRemoteState.query === listSettledQuery.trim() &&
+    listRemoteState.snapshotToken === snapshotToken &&
+    listRemoteState.domainId === listRemoteDomainId
+      ? listRemoteState.items
+      : [];
+
+  const filteredMatches = useMemo(() => {
+    if (viewMode !== "list" || !localListResult) return [];
+    if (effectiveListRemoteItems.length === 0) return localListResult.matches;
+    return mergeLocalAndRemoteGalaxyMatches({
+      local: localListResult,
+      remoteItems: effectiveListRemoteItems,
+      query: listSettledQuery,
+      mode: "list",
+      domainFilter,
+      isBackendDomainFilter,
+      effectiveHideIsolated,
+      dataTruncated,
+      allConceptsById: byId,
+      visibleConceptsById,
+      conceptCommunityMap,
+    }).matches;
+  }, [
+    viewMode,
+    localListResult,
+    effectiveListRemoteItems,
+    listSettledQuery,
+    domainFilter,
+    isBackendDomainFilter,
+    effectiveHideIsolated,
+    dataTruncated,
+    byId,
+    visibleConceptsById,
+    conceptCommunityMap,
+  ]);
+
+  const pageCount = Math.ceil(filteredMatches.length / PAGE_SIZE);
   const currentPage = Math.max(0, Math.min(page, pageCount - 1));
   useEffect(() => {
     setPage(0);
-  }, [deferredQuery, domainFilter, effectiveHideIsolated, revision]);
+  }, [listSettledQuery, domainFilter, effectiveHideIsolated, revision]);
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [currentPage, deferredQuery, domainFilter]);
-
-  const searchMatches = useMemo(() => {
-    const needle = deferredQuery.trim().toLowerCase();
-    const matches: Concept[] = [];
-    if (!needle || viewMode !== "canvas") return matches;
-    for (const c of canvasData?.concepts ?? []) {
-      if (domainFilter !== "all" && conceptCommunityMap[c.id]?.id !== domainFilter) continue;
-      if (c.canonical_label.toLowerCase().includes(needle)) matches.push(c);
-      if (matches.length === 6) break;
-    }
-    return matches;
-  }, [canvasData, conceptCommunityMap, domainFilter, deferredQuery, viewMode]);
+  }, [currentPage, listSettledQuery, domainFilter]);
 
   const coreItems = useMemo(() => {
     if (!legendExpanded || viewMode !== "canvas") return [];
@@ -598,20 +878,51 @@ export default function GalaxyPage() {
     });
   }, [ranked, byId, conceptCommunityMap, domainFilter, degreeByConceptId, legendExpanded, viewMode]);
 
+  const selectionEnvRef = useRef({
+    params,
+    routeState,
+    effectiveHideIsolated,
+    connectedConceptIds,
+    selectedId,
+    byId,
+  });
+  selectionEnvRef.current = {
+    params,
+    routeState,
+    effectiveHideIsolated,
+    connectedConceptIds,
+    selectedId,
+    byId,
+  };
+
   const selectConcept = useCallback(
-    (concept: Concept | null) => {
-      const next = new URLSearchParams(params);
-      if (concept) next.set("concept", concept.id);
-      else next.delete("concept");
-      setParams(next, { replace: true, state: routeState });
+    (concept: SearchableConcept | null) => {
+      const env = selectionEnvRef.current;
+      if (concept && !env.byId.has(concept.id)) {
+        setRemoteConceptById((prev) => {
+          if (prev.get(concept.id) === concept) return prev;
+          const nextMap = new Map(prev);
+          nextMap.set(concept.id, concept);
+          return nextMap;
+        });
+      }
+      const { nextParams, changed } = buildConceptSelectionParams(
+        env.params,
+        concept ? concept.id : null,
+      );
+      if (changed) {
+        setParams(nextParams, { replace: true, state: env.routeState });
+      }
       clearPath();
       if (concept) {
         setTimelapseActive(false);
         setTimelapsePlaying(false);
-        if (effectiveHideIsolated && !connectedConceptIds.has(concept.id)) setHideIsolated(false);
+        if (env.effectiveHideIsolated && !env.connectedConceptIds.has(concept.id)) {
+          setHideIsolated(false);
+        }
       }
     },
-    [params, setParams, routeState, effectiveHideIsolated, connectedConceptIds, clearPath],
+    [setParams, clearPath],
   );
 
   // Dismiss right concept detail drawer with Escape when no input or path popover is active.
@@ -635,10 +946,32 @@ export default function GalaxyPage() {
   const chooseRegion = useCallback((id: string) => {
     setTimelapseActive(false);
     setTimelapsePlaying(false);
-    if (selectedId) selectConcept(null);
+    if (selectionEnvRef.current.selectedId) selectConcept(null);
     else clearPath();
     setDomainFilter(id);
-  }, [selectedId, selectConcept, clearPath]);
+  }, [selectConcept, clearPath]);
+
+  const handleFallbackList = useCallback(() => {
+    setListSettledQuery(searchQueryMirrorRef.current.trim());
+    setViewMode("list");
+    setTimelapseActive(false);
+    setTimelapsePlaying(false);
+  }, []);
+
+  const handleQueryMirrorChange = useCallback((raw: string) => {
+    searchQueryMirrorRef.current = raw;
+  }, []);
+
+  const handleToggleLegend = useCallback(() => {
+    setLegendExpanded((v) => !v);
+  }, []);
+
+  const effectiveCanvasQuery = resolveEffectiveCanvasQuery({
+    settledQuery: canvasSettledQuery,
+    selectedId,
+    hasPathResult: Boolean(pathResult?.nodeIds.length),
+    timelapseActive,
+  });
 
   const handleFindPath = async () => {
     if (!pathStart || !pathEnd || pathStart === pathEnd) {
@@ -688,7 +1021,7 @@ export default function GalaxyPage() {
           title="概念星图"
           scrolled={viewMode === "list" && listScrolled}
           subtitle={
-            selectedId && data && !selectedConcept && !isFetching
+            selectionState.isMissingInCurrentGalaxy
               ? "该引用概念不在当前星图中"
               : concepts.length > 0
                 ? effectiveHideIsolated
@@ -701,11 +1034,15 @@ export default function GalaxyPage() {
               <AnimatedTabs
                 value={viewMode}
                 onValueChange={(mode) => {
-                  setViewMode(mode);
+                  const mirrored = searchQueryMirrorRef.current.trim();
                   if (mode === "list") {
+                    setListSettledQuery(mirrored);
                     setTimelapseActive(false);
                     setTimelapsePlaying(false);
+                  } else {
+                    applyCanvasQuery(mirrored);
                   }
+                  setViewMode(mode);
                 }}
                 ariaLabel="切换星图画布或列表视图"
                 items={[
@@ -750,18 +1087,20 @@ export default function GalaxyPage() {
                       </button>
                     </div>
                     <div className="grid grid-cols-1 gap-2">
-                      <CompactSelect
+                      <GalaxyPathConceptPicker
                         ariaLabel="起点概念"
-                        value={concepts.some((c) => c.id === pathStart) ? pathStart : ""}
+                        value={byId.has(pathStart) ? pathStart : ""}
+                        byId={byId}
+                        searchIndex={allSearchIndex}
                         onValueChange={(value) => { clearPath(); setPathStart(value); }}
-                        options={conceptSelectOptions}
                         placeholder="选择起点概念…"
                       />
-                      <CompactSelect
+                      <GalaxyPathConceptPicker
                         ariaLabel="终点概念"
-                        value={concepts.some((c) => c.id === pathEnd) ? pathEnd : ""}
+                        value={byId.has(pathEnd) ? pathEnd : ""}
+                        byId={byId}
+                        searchIndex={allSearchIndex}
                         onValueChange={(value) => { clearPath(); setPathEnd(value); }}
-                        options={conceptSelectOptions}
                         placeholder="选择终点概念…"
                       />
                     </div>
@@ -929,66 +1268,7 @@ export default function GalaxyPage() {
                 }
               />
             ) : concepts.length === 0 ? (
-              <div className="h-full flex items-center justify-center p-6">
-                <EmptyState
-                  illustration={<GalaxyEmptyArt />}
-                  title={librarySources.length > 0 ? "概念星图尚未点亮" : "还没有全局概念"}
-                  description={
-                    librarySources.length > 0
-                      ? `资料库已有 ${librarySources.length} 份资料，尚未提取跨资料概念脉络。打开任意资料并点击顶栏「提取线索」，即可将核心概念与跨资料关联汇聚到星图中。`
-                      : "导入资料并生成知识脉络后，跨资料的概念网络会自动在这里汇聚成概念星图。"
-                  }
-                  action={
-                    <div className="flex flex-col items-center gap-3.5 max-w-xl">
-                      {librarySources.length > 0 ? (
-                        <div className="flex flex-wrap items-center justify-center gap-1.5">
-                          {librarySources.slice(0, 5).map((src) => {
-                            const meta = extractSourceDisplayMeta(src);
-                            return (
-                              <Link
-                                key={src.id}
-                                to={`/sources/${encodeURIComponent(src.id)}`}
-                                className="inline-flex items-center gap-1.5 max-w-48 h-7 px-2.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--accent)] text-xs text-[var(--ink-primary)] transition-colors"
-                              >
-                                <Sparkles className="h-3 w-3 text-[var(--accent)] shrink-0" />
-                                <span className="truncate">{meta.displayTitle}</span>
-                              </Link>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                      <div className="flex flex-wrap items-center justify-center gap-2">
-                        {librarySources.length > 0 ? (
-                          <Link
-                            to={`/sources/${encodeURIComponent(librarySources[0].id)}`}
-                            className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium hover:opacity-90 transition-opacity"
-                          >
-                            <Sparkles className="h-3.5 w-3.5" />
-                            打开资料并提取线索
-                          </Link>
-                        ) : (
-                          <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
-                            <Plus className="h-3.5 w-3.5" />
-                            导入资料
-                          </Button>
-                        )}
-                        <Link
-                          to="/sources"
-                          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                        >
-                          前往资料库{librarySources.length > 0 ? ` (${librarySources.length})` : ""}
-                        </Link>
-                        <Link
-                          to="/knowledge"
-                          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-default)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                        >
-                          前往线索白板
-                        </Link>
-                      </div>
-                    </div>
-                  }
-                />
-              </div>
+              <GalaxyEmptyStatePanel onOpenImport={() => setImportOpen(true)} />
             ) : viewMode === "list" ? (
               <div
                 ref={listRef}
@@ -1000,26 +1280,13 @@ export default function GalaxyPage() {
               >
                 <div className="max-w-6xl mx-auto py-6 px-4 sm:px-8 space-y-4">
                   <div className="v2-paper-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5">
-                    <label className="relative flex-1 min-w-44">
-                      <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        value={query}
-                        onChange={(e) => setQuery(e.target.value)}
-                        placeholder="筛选列表中的概念或摘要…"
-                        aria-label="筛选星图概念列表"
-                        className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-                      />
-                      {query ? (
-                        <button
-                          type="button"
-                          aria-label="清空搜索"
-                          onClick={() => setQuery("")}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      ) : null}
-                    </label>
+                    <GalaxyListSearchBar
+                      key={searchResetVersion}
+                      initialQuery={searchQueryMirrorRef.current}
+                      conceptCount={visibleConceptCount}
+                      onQueryMirrorChange={handleQueryMirrorChange}
+                      onSettledQueryChange={setListSettledQuery}
+                    />
 
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
@@ -1036,7 +1303,7 @@ export default function GalaxyPage() {
                       </button>
                       <RegionChoices view={view} active={domainFilter} choose={chooseRegion} list />
                       <span className="text-xs text-[var(--ink-muted)] tabular-nums pl-1">
-                        共 {filteredConcepts.length} 项
+                        共 {filteredMatches.length} 项
                         {pageCount > 1 && (
                           <span className="ml-3 inline-flex items-center gap-2">
                             <button type="button" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}
@@ -1051,7 +1318,24 @@ export default function GalaxyPage() {
                     </div>
                   </div>
 
-                  {filteredConcepts.length === 0 ? (
+                  {listRemoteState.stale && listSettledQuery.trim() ? (
+                    <div
+                      role="status"
+                      className="v2-paper-card rounded-xl px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-[var(--ink-secondary)]"
+                    >
+                      <span>星图快照已变化，别名与全库扩展检索需刷新后生效。</span>
+                      <button
+                        type="button"
+                        onClick={handleManualRefresh}
+                        className="inline-flex items-center gap-1 text-[var(--accent)] font-medium hover:underline shrink-0"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        刷新星图
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {filteredMatches.length === 0 ? (
                     <div className="v2-paper-card rounded-2xl px-5 py-10 text-center text-xs text-[var(--ink-muted)]">
                       没有匹配当前筛选条件的概念，可清空搜索或切回「全部」。
                     </div>
@@ -1062,7 +1346,8 @@ export default function GalaxyPage() {
                         selectedConcept ? "2xl:grid-cols-2" : "lg:grid-cols-2",
                       )}
                     >
-                      {filteredConcepts.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((c) => {
+                      {filteredMatches.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((match) => {
+                        const c = match.concept;
                         const active = c.id === selectedId;
                         const degree = degreeByConceptId.get(c.id) ?? 0;
                         const sourceCount = resolveConceptSourceCount(c);
@@ -1081,7 +1366,9 @@ export default function GalaxyPage() {
                             boardCitedConceptIds.has(c.id) ||
                             Boolean(c.source_graph_id && curatedGraphIds.has(c.source_graph_id)),
                         });
-                        const cleanedSummary = cleanConceptCopy(c.summary || c.description);
+                        const cleanedSummary = searchIndex.byId.has(c.id)
+                          ? searchIndex.getCleanedSummary(c.id)
+                          : cleanConceptCopy(c.summary || c.description);
                         const subtitle =
                           cleanedSummary ||
                           buildConceptFallbackSubtitle({
@@ -1115,9 +1402,16 @@ export default function GalaxyPage() {
                                   {c.canonical_label}
                                 </p>
                               </div>
-                              <Badge variant={insight.badgeVariant} className="shrink-0">
-                                {insight.badgeLabel}
-                              </Badge>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {match.matchedAlias ? (
+                                  <Badge variant="brand" className="max-w-28 truncate">
+                                    别名：{match.matchedAlias}
+                                  </Badge>
+                                ) : null}
+                                <Badge variant={insight.badgeVariant}>
+                                  {insight.badgeLabel}
+                                </Badge>
+                              </div>
                             </div>
                             <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
                               {subtitle}
@@ -1138,7 +1432,7 @@ export default function GalaxyPage() {
                 </div>
               </div>
         ) : (
-          <GalaxySigmaCanvas
+          <MemoGalaxySigmaCanvas
             ref={canvasRef}
             data={canvasData!}
             dark={resolvedTheme === "dark"}
@@ -1150,7 +1444,8 @@ export default function GalaxyPage() {
             scrubbing={timelapseScrubbing}
             playing={timelapsePlaying}
             timelapseHighlightId={timelapseActive ? (latestLitConcept?.id ?? null) : null}
-            query={deferredQuery}
+            query={effectiveCanvasQuery}
+            queryIds={effectiveCanvasQuery ? canvasMatches : undefined}
             selectedId={selectedId}
             pathNodeIds={pathResult?.nodeIds ?? EMPTY_IDS}
             pathEdgeIds={pathResult?.edgeIds ?? EMPTY_IDS}
@@ -1158,7 +1453,7 @@ export default function GalaxyPage() {
             onSelect={selectConcept}
             onRegionSelect={chooseRegion}
             onPresentation={setPresentation}
-            onFallbackList={() => setViewMode("list")}
+            onFallbackList={handleFallbackList}
           />
         )}
 
@@ -1174,94 +1469,38 @@ export default function GalaxyPage() {
               maxWidth: "calc(100% - 1.75rem)",
             }}
           >
-            {/* Always-Ready Frosted Search & Filter Trigger Pill */}
-            <div
-              data-glass-container="true"
-              className="v2-glass-bar rounded-full w-full h-9 px-2.5 flex items-center gap-1.5"
-            >
-              <Search className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索概念节点…"
-                aria-label="搜索星图概念"
-                className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-              />
-              {query ? (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => setQuery("")}
-                  className="kn-liquid-btn h-6 w-6 p-0 shrink-0"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              ) : null}
-              <span className="kn-liquid-divider h-4" aria-hidden="true" />
-              <SimpleTooltip label={legendExpanded ? "收起星域图例与筛选" : "展开星域图例与筛选"} side="bottom">
-                <button
-                  type="button"
-                  aria-label={legendExpanded ? "折叠图例" : "展开图例"}
-                  aria-expanded={legendExpanded}
-                  data-active={
-                    legendExpanded ||
-                    domainFilter !== "all" ||
-                    edgeKindFilter !== "all" ||
-                    effectiveHideIsolated
-                      ? "true"
-                      : "false"
-                  }
-                  onClick={() => setLegendExpanded((v) => !v)}
-                  className="kn-liquid-btn h-7 w-7 p-0 relative shrink-0"
-                >
-                  {legendExpanded ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <SlidersHorizontal className="h-3.5 w-3.5" />
-                  )}
-                  {!legendExpanded &&
-                  (domainFilter !== "all" || edgeKindFilter !== "all" || effectiveHideIsolated) ? (
-                    <span
-                      aria-hidden="true"
-                      className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
-                    />
-                  ) : null}
-                </button>
-              </SimpleTooltip>
-            </div>
-
-            {/* Instant Search Dropdown (Works even while legend stays collapsed) */}
-            {searchMatches.length > 0 ? (
-              <ul
-                data-glass-container="true"
-                className="mt-1.5 v2-glass-surface rounded-2xl divide-y divide-[var(--border-default)] max-h-44 overflow-y-auto p-1"
-              >
-                {searchMatches.map((c) => (
-                  <li key={c.id}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        selectConcept(c);
-                        setQuery("");
-                      }}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] flex items-center justify-between gap-2 transition-colors"
-                    >
-                      <span className="truncate">{c.canonical_label}</span>
-                      <span className="text-xs text-[var(--ink-muted)] tabular-nums shrink-0">
-                        {c.mention_count ?? 0}
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
+            <GalaxyCanvasSearchBox
+              key={searchResetVersion}
+              initialQuery={searchQueryMirrorRef.current}
+              searchIndex={searchIndex}
+              allConceptsById={byId}
+              visibleConceptsById={visibleConceptsById}
+              conceptCommunityMap={conceptCommunityMap}
+              domainFilter={domainFilter}
+              isBackendDomainFilter={isBackendDomainFilter}
+              effectiveHideIsolated={effectiveHideIsolated}
+              dataTruncated={dataTruncated}
+              snapshotToken={snapshotToken}
+              searchClient={sharedGalaxySearchClient}
+              legendExpanded={legendExpanded}
+              hasActiveFilterDot={
+                domainFilter !== "all" || edgeKindFilter !== "all" || effectiveHideIsolated
+              }
+              onToggleLegend={handleToggleLegend}
+              onQueryMirrorChange={handleQueryMirrorChange}
+              onCanvasQueryChange={applyCanvasQuery}
+              onSelectConcept={selectConcept}
+              onSwitchToList={handleFallbackList}
+              onSnapshotStale={handleSnapshotStale}
+              onManualRefresh={handleManualRefresh}
+            />
 
             {/* Collapsible Frosted Observatory Legend & Filters */}
             {legendExpanded ? (
               <div
                 data-glass-container="true"
                 className="mt-2 v2-glass-surface rounded-2xl p-3.5 space-y-3 text-xs v2-spotlight-enter overflow-y-auto overscroll-contain"
-                style={{ maxHeight: searchMatches.length ? "max(9rem, calc(100dvh - 26rem))" : "max(9rem, calc(100dvh - 15rem))" }}
+                style={{ maxHeight: canvasSettledQuery ? "max(9rem, calc(100dvh - 26rem))" : "max(9rem, calc(100dvh - 15rem))" }}
               >
                 {/* Graph Summary */}
                 <div className="space-y-1">
@@ -1373,7 +1612,12 @@ export default function GalaxyPage() {
                   onSelect={(id) => {
                     const concept = byId.get(id);
                     if (!concept) return;
-                    setQuery("");
+                    if (searchQueryMirrorRef.current) {
+                      searchQueryMirrorRef.current = "";
+                      setCanvasSettledQuery("");
+                      setListSettledQuery("");
+                      setSearchResetVersion((v) => v + 1);
+                    }
                     setLegendExpanded(false);
                     selectConcept(concept);
                   }}
@@ -1720,7 +1964,7 @@ export default function GalaxyPage() {
             >
               <div className="h-11 px-4 flex items-center justify-between border-b border-[var(--border-default)] shrink-0">
                 <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
-                  {requestedId !== selectedId ? "概念详情 · 原引用已合并" : "概念详情"}
+                  {selectionState.isMergedRedirect ? "概念详情 · 原引用已合并" : "概念详情"}
                 </span>
                 <SimpleTooltip label="关闭概念详情" side="left">
                   <button

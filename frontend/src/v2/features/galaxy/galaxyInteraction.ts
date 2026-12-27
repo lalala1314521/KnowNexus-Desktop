@@ -45,6 +45,33 @@ export function displayRelations(graph: Graph, links: readonly ConceptLink[]) {
   return groups.values();
 }
 
+/** displayRelations removes loops. Opposite or mixed directed/symmetric pairs
+ * still need separate lanes, even when one of them is hidden at overview. */
+export function needsCurvedEdges(graph: Graph): boolean {
+  return graph.someEdge((_id, _attrs, from, to) =>
+    graph.hasDirectedEdge(to, from) || graph.directedEdges(from, to).length > 1);
+}
+
+/** A selection hides background edges. Detail edges already start hidden,
+ * so only switch that buffer when its effective visibility actually changes. */
+export function edgeVisibility(graph: Graph) {
+  const background: string[] = [];
+  const detail: string[] = [];
+  graph.forEachEdge((id, attrs) => {
+    (attrs.overview === false ? detail : background).push(id);
+  });
+  let shown = false;
+  return {
+    background,
+    update(ratio: number, selected: boolean) {
+      const visible = !selected && ratio < 0.42;
+      if (shown === visible || !detail.length) return null;
+      shown = visible;
+      return { keys: detail, visible };
+    },
+  };
+}
+
 export interface GalaxySelection {
   nodes: Set<string>;
   highlighted: Set<string>;
@@ -54,6 +81,34 @@ export interface GalaxySelection {
 
 export function emptySelection(): GalaxySelection {
   return { nodes: new Set(), highlighted: new Set(), edges: new Map(), active: false };
+}
+
+/** With a short selection, only the selected labels are forced on. The
+ * renderer threshold hides automatic labels, so no global state pass is needed. */
+export function selectionLabelMode(selection: GalaxySelection) {
+  return !selection.active ? "idle" : selection.nodes.size <= 12 ? "focused" : "group";
+}
+
+export function labelStateDelta(prev: GalaxySelection, next: GalaxySelection, all: () => string[]) {
+  const before = selectionLabelMode(prev);
+  const after = selectionLabelMode(next);
+  if (before === "group" || after === "group") {
+    if (before === after) return [];
+    // Clear any forced labels before entering group mode, or any global dim on exit.
+    const changes = [{ keys: all(), dimmed: after === "group", fewActive: false }];
+    if (after === "focused") changes.push({ keys: [...next.nodes], dimmed: false, fewActive: true });
+    return changes;
+  }
+  const changes = [];
+  if (before === "focused") {
+    const removed = [...prev.nodes].filter((id) => !next.nodes.has(id));
+    if (removed.length) changes.push({ keys: removed, dimmed: false, fewActive: false });
+  }
+  if (after === "focused") {
+    const added = [...next.nodes].filter((id) => !prev.nodes.has(id));
+    if (added.length) changes.push({ keys: added, dimmed: false, fewActive: true });
+  }
+  return changes;
 }
 
 // A local interaction must not walk the global edge collection. Graphology

@@ -14,6 +14,8 @@ import { sourceLocatorHref } from "../search/searchUtils";
 import { useDebouncedValue } from "../search/useSearchQuery";
 import { GalaxyEvidenceList } from "./GalaxyEvidenceList";
 import { actionLabels, canApplyMerge, evidenceLocator, reviewActions, reviewLabels, reviewStatus } from "./curationRules";
+import { sharedGalaxySearchClient } from "./galaxySearchApi";
+import { isSnapshotConflictError } from "./galaxySearchController";
 
 const button = "inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 border border-[var(--border-default)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] disabled:opacity-50 disabled:cursor-not-allowed";
 const primary = "rounded-lg px-3 py-2 bg-[var(--accent)] text-[var(--accent-ink)] font-semibold disabled:opacity-50";
@@ -34,6 +36,9 @@ type Actions = {
 const readOptions = { retry: false, staleTime: Infinity, gcTime: 0 } as const;
 
 function message(error: unknown): string {
+  if (isSnapshotConflictError(error)) {
+    return "所选概念或星图已变化，请刷新后重新预览。";
+  }
   if (!(error instanceof ApiHttpError)) return "无法读取星图，请刷新后重试。";
   switch (error.code) {
     case "merge_after_state_changed":
@@ -159,7 +164,11 @@ function MergePanel({ concept, snapshot, submit }: Scope & Actions) {
   const searching = !candidate && Boolean(query) && query === text.trim();
   const search = useQuery({
     ...readOptions, queryKey: ["mergeSearch", snapshot, query, cursor], enabled: searching,
-    queryFn: ({ signal }) => api.galaxyMergeCandidates(snapshot, query, cursor, signal),
+    queryFn: ({ signal }) =>
+      sharedGalaxySearchClient.search(
+        { snapshotToken: snapshot, query, limit: 8, cursor },
+        signal,
+      ),
   });
   const pair = { winner_id: concept.id, loser_id: candidate?.id ?? "", snapshot_token: snapshot };
   const preview = useQuery({

@@ -198,6 +198,33 @@ class GalaxySnapshotContracts(unittest.TestCase):
             (concept_id, label, "synthetic summary", domain_id),
         )
 
+    def test_search_shares_only_verified_snapshot_totals_and_preserves_nested_counts(self):
+        from unittest.mock import patch
+
+        with closing(self._connect()) as conn:
+            self._insert_concept(conn, "needle", "Needle")
+            conn.commit()
+        with patch.object(self.repo, "global_totals", wraps=self.repo.global_totals) as aggregate:
+            overview = self.service.open_overview(self.db_path)
+            snapshot = overview["snapshot"]
+            overview["totals"]["link_coverage"]["stored_all"] = -1
+            for query, count in [("needle", 1), ("absent", 0)]:
+                page = self.service.search_concepts(snapshot, query, database_path=self.db_path)
+                self.assertEqual(page["totals"]["query_matches"], count)
+                self.assertEqual(page["totals"]["link_coverage"]["stored_all"], 0)
+                page["totals"]["link_coverage"]["stored_all"] = -2
+            self.assertEqual(aggregate.call_count, 1)
+            self.service.page_links(snapshot, min_confidence=0.271, database_path=self.db_path)
+            self.assertEqual(aggregate.call_count, 2)
+            with closing(self._connect()) as conn:
+                self._insert_concept(conn, "second", "Needle two")
+                conn.commit()
+            with self.assertRaises(self.repo.SnapshotConflict):
+                self.service.search_concepts(snapshot, "needle", database_path=self.db_path)
+            fresh = self.service.open_overview(self.db_path)
+            self.assertEqual(fresh["totals"]["explorable_concepts"], 2)
+            self.assertEqual(aggregate.call_count, 3)
+
     def test_metadata_is_idempotent_private_and_database_specific(self):
         first = self._metadata()
         self.database.init_db()
@@ -875,9 +902,9 @@ print(json.dumps({"ids":[x["id"] for x in result["items"]], "db_uuid":result["sn
         original_totals = self.service._global_totals
         domain_writer_fired = False
 
-        def totals_then_domain_commit(conn, min_confidence):
+        def totals_then_domain_commit(conn, min_confidence, snapshot):
             nonlocal domain_writer_fired
-            result = original_totals(conn, min_confidence)
+            result = original_totals(conn, min_confidence, snapshot)
             if not domain_writer_fired:
                 domain_writer_fired = True
                 with closing(self._connect()) as writer:
