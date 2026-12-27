@@ -268,6 +268,13 @@ class TrashTestCase(unittest.TestCase):
         try:
             conn.execute("UPDATE knowledge_graphs SET archived_at='2000-01-01' WHERE id=?", (gid,))
             conn.execute("DROP VIEW workspace_hidden_items")
+            # Reproduce the pre-trash schema before removing the column.
+            # SQLite checks all dependent views and triggers during ALTER.
+            conn.execute("DROP TRIGGER tr_galaxy_graph_visibility")
+            conn.execute("DROP VIEW galaxy_current_graphs")
+            conn.execute("DROP VIEW galaxy_graph_visibility")
+            conn.execute("""CREATE VIEW galaxy_current_graphs AS
+                            SELECT * FROM knowledge_graphs WHERE archived_at IS NULL""")
             conn.execute("ALTER TABLE knowledge_graphs DROP COLUMN deleted_at")
             conn.commit()
         finally:
@@ -279,6 +286,16 @@ class TrashTestCase(unittest.TestCase):
             board = repository.get_graph(gid)
             self.assertEqual(board["archived_at"], "2000-01-01")
             self.assertIsNone(board["deleted_at"])
+            conn = get_connection()
+            try:
+                self.assertIsNone(conn.execute(
+                    "SELECT id FROM galaxy_current_graphs WHERE id=?", (gid,),
+                ).fetchone())
+                self.assertIsNotNone(conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND name='tr_galaxy_graph_visibility'"
+                ).fetchone())
+            finally:
+                conn.close()
 
     def test_failed_purge_keeps_original_and_restores_frozen_scope(self) -> None:
         import sqlite3

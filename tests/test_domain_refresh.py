@@ -381,6 +381,85 @@ class DomainRefreshContracts(unittest.TestCase):
         self.assertEqual(normal.domains[0].representative_id, "b")
         self.assertEqual(normal.domains[0].name, "Beta")
 
+    def test_weighted_neighbors_resist_parallel_pending_edges_and_ignore_similarity_hints(self):
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for name in "abcde":
+                self.insert_concept(conn, name, name.upper())
+            self.insert_link(conn, "ab", "a", "b")
+            self.insert_link(conn, "ce", "c", "e", status="pending")
+            conn.execute("UPDATE concept_links SET source='embedding_similarity' WHERE id='ce'")
+            conn.execute("INSERT INTO knowledge_graphs(id,title,raw_content) VALUES('g','Graph','A supports C')")
+            for name in "acd":
+                conn.execute("INSERT INTO graph_nodes(id,graph_id,concept_id,label) VALUES(?,'g',?,?)",
+                             ("n" + name, name, name.upper()))
+            conn.execute("""INSERT INTO graph_relations
+                            (id,graph_id,from_node_id,to_node_id,relation_type,review_status)
+                            VALUES('cd','g','nc','nd','supports','confirmed')""")
+            for i in range(6):
+                conn.execute("""INSERT INTO graph_relations
+                                (id,graph_id,from_node_id,to_node_id,relation_type,review_status,evidence)
+                                VALUES(?,'g','na','nc',?,'pending',?)""",
+                             (f"weak{i}", f"rel{i}", "invalid" if i == 0 else '["old format"]'))
+            conn.execute("""INSERT INTO graph_relations
+                            (id,graph_id,from_node_id,to_node_id,relation_type,review_status,evidence)
+                            VALUES('quote','g','na','nc','supports','pending',?)""",
+                         ('[{"valid":true,"start":0,"end":12,"quote":"A supports C"}]',))
+            conn.commit()
+        snapshot, plan = self.capture_and_compute()
+        weights = {item.id: item.weight for item in snapshot.links}
+        self.assertEqual((weights["ab"], weights["gr:cd"], weights["gr:quote"], weights["ce"]), (4, 4, 2, 0))
+        self.assertEqual([weights[f"gr:weak{i}"] for i in range(6)], [1] * 6)
+        self.assertEqual([domain.member_ids for domain in plan.domains], [("a", "b"), ("c", "d"), ("e",)])
+        self.assertEqual([domain.representative_id for domain in plan.domains], ["a", "c", "e"])
+        # A validity flag cannot promote a quote with incorrect coordinates.
+        with self.connection() as conn:
+            conn.execute("UPDATE knowledge_graphs SET raw_content='C supports A' WHERE id='g'")
+            conn.commit()
+        updated, _ = self.capture_and_compute()
+        self.assertEqual(next(row.weight for row in updated.links if row.id == "gr:quote"), 1)
+        self.assertGreater(updated.domain_input_revision, snapshot.domain_input_revision)
+        with self.assertRaises(type(self).repo.DomainInputChanged):
+            type(self).service.apply_domain_plan(self.db_path, snapshot, plan)
+        self.assertEqual(self.generated_rows(), [])
+
+    def test_graph_review_and_source_version_invalidate_inflight_plan(self):
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""INSERT INTO source_documents(id, canonical_key, title, source_type)
+                            VALUES('s','test:domain','Source','file')""")
+            for index in (1, 2):
+                conn.execute("""INSERT INTO source_versions(id, source_id, version_number, content_hash)
+                                VALUES(?,'s',?,?)""", (f"v{index}", index, f"hash{index}"))
+            conn.execute("UPDATE source_documents SET current_version_id='v1' WHERE id='s'")
+            conn.execute("""INSERT INTO knowledge_graphs(id,title,source_id,source_version_id)
+                            VALUES('g','Graph','s','v1')""")
+            for name in ("a", "b"):
+                self.insert_concept(conn, name, name.upper())
+                conn.execute("INSERT INTO graph_nodes(id,graph_id,concept_id,label) VALUES(?,'g',?,?)",
+                             ("n" + name, name, name.upper()))
+            conn.execute("""INSERT INTO graph_relations(id,graph_id,from_node_id,to_node_id,relation_type)
+                            VALUES('r','g','na','nb','supports')""")
+            conn.commit()
+        for change, weights in (
+            ("UPDATE graph_relations SET review_status='confirmed'", [4]),
+            ("UPDATE graph_relations SET review_status='rejected'", []),
+            ("UPDATE graph_relations SET review_status='pending'", [1]),
+            ("UPDATE source_documents SET current_version_id='v2'", []),
+        ):
+            with self.subTest(change=change):
+                snapshot, plan = self.capture_and_compute()
+                with self.connection() as conn:
+                    conn.execute(change)
+                    conn.commit()
+                fresh, _ = self.capture_and_compute()
+                self.assertGreater(fresh.domain_input_revision, snapshot.domain_input_revision)
+                self.assertNotEqual(fresh.input_sha256, snapshot.input_sha256)
+                self.assertEqual([row.weight for row in fresh.links], weights)
+                with self.assertRaises(type(self).repo.DomainInputChanged):
+                    type(self).service.apply_domain_plan(self.db_path, snapshot, plan)
+                self.assertEqual(self.generated_rows(), [])
+
     def test_same_key_reuses_ids_and_repeat_apply_is_noop(self) -> None:
         with self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")

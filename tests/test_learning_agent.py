@@ -1,5 +1,6 @@
 """Learning Context Agent 冒烟测试（不依赖网络 / LLM）。"""
 
+import json
 import os
 import pathlib
 import tempfile
@@ -144,61 +145,10 @@ def _tool_call_message(name: str, args: dict, call_id: str = "call_1") -> AIMess
 class GraphFlowTestCase(TempDbTestCase):
     """ReAct 自由文本生成流程：agent 调用 tool_generate_graph → 工具桥接确定性管线。"""
 
-    def test_structured_node_payloads(self):
-        generate_output = """【Mermaid】:
-```mermaid
-graph TD
-A[机器学习] --> B[监督学习]
-```
-【Markdown大纲】:
-# 机器学习
-- 监督学习
-【节点数据】:
-```json
-[
-  {"id": "A", "label": "机器学习", "note": "从数据中学习规律的学科", "node_type": "concept", "parent_id": "", "related_nodes": []},
-  {"id": "B", "label": "监督学习", "note": "使用带标签数据训练", "node_type": "method", "parent_id": "A", "related_nodes": []}
-]
-```
-"""
-        fake_agent = _FakeReActLLM([
-            _tool_call_message("tool_generate_graph", {
-                "content": "机器学习", "output_format": "both",
-            }),
-            AIMessage(content="已生成脉络图。"),
-        ])
-        fake_gen = _FakeLLM([
-            generate_output,
-            '{"summary": "机器学习摘要", "key_points": ["监督学习"]}',
-        ])
-        graph = build_graph()
-        with mock.patch.object(config, "DEEPSEEK_API_KEY", "mock-test-key"), \
-                mock.patch("app.graph.agent.get_llm", return_value=fake_agent), \
-                mock.patch("app.services.llm.get_llm", return_value=fake_gen), \
-                mock.patch("app.services.graph_generation.get_llm", return_value=fake_gen), \
-                mock.patch("app.graph.nodes._llm_intent", return_value=""):
-            result = graph.invoke(
-                build_initial_state("机器学习"),
-                {"configurable": {"thread_id": "payload-test"}},
-            )
-        self.assertFalse(result.get("error"))
-        nodes = repository.get_nodes(result["current_graph_id"])
-        by_label = {n["label"]: n for n in nodes}
-        self.assertEqual(by_label["机器学习"]["note"], "从数据中学习规律的学科")
-        self.assertEqual(by_label["机器学习"]["node_type"], "concept")
-        self.assertEqual(by_label["监督学习"]["note"], "使用带标签数据训练")
-        self.assertEqual(by_label["监督学习"]["node_type"], "method")
-        self.assertEqual(
-            by_label["监督学习"]["parent_id"],
-            by_label["机器学习"]["id"],
-        )
-        # ReAct 轨迹已记录
-        self.assertTrue(result["intermediate_steps"])
-        self.assertEqual(result["intermediate_steps"][0]["tool"], "tool_generate_graph")
+    def test_legacy_node_payloads_preserve_hierarchy_but_not_untyped_edges(self):
+        from app.services.graph_generation import _extract_graph_output, save_generated_graph
 
-    def test_generate_save_nodes_and_memory(self):
-        generate_output = """【图表类型】: graph TD
-【Mermaid】:
+        fields = _extract_graph_output("""【Mermaid】:
 ```mermaid
 graph TD
 A[机器学习] --> B[监督学习]
@@ -212,40 +162,29 @@ B --- D[关联概念]
 【节点数据】:
 ```json
 [
-  {"id": "A", "label": "机器学习", "note": "让计算机从数据中学习的学科", "node_type": "concept", "parent_id": "", "related_nodes": []},
+  {"id": "A", "label": "机器学习", "note": "从数据中学习规律的学科", "node_type": "concept", "parent_id": "", "related_nodes": []},
   {"id": "B", "label": "监督学习", "note": "使用带标签数据训练", "node_type": "method", "parent_id": "A", "related_nodes": []},
   {"id": "C", "label": "无监督学习", "note": "使用无标签数据发现结构", "node_type": "method", "parent_id": "A", "related_nodes": []},
   {"id": "D", "label": "关联概念", "note": "与监督学习相关的概念", "node_type": "concept", "parent_id": "B", "related_nodes": ["B"]}
 ]
 ```
-"""
-        fake_agent = _FakeReActLLM([
-            _tool_call_message("tool_generate_graph", {
-                "content": "请生成机器学习脉络", "output_format": "both",
-            }),
-            AIMessage(content="脉络图已保存。"),
-        ])
-        fake_gen = _FakeLLM([
-            generate_output,
-            '{"summary": "机器学习脉络摘要", "key_points": ["监督学习", "无监督学习"]}',
-        ])
-        graph = build_graph()
-        with mock.patch.object(config, "DEEPSEEK_API_KEY", "mock-test-key"), \
-                mock.patch("app.graph.agent.get_llm", return_value=fake_agent), \
-                mock.patch("app.services.llm.get_llm", return_value=fake_gen), \
-                mock.patch("app.services.graph_generation.get_llm", return_value=fake_gen), \
-                mock.patch("app.graph.nodes._llm_intent", return_value=""):
-            result = graph.invoke(
-                build_initial_state("请生成机器学习脉络"),
-                {"configurable": {"thread_id": "flow-test"}},
-            )
-
-        self.assertFalse(result.get("error"))
-        graph_id = result["current_graph_id"]
-        self.assertTrue(graph_id)
-        self.assertTrue(result["memory_snapshot_id"])
+""")
+        saved = save_generated_graph(
+            content="机器学习", input_type="text", source_name="", **fields,
+            long_text_tier="S", long_text_chunks=[], chapter_payloads=[],
+        )
+        self.assertFalse(saved.get("error"))
+        graph_id = saved["current_graph_id"]
         nodes = repository.get_nodes(graph_id)
         by_label = {n["label"]: n for n in nodes}
+        self.assertEqual(by_label["机器学习"]["note"], "从数据中学习规律的学科")
+        self.assertEqual(by_label["机器学习"]["node_type"], "concept")
+        self.assertEqual(by_label["监督学习"]["note"], "使用带标签数据训练")
+        self.assertEqual(by_label["监督学习"]["node_type"], "method")
+        self.assertEqual(
+            by_label["监督学习"]["parent_id"],
+            by_label["机器学习"]["id"],
+        )
         self.assertEqual(len(nodes), 4)
         self.assertEqual(by_label["关联概念"]["related_nodes"], [])
         self.assertEqual(repository.list_graph_relations(graph_id), [])
@@ -255,8 +194,63 @@ B --- D[关联概念]
             for issue in contract["quality_issues"]
         ))
 
+    def _generate_outline(self, points, thread_id, output_format="both"):
+        source = "".join(points)
+        # 正式流程由已授权的生成动作派发工具，模型只负责后续回答。
+        fake_agent = _FakeReActLLM([AIMessage(content="脉络图已保存。")])
+        fake_gen = _FakeLLM([
+            json.dumps({"title": "机器学习", "key_points": [
+                {"text": text, "cite_ids": [f"S{i}"]} for i, text in enumerate(points, 1)
+            ]}, ensure_ascii=False),
+            '{"relations": []}',
+            '{"summary": "机器学习摘要", "key_points": ["监督学习"]}',
+        ])
+        graph = build_graph()
+        with mock.patch.object(config, "DEEPSEEK_API_KEY", "mock-test-key"), \
+                mock.patch("app.graph.agent.get_llm", return_value=fake_agent), \
+                mock.patch("app.services.llm.get_llm", return_value=fake_gen), \
+                mock.patch("app.services.graph_generation.get_llm", return_value=fake_gen), \
+                mock.patch("app.graph.nodes._llm_intent", return_value=""):
+            result = graph.invoke(
+                build_initial_state(source, output_format=output_format),
+                {"configurable": {"thread_id": thread_id}},
+            )
+        self.assertFalse(result.get("error"))
+        graph_id = result["current_graph_id"]
+        self.assertTrue(graph_id)
+        contract = repository.get_graph_content_contract(graph_id)
+        self.assertEqual([p["text"] for p in contract["key_points"]], points)
+        for point in contract["key_points"]:
+            self.assertEqual(point["origin"], "model")
+            evidence, = point["evidence"]
+            self.assertEqual(evidence["quote"], point["text"])
+            self.assertEqual(source[evidence["start"]:evidence["end"]], evidence["quote"])
+        return result
+
+    def test_structured_node_payloads(self):
+        points = ["机器学习是从数据中学习规律的学科。", "监督学习使用带标签数据训练。"]
+        result = self._generate_outline(points, "payload-test")
+        nodes = repository.get_nodes(result["current_graph_id"])
+        self.assertCountEqual([n["note"] for n in nodes], points)
+        self.assertTrue(all(n["node_type"] == "concept" and not n["parent_id"] for n in nodes))
+        # ReAct 轨迹已记录
+        self.assertTrue(result["intermediate_steps"])
+        self.assertEqual(result["intermediate_steps"][0]["tool"], "tool_generate_graph")
+
+    def test_generate_save_nodes_and_memory(self):
+        points = ["机器学习让计算机从数据中学习。", "监督学习使用带标签数据训练。",
+                  "无监督学习使用无标签数据发现结构。", "聚类按相似性划分样本。"]
+        result = self._generate_outline(points, "flow-test")
+        graph_id = result["current_graph_id"]
+        self.assertTrue(result["memory_snapshot_id"])
+        nodes = repository.get_nodes(graph_id)
+        self.assertEqual(len(nodes), 4)
+        self.assertCountEqual([n["note"] for n in nodes], points)
+        self.assertTrue(all(not n["related_nodes"] for n in nodes))
+        self.assertEqual(repository.list_graph_relations(graph_id), [])
         stored = repository.get_graph(graph_id)
         self.assertTrue(stored["mermaid_code"].lower().startswith("graph td"))
+        self.assertNotIn("-->", stored["mermaid_code"])
 
     def test_web_search_toggle_forces_search(self):
         """勾选联网搜索后，生成流程确定性触发 tool_web_search 并保存结果。"""
@@ -345,44 +339,7 @@ B --- D[关联概念]
         self.assertIn("修改后的知识点", result["parsed_content"])
 
     def test_output_format_filter(self):
-        generate_output = """【图表类型】: mindmap
-【Mermaid】:
-```mermaid
-mindmap
-  root[深度学习]
-    监督学习
-```
-【Markdown大纲】:
-# 深度学习
-- 监督学习
-【节点数据】:
-```json
-[
-  {"id": "root", "label": "深度学习", "note": "深度神经网络学习的统称", "node_type": "concept", "parent_id": "", "related_nodes": []},
-  {"id": "A", "label": "监督学习", "note": "依赖标注数据的范式", "node_type": "method", "parent_id": "root", "related_nodes": []}
-]
-```
-"""
-        fake_agent = _FakeReActLLM([
-            _tool_call_message("tool_generate_graph", {
-                "content": "只要 Mermaid", "output_format": "mermaid",
-            }),
-            AIMessage(content="已生成 Mermaid 脉络图。"),
-        ])
-        fake_gen = _FakeLLM([
-            generate_output,
-            '{"summary": "深度学习摘要", "key_points": ["监督学习"]}',
-        ])
-        graph = build_graph()
-        with mock.patch.object(config, "DEEPSEEK_API_KEY", "mock-test-key"), \
-                mock.patch("app.graph.agent.get_llm", return_value=fake_agent), \
-                mock.patch("app.services.llm.get_llm", return_value=fake_gen), \
-                mock.patch("app.services.graph_generation.get_llm", return_value=fake_gen), \
-                mock.patch("app.graph.nodes._llm_intent", return_value=""):
-            result = graph.invoke(
-                build_initial_state("只要 Mermaid", output_format="mermaid"),
-                {"configurable": {"thread_id": "format-test"}},
-            )
+        result = self._generate_outline(["深度学习依赖神经网络。"], "format-test", "mermaid")
         self.assertTrue(result["graph_mermaid"])
         self.assertEqual(result["graph_markdown"], "")
         stored = repository.get_graph(result["current_graph_id"])
@@ -399,7 +356,9 @@ mindmap
         self.addCleanup(os.remove, path2)
 
         fake_gen = _FakeLLM([
-            "【Mermaid】:\n```mermaid\ngraph TD\nA[内容]\n```\n【Markdown大纲】:\n# 内容\n- 要点\n【节点数据】:\n```json\n[{\"id\": \"A\", \"label\": \"内容\", \"note\": \"批量文件的核心内容\", \"node_type\": \"concept\", \"parent_id\": \"\", \"related_nodes\": []}]\n```\n",
+            '{"title":"批量文件","key_points":[{"text":"监督学习内容","cite_ids":["S2"]},'
+            '{"text":"无监督学习内容","cite_ids":["S4"]}]}',
+            '{"relations":[]}',
             '{"summary": "批量文件摘要", "key_points": ["监督学习"]}',
         ])
         graph = build_graph()

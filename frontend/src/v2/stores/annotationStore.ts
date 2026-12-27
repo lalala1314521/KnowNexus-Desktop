@@ -32,6 +32,7 @@ const noteTimers = new Map<
   string,
   { timer: ReturnType<typeof setTimeout>; sourceId: string; versionId: string; id: string }
 >();
+const pendingCreates = new Set<string>();
 const pendingNoteEdits = new Set<string>();
 const pendingColorEdits = new Set<string>();
 const idReconcilers = new Set<IdReconciler>();
@@ -100,6 +101,8 @@ export const HIGHLIGHT_COLORS: Array<{
 
 type AnnotationState = {
   byDoc: Record<string, DocumentAnnotation[]>;
+  acceptAnnotation: (saved: SourceAnnotation) => void;
+  removeConfirmedAnnotation: (sourceId: string, versionId: string, id: string) => void;
   syncingDocs: Record<string, boolean>;
   loadFromServer: (sourceId: string, versionId: string) => Promise<void>;
   hydrateAllFromServer: () => Promise<void>;
@@ -124,7 +127,20 @@ type AnnotationState = {
   flushPendingSync: () => Promise<void>;
 };
 
+export function hasPendingAnnotationEdit(sourceId: string, versionId: string, id: string) {
+  const key = `${docKey(sourceId, versionId)}:${id}`;
+  return pendingNoteEdits.has(key) || pendingColorEdits.has(key) || noteTimers.has(key);
+}
+
 export const useAnnotationStore = create<AnnotationState>((set, get) => {
+  let revision = 0;
+  let latestHydration = 0;
+  const documentRevisions = new Map<string, number>();
+  const activeDocumentLoads = new Map<string, number>();
+
+  const changedSince = (key: string, startedAt: number) =>
+    (documentRevisions.get(key) ?? 0) > startedAt;
+
   const flushNoteEdit = async (
     sourceId: string,
     versionId: string,
@@ -189,9 +205,15 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
       serverId: string,
       patch: { note?: string; color?: HighlightColor },
     ): void => {
+      const editKey = `${key}:${serverId}`;
+      if (patch.note !== undefined) pendingNoteEdits.add(editKey);
+      if (patch.color !== undefined) pendingColorEdits.add(editKey);
       void api
         .updateSourceAnnotation(sourceId, serverId, patch)
         .then(() => {
+          const latest = (get().byDoc[key] ?? []).find((x) => x.id === serverId);
+          if (patch.note !== undefined && latest?.note === patch.note) pendingNoteEdits.delete(editKey);
+          if (patch.color !== undefined && latest?.color === patch.color) pendingColorEdits.delete(editKey);
           desktopBridge.window.emitStateSync("notes", sourceId);
         })
         .catch((err) => {
@@ -204,6 +226,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
         });
     };
 
+    pendingCreates.add(tempId);
     void api
       .createSourceAnnotation(sourceId, {
         source_version_id: versionId,
@@ -216,7 +239,8 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
         rects: current.rects ?? null,
       })
       .then((created) => {
-        if (!created?.id) return;
+        if (!created?.id) throw new Error("本地服务未返回标注 ID");
+        pendingCreates.delete(tempId);
 
         // If user deleted the optimistic draft while POST was in flight, delete the created server record cleanly.
         if (deletedDraftIds.has(tempId)) {
@@ -262,6 +286,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
         });
 
         const tempTimerKey = `${key}:${tempId}`;
+        pendingNoteEdits.delete(tempTimerKey);
         const prevTempTimer = noteTimers.get(tempTimerKey);
         if (prevTempTimer) {
           clearTimeout(prevTempTimer.timer);
@@ -296,16 +321,34 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
 
   return {
   byDoc: typeof window !== "undefined" ? loadAll() : {},
+  acceptAnnotation: (saved) => {
+    const item = fromServer(saved);
+    const key = docKey(item.sourceId, item.versionId);
+    documentRevisions.set(key, ++revision);
+    const { byDoc } = get();
+    const next = { ...byDoc, [key]: [item, ...(byDoc[key] ?? []).filter((x) => x.id !== item.id)] };
+    saveAll(next);
+    set({ byDoc: next });
+    desktopBridge.window.emitStateSync("notes", "annotation:" + item.sourceId);
+  },
   syncingDocs: {},
 
   loadFromServer: async (sourceId, versionId) => {
     if (!sourceId || !versionId) return;
     const key = docKey(sourceId, versionId);
+    const startedAt = ++revision;
+    activeDocumentLoads.set(key, startedAt);
     set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: true } }));
     try {
       const remote = await api.sourceAnnotations(sourceId, versionId);
+      if (
+        activeDocumentLoads.get(key) !== startedAt ||
+        latestHydration > startedAt ||
+        changedSince(key, startedAt)
+      ) return;
       if (!Array.isArray(remote)) return;
       const mapped = remote.map(fromServer);
+      documentRevisions.set(key, startedAt);
       set((state) => {
         const existingList = state.byDoc[key] ?? [];
         const existingById = new Map(existingList.map((item) => [item.id, item]));
@@ -336,13 +379,20 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     } catch (err) {
       console.warn("[KnowNexus][annotations] loadFromServer failed", { sourceId, versionId, err });
     } finally {
-      set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: false } }));
+      if (activeDocumentLoads.get(key) === startedAt) {
+        activeDocumentLoads.delete(key);
+        set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: false } }));
+      }
     }
   },
 
   hydrateAllFromServer: async () => {
+    // A full refresh fences older document requests, including documents absent from its reply.
+    const startedAt = ++revision;
+    latestHydration = startedAt;
     try {
       const remote = await api.listAllAnnotations();
+      if (latestHydration !== startedAt) return;
       if (!Array.isArray(remote)) return;
       const mapped = remote.map(fromServer);
       set((state) => {
@@ -351,6 +401,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
 
         for (const item of mapped) {
           const key = docKey(item.sourceId, item.versionId);
+          if (changedSince(key, startedAt)) continue;
           const existingList = state.byDoc[key] ?? [];
           const local = existingList.find((x) => x.id === item.id);
           const timerKey = `${key}:${item.id}`;
@@ -365,8 +416,12 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
           (grouped[key] ??= []).push(protectedItem);
         }
 
-        // Preserve unsynced optimistic local drafts (hl-*) across all documents.
+        // Keep newer document results and unsynced drafts while applying the rest of the snapshot.
         for (const [key, existingList] of Object.entries(state.byDoc)) {
+          if (changedSince(key, startedAt)) {
+            grouped[key] = existingList;
+            continue;
+          }
           const drafts = existingList.filter(
             (item) => (item.synced === false || item.id.startsWith("hl-")) && !remoteIds.has(item.id),
           );
@@ -528,7 +583,15 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     if (cur && cur.synced === false) {
       deletedDraftIds.add(id);
     }
+    get().removeConfirmedAnnotation(sourceId, versionId, id);
+    return true;
+  },
+
+  removeConfirmedAnnotation: (sourceId, versionId, id) => {
+    const key = docKey(sourceId, versionId);
+    documentRevisions.set(key, ++revision);
     const timerKey = `${key}:${id}`;
+    pendingCreates.delete(id);
     pendingNoteEdits.delete(timerKey);
     pendingColorEdits.delete(timerKey);
     const prevTimer = noteTimers.get(timerKey);
@@ -544,7 +607,6 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
       saveAll(next);
       return { byDoc: next };
     });
-    return true;
   },
 
   flushPendingSync: async () => {
@@ -561,7 +623,11 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
 };
 });
 
-registerPendingFlush("annotations", () => useAnnotationStore.getState().flushPendingSync());
+registerPendingFlush(
+  "annotations",
+  () => useAnnotationStore.getState().flushPendingSync(),
+  () => pendingNoteEdits.size === 0 && pendingColorEdits.size === 0 && pendingCreates.size === 0,
+);
 
 export function getAnnotationsForDoc(
   byDoc: Record<string, DocumentAnnotation[]>,

@@ -1,5 +1,10 @@
 import type { Achievement, AppUpdateCheckResult, AskFocus, AskReasoningEffort, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelatedSourceItem, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
 
+import type {
+  GalaxyMergePair, GalaxyMergePreview, GalaxyMergeRecord, GalaxyReviewLink, GalaxyReviewStatus,
+  GalaxySnapshotConcept, GalaxySnapshotPage, GalaxySnapshotSourceEvidence,
+} from "./types";
+
 export const SIDECAR_TOKEN_HEADER = "X-KnowNexus-Token";
 
 let apiRoot = "/api/v1";
@@ -357,7 +362,103 @@ export function createJobResumeRequestId(): string {
     ?? `resume_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
+export type ActionIntent = { thread_id: string; turn_id: string } & (
+  | { action: "save_note"; title: string; content: string }
+  | { action: "save_annotation"; source_id: string; source_version_id: string;
+      quote: string; note: string; start?: number; end?: number }
+  | ({ source_id: string; source_version_id: string; graph_id: string;
+       expected_version: number; cards: { title: string; body: string; color: string; x: number; y: number; width: number }[] }
+      & ({ action: "create_cards" } | { action: "organize_answer"; title: string; content: string; space_id?: string }))
+);
+export type ActionPreview = {
+  id: string; token: string; level: "L2"; title: string; destination: string;
+  changes: { label: string; content: string }[]; expires_at: number;
+};
+export type ActionSpace = { id: string; source_ids: string[] };
+export type ActionOperation = {
+  id: string; title: string; destination: string; summary: string; turn_id: string;
+  action: ActionIntent["action"]; created_at: number; undone_at: number | null;
+  graph_id: string | null; note_id: string | null; annotation_id: string | null;
+  source_id: string | null; source_version_id: string | null; space_id: string | null;
+};
+export type UndoResult = {
+  operation: ActionOperation; board: WorkspaceBoardOverlayRecord | null; space: ActionSpace | null;
+};
+export type ActionResult = { operation: ActionOperation } & (
+  | { action: "save_note"; record: WorkspaceStandaloneNoteRecord }
+  | { action: "save_annotation"; record: SourceAnnotation }
+  | { action: "create_cards"; record: WorkspaceBoardOverlayRecord }
+  | { action: "organize_answer"; record: {
+      note: WorkspaceStandaloneNoteRecord; board: WorkspaceBoardOverlayRecord; space: ActionSpace | null;
+    } }
+);
+
+export type OrganizationItem = {
+  id: string;
+  kind: "title" | "space" | "link" | "duplicate" | "concept";
+  label: string;
+  subject: string;
+  before: string;
+  after: string;
+  reason: string;
+  actionable: boolean;
+  source_id: string | null;
+  version_id: string | null;
+  other_id: string | null;
+  other_version_id: string | null;
+  concept_id?: string;
+};
+export type OrganizationBatch = {
+  id: string;
+  created_at: number;
+  undone_at: number | null;
+  items: OrganizationItem[];
+};
+type OrganizationScan = {
+  items: OrganizationItem[];
+  history: OrganizationBatch[];
+  processed: number;
+  more: boolean;
+};
+
+// A lost write response must never cause a second POST. Keep known rejections
+// distinct from a commit whose receipt can only be checked by reading history.
+async function actionWrite<T extends { id: string } | { operation: ActionOperation }>(
+  path: string, body: object, receipt: "id" | "operation", expectedId?: string,
+): Promise<T> {
+  try {
+    const result = await request<T>(path, { method: "POST", body: JSON.stringify(body) });
+    const id = receipt === "operation"
+      ? result && "operation" in result && result.operation?.id
+      : result && "id" in result && result.id;
+    if (typeof id === "string" && id && (!expectedId || expectedId === id)) return result;
+  } catch (error) {
+    if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500) throw error;
+  }
+  throw new MutationOutcomeUnknownError("操作结果未确认，请核对记录，勿重复提交。");
+}
+
 export const api = {
+  organizationScan: (signal: AbortSignal) =>
+    request<OrganizationScan>("/ai/actions/organization/scan", { method: "POST", body: "{}", signal }),
+  organizationApply: (ids: string[]) =>
+    actionWrite<OrganizationBatch>("/ai/actions/organization/apply", { ids, confirmed: true }, "id"),
+  organizationDismiss: (id: string) =>
+    actionWrite<{ id: string }>("/ai/actions/organization/dismiss", { id }, "id", id),
+  organizationUndo: (id: string) =>
+    actionWrite<OrganizationBatch>("/ai/actions/organization/undo", { id, confirmed: true }, "id", id),
+  actionHistory: (threadId: string) =>
+    request<ActionOperation[]>(`/ai/actions/history?thread_id=${encodeURIComponent(threadId)}`),
+  undoAction: (id: string, thread_id: string) =>
+    actionWrite<UndoResult>(`/ai/actions/${encodeURIComponent(id)}/undo`, { thread_id, confirmed: true }, "operation", id),
+  previewAction: (intent: ActionIntent) =>
+    request<ActionPreview>("/ai/actions/preview", { method: "POST", body: JSON.stringify(intent) }),
+  cancelAction: (id: string, thread_id: string, token: string) =>
+    request<{ cancelled: true }>(`/ai/actions/${encodeURIComponent(id)}/cancel`, {
+      method: "POST", body: JSON.stringify({ thread_id, token }),
+    }),
+  confirmAction: (id: string, thread_id: string, token: string) =>
+    actionWrite<ActionResult>(`/ai/actions/${encodeURIComponent(id)}/confirm`, { thread_id, token, confirmed: true }, "operation"),
   conceptAlignmentReviews: (options: { limit?: number; afterId?: string; graphId?: string; state?: ConceptAlignmentReviewState } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     query.set("limit", String(Math.max(1, Math.min(50, options.limit ?? 50))));
@@ -578,6 +679,42 @@ export const api = {
       { method: "DELETE" },
     ),
   galaxy: (signal?: AbortSignal) => request<GalaxyData>("/galaxy", { signal }),
+  galaxyReviews: (id: string, snapshot: string, status: GalaxyReviewStatus | "all", offset: number, signal: AbortSignal) =>
+    request<{ items: GalaxyReviewLink[]; total: number }>(
+      `/galaxy/concepts/${encodeURIComponent(id)}/reviews?${new URLSearchParams({
+        snapshot_token: snapshot, status, offset: String(offset), limit: "10",
+      })}`, { signal }),
+  galaxyEvidence: (id: string, snapshot: string, signal: AbortSignal) =>
+    request<GalaxySnapshotSourceEvidence>(
+      `/galaxy/links/${encodeURIComponent(id)}/source-evidence?${new URLSearchParams({ snapshot_token: snapshot })}`,
+      { signal }),
+  reviewGalaxyLink: (edge: GalaxyReviewLink, conceptId: string, snapshot: string, status: GalaxyReviewStatus) =>
+    requestConceptAlignmentReview<{ id: string; status: GalaxyReviewStatus }>(
+      `/galaxy/links/${encodeURIComponent(edge.id)}/review`, {
+        method: "PATCH", signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS), body: JSON.stringify({
+          snapshot_token: snapshot, concept_id: conceptId, expected_status: edge.status, status,
+        }),
+      }),
+  galaxyMergeCandidates: (snapshot: string, query: string, cursor: string | null, signal: AbortSignal) =>
+    request<GalaxySnapshotPage<GalaxySnapshotConcept>>(
+      `/galaxy/search?${new URLSearchParams({ snapshot_token: snapshot, query, limit: "8", ...(cursor ? { cursor } : {}) })}`,
+      { signal }),
+  galaxyMergePreview: (pair: GalaxyMergePair, signal: AbortSignal) =>
+    requestConceptAlignmentReview<GalaxyMergePreview>("/concepts/merge/preview", {
+      method: "POST", body: JSON.stringify(pair), signal: AbortSignal.any([signal, AbortSignal.timeout(API_REQUEST_TIMEOUT_MS)]),
+    }),
+  galaxyMerge: (pair: GalaxyMergePair, token: string) =>
+    requestConceptAlignmentReview<Pick<GalaxyMergeRecord, "merge_id" | "state">>("/concepts/merge", {
+      method: "POST", body: JSON.stringify({ ...pair, preview_token: token }), signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
+    }),
+  galaxyMerges: (id: string, snapshot: string, offset: number, signal: AbortSignal) =>
+    request<{ items: GalaxyMergeRecord[]; has_more: boolean }>(
+      `/galaxy/concepts/${encodeURIComponent(id)}/merges?${new URLSearchParams({
+        snapshot_token: snapshot, offset: String(offset), limit: "10",
+      })}`, { signal }),
+  undoGalaxyMerge: (mergeId: string) =>
+    requestConceptAlignmentReview<Pick<GalaxyMergeRecord, "merge_id" | "state">>(
+      `/concepts/merges/${encodeURIComponent(mergeId)}/undo`, { method: "POST", signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS) }),
   galaxySnapshotTransport,
   galaxyDomainRefresh: (timeoutSeconds = 180, signal?: AbortSignal) => {
     const clampedSec = Math.max(1, Math.min(1800, Math.floor(timeoutSeconds)));
@@ -763,11 +900,15 @@ export const api = {
     request<{ deleted: boolean; id: string }>(`/workspace/spaces/${encodeURIComponent(spaceId)}`, {
       method: "DELETE",
     }),
-  workspaceReplaceSpaceItems: (spaceId: string, items: WorkspaceSpaceItem[]) =>
-    request<WorkspaceSpaceRecord>(`/workspace/spaces/${encodeURIComponent(spaceId)}/items`, {
+  workspaceReplaceSpaceItems: (
+    spaceId: string, items: WorkspaceSpaceItem[], sourceDelta?: "add" | "remove",
+  ) => {
+    const suffix = sourceDelta ? `?sources_only=true&source_delta=${sourceDelta}` : "";
+    return request<WorkspaceSpaceRecord>(`/workspace/spaces/${encodeURIComponent(spaceId)}/items${suffix}`, {
       method: "PUT",
       body: JSON.stringify({ items }),
-    }),
+    });
+  },
   workspaceReorderSpaces: (spaceIds: string[]) =>
     request<{ spaces: WorkspaceSpaceRecord[] }>("/workspace/spaces/order", {
       method: "PUT",
@@ -787,6 +928,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+  workspaceGetNote: (noteId: string) =>
+    request<WorkspaceStandaloneNoteRecord>(`/workspace/notes/${encodeURIComponent(noteId)}`),
   workspaceUpdateNote: (
     noteId: string,
     patch: {
@@ -795,6 +938,7 @@ export const api = {
       color?: SourceAnnotationColor;
       tags?: string[];
       pinned?: boolean;
+      expected?: Partial<Pick<WorkspaceStandaloneNoteRecord, "title" | "content" | "color" | "tags" | "pinned">>;
     },
   ) =>
     request<WorkspaceStandaloneNoteRecord>(`/workspace/notes/${encodeURIComponent(noteId)}`, {

@@ -24,14 +24,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import {
-  GlobalWorkerOptions,
-  TextLayer,
-  getDocument,
-  type PDFDocumentLoadingTask,
-  type PDFDocumentProxy,
-  type RenderTask,
+import type {
+  PDFDocumentLoadingTask,
+  PDFDocumentProxy,
+  RenderTask,
+  TextLayer as PdfTextLayer,
 } from "pdfjs-dist";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?worker&url";
 import { api } from "../../../api";
 import { LiquidGlassDock } from "../../components/tactile";
 import { Button } from "../../components/ui/Button";
@@ -68,19 +67,25 @@ import {
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/pdf-viewer.css";
 
-let workerInitialized = false;
+type PdfjsModule = typeof import("pdfjs-dist");
+type PdfTextLayerCtor = PdfjsModule["TextLayer"];
 
-function ensurePdfWorker(): void {
-  if (workerInitialized) return;
-  workerInitialized = true;
-  try {
-    GlobalWorkerOptions.workerPort = new Worker(
-      new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url),
-      { type: "module" },
-    );
-  } catch {
-    // Fallback gracefully if worker creation fails in restricted environments.
+let pdfjsModulePromise: Promise<PdfjsModule> | null = null;
+
+function loadPdfjs(): Promise<PdfjsModule> {
+  if (!pdfjsModulePromise) {
+    pdfjsModulePromise = import("pdfjs-dist").catch((err) => {
+      pdfjsModulePromise = null;
+      throw err;
+    });
   }
+  return pdfjsModulePromise;
+}
+
+function ensurePdfWorker(workerOptions: PdfjsModule["GlobalWorkerOptions"]): void {
+  // A shared workerPort may still be tearing down when the next document
+  // opens. Give PDF.js the local URL so it owns each document's worker.
+  workerOptions.workerSrc = pdfWorkerUrl;
 }
 
 const PDF_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5] as const;
@@ -178,6 +183,7 @@ type PendingDraftAnnotation = {
 
 type PdfPageCardProps = {
   pdfDoc: PDFDocumentProxy;
+  textLayerCtor: PdfTextLayerCtor | null;
   pageNumber: number;
   scale: number;
   rotation: PdfRotation;
@@ -193,6 +199,7 @@ type PdfPageCardProps = {
 
 function PdfPageCard({
   pdfDoc,
+  textLayerCtor,
   pageNumber,
   scale,
   rotation,
@@ -240,7 +247,7 @@ function PdfPageCard({
     if (!shouldRender) return;
     let cancelled = false;
     let renderTask: RenderTask | null = null;
-    let textLayerInstance: TextLayer | null = null;
+    let textLayerInstance: PdfTextLayer | null = null;
 
     void pdfDoc
       .getPage(pageNumber)
@@ -299,8 +306,8 @@ function PdfPageCard({
             return acc + str.length;
           }, 0);
           onTextLayerStats(pageNumber, totalChars > 0);
-          if (totalChars > 0) {
-            textLayerInstance = new TextLayer({
+          if (totalChars > 0 && textLayerCtor) {
+            textLayerInstance = new textLayerCtor({
               textContentSource: textContent,
               container: textContainer,
               viewport,
@@ -318,7 +325,7 @@ function PdfPageCard({
       renderTask?.cancel();
       textLayerInstance?.cancel();
     };
-  }, [pdfDoc, pageNumber, scale, rotation, shouldRender, onTextLayerStats]);
+  }, [pdfDoc, textLayerCtor, pageNumber, scale, rotation, shouldRender, onTextLayerStats]);
 
   const handleTextMouseUp = () => {
     if (toolMode !== "text") return;
@@ -505,6 +512,7 @@ export function PdfOriginalViewer({
 
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [textLayerCtor, setTextLayerCtor] = useState<PdfTextLayerCtor | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [visibleRange, setVisibleRange] = useState<{ min: number; max: number }>({ min: 1, max: 3 });
@@ -542,15 +550,36 @@ export function PdfOriginalViewer({
   const wheelCooldownUntilRef = useRef(0);
   const pendingZoomScrollRatioRef = useRef<number | null>(null);
 
+  // The observer includes 200 px of prefetch space. Only the actual viewport
+  // determines which page belongs in the toolbar and the reading bookmark.
+  const syncReadingPage = useCallback(() => {
+    const stage = stageRef.current;
+    if (!stage || restoringPageRef.current) return;
+    const viewport = stage.getBoundingClientRect();
+    let largest = 0;
+    let selected = 0;
+    for (const page of visiblePagesRef.current) {
+      const rect = pageElsRef.current.get(page)?.getBoundingClientRect();
+      if (!rect) continue;
+      const overlap = Math.min(rect.bottom, viewport.bottom) - Math.max(rect.top, viewport.top);
+      if (overlap > largest) {
+        largest = overlap;
+        selected = page;
+      }
+    }
+    if (selected) setCurrentPage(selected);
+  }, []);
+
   const handleStageScroll = useCallback(() => {
     const stage = stageRef.current;
     if (!stage) return;
+    syncReadingPage();
     const next = stage.scrollTop > 8;
     if (next !== stageScrolledRef.current) {
       stageScrolledRef.current = next;
       onScrolledChange?.(next);
     }
-  }, [onScrolledChange]);
+  }, [onScrolledChange, syncReadingPage]);
 
   useEffect(() => {
     stageScrolledRef.current = false;
@@ -739,10 +768,10 @@ export function PdfOriginalViewer({
         setBlobUrl(objectUrl);
 
         try {
-          ensurePdfWorker();
-          const buf = await pdfBlob.arrayBuffer();
+          const [pdfjs, buf] = await Promise.all([loadPdfjs(), pdfBlob.arrayBuffer()]);
           if (!alive) return;
-          loadingTask = getDocument({
+          ensurePdfWorker(pdfjs.GlobalWorkerOptions);
+          loadingTask = pdfjs.getDocument({
             data: new Uint8Array(buf),
             useSystemFonts: true,
           });
@@ -754,6 +783,7 @@ export function PdfOriginalViewer({
           const savedPage = readSavedPdfPage(sourceId, versionId);
           const initialPage =
             savedPage && savedPage >= 1 && savedPage <= loadedDoc.numPages ? savedPage : 1;
+          setTextLayerCtor(() => pdfjs.TextLayer);
           setPdfDoc(loadedDoc);
           setNumPages(loadedDoc.numPages);
           setCurrentPage(initialPage);
@@ -790,6 +820,7 @@ export function PdfOriginalViewer({
   useEffect(() => {
     const root = stageRef.current;
     if (!root || numPages === 0 || forceIframe || fallbackReason) return;
+    visiblePagesRef.current.clear();
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -804,7 +835,7 @@ export function PdfOriginalViewer({
           const pages = Array.from(visiblePagesRef.current).sort((a, b) => a - b);
           const minVis = pages[0];
           const maxVis = pages[pages.length - 1];
-          setCurrentPage(minVis);
+          syncReadingPage();
           setVisibleRange({
             min: Math.max(1, minVis - 1),
             max: Math.min(numPages, maxVis + 1),
@@ -818,17 +849,16 @@ export function PdfOriginalViewer({
       observer.observe(el);
     }
     return () => observer.disconnect();
-  }, [numPages, forceIframe, fallbackReason]);
+  }, [numPages, forceIframe, fallbackReason, loading, syncReadingPage]);
 
   // Restore saved per-source PDF page scroll position cleanly once pages mount.
   useEffect(() => {
-    if (numPages <= 0 || forceIframe || fallbackReason) return;
-    if (restoredPageKeyRef.current === docKey) return;
+    if (loading || numPages <= 0 || forceIframe || fallbackReason) return;
+    if (!jumpToPageSignal && restoredPageKeyRef.current === docKey) return;
     restoredPageKeyRef.current = docKey;
 
-    if (jumpToPageSignal?.page) return;
-    const savedPage = readSavedPdfPage(sourceId, versionId);
-    if (!savedPage || savedPage <= 1 || savedPage > numPages) return;
+    const savedPage = jumpToPageSignal?.page ?? readSavedPdfPage(sourceId, versionId);
+    if (!savedPage || savedPage > numPages || (savedPage === 1 && !jumpToPageSignal)) return;
 
     restoringPageRef.current = true;
     setCurrentPage(savedPage);
@@ -844,11 +874,10 @@ export function PdfOriginalViewer({
       target.scrollIntoView({ block: "start", behavior: "auto" });
     };
 
+    let f2 = 0;
     const f1 = window.requestAnimationFrame(() => {
       alignSavedPage();
-      window.requestAnimationFrame(() => {
-        alignSavedPage();
-      });
+      f2 = window.requestAnimationFrame(alignSavedPage);
     });
     const releaseTimer = window.setTimeout(() => {
       alignSavedPage();
@@ -857,10 +886,11 @@ export function PdfOriginalViewer({
 
     return () => {
       window.cancelAnimationFrame(f1);
+      window.cancelAnimationFrame(f2);
       window.clearTimeout(releaseTimer);
       restoringPageRef.current = false;
     };
-  }, [docKey, sourceId, versionId, numPages, forceIframe, fallbackReason, jumpToPageSignal]);
+  }, [docKey, sourceId, versionId, numPages, forceIframe, fallbackReason, jumpToPageSignal, loading]);
 
   // Debounce persist exact per-source PDF page number whenever currentPage changes after restore.
   useEffect(() => {
@@ -905,11 +935,6 @@ export function PdfOriginalViewer({
     },
     [numPages],
   );
-
-  useEffect(() => {
-    if (!jumpToPageSignal?.page || numPages <= 0) return;
-    scrollToPage(jumpToPageSignal.page);
-  }, [jumpToPageSignal, numPages, scrollToPage]);
 
   const handleFitWidth = useCallback(() => {
     if (!pdfDoc) return;
@@ -1048,7 +1073,8 @@ export function PdfOriginalViewer({
 
   return (
     <TooltipProvider>
-      <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden"
+        data-reader-pdf-page={numPages && !forceIframe && !fallbackReason ? currentPage : undefined}>
       {/* Scanned PDF Notice */}
       {isLikelyScanned ? (
         <div className="px-4 py-2 bg-[var(--warn-soft)] border-b border-[var(--border-default)] flex items-center justify-between gap-3 text-xs text-[var(--ink-primary)] shrink-0">
@@ -1070,6 +1096,7 @@ export function PdfOriginalViewer({
             <PdfPageCard
               key={pageNumber}
               pdfDoc={pdfDoc}
+              textLayerCtor={textLayerCtor}
               pageNumber={pageNumber}
               scale={scale}
               rotation={rotation}

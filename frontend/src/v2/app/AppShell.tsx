@@ -10,7 +10,8 @@ import {
   type ReactNode,
 } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
-import { BarChart3, Minimize2, PanelLeft, Plus, Search, Settings } from "lucide-react";
+import { ArrowLeft, BarChart3, Minimize2, PanelLeft, Plus, Search, Settings } from "lucide-react";
+import { originHref, type ReadingOrigin } from "../lib/readerViews";
 import { AppMenuBar } from "../components/desktop/AppMenuBar";
 import { DesktopContextMenu } from "../components/desktop/DesktopContextMenu";
 import { PageHeaderRegistrationContext } from "../components/desktop/DesktopPageHeader";
@@ -27,7 +28,7 @@ import {
   isMacPlatform,
   isTauriDesktop,
 } from "../lib/desktopBridge";
-import { flushAllPendingWrites } from "../lib/flushRegistry";
+import { createPrepareCloseHandler, flushAllPendingWrites } from "../lib/flushRegistry";
 import { useLibraryOverviewQuery } from "../api/queries";
 import { LAST_ROUTE_KEY, shouldPersistLastRoute } from "../lib/lastRoute";
 import { useUiStore } from "../stores/uiStore";
@@ -137,6 +138,7 @@ export function AppShell({
 
   const location = useLocation();
   const navigate = useNavigate();
+  const origin = (location.state as { readerOrigin?: ReadingOrigin } | null)?.readerOrigin;
 
   const [windowDragging, setWindowDragging] = useState(false);
   const [pageHeaderCount, setPageHeaderCount] = useState(0);
@@ -190,18 +192,12 @@ export function AppShell({
   }, [hydrateCloseAction]);
 
   useEffect(() => {
-    let flushing = false;
-    const unlistenClose = desktopBridge.window.onPrepareClose((ev) => {
-      if (flushing) return;
-      flushing = true;
-      void (async () => {
-        try {
-          await flushAllPendingWrites(1800);
-        } finally {
-          await desktopBridge.window.confirmCloseReady(ev.label);
-        }
-      })();
-    });
+    const unlistenClose = desktopBridge.window.onPrepareClose(
+      createPrepareCloseHandler(
+        async () => (await flushAllPendingWrites(1800)).ok,
+        desktopBridge.window.confirmCloseReady,
+      ),
+    );
 
     const onWebExit = () => {
       void flushAllPendingWrites(1200);
@@ -449,6 +445,22 @@ export function AppShell({
           <TaskTray />
 
           <main className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
+            {origin ? (
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 self-start shrink-0 mx-4 mt-1 px-2 h-7 rounded-lg text-xs text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+                onClick={() => {
+                  if (document.querySelector("[data-reader-editing]")) {
+                    useUiStore.getState().pushToast({ kind: "info", title: "请先保存或取消正文编辑，再返回" });
+                    return;
+                  }
+                  navigate(originHref(origin), { replace: true, state: { restoreReader: origin } });
+                }}
+              >
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                {origin.left ? "返回原阅读位置" : "返回原问答"}
+              </button>
+            ) : null}
             <PageHeaderRegistrationContext.Provider value={registerPageHeader}>
               {children}
             </PageHeaderRegistrationContext.Provider>

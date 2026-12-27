@@ -63,15 +63,18 @@ from app.graph import nodes as graph_nodes
 from app.memory import repository
 from app.memory.database import get_connection, init_db
 from app.memory.embeddings import embed_text
+from app.memory.repos import concept_merge_repo
 from app.memory.repos.concept_repo import (
     ALIGNMENT_POLICY_VERSION,
     GeneratedAlignmentConflict,
+    concept_representation_sha256,
     ensure_generated_alignment,
     ensure_pending_alignment,
     get_generated_alignment_state,
 )
 from app.services import concept_alignment as alignment_service
 from app.services.concept_alignment import align_graph_nodes
+from app.services.concept_embeddings import ConceptVector
 from app.web.server import app
 
 dotenv.load_dotenv = _original_load_dotenv
@@ -80,6 +83,9 @@ for _key, _value in _import_env_before.items():
         os.environ.pop(_key, None)
     else:
         os.environ[_key] = _value
+
+
+_TEST_SPACE_ID = "concept-space/v1/verified/" + "a" * 64
 
 
 class ConceptAlignmentSafetyTest(unittest.TestCase):
@@ -655,14 +661,46 @@ class ConceptAlignmentSafetyTest(unittest.TestCase):
             embedding=vector,
         )
         graph_id = self._new_graph("不可信向量空间", "")
-        node_id = repository.add_node(graph_id, label, note=note)
+        repository.add_node(graph_id, label, note=note)
 
         result = align_graph_nodes(graph_id, propose_links=False).to_dict()
 
-        pending = self._assert_pending(result, {unrelated_id})
+        self.assertEqual(result["pending_count"], 0)
+        self.assertEqual(result["aligned_mentions"], 1)
+        bound_id = repository.get_nodes(graph_id)[0]["concept_id"]
+        self.assertIsNotNone(bound_id)
+        self.assertNotEqual(bound_id, unrelated_id)
+        self.assertEqual(repository.get_concept(bound_id)["canonical_label"], label)
+        self.assertEqual(repository.get_concept(unrelated_id)["mention_count"], 1)
+
+    def test_compatible_high_similarity_requires_identity_review(self):
+        label = "Gradient algorithm mention"
+        note = "A synthetic description with a matching semantic vector."
+        candidate_label = "Different canonical title"
+        vector = [1.0, 0.0]
+        candidate_id = repository.create_concept(
+            candidate_label,
+            summary=note,
+            embedding=vector,
+            embedding_space=_TEST_SPACE_ID,
+            embedding_text_sha256=concept_representation_sha256(candidate_label, note),
+        )
+        graph_id = self._new_graph("同空间向量待确认")
+        node_id = repository.add_node(graph_id, label, note=note)
+        mention_vector = ConceptVector(
+            vector,
+            space_id=_TEST_SPACE_ID,
+            representation_sha256=concept_representation_sha256(label, note),
+        )
+
+        with patch.object(alignment_service, "encode_concept_representations", return_value=[mention_vector]):
+            result = align_graph_nodes(graph_id, propose_links=False).to_dict()
+
+        pending = self._assert_pending(result, {candidate_id})
+        self.assertEqual(pending["reason"], "pending_unverified_vector_candidates")
         self.assertTrue(pending["review_id"])
         self.assertIsNone(repository.get_nodes(graph_id)[0]["concept_id"])
-        self.assertEqual(repository.get_concept(unrelated_id)["mention_count"], 1)
+        self.assertEqual(repository.get_concept(candidate_id)["mention_count"], 1)
         self.assertEqual(
             self._count(
                 "generation_alignment_mentions",
@@ -882,7 +920,15 @@ class ConceptAlignmentSafetyTest(unittest.TestCase):
         repository.update_node(node_a, concept_id=concept_a)
         repository.update_node(node_b, concept_id=concept_b)
 
-        result = align_graph_nodes(graph_a)
+        def encode(canonical_label: str, summary: str | None) -> ConceptVector:
+            return ConceptVector(
+                [1.0, 0.0],
+                space_id=_TEST_SPACE_ID,
+                representation_sha256=concept_representation_sha256(canonical_label, summary),
+            )
+
+        with patch.object(alignment_service, "encode_concept_representation", side_effect=encode):
+            result = align_graph_nodes(graph_a)
 
         self.assertEqual(result.aligned, 1)
         self.assertEqual(len(result.new_links), 1)
@@ -1082,7 +1128,15 @@ class ConceptAlignmentSafetyTest(unittest.TestCase):
         self.assertEqual(self._count("concept_merges"), merge_count)
 
     def test_undo_conflict_does_not_overwrite_post_merge_changes(self):
-        scenarios = ("winner_summary", "winner_alias", "winner_link", "loser_canonical_reused")
+        scenarios = ("winner_summary", "winner_alias", "winner_link", "legacy_loser_canonical_reused")
+
+        original_capture = concept_merge_repo._capture_before
+
+        def capture_without_identity_policy(conn, winner_id, loser_id):
+            snapshot = original_capture(conn, winner_id, loser_id)
+            snapshot.pop("identity_policy", None)
+            return snapshot
+
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
                 winner_id = repository.create_concept(
@@ -1090,8 +1144,15 @@ class ConceptAlignmentSafetyTest(unittest.TestCase):
                 )
                 loser_label = f"Undo conflict loser {scenario}"
                 loser_id = repository.create_concept(loser_label, summary="loser definition")
-                token = self._preview_merge(winner_id, loser_id)
-                merge_id = self._apply_merge(winner_id, loser_id, token)
+                if scenario == "legacy_loser_canonical_reused":
+                    with patch.object(
+                        concept_merge_repo, "_capture_before", side_effect=capture_without_identity_policy,
+                    ):
+                        token = self._preview_merge(winner_id, loser_id)
+                        merge_id = self._apply_merge(winner_id, loser_id, token)
+                else:
+                    token = self._preview_merge(winner_id, loser_id)
+                    merge_id = self._apply_merge(winner_id, loser_id, token)
 
                 if scenario == "winner_summary":
                     repository.update_concept(winner_id, summary="edited after merge")
@@ -1111,7 +1172,9 @@ class ConceptAlignmentSafetyTest(unittest.TestCase):
                         status="confirmed",
                     )
                 else:
-                    repository.create_concept(loser_label, summary="replacement after merge")
+                    repository.create_concept(
+                        loser_label, summary="replacement after merge", distinct_meaning=True,
+                    )
 
                 after_edit = self._business_snapshot()
                 merge_state = self._rows(
@@ -1132,7 +1195,7 @@ class ConceptAlignmentSafetyTest(unittest.TestCase):
                 self.assertIsNone(repository.get_concept(loser_id))
                 if scenario == "winner_summary":
                     self.assertEqual(repository.get_concept(winner_id)["summary"], "edited after merge")
-                if scenario == "loser_canonical_reused":
+                if scenario == "legacy_loser_canonical_reused":
                     self.assertTrue(any(
                         item["canonical_label"] == loser_label
                         for item in repository.list_concepts()

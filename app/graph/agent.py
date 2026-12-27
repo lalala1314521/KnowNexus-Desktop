@@ -8,6 +8,7 @@
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from app.config import config
+from app.services.action_policy import Level, permission
 from app.graph.state import AgentState
 from app.logging_config import get_logger
 from app.memory.repository import get_graph
@@ -74,6 +75,39 @@ def prepare_conversation_node(state: AgentState) -> dict:
     return updates
 
 
+def _web_requested(state: AgentState) -> bool:
+    return (state.get("web_search_enabled") is True and not state.get("intermediate_steps")
+            and state.get("action") in ("generate_graph", "chat"))
+
+
+def _web_query(state: AgentState) -> str:
+    content = state.get("user_input") or ""
+    if state.get("selected_chapters"):
+        from app.services.chunking import detect_chapters
+
+        content = detect_chapters(content)[state["selected_chapters"][0]]["text"]
+    return content[:200]
+
+
+def _authorized_args(state: AgentState, name: str, args: dict, single: bool) -> dict | None:
+    level = permission(name)
+    if level == Level.READ:
+        return args
+    if level != Level.SCOPED or not single:
+        return None
+    if name == "tool_web_search" and _web_requested(state):
+        query = _web_query(state)
+        return {"query": query} if args == {"query": query} else None
+    content = state.get("user_input") or ""
+    fmt = state.get("output_format") or "both"
+    if (name == "tool_generate_graph" and state.get("action") == "generate_graph"
+            and not state.get("current_graph_id") and content.strip()
+            and all(step.get("tool") == "tool_web_search" for step in state.get("intermediate_steps") or [])
+            and args in ({"content": content}, {"content": content, "output_format": fmt})):
+        return {"content": content, "output_format": fmt}
+    return None
+
+
 def agent_node(state: AgentState) -> dict:
     """ReAct 思考节点：LLM 结合工具描述决定下一步行动。"""
     # 循环上限守卫：超过最大工具调用次数则强制结束
@@ -85,16 +119,8 @@ def agent_node(state: AgentState) -> dict:
 
     user_input = state.get("user_input") or ""
 
-    # 用户开启联网搜索：首个决策确定性触发 tool_web_search，保证搜索一定发生。
-    # 无论 router 判为生成还是问答，只要勾选即触发（文件/URL 走确定性 web_search_node）。
-    if (state.get("web_search_enabled")
-            and not state.get("intermediate_steps")
-            and state.get("action") in ("generate_graph", "chat")):
-        if state.get("selected_chapters"):
-            from app.services.chunking import detect_chapters
-
-            chapters = detect_chapters(user_input)
-            user_input = chapters[state["selected_chapters"][0]]["text"]
+    if _web_requested(state):
+        user_input = _web_query(state)
         logger.info("web search forced by toggle")
         return {
             "messages": [AIMessage(content="", tool_calls=[{
@@ -106,14 +132,9 @@ def agent_node(state: AgentState) -> dict:
             "thought": "用户已开启联网搜索，先补充与主题相关的背景信息。",
         }
 
-    # 确定性快捷路径：显式脉络生成（action == "generate_graph"）或大内容直接进入生成管线，
-    # 既避免把超大正文塞进 Agent 上下文，也省去一次多余的工具决策 LLM 调用。
     prior_steps = list(state.get("intermediate_steps") or [])
     prior_generate = [s for s in prior_steps if s.get("tool") == "tool_generate_graph"]
-    is_direct_generate = (
-        state.get("action") == "generate_graph"
-        or (len(user_input) > config.SINGLE_LLM_CHUNK_LIMIT and state.get("action") != "chat")
-    )
+    is_direct_generate = state.get("action") == "generate_graph"
     if not state.get("current_graph_id") and is_direct_generate and user_input.strip():
         if prior_generate:
             last_obs = str(prior_generate[-1].get("observation") or "脉络图生成失败").strip()
@@ -158,7 +179,8 @@ def agent_node(state: AgentState) -> dict:
     # 使用设置中心当前激活的模型配置（不再硬编码读取 .env 的 DEEPSEEK_API_KEY）
     try:
         llm = get_llm()
-        bound = llm.bind_tools(ALL_TOOLS) if hasattr(llm, "bind_tools") else llm
+        reads = [t for t in ALL_TOOLS if permission(t.name) == Level.READ]
+        bound = llm.bind_tools(reads) if hasattr(llm, "bind_tools") else llm
         response = invoke_safe(bound, messages, context="react_agent")
     except Exception as exc:
         logger.exception("Agent LLM 调用失败: %s", exc)
@@ -220,11 +242,13 @@ def tools_node(state: AgentState) -> dict:
 
     for tc in last.tool_calls:
         name = tc.get("name") or tc["name"]
-        args = dict(tc.get("args") or {})
+        args = _authorized_args(state, name, tc.get("args") or {}, len(last.tool_calls) == 1)
         fn = tool_map.get(name)
-        if fn is None:
-            observation = f"未知工具: {name}"
-            logger.warning("Agent 调用了未知工具 %s", name)
+        if args is None or fn is None:
+            observation = "未获授权，未执行该操作。请使用工作区的对应入口。"
+            args = {}
+            logger.warning("Agent 拒绝未授权工具 %s", name)
+            fn = None
         else:
             if name == "tool_generate_graph":
                 args.setdefault("learning_goal", state.get("learning_goal") or "理解主线")
@@ -253,10 +277,10 @@ def tools_node(state: AgentState) -> dict:
             "tool_input": args,
             "observation": observation[:2000],
         })
-        if name == "tool_web_search":
+        if fn is not None and name == "tool_web_search":
             supplementary = observation
             updates["supplementary_info"] = supplementary
-        if name in _GRAPH_CREATING_TOOLS:
+        if fn is not None and name in _GRAPH_CREATING_TOOLS:
             graph_updates.update(_extract_graph_updates(observation, name))
 
     logger.info(

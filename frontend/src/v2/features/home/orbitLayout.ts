@@ -8,14 +8,45 @@ export type OrbitBounds = {
 };
 
 export const ORBIT_SIZE = {
-  source: { width: 100, height: 120 },
-  note: { width: 112, height: 80 },
+  source: { width: 114, height: 130 },
+  note: { width: 126, height: 90 },
 };
 
 export function orbitTilt(id: string) {
   let hash = 2166136261;
   for (const char of id) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
   return (hash & 1 ? 1 : -1) * (2 + ((hash >>> 8) % 81) / 10);
+}
+
+/**
+ * Concave radial funnel orientation: tilts every card inward into the center
+ * vanishing point (top-left \, top-right /, bottom-left /, bottom-right \)
+ * so the ring forms a recessed amphitheater rather than bulging outward.
+ */
+export function radialOrbitTilt(dx: number, dy: number): number {
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-4) return 0;
+  const ux = dx / len;
+  const uy = dy / len;
+  const angle = ux * uy * 30;
+  return (Math.round(angle * 10) / 10) || 0;
+}
+
+/**
+ * Subtle 3D concave banking toward the center vanishing point so outer cards
+ * face slightly inward like a recessed gallery wall.
+ */
+export function radialOrbitBank(dx: number, dy: number, depth: number): { rx: number; ry: number } {
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-4) return { rx: 0, ry: 0 };
+  const ux = dx / len;
+  const uy = dy / len;
+  const strength = 5 + 9 * depth;
+  // Left cards (ux < 0) bank positive rotateY (right edge recedes into center);
+  // Top cards (uy < 0) bank negative rotateX (bottom edge recedes into center).
+  const ry = (Math.round(-ux * strength * 10) / 10) || 0;
+  const rx = (Math.round(uy * strength * 0.85 * 10) / 10) || 0;
+  return { rx, ry };
 }
 
 // Bounds cover both formats at 1.08 focus scale, 10° tilt, lift, drift and parallax.

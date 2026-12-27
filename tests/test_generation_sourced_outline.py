@@ -71,6 +71,29 @@ class ProductionOutlineTests(unittest.TestCase):
         self.assertEqual(result["long_text_report"]["extraction_recovery"]["truncated"], [0])
         self.assertEqual(result["knowledge_contract"]["key_points"][0]["origin"], "extract")
 
+    def test_entirely_truncated_selected_chapter_cannot_publish_parent_or_cache(self):
+        body = "# 第一章\n雨水回收系统收集屋顶径流。\n# 第二章\n沉降池去除泥沙。"
+        with patch.object(longtext, "invoke_structured", side_effect=OutputTruncated("length")), \
+                patch.object(longtext, "_embed_chunks", return_value={"semantic_available": False, "backend": "off"}), \
+                patch.object(graph, "save_generated_graph") as save, \
+                patch.object(graph.generation_cache_repo, "put_entry") as put:
+            result = graph.generate_and_save_graph(body, llm=model(), selected_chapters=[1])
+        self.assertTrue(result.get("error"))
+        self.assertEqual(len(result["long_text_report"]["incomplete_chapters"]), 1)
+        save.assert_not_called()
+        put.assert_not_called()
+
+    def test_broken_citation_still_allows_marked_extractive_recovery(self):
+        source = "沉降池去除泥沙。"
+        raw = reading("模型缺少依据。")
+        raw["key_points"][0]["cite_ids"] = ["S90"]
+        with patch.object(graph, "_invoke_text", return_value=json.dumps(raw)):
+            result = graph._generate_single_shot(source, "both", model("qwen3:8b"))
+        self.assertEqual(result["long_text_report"]["incomplete_chunks"], [])
+        self.assertTrue(result["long_text_report"]["partial"])
+        point, = result["knowledge_contract"]["key_points"]
+        self.assertEqual((point["text"], point["origin"]), (source, "extract"))
+
     def test_invalid_order_preserves_aligned_order_and_removes_template(self):
         source = "沉降池去除泥沙。系统过滤雨水。水箱储水。"
         data = reading("沉降池去除泥沙。", "完整事实", "水箱储水。")

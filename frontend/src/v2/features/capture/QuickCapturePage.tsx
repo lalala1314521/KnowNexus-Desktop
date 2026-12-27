@@ -5,20 +5,20 @@ import { CompactSelect } from "../../components/ui/Select";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
 import { desktopBridge } from "../../lib/desktopBridge";
+import { createPrepareCloseHandler, flushAllPendingWrites, registerPendingFlush } from "../../lib/flushRegistry";
 import { motionDuration } from "../../lib/motion";
 import { extractNoteTags } from "../../lib/noteSyntax";
+import {
+  clearStoredCaptureDraft,
+  createQuickCaptureSubmitCoordinator,
+  readStoredCaptureDraft,
+  writeStoredCaptureDraft,
+  type CaptureDraft,
+  type QuickCaptureSubmitCoordinator,
+} from "../../lib/quickCaptureSession";
 import type { HighlightColor } from "../../stores/annotationStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
-
-const QUICK_CAPTURE_DRAFT_KEY = "nexus-v2:quick-capture-draft";
-
-type CaptureDraft = {
-  title: string;
-  body: string;
-  color: HighlightColor;
-  spaceId: string | null;
-};
 
 const COLOR_DOTS: Array<{ id: HighlightColor; label: string; hex: string }> = [
   { id: "amber", label: "琥珀", hex: "#d97706" },
@@ -27,31 +27,12 @@ const COLOR_DOTS: Array<{ id: HighlightColor; label: string; hex: string }> = [
   { id: "rose", label: "莓红", hex: "#be185d" },
 ];
 
-function readDraft(): CaptureDraft {
+function getStorage(): Storage | null {
+  if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(QUICK_CAPTURE_DRAFT_KEY);
-    if (!raw) return { title: "", body: "", color: "amber", spaceId: null };
-    const parsed = JSON.parse(raw) as Partial<CaptureDraft>;
-    const color: HighlightColor =
-      parsed.color === "emerald" || parsed.color === "sky" || parsed.color === "rose"
-        ? parsed.color
-        : "amber";
-    return {
-      title: typeof parsed.title === "string" ? parsed.title : "",
-      body: typeof parsed.body === "string" ? parsed.body : "",
-      color,
-      spaceId: typeof parsed.spaceId === "string" && parsed.spaceId ? parsed.spaceId : null,
-    };
+    return window.localStorage;
   } catch {
-    return { title: "", body: "", color: "amber", spaceId: null };
-  }
-}
-
-function clearStoredDraft(): void {
-  try {
-    window.localStorage.removeItem(QUICK_CAPTURE_DRAFT_KEY);
-  } catch {
-    // Ignore storage errors.
+    return null;
   }
 }
 
@@ -59,7 +40,7 @@ export default function QuickCapturePage() {
   const addStandaloneNoteAsync = useNotesExtensionStore((s) => s.addStandaloneNoteAsync);
   const collections = useUiStore((s) => s.collections);
 
-  const initialDraft = useMemo(() => readDraft(), []);
+  const initialDraft = useMemo(() => readStoredCaptureDraft(getStorage()), []);
   const [title, setTitle] = useState(initialDraft.title);
   const [body, setBody] = useState(initialDraft.body);
   const [color, setColor] = useState<HighlightColor>(initialDraft.color);
@@ -70,12 +51,70 @@ export default function QuickCapturePage() {
   const [lastSavedId, setLastSavedId] = useState<string | null>(null);
   const [saveError, setSaveError] = useState("");
   const bodyRef = useRef<HTMLTextAreaElement | null>(null);
+  const addNoteRef = useRef(addStandaloneNoteAsync);
+  addNoteRef.current = addStandaloneNoteAsync;
+  const availableSpaceIdsRef = useRef<Set<string>>(new Set(collections.map((c) => c.id)));
+  availableSpaceIdsRef.current = new Set(collections.map((c) => c.id));
+
+  const coordinatorRef = useRef<QuickCaptureSubmitCoordinator | null>(null);
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = createQuickCaptureSubmitCoordinator({
+      initialDraft,
+      extractTags: extractNoteTags,
+      getAvailableSpaceIds: () => availableSpaceIdsRef.current,
+      persistNote: (payload) => addNoteRef.current(payload),
+      onSavingChange: setSaving,
+      onErrorChange: setSaveError,
+      onClearDraft: () => {
+        setTitle("");
+        setBody("");
+        setSpaceId(null);
+        setSpaceTrigger(null);
+      },
+      onPersistDraftNow: (draft) => {
+        writeStoredCaptureDraft(getStorage(), draft);
+      },
+      onClearStoredDraft: () => {
+        clearStoredCaptureDraft(getStorage());
+      },
+      onSaved: (noteId, decision) => {
+        setLastSavedId(noteId);
+        if (!decision.shouldHide) {
+          bodyRef.current?.focus();
+        }
+      },
+      onHide: () => desktopBridge.window.hideQuickCapture(),
+      getHideDelayMs: () => motionDuration(260),
+    });
+  }
+
+  const updateDraftFields = (patch: Partial<CaptureDraft>) => {
+    const next = coordinatorRef.current!.updateDraft(patch);
+    if (patch.title !== undefined) setTitle(next.title);
+    if (patch.body !== undefined) setBody(next.body);
+    if (patch.color !== undefined) setColor(next.color);
+    if (patch.spaceId !== undefined) setSpaceId(next.spaceId);
+  };
+
+  const flushDraftToStorage = () => {
+    const current = coordinatorRef.current?.getDraft();
+    return !current || writeStoredCaptureDraft(getStorage(), current);
+  };
+
+  const hideCaptureNow = () => {
+    coordinatorRef.current?.cancelPendingHide();
+    flushDraftToStorage();
+    void desktopBridge.window.hideQuickCapture();
+  };
 
   const handlePasteClipboard = async () => {
     try {
       const clip = await navigator.clipboard?.readText?.();
       if (!clip?.trim()) return;
-      setBody((prev) => (prev.trim() ? `${prev}\n${clip.trim()}` : clip.trim()));
+      const currentBody = coordinatorRef.current?.getDraft().body ?? body;
+      const nextBody = currentBody.trim() ? `${currentBody}\n${clip.trim()}` : clip.trim();
+      updateDraftFields({ body: nextBody });
+      setSaveError("");
       bodyRef.current?.focus();
     } catch {
       setSaveError("无法读取剪贴板，请直接 Ctrl+V 粘贴。");
@@ -83,7 +122,48 @@ export default function QuickCapturePage() {
   };
 
   useEffect(() => {
+    coordinatorRef.current?.activate();
     bodyRef.current?.focus();
+    const onWindowFocus = () => {
+      const active = document.activeElement;
+      if (!active || active === document.body) {
+        bodyRef.current?.focus();
+      }
+    };
+    const onPageHide = () => {
+      flushDraftToStorage();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushDraftToStorage();
+      }
+    };
+    const unregisterSubmit = registerPendingFlush("capture-submit", async () => {
+      const saved = await coordinatorRef.current?.waitForInFlight();
+      return saved !== false && flushDraftToStorage();
+    });
+    const unlistenClose = desktopBridge.window.onPrepareClose(
+      createPrepareCloseHandler(async () => {
+        const persisted = flushDraftToStorage();
+        const result = await flushAllPendingWrites(1800);
+        return persisted && result.ok && !coordinatorRef.current?.isInFlight();
+      }, desktopBridge.window.confirmCloseReady),
+    );
+    window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      unlistenClose();
+      unregisterSubmit();
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      flushDraftToStorage();
+      coordinatorRef.current?.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
         if (spaceTrigger) {
@@ -92,7 +172,7 @@ export default function QuickCapturePage() {
           return;
         }
         event.preventDefault();
-        void desktopBridge.window.hideQuickCapture();
+        hideCaptureNow();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -102,18 +182,7 @@ export default function QuickCapturePage() {
   // Debounced draft persistence across hide and app restart.
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      try {
-        if (!title.trim() && !body.trim() && !spaceId) {
-          window.localStorage.removeItem(QUICK_CAPTURE_DRAFT_KEY);
-        } else {
-          window.localStorage.setItem(
-            QUICK_CAPTURE_DRAFT_KEY,
-            JSON.stringify({ title, body, color, spaceId } satisfies CaptureDraft),
-          );
-        }
-      } catch {
-        // Ignore restricted storage.
-      }
+      writeStoredCaptureDraft(getStorage(), { title, body, color, spaceId });
     }, 300);
     return () => window.clearTimeout(timer);
   }, [title, body, color, spaceId]);
@@ -135,8 +204,13 @@ export default function QuickCapturePage() {
     return collections.filter((c) => !q || c.name.toLowerCase().includes(q)).slice(0, 6);
   }, [collections, spaceTrigger]);
 
+  const handleTitleChange = (nextVal: string) => {
+    updateDraftFields({ title: nextVal });
+    setSaveError("");
+  };
+
   const handleBodyChange = (nextVal: string, caret: number) => {
-    setBody(nextVal);
+    updateDraftFields({ body: nextVal });
     setSaveError("");
     const before = nextVal.slice(0, caret);
     const match = before.match(/(?:^|\s)@([^\s@]{0,24})$/);
@@ -148,54 +222,27 @@ export default function QuickCapturePage() {
   };
 
   const applySpaceCandidate = (targetSpaceId: string) => {
-    setSpaceId(targetSpaceId);
     if (spaceTrigger) {
+      const currentBody = coordinatorRef.current?.getDraft().body ?? body;
       const el = bodyRef.current;
-      const caret = el?.selectionStart ?? body.length;
-      const cleaned = (body.slice(0, spaceTrigger.start) + body.slice(caret)).replace(/  +/g, " ");
-      setBody(cleaned);
+      const caret = el?.selectionStart ?? currentBody.length;
+      const cleaned = (currentBody.slice(0, spaceTrigger.start) + currentBody.slice(caret)).replace(
+        /  +/g,
+        " ",
+      );
+      updateDraftFields({ spaceId: targetSpaceId, body: cleaned });
+    } else {
+      updateDraftFields({ spaceId: targetSpaceId });
     }
+    setSaveError("");
     setSpaceTrigger(null);
     bodyRef.current?.focus();
   };
 
-  const handleSave = async (closeAfter: boolean) => {
-    if (saving) return;
-    const cleanTitle = title.trim();
-    const cleanBody = body.trim();
-    if (!cleanTitle && !cleanBody) return;
-    setSaving(true);
-    setSaveError("");
-    try {
-      const created = await addStandaloneNoteAsync({
-        title: cleanTitle || cleanBody.slice(0, 32),
-        body: cleanBody || cleanTitle,
-        color,
-        tags: parsedTags,
-        spaceId,
-      });
-      setTitle("");
-      setBody("");
-      setSpaceId(null);
-      setSpaceTrigger(null);
-      clearStoredDraft();
-      setLastSavedId(created.id);
-      if (closeAfter) {
-        window.setTimeout(() => {
-          void desktopBridge.window.hideQuickCapture();
-        }, motionDuration(260));
-      } else {
-        bodyRef.current?.focus();
-      }
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "保存失败，请稍后重试。");
-    } finally {
-      setSaving(false);
-    }
-  };
+  const handleSave = (closeAfter: boolean) => coordinatorRef.current!.submit(closeAfter);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (spaceTrigger && spaceCandidates.length > 0 && (event.key === "Enter" || event.key === "Tab")) {
       event.preventDefault();
       applySpaceCandidate(spaceCandidates[0].id);
@@ -203,12 +250,14 @@ export default function QuickCapturePage() {
     }
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
+      if (event.repeat) return;
       void handleSave(!event.shiftKey);
       return;
     }
     // 极速单行胶囊模式下，按 Enter 直接归档并隐藏，Shift+Enter 换行展开
     if (capsuleMode && event.key === "Enter" && !event.shiftKey && !event.altKey) {
       event.preventDefault();
+      if (event.repeat) return;
       void handleSave(true);
     } else if (capsuleMode && event.key === "Enter" && event.shiftKey) {
       setCapsuleMode(false);
@@ -247,7 +296,10 @@ export default function QuickCapturePage() {
               <button
                 type="button"
                 aria-label={capsuleMode ? "展开详细模式" : "极速胶囊模式"}
-                onClick={() => setCapsuleMode((v) => !v)}
+                onClick={() => {
+                  coordinatorRef.current?.cancelPendingHide();
+                  setCapsuleMode((v) => !v);
+                }}
                 className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
               >
                 {capsuleMode ? <Maximize2 className="h-3.5 w-3.5" /> : <Minimize2 className="h-3.5 w-3.5" />}
@@ -256,7 +308,7 @@ export default function QuickCapturePage() {
             <button
               type="button"
               aria-label="关闭快速捕获窗口"
-              onClick={() => void desktopBridge.window.hideQuickCapture()}
+              onClick={hideCaptureNow}
               className="v2-pressable h-7 w-7 inline-flex items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
             >
               <X className="h-3.5 w-3.5" />
@@ -269,7 +321,7 @@ export default function QuickCapturePage() {
           <input
             type="text"
             value={title}
-            onChange={(e) => setTitle(e.target.value)}
+            onChange={(e) => handleTitleChange(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder="标题（可选）"
             className="w-full select-text text-sm font-semibold bg-transparent text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
@@ -317,7 +369,7 @@ export default function QuickCapturePage() {
               <button
                 type="button"
                 aria-label="取消关联空间"
-                onClick={() => setSpaceId(null)}
+                onClick={() => updateDraftFields({ spaceId: null })}
                 className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
               >
                 <X className="h-3 w-3" />
@@ -328,7 +380,7 @@ export default function QuickCapturePage() {
               <CompactSelect
                 ariaLabel="归入专题空间"
                 value={spaceId ?? ""}
-                onValueChange={(next) => setSpaceId(next || null)}
+                onValueChange={(next) => updateDraftFields({ spaceId: next || null })}
                 options={spaceSelectOptions}
                 placeholder="+ 归入空间（或输入 @）"
               />
@@ -363,7 +415,7 @@ export default function QuickCapturePage() {
                   role="radio"
                   aria-checked={active}
                   aria-label={dot.label}
-                  onClick={() => setColor(dot.id)}
+                  onClick={() => updateDraftFields({ color: dot.id })}
                   className="v2-pressable h-5 w-5 rounded-full flex items-center justify-center border border-[var(--border-strong)]"
                   style={{
                     backgroundColor: dot.hex,
@@ -382,6 +434,7 @@ export default function QuickCapturePage() {
             <button
               type="button"
               onClick={() => {
+                coordinatorRef.current?.cancelPendingHide();
                 void desktopBridge.window.openDetached(`/notes?id=${encodeURIComponent(lastSavedId)}`, "笔记工作室");
               }}
               className="v2-pressable inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs text-[var(--accent)] hover:bg-[var(--bg-hover)]"

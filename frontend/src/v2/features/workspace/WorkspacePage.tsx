@@ -65,7 +65,10 @@ import {
   type CompareCaptureRecord,
 } from "../../lib/studioLogic";
 import { deleteAnnotationWithUndo } from "../../lib/trashActions";
-import { sourceLocatorHref } from "../search/searchUtils";
+import {
+  citationDocument, citationView, readTarget, readerHref, withReaderTarget,
+  type ReaderTarget, type ReadingOrigin,
+} from "../../lib/readerViews";
 import {
   formatAnnotationsMarkdown,
   registerAnnotationIdReconciler,
@@ -83,7 +86,12 @@ import { useIslandStore, type IslandPluginId } from "../../stores/islandStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/workspace.css";
-import { ComparePickerContent, ReaderDock } from "./ReaderDock";
+import {
+  ComparePickerContent,
+  ReaderDock,
+  ReaderDockPluginPopover,
+  type ReaderDockPluginSize,
+} from "./ReaderDock";
 import { AskPane } from "./AskPane";
 import {
   DocumentPane,
@@ -103,7 +111,26 @@ const LazyRelationGraphCanvas = lazy(() =>
 const EMPTY_GRAPH_NODES: GraphNode[] = [];
 const NOOP_SELECT = () => {};
 
+function readingPoint(
+  target: ReaderTarget | null,
+  meta: ReaderMetaSnapshot | null,
+  pane: HTMLElement | null,
+) {
+  if (!target) return undefined;
+  const scroller = pane?.querySelector<HTMLElement>("[data-reader-scroll]");
+  const pdfPage = pane?.querySelector<HTMLElement>("[data-reader-pdf-page]")?.dataset.readerPdfPage;
+  const height = scroller ? scroller.scrollHeight - scroller.clientHeight : 0;
+  return {
+    sourceId: target.sourceId,
+    versionId: target.versionId || (meta?.sourceId === target.sourceId ? meta.versionId : undefined),
+    ratio: scroller ? (height > 0 ? scroller.scrollTop / height : 0) : undefined,
+    pdfPage: pdfPage ? Number(pdfPage) : undefined,
+  };
+}
+
 type WorkspaceNavState = {
+  readerOrigin?: ReadingOrigin;
+  restoreReader?: ReadingOrigin;
   createSelectedScope?: {
     sourceIds: string[];
     sourceVersionIds: string[];
@@ -146,46 +173,35 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const threadParam = params.get("thread");
   const questionParam = params.get("question")?.trim() ?? "";
   const versionParam = params.get("version_id") ?? undefined;
-  const chunkParam = params.get("chunk") ?? undefined;
-  const startParam = params.get("start");
-  const endParam = params.get("end");
-  const snippetParam = params.get("snippet") ?? undefined;
-  const compareParam = params.get("compare") ?? null;
+  const navState = location.state as WorkspaceNavState | null;
+  const restored = navState?.restoreReader;
+  const routeTarget = mode === "source" && routeSourceId ? readTarget(routeSourceId, params, "left") : null;
+  const compareParam = mode === "source" ? params.get("compare") : null;
+  const compareSourceId = compareParam && compareParam !== routeSourceId ? compareParam : null;
+  const compareTarget = useMemo(() => compareSourceId ? readTarget(compareSourceId, params, "right") : null,
+    [compareSourceId, params]);
 
   const [activeThreadId, setActiveThreadId] = useState<string | null>(
     () => threadParam || (mode === "ask" ? useAskSessionStore.getState().lastActiveThreadId : null),
   );
-  const [docTarget, setDocTarget] = useState<{
-    sourceId: string;
-    versionId?: string;
-    locator?: DocumentLocator | null;
-  } | null>(() => {
-    if (mode === "source" && routeSourceId) {
-      return {
-        sourceId: routeSourceId,
-        versionId: versionParam,
-        locator:
-          chunkParam || startParam != null || endParam != null || snippetParam
-            ? {
-                chunkId: chunkParam,
-                start: startParam != null ? Number(startParam) : undefined,
-                end: endParam != null ? Number(endParam) : undefined,
-                snippet: snippetParam,
-              }
-            : null,
-      };
-    }
-    return null;
-  });
-
-  const [showDocPane, setShowDocPane] = useState(mode === "source");
-  const [mobileTab, setMobileTab] = useState<"doc" | "ask">(mode === "source" ? "doc" : "ask");
+  // Local jumps from the parallel whiteboard may override the left target. Reset
+  // synchronously on a new left route, never in response to a right-only change.
+  const leftKey = JSON.stringify([mode, routeTarget]);
+  const initialTarget = mode === "ask" ? restored?.left ?? null : routeTarget;
+  const [seenLeft, setSeenLeft] = useState({ leftKey, key: location.key });
+  const [docTarget, setDocTarget] = useState<ReaderTarget | null>(initialTarget);
+  const [showDocPane, setShowDocPane] = useState(Boolean(initialTarget));
+  const [mobileTab, setMobileTab] = useState<"doc" | "ask">(initialTarget ? "doc" : "ask");
   const [selectionAsk, setSelectionAsk] = useState<{ id: number; prompt: string; focus?: AskFocus } | null>(null);
   const [draggingSplit, setDraggingSplit] = useState(false);
 
   // Reader island bridge state
-  const [readerMeta, setReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
-  const [compareReaderMeta, setCompareReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
+  const [leftMeta, setReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
+  const [rightMeta, setCompareReaderMeta] = useState<ReaderMetaSnapshot | null>(null);
+  const readerMeta = leftMeta && leftMeta.sourceId === docTarget?.sourceId &&
+    (!docTarget.versionId || docTarget.versionId === leftMeta.versionId) ? leftMeta : null;
+  const compareReaderMeta = rightMeta && rightMeta.sourceId === compareTarget?.sourceId &&
+    (!compareTarget.versionId || compareTarget.versionId === rightMeta.versionId) ? rightMeta : null;
   const [compareCapturesBySource, setCompareCapturesBySource] = useState<
     Record<string, CompareCaptureRecord>
   >({});
@@ -194,10 +210,25 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const [jumpSecSignal, setJumpSecSignal] = useState<{ section: DocumentSection; nonce: number } | null>(null);
   const [squeezeNonce, setSqueezeNonce] = useState(0);
 
+  if (seenLeft.leftKey !== leftKey || (restored && seenLeft.key !== location.key)) {
+    setSeenLeft({ leftKey, key: location.key });
+    setDocTarget(initialTarget);
+    setShowDocPane(Boolean(initialTarget));
+    setMobileTab(initialTarget ? "doc" : "ask");
+    setJumpHlSignal(null);
+    setJumpSecSignal(null);
+    setActiveNoteId(null);
+  }
+
   // Parallel Spatial Whiteboard + Dual-Document Compare + Gravitational Bézier Tether
-  const [parallelBoardOpen, setParallelBoardOpen] = useState(false);
-  const [compareSourceId, setCompareSourceId] = useState<string | null>(compareParam);
+  const openSourceBoard = mode === "source" && Boolean(routeSourceId && versionParam) && !compareSourceId
+    && params.get("board_id") === `source-board:${routeSourceId}`;
+  const [parallelBoardOpen, setParallelBoardOpen] = useState(openSourceBoard);
+  useEffect(() => {
+    if (openSourceBoard) setParallelBoardOpen(true);
+  }, [openSourceBoard, location.key]);
   const [dockOpen, setDockOpen] = useState(true);
+  const [activeDockPanel, setActiveDockPanel] = useState<IslandPluginId | null>(null);
   const compareTriggerRef = useRef<HTMLButtonElement>(null);
   const dockAnchorRefs = useRef<Partial<Record<IslandPluginId, HTMLButtonElement | null>>>({});
   const [comparePickerOpen, setComparePickerOpen] = useState(false);
@@ -224,63 +255,65 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     mode === "source" ? (docTarget?.sourceId ?? null) : null,
   );
 
-  useEffect(() => {
-    setCompareSourceId(compareParam);
-  }, [compareParam]);
+  const leftCompareCapture = readerMeta?.versionId
+    ? resolveCompareCaptureForSource(compareCapturesBySource, readerMeta.sourceId, readerMeta.versionId) : null;
+  const rightCompareCapture = compareReaderMeta?.versionId
+    ? resolveCompareCaptureForSource(compareCapturesBySource, compareReaderMeta.sourceId, compareReaderMeta.versionId) : null;
 
-  useEffect(() => {
-    setCompareReaderMeta(null);
-  }, [compareSourceId]);
+  const canLeaveReader = useCallback(() => {
+    if (!readerMeta?.editing && !compareReaderMeta?.editing) return true;
+    pushToast({ kind: "info", title: "请先保存或取消正文编辑，再切换阅读位置" });
+    return false;
+  }, [readerMeta?.editing, compareReaderMeta?.editing, pushToast]);
 
-  const leftCompareCapture = useMemo(
-    () => resolveCompareCaptureForSource(compareCapturesBySource, docTarget?.sourceId),
-    [compareCapturesBySource, docTarget?.sourceId],
-  );
-  const rightCompareCapture = useMemo(
-    () => resolveCompareCaptureForSource(compareCapturesBySource, compareSourceId),
-    [compareCapturesBySource, compareSourceId],
-  );
+  const changeTarget = useCallback((side: "left" | "right", target: ReaderTarget | null) => {
+    setParams(withReaderTarget(params, side, target), {
+      replace: true, state: { readerOrigin: navState?.readerOrigin },
+    });
+  }, [params, setParams, navState?.readerOrigin]);
 
   const openCompareSource = useCallback(
     (otherId: string) => {
-      if (!otherId || otherId === docTarget?.sourceId) return;
+      if (!otherId || otherId === docTarget?.sourceId || !canLeaveReader()) return;
       setParallelBoardOpen(false);
       setPendingBoardExcerpt(null);
-      setCompareSourceId(otherId);
       setComparePickerOpen(false);
       setCompareFilter("");
-      const next = new URLSearchParams(params);
-      next.set("compare", otherId);
-      setParams(next, { replace: true });
+      changeTarget("right", { sourceId: otherId });
     },
-    [docTarget?.sourceId, params, setParams],
+    [docTarget?.sourceId, changeTarget, canLeaveReader],
   );
 
   const closeCompareSource = useCallback(() => {
-    setCompareSourceId(null);
-    if (!params.has("compare")) return;
-    const next = new URLSearchParams(params);
-    next.delete("compare");
-    setParams(next, { replace: true });
-  }, [params, setParams]);
+    if (compareReaderMeta?.editing && !canLeaveReader()) return;
+    if (params.has("compare")) changeTarget("right", null);
+  }, [params, changeTarget, compareReaderMeta?.editing, canLeaveReader]);
 
   const openParallelBoard = useCallback(() => {
+    if (compareReaderMeta?.editing && !canLeaveReader()) return false;
     closeCompareSource();
     setParallelBoardOpen(true);
-  }, [closeCompareSource]);
+    return true;
+  }, [closeCompareSource, compareReaderMeta?.editing, canLeaveReader]);
 
   const closeParallelBoard = useCallback(() => {
     setParallelBoardOpen(false);
     setPendingBoardExcerpt(null);
-  }, []);
+    if (openSourceBoard) {
+      const next = new URLSearchParams(params);
+      next.delete("board_id");
+      setParams(next, { replace: true, state: location.state });
+    }
+  }, [openSourceBoard, params, setParams, location.state]);
 
   const swapCompareSources = useCallback(() => {
-    if (!compareSourceId || !docTarget?.sourceId) return;
-    const prevPrimary = docTarget.sourceId;
-    navigate(`/sources/${encodeURIComponent(compareSourceId)}?compare=${encodeURIComponent(prevPrimary)}`, {
-      replace: true,
-    });
-  }, [compareSourceId, docTarget?.sourceId, navigate]);
+    if (!compareTarget || !docTarget || !canLeaveReader()) return;
+    navigate(readerHref(
+      { ...compareTarget, versionId: compareTarget.versionId || compareReaderMeta?.versionId },
+      { ...docTarget, versionId: docTarget.versionId || readerMeta?.versionId },
+    ), { replace: true, state: { readerOrigin: navState?.readerOrigin } });
+  }, [compareTarget, docTarget, navigate, compareReaderMeta?.versionId, readerMeta?.versionId,
+    navState?.readerOrigin, canLeaveReader]);
 
   const compareTrimmedFilter = compareFilter.trim();
   const { data: remoteCompareSources = [] } = useQuery({
@@ -449,9 +482,14 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const graphsQuery = useGraphsQuery();
   const graphsList = graphsQuery.data;
   const boardSourceId = docTarget?.sourceId || routeSourceId;
+  const readerVersionId = docTarget?.versionId
+    || (readerMeta?.sourceId === routeSourceId ? readerMeta?.versionId : undefined)
+    || sources.find((source) => source.id === routeSourceId)?.latest_version_id
+    || versionParam;
   const matchedSourceGraph = useMemo(
-    () => boardSourceId ? graphsList?.find((g) => g.source_id === boardSourceId && g.id) : undefined,
-    [graphsList, boardSourceId],
+    () => boardSourceId && !openSourceBoard ? graphsList?.find((g) => g.source_id === boardSourceId && g.id
+      && !g.archived_at && (!readerVersionId || g.source_version_id === readerVersionId)) : undefined,
+    [graphsList, boardSourceId, readerVersionId, openSourceBoard],
   );
   const graphQuery = useGraphDetailQuery(
     parallelBoardOpen && matchedSourceGraph ? matchedSourceGraph.id : null,
@@ -636,24 +674,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   }, []);
 
   useEffect(() => {
-    if (mode === "source" && routeSourceId) {
-      setDocTarget({
-        sourceId: routeSourceId,
-        versionId: versionParam,
-        locator:
-          chunkParam || startParam != null || endParam != null || snippetParam
-            ? {
-                chunkId: chunkParam,
-                start: startParam != null ? Number(startParam) : undefined,
-                end: endParam != null ? Number(endParam) : undefined,
-                snippet: snippetParam,
-                nonce: ++citeNonceRef.current,
-              }
-            : null,
-      });
-      setShowDocPane(true);
-    }
-  }, [mode, routeSourceId, versionParam, chunkParam, startParam, endParam, snippetParam]);
+    if (compareSourceId) setParallelBoardOpen(false);
+  }, [compareSourceId]);
 
   useEffect(() => {
     if (mode !== "ask" || !questionParam) return;
@@ -695,10 +717,6 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     }
   }, [location.state, createSession, navigate]);
 
-  const readerVersionId = docTarget?.versionId
-    || (readerMeta?.sourceId === routeSourceId ? readerMeta?.versionId : undefined)
-    || sources.find((source) => source.id === routeSourceId)?.latest_version_id
-    || versionParam;
 
   const activeSession = useMemo(() => {
     const compatible = (id: string | null) => {
@@ -722,7 +740,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     return null;
   }, [threadParam, activeThreadId, lastActiveThreadId, sessions, mode, routeSourceId, readerVersionId]);
 
-  const askIslandOpen = islands.ask.mode !== "closed";
+  // Leave the saved window layout untouched while the reader checks the cited paragraphs.
+  const [reopenCompanion, setReopenCompanion] = useState(false);
+  const hideCompanion = mode === "source" && Boolean(navState?.readerOrigin) && !reopenCompanion &&
+    (islands.ask.mode === "floating" || Boolean(compareSourceId));
+  const askIslandOpen = !hideCompanion && islands.ask.mode !== "closed";
 
   useEffect(() => {
     if (mode === "ask" && questionParam) return;
@@ -789,65 +811,55 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     }
   }, [activeSession, sources]);
 
+  const followEvidence = (href: string, replace = false) => {
+    if (!canLeaveReader()) return;
+    setActiveDockPanel(null);
+    setReopenCompanion(false);
+    setMobileTab("doc");
+    const origin: ReadingOrigin = navState?.readerOrigin ?? {
+      mode,
+      threadId: activeSession?.threadId,
+      left: showDocPane ? readingPoint(docTarget, readerMeta, leftDocPaneRef.current) : undefined,
+      right: readingPoint(compareTarget, compareReaderMeta, rightComparePaneRef.current),
+    };
+    navigate(href, { replace, state: { readerOrigin: origin } });
+  };
+
+  const focusConcept = (conceptId: string) => {
+    if (conceptId) followEvidence("/galaxy?concept=" + encodeURIComponent(conceptId));
+  };
+
+  const compareCitations = (left: V2Citation, right: V2Citation) => {
+    const a = citationDocument(left);
+    const b = citationDocument(right);
+    if (!a?.locator || !b?.locator || a.sourceId === b.sourceId) return;
+    followEvidence(readerHref(a, b));
+  };
+
   const handleOpenCitation = (citation: V2Citation) => {
-    if (citation.external && citation.url) {
-      openExternalUrl(citation.url);
+    const view = citationView(citation);
+    if (!view) {
+      pushToast({ kind: "info", title: "这条引用没有可打开的原文位置" });
       return;
     }
-    if (citation.sourceId) {
-      if (mode === "source") {
-        const href = sourceLocatorHref(citation.sourceId, {
-          text: citation.snippet ?? "",
-          ranges: [],
-          version_id: citation.versionId,
-          chunk_id: citation.chunkId,
-          start: citation.start,
-          end: citation.end,
-        });
-        const sameSource = citation.sourceId === routeSourceId;
-        const currentHref = `${location.pathname}${location.search}`;
-        if (href === currentHref) {
-          setDocTarget({
-            sourceId: citation.sourceId,
-            versionId: citation.versionId,
-            locator: {
-              chunkId: citation.chunkId,
-              start: citation.start,
-              end: citation.end,
-              snippet: citation.snippet || undefined,
-              nonce: ++citeNonceRef.current,
-            },
-          });
-        } else {
-          navigate(href, { replace: sameSource });
-        }
-        setShowDocPane(true);
-        setMobileTab("doc");
-        return;
-      }
-      setDocTarget({
-        sourceId: citation.sourceId,
-        versionId: citation.versionId,
-        locator: {
-          chunkId: citation.chunkId,
-          start: citation.start,
-          end: citation.end,
-          snippet: citation.snippet || undefined,
-          nonce: ++citeNonceRef.current,
-        },
-      });
-      setShowDocPane(true);
-      setMobileTab("doc");
-      return;
+    if (view.kind === "web") return openExternalUrl(view.url);
+    if (view.kind === "board") return followEvidence(buildKnowledgeHref(view));
+    if (view.kind === "concept") return focusConcept(view.conceptId);
+    if (!canLeaveReader()) return;
+    const target = view.target;
+    if (!target.versionId) {
+      pushToast({ kind: "info", title: "引用未记录版本，仅打开当前资料，不复用旧定位" });
     }
-    if (citation.graphId) {
-      navigate(
-        buildKnowledgeHref({
-          graph: citation.graphId,
-          focus: citation.nodeId || undefined,
-        }),
-      );
+    if (mode === "source") {
+      const href = readerHref(target);
+      followEvidence(href, target.sourceId === routeSourceId);
+      if (href !== location.pathname + location.search) return;
+    } else {
+      // Keep the active answer mounted while opening its inline reading pane.
+      followEvidence(location.pathname + location.search, true);
     }
+    setDocTarget({ ...target, locator: target.locator ? { ...target.locator, nonce: ++citeNonceRef.current } : null });
+    setShowDocPane(true);
   };
 
   const handleNewSession = (scope: V2AskScope) => {
@@ -944,12 +956,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         focus: { source_version_id: version, quote: quoted.trim() },
       });
       if (mode === "source") {
-        openIsland("ask");
+        setReopenCompanion(true);
+        openIsland("ask", compareSourceId ? "floating" : undefined);
       } else {
         setMobileTab("ask");
       }
     },
-    [readerMeta?.versionId, mode, zenMode, setZenMode, openIsland],
+    [readerMeta?.versionId, mode, zenMode, setZenMode, openIsland, compareSourceId],
   );
 
   const handleDropSelectionToNotes = useCallback(
@@ -996,6 +1009,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
 
   const extractCompareSideText = useCallback(
     (meta: ReaderMetaSnapshot | null, paneEl: HTMLElement | null): string => {
+      if (!meta?.versionId) return "";
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.rangeCount > 0 && paneEl) {
         const range = sel.getRangeAt(0);
@@ -1240,6 +1254,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             onSelectSession={handleSelectSession}
             onNewSession={handleNewSession}
             onOpenCitation={handleOpenCitation}
+            onCompareCitations={compareCitations}
+            onFocusConcept={focusConcept}
             incomingPrompt={selectionAsk}
             onConsumeIncomingPrompt={() => setSelectionAsk(null)}
             activeDoc={
@@ -1249,7 +1265,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             }
             activeSectionContext={askSectionContext}
             activeSelectionText={askSelectionText}
-            onBoardCardsCreated={openParallelBoard}
+            onBoardCardsCreated={(id, version) => {
+              // 资料白板跨版本共用 ID，始终通过带具体版本的跳转打开。
+              if (id.startsWith("source-board:") || id !== parallelBoardId || version !== readerVersionId) return false;
+              return openParallelBoard();
+            }}
           />
         </ErrorBoundary>
       ) : null;
@@ -1379,6 +1399,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           >
             {splitActive && docTarget ? (
               <div
+                ref={leftDocPaneRef}
                 style={{ "--split-w": `${splitRatio}%` } as React.CSSProperties}
                 className={cn(
                   "h-full min-h-0 min-w-0 overflow-hidden v2-split-left v2-split-wide lg:shrink-0 lg:flex lg:flex-col",
@@ -1395,6 +1416,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     sourceId={docTarget.sourceId}
                     versionId={docTarget.versionId}
                     locator={docTarget.locator}
+                    restorePoint={restored?.left}
                     zenMode={zenActive}
                     showPageHeader={false}
                     topLevel={false}
@@ -1441,6 +1463,8 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                     onSelectSession={handleSelectSession}
                     onNewSession={handleNewSession}
                     onOpenCitation={handleOpenCitation}
+                    onCompareCitations={compareCitations}
+                    onFocusConcept={focusConcept}
                     incomingPrompt={selectionAsk}
                     onConsumeIncomingPrompt={() => setSelectionAsk(null)}
                     showSourceToggle={hasDoc}
@@ -1596,6 +1620,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                   sourceId={docTarget.sourceId}
                   versionId={docTarget.versionId}
                   locator={docTarget.locator}
+                  restorePoint={restored?.left}
                   zenMode={zenActive}
                   showPageHeader
                   topLevel={!isSplitRightActive}
@@ -1632,38 +1657,38 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                       </div>
                     ) : undefined
                   }
-                  tocOpen={islands.toc.mode !== "closed"}
+                  tocOpen={islands.toc.mode !== "closed" || activeDockPanel === "toc"}
                   jumpToHighlightSignal={jumpHlSignal}
                   jumpToSectionSignal={jumpSecSignal}
                   squeezeTriggerNonce={squeezeNonce}
                   onToggleZen={toggleZenMode}
-                  onOpenTocIsland={() => openIsland("toc")}
-                  onReaderMetaChange={setReaderMeta}
-                  onVersionChange={(nextVer) => {
-                    setDocTarget((cur) => (cur ? { ...cur, versionId: nextVer, locator: null } : cur));
-                    const next = new URLSearchParams(params);
-                    next.set("version_id", nextVer);
-                    next.delete("chunk");
-                    next.delete("start");
-                    next.delete("end");
-                    next.delete("snippet");
-                    setParams(next, { replace: true });
+                  onOpenTocIsland={() => {
+                    if (islands.toc.mode !== "closed") {
+                      openIsland("toc");
+                    } else {
+                      setComparePickerOpen(false);
+                      setDockOpen(true);
+                      setActiveDockPanel((cur) => (cur === "toc" ? null : "toc"));
+                    }
                   }}
+                  onReaderMetaChange={setReaderMeta}
+                  onVersionChange={(versionId) => changeTarget("left", { sourceId: docTarget.sourceId, versionId })}
                   onClearLocator={() => {
-                    setDocTarget((cur) => (cur ? { ...cur, locator: null } : cur));
-                    const next = new URLSearchParams(params);
-                    next.delete("chunk");
-                    next.delete("start");
-                    next.delete("end");
-                    next.delete("snippet");
-                    setParams(next, { replace: true });
+                    setDocTarget({ ...docTarget, locator: null });
+                    changeTarget("left", { ...docTarget, locator: null });
                   }}
                   onAskSelection={handleAskSelection}
                   onSendExcerptToBoard={handleSendExcerptToParallelBoard}
                   onSendImageToBoard={handleSendImageToParallelBoard}
                   onOpenNotesIsland={(createdId) => {
                     if (createdId) setActiveNoteId(createdId);
-                    openIsland("notes");
+                    if (islands.notes.mode !== "closed") {
+                      openIsland("notes");
+                    } else {
+                      setComparePickerOpen(false);
+                      setDockOpen(true);
+                      setActiveDockPanel("notes");
+                    }
                   }}
                 />
               </ErrorBoundary>
@@ -1710,7 +1735,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 <DocumentPane
                   key={`compare:${compareSourceId}`}
                   sourceId={compareSourceId}
-                  versionId={compareSourceObj?.latest_version_id ?? undefined}
+                  versionId={compareTarget?.versionId}
+                  locator={compareTarget?.locator}
+                  restorePoint={restored?.right}
+                  onVersionChange={(versionId) => changeTarget("right", { sourceId: compareSourceId, versionId })}
+                  onClearLocator={() => changeTarget("right", { sourceId: compareSourceId, versionId: compareTarget?.versionId })}
                   showPageHeader={false}
                   topLevel={false}
                   hideSectionStrip
@@ -1758,7 +1787,10 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                       </button>
                       <button
                         type="button"
-                        onClick={() => navigate(`/sources/${encodeURIComponent(compareSourceId)}`)}
+                        onClick={() => followEvidence(readerHref({
+                          ...compareTarget, sourceId: compareSourceId,
+                          versionId: compareTarget?.versionId || compareReaderMeta?.versionId,
+                        }))}
                         className="h-7 px-2 rounded-lg text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                       >
                         全屏
@@ -1891,7 +1923,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         {/* Floating Frosted-Glass Plugin Islands (Origin-anchored liquid morph from/back-to dock icons) */}
         {!zenActive
           ? (["ask", "notes", "radar", "typography", "toc"] as IslandPluginId[]).map((id) => {
-              if (islands[id].mode === "docked-right") return null;
+              if (islands[id].mode === "docked-right" || (id === "ask" && hideCompanion)) return null;
               const cfg = ISLAND_CONFIG[id];
               const Icon = cfg.icon;
               return (
@@ -1996,7 +2028,16 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         ) : null}
 
         {!zenActive ? (
-          <ReaderDock open={dockOpen} onOpenChange={setDockOpen}>
+          <ReaderDock
+            open={dockOpen}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) {
+                setActiveDockPanel(null);
+                setComparePickerOpen(false);
+              }
+              setDockOpen(nextOpen);
+            }}
+          >
             <SimpleTooltip
               side="left"
               label={parallelBoardOpen ? "收起并行线索白板" : "展开并行线索白板（边读边摘录连线）"}
@@ -2013,7 +2054,13 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
                 <Network className="h-4 w-4" />
               </button>
             </SimpleTooltip>
-            <Popover open={comparePickerOpen} onOpenChange={setComparePickerOpen}>
+            <Popover
+              open={comparePickerOpen}
+              onOpenChange={(nextOpen) => {
+                if (nextOpen) setActiveDockPanel(null);
+                setComparePickerOpen(nextOpen);
+              }}
+            >
               <PopoverTrigger asChild>
                 <button
                   type="button"
@@ -2192,31 +2239,44 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             {(["ask", "notes", "radar", "typography", "toc"] as IslandPluginId[]).map((id) => {
               const cfg = ISLAND_CONFIG[id];
               const Icon = cfg.icon;
-              const active = islands[id].mode !== "closed";
+              const externalActive = id === "ask" ? askIslandOpen : islands[id].mode !== "closed";
+              const panelSize: ReaderDockPluginSize =
+                id === "toc" ? "sm" : id === "typography" ? "md" : "lg";
               return (
-                <SimpleTooltip
+                <ReaderDockPluginPopover
                   key={id}
-                  side="left"
-                  label={`${cfg.title}${active ? "（点击收起）" : "（点击展开浮空岛）"}`}
+                  title={cfg.title}
+                  icon={<Icon className="h-4 w-4" />}
+                  badge={cfg.badge}
+                  size={panelSize}
+                  popoverOpen={!externalActive && activeDockPanel === id}
+                  isExternalActive={externalActive}
+                  onToggleExternal={() => toggleIsland(id, "floating")}
+                  onPopoverOpenChange={(nextOpen) => {
+                    if (nextOpen) {
+                      setComparePickerOpen(false);
+                      setActiveDockPanel(id);
+                    } else {
+                      setActiveDockPanel((cur) => (cur === id ? null : cur));
+                    }
+                  }}
+                  onDockRight={() => {
+                    setActiveDockPanel(null);
+                    closeCompareSource();
+                    closeParallelBoard();
+                    openIsland(id, "docked-right");
+                  }}
+                  onTearOffFloating={() => {
+                    setActiveDockPanel(null);
+                    if (id === "ask") setReopenCompanion(true);
+                    openIsland(id, "floating");
+                  }}
+                  onRegisterAnchor={(el) => {
+                    dockAnchorRefs.current[id] = el;
+                  }}
                 >
-                  <button
-                    ref={(el) => {
-                      dockAnchorRefs.current[id] = el;
-                    }}
-                    type="button"
-                    data-active={active ? "true" : "false"}
-                    aria-label={cfg.title}
-                    onClick={() => toggleIsland(id, "floating")}
-                    className="v2-plugin-dock-btn v2-pressable"
-                  >
-                    <Icon className="h-4 w-4" />
-                    {cfg.badge && cfg.badge > 0 ? (
-                      <span className="absolute -top-0.5 -right-0.5 h-4 min-w-4 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-semibold tabular-nums inline-flex items-center justify-center">
-                        {cfg.badge > 99 ? "99+" : cfg.badge}
-                      </span>
-                    ) : null}
-                  </button>
-                </SimpleTooltip>
+                  {renderIslandBody(id)}
+                </ReaderDockPluginPopover>
               );
             })}
             <span aria-hidden="true" className="h-px w-5 bg-[var(--border-default)] my-0.5" />

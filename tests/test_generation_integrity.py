@@ -82,6 +82,33 @@ class GenerationIntegrityTest(unittest.TestCase):
         self.assertTrue(output.get("error"))
         create.assert_not_called()
 
+    def test_invalid_reading_never_reaches_graph_save_or_cache(self):
+        for raw in ("{}", "[]", '"error"', '{"error":"timeout"}', '{"key_points":[{}]}',
+                    '{"key_points":[]}', '{"key_points":[{"text":"failed"}]}',
+                    '{"key_points":[{"text":"事实","cite_ids":["S1"]}],"error":"stopped"}',
+                    '【知识合同】{"key_points":', '```json\n{bad}\n```'):
+            with self.subTest(raw=raw), \
+                    patch.object(generation, "_invoke_text", return_value=raw), \
+                    patch.object(generation, "save_generated_graph") as save, \
+                    patch.object(generation.generation_cache, "build_cache_key", return_value=("fixture", "")), \
+                    patch.object(generation.generation_cache_repo, "get_entry", return_value=None) as read, \
+                    patch.object(generation.generation_cache_repo, "put_entry") as put:
+                result = generation.generate_and_save_graph("这是一条原文。", llm=object())
+                self.assertTrue(result.get("error"))
+                self.assertEqual(result["generation_cache"]["reason"], "generation_failed")
+                read.assert_called_once()
+                save.assert_not_called()
+                put.assert_not_called()
+
+    def test_failed_middle_window_blocks_partial_document(self):
+        outline = generation.sourced_outline
+        chunks = [{"char_start": i, "text": v} for i, v in ((0, "事实一。"), (4, "事实二。"), (8, "事实三。"))]
+        results = iter([{"key_points": [{"text": "事实一。", "cite_ids": ["S1"]}]},
+                        {"error": "failed"}, {"key_points": [{"text": "事实三。", "cite_ids": ["S1"]}]}])
+        result = outline.generate("事实一。事实二。事实三。", chunks, "", None, lambda _: next(results))
+        self.assertTrue(result.get("error"))
+        self.assertEqual(result["report"]["incomplete_chunks"], [1])
+
     def test_overview_cannot_confirm_its_own_relation(self):
         output = {
             "graph_markdown": "# A\n- B", "graph_mermaid": "",

@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 from app.memory.database import get_connection
+from app.memory.repos import galaxy_snapshot_repo as galaxy
 
 
 class ConceptMergeConflict(RuntimeError):
@@ -92,6 +93,38 @@ def _ids(rows: list[dict]) -> list[str]:
     return [str(row["id"]) for row in rows]
 
 
+def _link_supports_for_links(
+    conn: sqlite3.Connection, link_ids: list[str]
+) -> list[dict]:
+    unique_ids = sorted({str(link_id) for link_id in link_ids if link_id})
+    if not unique_ids:
+        return []
+    marks = ",".join("?" for _ in unique_ids)
+    rows = conn.execute(
+        f"""SELECT * FROM concept_link_supports
+            WHERE link_id IN ({marks})
+            ORDER BY link_id, from_graph_id, from_node_id, to_graph_id, to_node_id""",
+        tuple(unique_ids),
+    ).fetchall()
+    return [_pack(dict(row)) for row in rows]
+
+
+def _relation_fence(conn: sqlite3.Connection, nodes: list[dict]) -> dict:
+    """A review of a moved mention must never silently transfer to another concept."""
+    if not nodes:
+        return {"count": 0, "sha": None}
+    rows = conn.execute(
+        """WITH moved AS (SELECT value AS id FROM json_each(?))
+           SELECT id, graph_id, from_node_id, to_node_id, relation_type, directed,
+                  review_status, review_note, evidence
+           FROM graph_relations
+           WHERE from_node_id IN moved OR to_node_id IN moved ORDER BY id""",
+        (json.dumps(_ids(nodes)),),
+    )
+    values = [tuple(row) for row in rows]
+    return {"count": len(values), "sha": _stable_sha(values)}
+
+
 def _capture_before(conn: sqlite3.Connection, winner_id: str, loser_id: str) -> dict:
     winner = conn.execute("SELECT * FROM concepts WHERE id = ?", (winner_id,)).fetchone()
     loser = conn.execute("SELECT * FROM concepts WHERE id = ?", (loser_id,)).fetchone()
@@ -100,6 +133,13 @@ def _capture_before(conn: sqlite3.Connection, winner_id: str, loser_id: str) -> 
             "concept_not_found", "winner or loser concept does not exist",
             {"winner_id": winner_id, "loser_id": loser_id},
         )
+    winner_links = _rows(
+        conn, "concept_links", "from_concept = ? OR to_concept = ?", (winner_id, winner_id)
+    )
+    loser_links = _rows(
+        conn, "concept_links", "from_concept = ? OR to_concept = ?", (loser_id, loser_id)
+    )
+    nodes = _rows(conn, "graph_nodes", "concept_id = ?", (loser_id,))
     return {
         "identity_policy": "concept-id/v2",
         "winner_id": winner_id,
@@ -107,19 +147,18 @@ def _capture_before(conn: sqlite3.Connection, winner_id: str, loser_id: str) -> 
         "winner": _pack(dict(winner)),
         "loser": _pack(dict(loser)),
         "winner_aliases": _rows(conn, "concept_aliases", "concept_id = ?", (winner_id,)),
-        "winner_links": _rows(
-            conn, "concept_links", "from_concept = ? OR to_concept = ?", (winner_id, winner_id)
-        ),
+        "winner_links": winner_links,
+        "winner_link_supports": _link_supports_for_links(conn, _ids(winner_links)),
         "aliases": _rows(conn, "concept_aliases", "concept_id = ?", (loser_id,)),
-        "links": _rows(
-            conn, "concept_links", "from_concept = ? OR to_concept = ?", (loser_id, loser_id)
-        ),
+        "links": loser_links,
+        "link_supports": _link_supports_for_links(conn, _ids(loser_links)),
         "collision_links": _rows(
             conn, "concept_links",
             "from_concept IN (?, ?) OR to_concept IN (?, ?)",
             (winner_id, loser_id, winner_id, loser_id),
         ),
-        "graph_nodes": _rows(conn, "graph_nodes", "concept_id = ?", (loser_id,)),
+        "graph_nodes": nodes,
+        "relation_fence": _relation_fence(conn, nodes),
         "alignment_mentions": _rows(
             conn, "generation_alignment_mentions", "concept_id = ?", (loser_id,),
             "graph_id, node_id, policy_version",
@@ -168,12 +207,23 @@ def _link_effects(snapshot: dict) -> tuple[list[dict], list[dict], list[dict]]:
     return collapsed, collisions, mapped
 
 
-def _build_plan(conn: sqlite3.Connection, winner_id: str, loser_id: str) -> dict:
+def _build_plan(
+    conn: sqlite3.Connection, winner_id: str, loser_id: str, snapshot_token: str | None = None,
+) -> dict:
     if not winner_id or not loser_id or winner_id == loser_id:
         raise ConceptMergeConflict(
             "invalid_merge_pair", "winner and loser must be distinct existing concepts",
             {"winner_id": winner_id, "loser_id": loser_id},
         )
+    if snapshot_token is not None:
+        try:
+            galaxy.verify_snapshot(conn, snapshot_token)
+        except galaxy.SnapshotConflict as exc:
+            raise ConceptMergeConflict("preview_stale", "星图已变化，请刷新并重新预览") from exc
+        if conn.execute(
+            "SELECT count(*) FROM galaxy_current_concepts WHERE id IN (?, ?)", (winner_id, loser_id),
+        ).fetchone()[0] != 2:
+            raise ConceptMergeConflict("concept_not_found", "所选概念已不在当前星图中")
     snapshot = _capture_before(conn, winner_id, loser_id)
     collapsed, collisions, mapped_links = _link_effects(snapshot)
     aliases = [_unpack(row) for row in snapshot["aliases"]]
@@ -192,6 +242,11 @@ def _build_plan(conn: sqlite3.Connection, winner_id: str, loser_id: str) -> dict
         }
         for row in aliases
     ]
+    collapsed_link_ids = {str(item["id"]) for item in collapsed}
+    link_supports = [_unpack(item) for item in snapshot.get("link_supports", [])]
+    collapsed_link_support_count = sum(
+        1 for row in link_supports if str(row["link_id"]) in collapsed_link_ids
+    )
     effects = {
         "aliases_to_move_or_deduplicate": alias_actions,
         "canonical_alias": canonical_alias,
@@ -204,9 +259,12 @@ def _build_plan(conn: sqlite3.Connection, winner_id: str, loser_id: str) -> dict
         ),
         "canonical_alias_will_be_preserved": True,
         "self_links_to_collapse": collapsed,
+        "self_link_support_count": collapsed_link_support_count,
+        "link_support_count": len(link_supports),
         "link_collisions": collisions,
         "mapped_links": mapped_links,
         "graph_node_count": len(snapshot["graph_nodes"]),
+        "graph_relation_count": snapshot["relation_fence"]["count"],
         "graph_nodes": [
             {"id": row["id"], "graph_id": row["graph_id"]}
             for row in (_unpack(item) for item in snapshot["graph_nodes"])
@@ -235,6 +293,8 @@ def _build_plan(conn: sqlite3.Connection, winner_id: str, loser_id: str) -> dict
         ],
     }
     token = _stable_sha({"snapshot": snapshot, "effects": effects})
+    if snapshot_token is not None:
+        token = _stable_sha([token, snapshot_token])
     winner = _unpack(snapshot["winner"])
     loser = _unpack(snapshot["loser"])
     return {
@@ -258,12 +318,12 @@ def _build_plan(conn: sqlite3.Connection, winner_id: str, loser_id: str) -> dict
     }
 
 
-def preview_concept_merge(winner_id: str, loser_id: str) -> dict:
+def preview_concept_merge(winner_id: str, loser_id: str, *, snapshot_token: str | None = None) -> dict:
     """Read-only deterministic preview; no database rows are changed."""
     conn = get_connection()
     try:
         conn.execute("BEGIN DEFERRED")
-        plan = _build_plan(conn, winner_id, loser_id)
+        plan = _build_plan(conn, winner_id, loser_id, snapshot_token)
         return {
             "winner": plan["winner"],
             "loser": plan["loser"],
@@ -356,6 +416,18 @@ def _capture_after(conn: sqlite3.Connection, snapshot: dict, created_alias_id: s
         after_state["alignment_reviews"] = _select_ids(
             conn, "concept_alignment_reviews", review_ids
         )
+    # Preserve undo compatibility for snapshots created before link-support
+    # provenance rows were included in the before/after fence.
+    if "link_supports" in snapshot:
+        after_state["link_supports"] = _link_supports_for_links(
+            conn, _ids(snapshot["links"])
+        )
+    if "winner_link_supports" in snapshot:
+        after_state["winner_link_supports"] = _link_supports_for_links(
+            conn, _ids(after_state["winner_links"])
+        )
+    if "relation_fence" in snapshot:
+        after_state["relation_fence"] = _relation_fence(conn, snapshot["graph_nodes"])
     return after_state
 
 
@@ -363,6 +435,13 @@ def _write_full_row(conn: sqlite3.Connection, table: str, row: dict) -> None:
     values = _unpack(row)
     columns = list(values)
     marks = ",".join("?" for _ in columns)
+    if table == "concept_link_supports":
+        conn.execute(
+            f"INSERT INTO {table} ({','.join(columns)}) VALUES ({marks}) "
+            "ON CONFLICT(link_id, from_graph_id, from_node_id, to_graph_id, to_node_id) DO NOTHING",
+            tuple(values[column] for column in columns),
+        )
+        return
     updates = ",".join(f"{column}=excluded.{column}" for column in columns if column != "id")
     if table == "generation_alignment_mentions":
         conflict_key = "graph_id, node_id, policy_version"
@@ -385,14 +464,16 @@ def _restore_concept(conn: sqlite3.Connection, packed: dict) -> None:
     )
 
 
-def apply_concept_merge(winner_id: str, loser_id: str, preview_token: str) -> dict:
+def apply_concept_merge(
+    winner_id: str, loser_id: str, preview_token: str, *, snapshot_token: str | None = None,
+) -> dict:
     """Recompute the plan under BEGIN IMMEDIATE and apply all changes atomically."""
     if not preview_token or len(str(preview_token)) != 64:
         raise ConceptMergeConflict("invalid_preview_token", "a valid preview token is required")
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        plan = _build_plan(conn, winner_id, loser_id)
+        plan = _build_plan(conn, winner_id, loser_id, snapshot_token)
         if plan["preview_token"] != preview_token:
             raise ConceptMergeConflict(
                 "preview_stale", "concepts or references changed after preview",
@@ -553,6 +634,7 @@ def undo_concept_merge(merge_id: str) -> dict:
             ("review_history", "review_history"),
             ("alignment_reviews", "concept_alignment_reviews"),
             ("links", "concept_links"),
+            ("link_supports", "concept_link_supports"),
         ):
             for packed in snapshot.get(table_key, []):
                 _write_full_row(conn, table_name, packed)

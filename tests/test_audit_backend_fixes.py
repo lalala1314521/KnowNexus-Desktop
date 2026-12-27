@@ -241,6 +241,100 @@ class Audit1BackupNoteAttachmentsTests(_IsolatedBackendMixin, unittest.TestCase)
         self.assertEqual((staging_path / "note_attachments" / existing_att["id"]).read_bytes(), _PNG_1X1)
         self.assertEqual((staging_path / "secrets" / "vault.key").read_bytes(), b"vault-secret")
 
+    def test_restore_staging_preserves_desktop_shell_configs_and_model_vault_decryption(self) -> None:
+        from app.services import model_profiles
+
+        old_data_dir_env = os.environ.get("KNOWNEXUS_DATA_DIR")
+        old_vault_key_env = os.environ.get("MODEL_VAULT_KEY")
+        old_vault_key_cfg = config.MODEL_VAULT_KEY
+        old_db_path = config.DATABASE_PATH
+        try:
+            # Desktop mode stores vault.key inside KNOWNEXUS_DATA_DIR/secrets/vault.key.
+            os.environ["KNOWNEXUS_DATA_DIR"] = str(self.data_dir)
+            os.environ.pop("MODEL_VAULT_KEY", None)
+            config.MODEL_VAULT_KEY = ""
+            profile = model_profiles.add_model_profile(
+                "DeepSeek 恢复验收",
+                "deepseek",
+                "deepseek-chat",
+                "sk-restore-integrity-check-998877",
+                None,
+            )
+            model_profiles.select_model_profile(profile["id"])
+
+            # Seed desktop shell config files co-located inside default Windows AppData directory.
+            (self.data_dir / "preferences.json").write_text('{"closeAction":"tray"}\n', encoding="utf-8")
+            (self.data_dir / "window-state.json").write_text('{"main":{"width":1440}}\n', encoding="utf-8")
+            (self.data_dir / "recent.json").write_text('[{"title":"sample.pdf"}]\n', encoding="utf-8")
+
+            backup_dir = self.root / "full-backup-with-vault"
+            source_backup.create_backup(backup_dir, database_path=self.db_path)
+
+            # Stage restore and simulate atomic swap onto live data_dir.
+            staged = source_backup.prepare_restore_staging(backup_dir, self.data_dir)
+            staging_path = Path(staged["staging"])
+            self.assertEqual((staging_path / "preferences.json").read_text(encoding="utf-8"), '{"closeAction":"tray"}\n')
+            self.assertEqual((staging_path / "window-state.json").read_text(encoding="utf-8"), '{"main":{"width":1440}}\n')
+            self.assertEqual((staging_path / "recent.json").read_text(encoding="utf-8"), '[{"title":"sample.pdf"}]\n')
+            self.assertTrue((staging_path / "secrets" / "vault.key").is_file())
+
+            # Simulate Sidecar restart against the restored staging directory with cleared in-memory key.
+            os.environ["KNOWNEXUS_DATA_DIR"] = str(staging_path)
+            config.DATABASE_PATH = str(staging_path / "learning_agent.db")
+            config.MODEL_VAULT_KEY = ""
+            os.environ.pop("MODEL_VAULT_KEY", None)
+            provider, model, api_key, _endpoint = model_profiles.active_model_configuration()
+            self.assertEqual(provider, "deepseek")
+            self.assertEqual(model, "deepseek-chat")
+            self.assertEqual(api_key, "sk-restore-integrity-check-998877")
+
+            # Cross-machine / mismatched vault.key must fail cleanly without crashing list_model_profiles.
+            from cryptography.fernet import Fernet
+            (staging_path / "secrets" / "vault.key").write_text(
+                Fernet.generate_key().decode("ascii") + "\n", encoding="utf-8"
+            )
+            config.MODEL_VAULT_KEY = ""
+            os.environ.pop("MODEL_VAULT_KEY", None)
+            listed = model_profiles.list_model_profiles()
+            self.assertEqual(listed["active_id"], profile["id"])
+            self.assertFalse(model_profiles.model_available())
+            with self.assertRaisesRegex(model_profiles.ModelProfileError, "密钥无法解密"):
+                model_profiles.active_model_configuration()
+        finally:
+            if old_data_dir_env is None:
+                os.environ.pop("KNOWNEXUS_DATA_DIR", None)
+            else:
+                os.environ["KNOWNEXUS_DATA_DIR"] = old_data_dir_env
+            if old_vault_key_env is None:
+                os.environ.pop("MODEL_VAULT_KEY", None)
+            else:
+                os.environ["MODEL_VAULT_KEY"] = old_vault_key_env
+            config.DATABASE_PATH = old_db_path
+            config.MODEL_VAULT_KEY = old_vault_key_cfg
+
+    def test_diagnostics_log_tail_redacts_all_credential_patterns(self) -> None:
+        log_dir = self.root / "diag-logs"
+        log_dir.mkdir(exist_ok=True)
+        (log_dir / "backend.log").write_text(
+            "\n".join([
+                "2026-12-27 INFO startup complete on 127.0.0.1:43122",
+                "2026-12-27 DEBUG X-KnowNexus-Token: deadbeef123456",
+                "2026-12-27 DEBUG Authorization: Bearer secret-jwt-token",
+                "2026-12-27 DEBUG key=sk-ant-1234567890abcdef",
+                "2026-12-27 DEBUG MODEL_VAULT_KEY=abc123",
+                "2026-12-27 DEBUG encrypted=gAAAAABnTestFernetTokenPayload1234567890",
+                "2026-12-27 DEBUG proxy=https://alice:hunter2@proxy.local:8080",
+                "2026-12-27 DEBUG password=my-secret-pass",
+                "2026-12-27 INFO galaxy snapshot ready (408 concepts)",
+            ]),
+            encoding="utf-8",
+        )
+        lines = system_router._read_sanitized_log_tail(log_dir, max_lines=50)
+        self.assertEqual(lines[0], "2026-12-27 INFO startup complete on 127.0.0.1:43122")
+        self.assertEqual(lines[-1], "2026-12-27 INFO galaxy snapshot ready (408 concepts)")
+        for redacted_line in lines[1:-1]:
+            self.assertEqual(redacted_line, "[已脱敏：该日志行包含令牌或密钥字段]")
+
 
 class Audit2SqliteInitCacheAndWalTests(_IsolatedBackendMixin, unittest.TestCase):
     def setUp(self) -> None:

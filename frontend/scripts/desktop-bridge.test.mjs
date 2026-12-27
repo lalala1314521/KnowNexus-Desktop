@@ -24,6 +24,126 @@ test("api.ts injects X-KnowNexus-Token across all fetch transports and raises Ap
   assert.doesNotMatch(apiSrc, /fetch\(`\$\{API_ROOT\}/, "No hardcoded static API_ROOT fetch calls should remain");
 });
 
+test("P5-E: retry during a delayed failed write checks fresh state before acknowledging", async () => {
+  const { createPrepareCloseHandler } = await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+  const replies = [];
+  let release;
+  let tries = 0;
+  const first = new Promise(resolve => { release = resolve; });
+  const handle = createPrepareCloseHandler(
+    async () => ++tries === 1 ? first : true,
+    async (id, ok) => { replies.push([id, ok]); return true; },
+  );
+  const a = handle({ requestId: 20 });
+  const b = handle({ requestId: 21 });
+  await new Promise(setImmediate);
+  assert.equal(tries, 1);
+  assert.equal(replies.length, 0);
+  release(false);
+  await Promise.all([a, b]);
+  assert.deepEqual(replies, [[20, false], [21, true]]);
+});
+
+test("P5-E: a failed annotation write cannot pass a second flush just because its timer is gone", async () => {
+  await withMockBrowserGlobals(async () => {
+    let allow = false;
+    let registered;
+    window.captureHandler = (fn, check) => { registered = { fn, check }; };
+    window.updateStub = async () => { if (!allow) throw new Error("disk full"); };
+    const mod = await loadTsModule("frontend/src/v2/stores/annotationStore.ts", {
+      "../../api": "export const api = { updateSourceAnnotation: () => window.updateStub() };",
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+      "../lib/flushRegistry": "export function registerPendingFlush(_, fn, check) { window.captureHandler(fn, check); }",
+      "./uiStore": "export function reportWriteFailure(info) { window.retry = info.onRetry; }",
+    });
+    mod.useAnnotationStore.setState({ byDoc: { "s:v": [{ id: "a", note: "", synced: true }] } });
+    mod.useAnnotationStore.getState().updateNote("s", "v", "a", "keep");
+    await assert.rejects(registered.fn, /disk full/);
+    await registered.fn();
+    assert.equal(registered.check(), false);
+    allow = true;
+    await window.retry();
+    assert.equal(registered.check(), true);
+  });
+});
+
+test("P5-E: check for unsaved edits after concurrent flushes settle, including idle failed queues", async () => {
+  const { registerPendingFlush, flushAllPendingWrites } = await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+  let saved = false;
+  const unregister = registerPendingFlush("queue", async () => {}, () => saved);
+  assert.deepEqual(await flushAllPendingWrites(), { ok: false, failed: ["queue"] });
+  const unregisterDraft = registerPendingFlush("draft", async () => {
+    await Promise.resolve();
+    saved = true;
+  });
+  assert.equal((await flushAllPendingWrites()).ok, true);
+  unregisterDraft();
+  unregister();
+});
+
+test("P5-E: restore failure, duplicate event and a later quit each acknowledge the right request", async () => {
+  await withMockBrowserGlobals(async () => {
+    const acks = [];
+    let receive;
+    window.__TAURI__ = {
+      event: { listen: async (_, listener) => { receive = listener; return () => {}; } },
+      core: { invoke: async (name, args) => {
+        assert.equal(name, "confirm_close_ready");
+        acks.push(args);
+        return true;
+      } },
+    };
+    const { desktopBridge: { window: bridge } } = await loadTsModule("frontend/src/v2/lib/desktopBridge.ts");
+    const { createPrepareCloseHandler } = await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+    const seen = [];
+    let writes = 0;
+    const handle = createPrepareCloseHandler(async () => ++writes > 1, bridge.confirmCloseReady);
+    const stop = bridge.onPrepareClose((ev) => { seen.push(ev.reason); void handle(ev); });
+    const send = (requestId, reason) => receive({ payload: { requestId, reason, label: "main" } });
+    send(0, "close");
+    send(11, "restore");
+    send(11, "restore");
+    await new Promise(setImmediate);
+    send(12, "quit");
+    await new Promise(setImmediate);
+    stop();
+    send(13, "storage");
+    assert.deepEqual(seen, ["restore", "restore", "quit"]);
+    assert.equal(writes, 2);
+    assert.deepEqual(acks, [{ requestId: 11, ok: false }, { requestId: 12, ok: true }]);
+  });
+});
+
+test("P5-E: false, empty rejection, storage quota and outstanding writes fail closed", async () => {
+  const { writeStoredCaptureDraft } = await loadTsModule("frontend/src/v2/lib/quickCaptureSession.ts");
+  const draft = { title: "draft", body: "keep", color: "blue", spaceId: null };
+  assert.equal(writeStoredCaptureDraft(null, draft), false);
+  assert.equal(writeStoredCaptureDraft({ setItem() { throw new Error("quota"); } }, draft), false);
+  assert.equal(writeStoredCaptureDraft(createMemoryStorage(), draft), true);
+  const { createPrepareCloseHandler, flushAllPendingWrites, registerPendingFlush } =
+    await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+  const replies = [];
+  const handle = createPrepareCloseHandler(
+    async () => (await flushAllPendingWrites(30)).ok,
+    async (id, ok) => { replies.push([id, ok]); return true; },
+  );
+  const remove = registerPendingFlush("test-false", async () => false);
+  const reject = registerPendingFlush("test-empty-rejection", () => Promise.reject());
+  const failed = await flushAllPendingWrites(100);
+  assert.deepEqual(failed.failed.sort(), ["test-empty-rejection", "test-false"]);
+  remove(); reject();
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const stop = registerPendingFlush("test-timeout", () => pending);
+  await handle({ requestId: 1 });
+  await handle({ requestId: 2 });
+  release(true);
+  await new Promise(setImmediate);
+  stop();
+  await handle({ requestId: 3 });
+  assert.deepEqual(replies, [[1, false], [2, false], [3, true]]);
+});
+
 test("desktopBridge.ts keeps single transport per runtime and Tauri v2 global IPC without npm bloat", () => {
   const bridgeSrc = read("frontend/src/v2/lib/desktopBridge.ts");
   assert.match(bridgeSrc, /export function detectDesktopRuntime\(/);
@@ -252,6 +372,201 @@ function withMockBrowserGlobals(fn) {
     });
 }
 
+test("P4-B: confirmed card groups use one undo step and never overwrite concurrent edits", async () => {
+  await withMockBrowserGlobals(async () => {
+    const mod = await loadTsModule("frontend/src/v2/stores/boardStore.ts", {
+      "../../api": `
+        export class ApiHttpError extends Error { status = 409; }
+        export const api = {
+          workspaceUpsertBoardOverlay: async (id, payload, version) => {
+            globalThis.__boardVersions.push(version);
+            throw new ApiHttpError("conflict");
+          },
+        };
+      `,
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+      "../lib/flushRegistry": "export function registerPendingFlush() {}",
+      "./uiStore": "export function reportWriteFailure() {}",
+    });
+    const get = mod.useBoardStore.getState;
+    const card = { id: "pnote-1", title: "中心", body: "内容", x: 20, y: 30, color: "#2563eb" };
+    const payload = { schema_version: 4, pinnedNotes: [card, { ...card, id: "pnote-2" }] };
+    const result = { graph_id: "g", version: 1, payload };
+    globalThis.__boardVersions = [];
+    try {
+      assert.ok(get().acceptConfirmedBoard(result));
+      assert.ok(get().acceptConfirmedBoard(result));
+      assert.equal(get().byGraph.g.pinnedNotes.length, 2);
+      assert.equal(get().historyByGraph.g.past.length, 1);
+      assert.equal(mod.hasPendingBoardSync("g"), false);
+      assert.ok(get().undo("g"));
+      assert.equal(get().byGraph.g.pinnedNotes.length, 0);
+      assert.equal(get().acceptConfirmedBoard({ ...result, version: 2 }), false);
+      get().hydrateFromWorkspace({ g: { version: 2, overlay: payload } });
+      assert.equal(get().versionByGraph.g, 1);
+      await assert.rejects(get().flushPendingSync());
+      assert.deepEqual(globalThis.__boardVersions, [1]);
+      assert.equal(get().versionByGraph.g, 1);
+      assert.equal(get().byGraph.g.pinnedNotes.length, 0);
+      assert.equal(mod.hasPendingBoardSync("g"), true);
+    } finally {
+      delete globalThis.__boardVersions;
+    }
+  });
+});
+
+test("P4-C: atomic board updates cannot be replayed locally or revived by an older snapshot", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
+    const { useBoardStore, hasPendingBoardSync } = await loadTsModule("frontend/src/v2/stores/boardStore.ts", {
+      "../../api": "export class ApiHttpError extends Error {} export const api = {};",
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+      "../lib/flushRegistry": "export function registerPendingFlush() {}",
+      "./uiStore": "export function reportWriteFailure() {}",
+    });
+    const get = useBoardStore.getState;
+    const manual = { id: "manual", title: "手工卡片", body: "保留", x: 5, y: 10, color: "#2563eb" };
+    const organized = { ...manual, id: "organized", title: "整理卡片" };
+    const original = { schema_version: 4, pinnedNotes: [manual] };
+    const withOrganized = { ...original, pinnedNotes: [manual, organized] };
+    assert.ok(get().acceptConfirmedBoard({ graph_id: "g", version: 1, payload: original }));
+    assert.equal(get().historyByGraph.g.past.length, 1);
+    assert.ok(get().acceptConfirmedBoard({ graph_id: "g", version: 2, payload: withOrganized }, true));
+    assert.deepEqual(get().byGraph.g.pinnedNotes.map(({ id }) => id), ["manual", "organized"]);
+    assert.equal(get().undo("g"), false);
+    assert.equal(get().redo("g"), false);
+
+    assert.ok(get().acceptConfirmedBoard({ graph_id: "g", version: 3, payload: original }, true));
+    assert.equal(get().undo("g"), false);
+    assert.equal(get().redo("g"), false);
+    get().hydrateFromWorkspace({ g: { version: 2, overlay: withOrganized } });
+    assert.equal(get().versionByGraph.g, 3);
+    assert.deepEqual(get().byGraph.g.pinnedNotes.map(({ id }) => id), ["manual"]);
+    assert.deepEqual(
+      JSON.parse(storage.getItem("nexus-v2-investigation-boards")).g.pinnedNotes.map(({ id }) => id),
+      ["manual"],
+    );
+    assert.equal(hasPendingBoardSync("g"), false);
+  });
+});
+
+test("P4-C: an older document annotation response cannot revive an annotation after global hydration", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
+    let finishOldLoad;
+    const oldLoad = new Promise((resolve) => { finishOldLoad = resolve; });
+    const annotation = {
+      id: "ann_old", source_id: "source", source_version_id: "version",
+      quote: "原文", note: "批注", color: "amber", created_at: "2026-12-17", updated_at: "2026-12-17",
+    };
+    let documentResponse = oldLoad;
+    globalThis.__annotationHydrationApi = {
+      sourceAnnotations: () => documentResponse,
+      listAllAnnotations: async () => [],
+    };
+    try {
+      const { useAnnotationStore } = await loadTsModule("frontend/src/v2/stores/annotationStore.ts", {
+        "../../api": "export const api = globalThis.__annotationHydrationApi;",
+        "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+        "../lib/flushRegistry": "export function registerPendingFlush() {}",
+        "./uiStore": "export function reportWriteFailure() {}",
+      });
+      const get = useAnnotationStore.getState;
+      get().acceptAnnotation(annotation);
+      const pending = get().loadFromServer("source", "version");
+      assert.equal(get().byDoc["source:version"][0].id, "ann_old");
+      await get().hydrateAllFromServer();
+      assert.deepEqual(get().byDoc, {});
+      finishOldLoad([annotation]);
+      await pending;
+      assert.deepEqual(get().byDoc, {});
+      assert.deepEqual(JSON.parse(storage.getItem("nexus-v2-doc-annotations")), {});
+
+      documentResponse = Promise.resolve([{ ...annotation, id: "ann_new" }]);
+      await get().loadFromServer("source", "version");
+      assert.deepEqual(get().byDoc["source:version"].map(({ id }) => id), ["ann_new"]);
+    } finally {
+      delete globalThis.__annotationHydrationApi;
+    }
+  });
+});
+
+test("confirmed annotations fence only their own document while another read is in flight", async () => {
+  await withMockBrowserGlobals(async () => {
+    const reads = new Map();
+    const annotation = (sourceId, id) => ({
+      id, source_id: sourceId, source_version_id: "version",
+      quote: "原文", note: "", color: "amber", created_at: "2026-12-17", updated_at: "2026-12-17",
+    });
+    globalThis.__annotationDocumentRaceApi = {
+      sourceAnnotations: (id) => new Promise((resolve) => { reads.set(id, resolve); }),
+    };
+    try {
+      const { useAnnotationStore } = await loadTsModule("frontend/src/v2/stores/annotationStore.ts", {
+        "../../api": "export const api = globalThis.__annotationDocumentRaceApi;",
+        "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+        "../lib/flushRegistry": "export function registerPendingFlush() {}",
+        "./uiStore": "export function reportWriteFailure() {}",
+      });
+      const get = useAnnotationStore.getState;
+      const oldA = get().loadFromServer("a", "version");
+      const unrelatedB = get().loadFromServer("b", "version");
+      get().acceptAnnotation(annotation("a", "old"));
+      get().removeConfirmedAnnotation("a", "version", "old");
+      get().acceptAnnotation(annotation("a", "new"));
+
+      reads.get("b")([annotation("b", "visible")]);
+      await unrelatedB;
+      reads.get("a")([annotation("a", "old")]);
+      await oldA;
+      assert.deepEqual(get().byDoc["b:version"]?.map(({ id }) => id), ["visible"]);
+      assert.deepEqual(get().byDoc["a:version"]?.map(({ id }) => id), ["new"]);
+    } finally {
+      delete globalThis.__annotationDocumentRaceApi;
+    }
+  });
+});
+
+test("an older annotation snapshot preserves newer document reads and confirmed removals", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
+    const annotation = (sourceId, id) => ({
+      id, source_id: sourceId, source_version_id: "version",
+      quote: "原文", note: "", color: "amber", created_at: "2026-12-17", updated_at: "2026-12-17",
+    });
+    let finishSnapshot;
+    globalThis.__annotationSnapshotRaceApi = {
+      listAllAnnotations: () => new Promise((resolve) => { finishSnapshot = resolve; }),
+      sourceAnnotations: async () => [annotation("b", "fresh")],
+    };
+    try {
+      const { useAnnotationStore } = await loadTsModule("frontend/src/v2/stores/annotationStore.ts", {
+        "../../api": "export const api = globalThis.__annotationSnapshotRaceApi;",
+        "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+        "../lib/flushRegistry": "export function registerPendingFlush() {}",
+        "./uiStore": "export function reportWriteFailure() {}",
+      });
+      const get = useAnnotationStore.getState;
+      const oldSnapshot = get().hydrateAllFromServer();
+      await get().loadFromServer("b", "version");
+      finishSnapshot([annotation("a", "snapshot"), annotation("b", "stale")]);
+      await oldSnapshot;
+
+      const expectedIds = { "a:version": ["snapshot"], "b:version": ["fresh"] };
+      const ids = (byDoc) => Object.fromEntries(
+        Object.entries(byDoc).map(([key, items]) => [key, items.map(({ id }) => id)]),
+      );
+      assert.deepEqual(ids(get().byDoc), expectedIds);
+
+      const snapshotBeforeRemoval = get().hydrateAllFromServer();
+      get().removeConfirmedAnnotation("c", "version", "removed");
+      finishSnapshot([annotation("a", "snapshot"), annotation("b", "fresh"), annotation("c", "removed")]);
+      await snapshotBeforeRemoval;
+      assert.deepEqual(ids(get().byDoc), expectedIds);
+      assert.deepEqual(ids(JSON.parse(storage.getItem("nexus-v2-doc-annotations"))), expectedIds);
+    } finally {
+      delete globalThis.__annotationSnapshotRaceApi;
+    }
+  });
+});
+
 test("Audit #9 & #24: islandStore normalizes zIndex into [30..34] and defers localStorage writes during drag", async () => {
   await withMockBrowserGlobals(async ({ storage }) => {
     const mod = await loadTsModule("frontend/src/v2/stores/islandStore.ts", {
@@ -339,8 +654,9 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
     assert.ok(merged["t-pending-sync"], "unsynced new local session is preserved");
 
     const hydratorMod = await loadTsModule("frontend/src/v2/lib/workspaceHydrator.ts", {
-      "../../api": "export const api = {};",
-      "./desktopBridge": "export const desktopBridge = { window: { onStateSync: () => () => {} } };",
+      "../../api": "export const api = { workspaceSnapshot: async () => globalThis.__workspaceSnap };",
+      "./desktopBridge": "export const desktopBridge = { window: { emitStateSync: (domain, entityId) => { globalThis.__localUndo = { domain, entityId }; }, onStateSync: (cb) => { globalThis.__sendWorkspaceSync = cb; return () => {}; } } };",
+      "../stores/annotationStore": "export const useAnnotationStore = { getState: () => ({ hydrateAllFromServer: async () => {} }) };",
       "../stores/askSessionStore":
         "export const normalizeReasoningEffort = (x) => x; export const sanitizeAskTurns = (x) => x || []; export const sessionDisplayTitle = () => ''; export const useAskSessionStore = { getState: () => ({ sessions: {}, hydrateFromWorkspace: () => {} }) };",
       "../stores/boardStore":
@@ -370,6 +686,31 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
       standalone_notes: [{ id: "note-1", title: "Old", content: "Body" }],
     };
 
+    // P4-C: a remote undo can arrive before the originating window gets its confirmation.
+    globalThis.__workspaceSnap = populatedSnap;
+    window.localStorage.setItem("nexus-v2-migrated-v1", "1");
+    try {
+      assert.equal(await hydratorMod.initWorkspaceHydration(), populatedSnap);
+      const first = hydratorMod.watchActionUndos();
+      const second = hydratorMod.watchActionUndos();
+      globalThis.__sendWorkspaceSync({ domain: "notes", entityId: "action:receipt-1" });
+      first.close();
+      globalThis.__sendWorkspaceSync({ domain: "notes", entityId: "action:receipt-2" });
+      assert.equal(first.has("receipt-1"), true);
+      assert.equal(first.has("receipt-2"), false);
+      assert.equal(second.has("receipt-2"), true);
+      hydratorMod.announceActionUndo("local");
+      assert.deepEqual(globalThis.__localUndo, { domain: "notes", entityId: "action:local" });
+      assert.equal(first.has("local"), false);
+      assert.equal(second.has("local"), true);
+      assert.equal(second.has("unrelated"), false);
+      second.close();
+      assert.equal(await hydratorMod.refreshWorkspaceFromBackend("spaces"), populatedSnap);
+    } finally {
+      delete globalThis.__localUndo;
+      delete globalThis.__sendWorkspaceSync;
+      delete globalThis.__workspaceSnap;
+    }
     assert.equal(hydratorMod.isServerWorkspaceEmpty(emptySnap), true);
     assert.equal(hydratorMod.isServerWorkspaceEmpty(populatedSnap), false);
     assert.equal(hydratorMod.shouldRecoverLocalWorkspace(emptySnap, localWithNote), true);
@@ -403,8 +744,8 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
   });
 });
 
-test("Audit #10: notesExtensionStore returns honest Promise<boolean> and protects dirty edits from hydration", async () => {
-  await withMockBrowserGlobals(async () => {
+test("Audit #10: notesExtensionStore protects dirty edits and only recreates missing local notes", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
     let updateMode = "ok";
     let createCalls = 0;
     globalThis.__testNotesMock = {
@@ -470,7 +811,224 @@ test("Audit #10: notesExtensionStore returns honest Promise<boolean> and protect
       "dirty note being edited must not be overwritten by hydration",
     );
     store.getState().setStandaloneNoteDirty(created.id, false);
+
+    const confirmed = {
+      id: "note_confirmed", title: "伴读随记", content: "正文", color: "sky", tags: [],
+      pinned: false, created_at: "2026-12-17", updated_at: "2026-12-17",
+    };
+    store.getState().acceptStandaloneNote(confirmed);
+    const beforeMissingConfirmed = createCalls;
+    assert.equal(await store.getState().updateStandaloneNote(confirmed.id, { body: "本地修改" }), false);
+    assert.equal(createCalls, beforeMissingConfirmed, "a missing confirmed note must never trigger POST recovery");
+
+    store.getState().setStandaloneNoteDirty(confirmed.id, true);
+    const dirtyConfirmed = () => store.getState().standaloneNotes.find((n) => n.id === confirmed.id);
+    const remoteConfirmed = { ...dirtyConfirmed(), body: "服务端旧正文" };
+    const otherNotes = store.getState().standaloneNotes.filter((n) => n.id !== confirmed.id);
+    for (const sourceId of ["linked", undefined]) {
+      store.getState().hydrateFromWorkspace({
+        extensionsById: {},
+        standaloneNotes: [...otherNotes, { ...remoteConfirmed, sourceId }],
+        links: [],
+      });
+      assert.equal(dirtyConfirmed()?.sourceId, sourceId);
+      assert.equal(dirtyConfirmed()?.body, "本地修改");
+    }
+    store.getState().removeConfirmedNote(confirmed.id);
+    const other = store.getState().standaloneNotes.find((n) => n.id === created.id);
+    store.getState().hydrateFromWorkspace({ extensionsById: {}, standaloneNotes: [other], links: [] });
+    assert.equal(store.getState().standaloneNotes.find((n) => n.id === confirmed.id)?.body, "本地修改");
+    store.getState().setStandaloneNoteDirty(confirmed.id, false);
+    store.getState().removeConfirmedNote(confirmed.id);
+    assert.deepEqual(store.getState().standaloneNotes.map(({ id }) => id), [created.id]);
+    assert.deepEqual(
+      JSON.parse(storage.getItem("nexus-v2-note-extensions")).standaloneNotes.map(({ id }) => id),
+      [created.id],
+    );
     delete globalThis.__testNotesMock;
+  });
+});
+
+test("P4-C: single and batch collection edits send only their source deltas", async () => {
+  await withMockBrowserGlobals(async () => {
+    const calls = [];
+    const serverIds = new Set(["unchanged", "remove-one", "newer-window"]);
+    const source = (id) => ({ item_type: "source", item_id: id });
+    globalThis.__collectionDeltaApi = {
+      workspaceReplaceSpaceItems: async (id, items, mode) => {
+        calls.push([id, items, mode]);
+        for (const { item_id: sourceId } of items) {
+          if (mode === "remove") serverIds.delete(sourceId);
+          else serverIds.add(sourceId);
+        }
+        return {
+          id, name: "专题", color: "#1e56a0",
+          items: [...Array.from(serverIds, source), { item_type: "note", item_id: "note_other" }],
+        };
+      },
+    };
+    try {
+      const { useUiStore } = await loadTsModule("frontend/src/v2/stores/uiStore.ts", {
+        "../../api": "export const api = globalThis.__collectionDeltaApi;",
+        "../lib/desktopBridge":
+          "export const desktopBridge = { window: { emitStateSync() {} }, app: { setCloseAction: async () => true } };",
+        "../lib/flushRegistry": "export function registerPendingFlush() {}",
+      });
+      const get = useUiStore.getState;
+      get().hydrateCollectionsFromWorkspace([{
+        id: "space", name: "专题", color: "#1e56a0", sourceIds: ["unchanged", "remove-one"],
+      }]);
+      assert.equal(await get().toggleSourceInCollection("space", "remove-one"), true);
+      assert.equal(await get().toggleSourceInCollection("space", "add-one"), true);
+      assert.equal(await get().batchUpdateCollectionSources("space", ["batch-a", "batch-b"], "add"), true);
+      assert.equal(await get().batchUpdateCollectionSources("space", ["batch-a", "unchanged"], "remove"), true);
+      assert.deepEqual(calls, [
+        ["space", [source("remove-one")], "remove"],
+        ["space", [source("add-one")], "add"],
+        ["space", [source("batch-a"), source("batch-b")], "add"],
+        ["space", [source("batch-a"), source("unchanged")], "remove"],
+      ]);
+      assert.deepEqual(new Set(get().collections[0].sourceIds), new Set(["newer-window", "add-one", "batch-b"]));
+    } finally {
+      delete globalThis.__collectionDeltaApi;
+    }
+  });
+});
+
+test("P4-D: inbox sends only opaque proposal IDs and explicit confirmations", async () => {
+  await withMockBrowserGlobals(async () => {
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      assert.equal(init.method, "POST");
+      assert.match(url, /\/api\/v1\/ai\/actions\/organization\//);
+      calls.push([url.split("/").at(-1), JSON.parse(init.body)]);
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { id: url.endsWith("/dismiss") ? "ignore" : "batch" } }) };
+    };
+    const { api } = await loadTsModule("frontend/src/api.ts");
+    await api.organizationScan(new AbortController().signal);
+    await api.organizationDismiss("ignore");
+    assert.equal((await api.organizationApply(["one", "two"])).id, "batch");
+    await api.organizationUndo("batch");
+    assert.deepEqual(calls, [
+      ["scan", {}], ["dismiss", { id: "ignore" }],
+      ["apply", { ids: ["one", "two"], confirmed: true }],
+      ["undo", { id: "batch", confirmed: true }],
+    ]);
+  });
+});
+
+function loadHistoryHook() {
+  return loadTsModule("frontend/src/v2/features/workspace/useActionHistory.ts", {
+    react: `export const useLayoutEffect = () => {}, useRef = current => ({ current }),
+      useState = x => [Array.isArray(x) ? globalThis.__undoCase.items : x, () => {}];`,
+    "../../../api": `export const api = {
+      undoAction: () => globalThis.__undoCase.api.undoAction(),
+      actionHistory: () => globalThis.__undoCase.api.actionHistory(),
+    }; export class ApiHttpError extends Error {}`,
+    "../../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync: (...args) => globalThis.__undoCase.broadcast?.(...args) } };",
+    "../../lib/workspaceHydrator": `export const invalidateWorkspaceRefresh = () => {},
+      announceActionUndo = id => globalThis.__undoCase.emit(id), refreshWorkspaceFromBackend = async () => {};`,
+    "../../stores/annotationStore": "export const hasPendingAnnotationEdit = () => false, useAnnotationStore = {};",
+    "../../stores/boardStore": "export const hasPendingBoardSync = () => false, useBoardStore = {};",
+    "../../stores/notesExtensionStore": "export const hasPendingNoteEdit = () => false, useNotesExtensionStore = {};",
+    "../../stores/uiStore": "export const useUiStore = {};",
+  });
+}
+
+test("an early empty history cannot consume an unverified write's refresh", async () => {
+  let items = [];
+  const events = [];
+  globalThis.__undoCase = { items, api: { actionHistory: async () => items },
+    broadcast: (domain) => events.push(domain) };
+  try {
+    const { useActionHistory } = await loadHistoryHook();
+    const history = useActionHistory("t", () => {}, () => {});
+    const pending = { action: "create_cards", turn_id: "turn", thread_id: "t",
+      graph_id: "g", source_id: "doc", source_version_id: "v1" };
+    history.checkAfterWrite(pending);
+    events.length = 0;
+    await history.show();
+    items = [{ ...pending, id: "other", graph_id: "g2", undone_at: null }];
+    await history.show();
+    assert.deepEqual(events, []);
+    items = [{ ...pending, id: "committed", undone_at: null }];
+    const other = useActionHistory("another-thread", () => {}, () => {});
+    await other.show();
+    assert.deepEqual(events, []);
+    const remounted = useActionHistory("t", () => {}, () => {});
+    await remounted.show();
+    await remounted.show();
+    assert.deepEqual(events, ["boards", "actions"]);
+  } finally {
+    delete globalThis.__undoCase;
+  }
+});
+
+test("lost undo response fences a delayed confirm only when history verifies that same receipt", async () => {
+  const action = { id: "one", action: "save_note", note_id: "n", turn_id: "turn", undone_at: null };
+  for (const committed of [false, true]) {
+    const calls = [];
+    globalThis.__undoCase = {
+      items: [action],
+      emit: (id) => calls.push(id),
+      api: {
+        undoAction: async () => { calls.push("post"); throw new TypeError("disconnected"); },
+        actionHistory: async () => [
+          { ...action, id: "other", undone_at: 123 },
+          { ...action, undone_at: committed ? 123 : null },
+        ],
+      },
+    };
+    try {
+      const { useActionHistory } = await loadHistoryHook();
+      const history = useActionHistory("thread", (op) => calls.push("confirmed:" + op.id), () => {});
+      await history.dialog.onUndo("one");
+      assert.deepEqual(calls, committed ? ["post", "one", "confirmed:one"] : ["post"]);
+    } finally {
+      delete globalThis.__undoCase;
+    }
+  }
+});
+
+test("action writes require receipts and never replay an ambiguous commit", async () => {
+  await withMockBrowserGlobals(async () => {
+    const { api, ApiHttpError, MutationOutcomeUnknownError } = await loadTsModule("frontend/src/api.ts");
+    let posts = 0;
+    const responses = [
+      () => { throw new TypeError("disconnected"); },
+      () => ({ ok: true, json: async () => { throw new SyntaxError("cut"); } }),
+      () => ({ ok: true, json: async () => ({ ok: true, data: {} }) }),
+      () => ({ ok: true, json: async () => ({ ok: true, data: { operation: { id: "other" } } }) }),
+      () => ({ ok: true, json: async () => ({ ok: true, data: { id: "wrong" } }) }),
+      () => ({ ok: false, status: 409, json: async () => ({ ok: false, error: "conflict" }) }),
+    ];
+    globalThis.fetch = async (_, init) => {
+      assert.equal(init.method, "POST");
+      return responses[posts++]();
+    };
+    await assert.rejects(api.confirmAction("p", "t", "auth"), MutationOutcomeUnknownError);
+    await assert.rejects(api.organizationApply(["id"]), MutationOutcomeUnknownError);
+    await assert.rejects(api.organizationDismiss("id"), MutationOutcomeUnknownError);
+    await assert.rejects(api.undoAction("op", "t"), MutationOutcomeUnknownError);
+    await assert.rejects(api.organizationUndo("batch"), MutationOutcomeUnknownError);
+    await assert.rejects(api.undoAction("op", "t"), (e) => e instanceof ApiHttpError && e.status === 409);
+    assert.equal(posts, responses.length);
+  });
+});
+
+test("P4-D: closing an incremental scan forwards abort to the active request", async () => {
+  await withMockBrowserGlobals(async () => {
+    const controller = new AbortController();
+    let sent = 0;
+    globalThis.fetch = async (_url, { signal }) => new Promise((_, reject) => {
+      sent++;
+      signal.addEventListener("abort", () => reject(new DOMException("closed", "AbortError")), { once: true });
+    });
+    const { api } = await loadTsModule("frontend/src/api.ts");
+    const inFlight = api.organizationScan(controller.signal);
+    controller.abort();
+    await assert.rejects(inFlight, { name: "AbortError" });
+    assert.equal(sent, 1);
   });
 });
 
@@ -586,7 +1144,18 @@ test("Audit #6, #10, #18 & #19: recursive tag filter, stable job key, WCAG AA mu
   // Audit #18: GalaxySigmaCanvas layout depends only on [data] & search matches fullLabel
   const galaxySrc = read("frontend/src/v2/features/galaxy/GalaxySigmaCanvas.tsx");
   assert.match(galaxySrc, /\}, \[data\]\);/);
-  assert.match(galaxySrc, /\(attrs\.fullLabel \|\| attrs\.label\)\.toLowerCase\(\)\.includes\(needle\)/);
+  // The canvas consumes the search index's IDs. Search past the display truncation
+  // boundary, including a second item with exactly the same visible prefix.
+  const { buildGalaxySearchIndex, queryGalaxySearchIndex, canvasMatchIds } =
+    await import("../src/v2/features/galaxy/galaxySearchIndex.ts");
+  const prefix = "very long shared prefix ".repeat(3);
+  const index = buildGalaxySearchIndex([
+    { id: "one", canonical_label: prefix + "Needle" },
+    { id: "two", canonical_label: prefix + "Other" },
+  ], {});
+  const result = queryGalaxySearchIndex(index, { mode: "canvas", domainFilter: "all", query: "needle" });
+  assert.deepEqual(canvasMatchIds(index, result, []), new Set(["one"]));
+  assert.match(galaxySrc, /for \(const id of queryIds\) if \(graph\.hasNode\(id\)\) include\(id,/);
 });
 
 test("Slice B: flushRegistry runs handlers concurrently, isolates errors, and honors timeout ceiling", async () => {

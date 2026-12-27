@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { HashRouter } from "react-router-dom";
 import { configureApiConnection } from "./api";
 import App from "./v2/entry";
+import { isBootSplashPreviewMode, mountBootSplash } from "./v2/lib/bootSplash";
 import { desktopBridge, isDetachedWindow, isTauriDesktop } from "./v2/lib/desktopBridge";
 import { LAST_ROUTE_KEY, resolveInitialRoute } from "./v2/lib/lastRoute";
 
@@ -33,8 +34,22 @@ if (detachedRoute.length > 0) {
   }
 }
 
+const splashPreview = isBootSplashPreviewMode();
+const isQuickCaptureRoute =
+  typeof window !== "undefined" && window.location.hash.startsWith("#/quick-capture");
+const shouldShowBootSplash = splashPreview || (isTauriDesktop() && !isDetachedWindow() && !isQuickCaptureRoute);
+const dismissBootSplash = shouldShowBootSplash
+  ? mountBootSplash({ preview: splashPreview })
+  : () => {};
+
 async function bootstrap() {
+  // The splash is already interactive while Sidecar starts. No editor exists
+  // yet, so close/quit can be acknowledged without waiting for its handshake.
+  const stopBootListener = desktopBridge.window.onPrepareClose(({ requestId, reason }) => {
+    void desktopBridge.window.confirmCloseReady(requestId, reason === "quit" || reason === "close");
+  });
   const connection = await desktopBridge.init();
+  stopBootListener();
   if (connection.apiBaseUrl || connection.authToken) {
     configureApiConnection({
       apiBaseUrl: connection.apiBaseUrl,
@@ -64,6 +79,12 @@ async function bootstrap() {
       </HashRouter>
     </StrictMode>,
   );
+
+  if (!splashPreview) {
+    window.requestAnimationFrame(() => {
+      window.setTimeout(dismissBootSplash, 140);
+    });
+  }
 }
 
 void bootstrap();

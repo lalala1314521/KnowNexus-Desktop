@@ -678,6 +678,45 @@ DDL_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_source_annotations_doc ON source_annotations(source_id, source_version_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_source_annotations_version ON source_annotations(source_version_id, updated_at DESC)",
     """
+    CREATE TABLE IF NOT EXISTS organization_inbox (
+        id          TEXT PRIMARY KEY,
+        signature   TEXT NOT NULL UNIQUE,
+        scope_json  TEXT,
+        snapshot    TEXT NOT NULL,
+        state       TEXT NOT NULL CHECK(state IN ('pending','dismissed','applied','undone')),
+        batch_id    TEXT,
+        applied_at  INTEGER,
+        undone_at   INTEGER,
+        effect_json TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_organization_batch ON organization_inbox(batch_id)",
+    """
+    CREATE TABLE IF NOT EXISTS organization_features (
+        kind        TEXT NOT NULL,
+        object_id   TEXT NOT NULL,
+        features    TEXT NOT NULL,
+        PRIMARY KEY(kind, object_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ai_action_receipts (
+        id            TEXT PRIMARY KEY,
+        thread_id     TEXT NOT NULL,
+        turn_id       TEXT NOT NULL,
+        action        TEXT NOT NULL,
+        intent_key    TEXT NOT NULL,
+        title         TEXT NOT NULL,
+        destination   TEXT NOT NULL,
+        summary       TEXT NOT NULL,
+        effects_json  TEXT NOT NULL,
+        created_at    INTEGER NOT NULL,
+        undone_at     INTEGER
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ai_receipts_thread ON ai_action_receipts(thread_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_receipts_intent ON ai_action_receipts(intent_key)",
+    """
     CREATE TABLE IF NOT EXISTS spaces (
         id          TEXT PRIMARY KEY,
         name        TEXT NOT NULL,
@@ -763,6 +802,31 @@ DDL_STATEMENTS = [
         messages_json TEXT NOT NULL DEFAULT '[]',
         updated_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS organization_version_changed
+    AFTER UPDATE OF parsed_content,content_hash ON source_versions BEGIN
+        DELETE FROM organization_features WHERE kind='source' AND object_id=OLD.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS organization_version_removed
+    AFTER DELETE ON source_versions BEGIN
+        DELETE FROM organization_features WHERE kind='source' AND object_id=OLD.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS organization_note_changed
+    AFTER UPDATE OF content,deleted_at ON standalone_notes
+    WHEN OLD.content IS NOT NEW.content OR OLD.deleted_at IS NOT NEW.deleted_at BEGIN
+        DELETE FROM organization_features WHERE kind='note' AND object_id=OLD.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS organization_note_removed
+    AFTER DELETE ON standalone_notes BEGIN
+        DELETE FROM organization_features WHERE kind='note' AND object_id=OLD.id;
+    END
     """,
     """
     CREATE TABLE IF NOT EXISTS watched_vaults (

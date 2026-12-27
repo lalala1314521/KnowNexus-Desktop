@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { AppShell } from "./AppShell";
 import { desktopBridge } from "../lib/desktopBridge";
+import { refreshGalaxyViews } from "../lib/galaxySync";
 import { ErrorBoundary } from "../components/desktop/ErrorBoundary";
 import { normalizeLegacyLocation } from "../lib/navigation";
 import { useUiStore } from "../stores/uiStore";
@@ -92,12 +93,24 @@ function LegacyRouteNormalizer() {
 
 export function V2App() {
   useEffect(() => desktopBridge.window.onStateSync(({ domain, entityId }) => {
-    if (domain !== "sources") return;
+    if (domain === "galaxy") {
+      void refreshGalaxyViews(queryClient).catch(() => {
+        // Active queries expose their own read errors. Do not send a new event.
+      });
+      return;
+    }
+    if (domain === "spaces") {
+      for (const key of ["sources", "libraryOverview", "askScopePreview"]) {
+        void queryClient.invalidateQueries({ queryKey: [key] });
+      }
+      return;
+    }
+    if (domain !== "sources" && domain !== "all") return;
     for (const key of ["sources", "libraryOverview", "askScopePreview", "search", "graphs", "graph", "galaxy", "conceptDetail"]) {
       void queryClient.invalidateQueries({ queryKey: [key] });
     }
     for (const key of ["source", "sourceIndex", "relatedSources"]) {
-      void queryClient.invalidateQueries({ queryKey: entityId ? [key, entityId] : [key] });
+      void queryClient.invalidateQueries({ queryKey: domain === "sources" && entityId ? [key, entityId] : [key] });
     }
   }), []);
   const location = useLocation();

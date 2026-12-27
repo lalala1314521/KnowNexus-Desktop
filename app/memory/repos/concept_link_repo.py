@@ -230,7 +230,8 @@ def list_concept_link_source_evidence(
         if owns_connection:
             conn.execute("BEGIN")
         link = conn.execute(
-            "SELECT from_concept, to_concept, relation_type FROM galaxy_current_links WHERE id = ?",
+            """SELECT from_concept, to_concept, relation_type, relation_id, directed
+               FROM galaxy_projected_links WHERE id = ? AND status IS NOT 'rejected'""",
             (link_id,),
         ).fetchone()
         if not link:
@@ -239,15 +240,24 @@ def list_concept_link_source_evidence(
             return None
 
         candidate_query_limit = safe_limit + 1 if with_coverage else safe_limit
+        # A graph edge can only cite itself. A stored edge may draw support
+        # from multiple source graphs sharing its endpoints and direction.
+        if link["relation_id"] is not None:
+            predicate = "r.id = ?"
+            args = (link["relation_id"],)
+        else:
+            predicate = """((n_from.concept_id = ? AND n_to.concept_id = ?)
+                          OR (n_from.concept_id = ? AND n_to.concept_id = ?))"""
+            args = (link["from_concept"], link["to_concept"], link["to_concept"], link["from_concept"])
         candidates = conn.execute(
-            """SELECT r.id, r.graph_id, r.from_node_id, r.to_node_id,
+            f"""SELECT r.id, r.graph_id, r.from_node_id, r.to_node_id,
                       r.relation_type, r.directed, r.review_status, r.evidence,
                       r.created_at, n_from.concept_id AS from_concept_id,
                       n_to.concept_id AS to_concept_id,
                       g.title AS graph_title,
                       g.source_id, g.source_version_id,
                       v.version_number,
-                      d.source_name
+                      COALESCE(NULLIF(trim(d.source_name), ''), d.title) AS source_name
                FROM graph_relations r
                JOIN graph_nodes n_from
                  ON n_from.id = r.from_node_id AND n_from.graph_id = r.graph_id
@@ -259,14 +269,12 @@ def list_concept_link_source_evidence(
                JOIN source_documents d ON d.id = g.source_id
                LEFT JOIN graph_source_spans gs
                  ON gs.graph_id = g.id AND gs.source_version_id = v.id
-               WHERE r.review_status IN ('pending', 'confirmed')
-                 AND ((n_from.concept_id = ? AND n_to.concept_id = ?)
-                   OR (n_from.concept_id = ? AND n_to.concept_id = ?))
+               WHERE COALESCE(r.review_status, 'pending') IN ('pending', 'confirmed')
+                 AND {predicate}
                ORDER BY CASE r.review_status WHEN 'confirmed' THEN 0 ELSE 1 END,
                         r.created_at DESC, r.id ASC
                LIMIT ?""",
-            (link["from_concept"], link["to_concept"], link["to_concept"], link["from_concept"],
-             candidate_query_limit),
+            (*args, candidate_query_limit),
         ).fetchall()
 
         result: list[dict] = []
@@ -319,10 +327,9 @@ def list_concept_link_source_evidence(
 
             relation_type = str(row["relation_type"] or "related").strip().lower()
             link_type = str(link["relation_type"] or "related").strip().lower()
-            symmetric_types = {"related", "similar", "contrast", "same", "同义", "对比", "相关"}
             if link_type != "related" and relation_type != link_type:
                 continue
-            if link_type not in symmetric_types:
+            if link["directed"]:
                 # A directional global edge needs an equally directional source edge.
                 if not bool(row["directed"]):
                     continue

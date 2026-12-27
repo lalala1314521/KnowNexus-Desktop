@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Folder,
   FolderPlus,
+  Inbox,
   LayoutGrid,
   List as ListIcon,
   MessageSquare,
@@ -89,6 +90,7 @@ export type LibraryToolbarProps = {
   onToggleBatchSelect: () => void;
   onNewSpace: () => void;
   onImportOpen: () => void;
+  onOrganize: () => void;
   onRefresh: () => void;
   isFetching: boolean;
 };
@@ -138,6 +140,7 @@ export function LibraryToolbar({
   onToggleBatchSelect,
   onNewSpace,
   onImportOpen,
+  onOrganize,
   onRefresh,
   isFetching,
 }: LibraryToolbarProps) {
@@ -548,6 +551,16 @@ export function LibraryToolbar({
                 </>
               ) : null}
 
+              <SimpleTooltip label="整理提案箱">
+                <button
+                  type="button"
+                  aria-label="整理提案箱"
+                  onClick={onOrganize}
+                  className="kn-lib-tool-btn kn-lib-tool-btn--icon v2-pressable"
+                >
+                  <Inbox className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </SimpleTooltip>
               <SimpleTooltip label="刷新资料库">
                 <button
                   type="button"

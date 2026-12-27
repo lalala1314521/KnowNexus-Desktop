@@ -1118,10 +1118,8 @@ def list_concept_mentions(concept_id: str, limit: int = 100, *, conn=None) -> li
                       g.title AS graph_title, g.source_name,
                       g.source_id, g.source_version_id
                FROM graph_nodes n
-               JOIN knowledge_graphs g ON g.id = n.graph_id
-               LEFT JOIN source_documents d ON d.id = g.source_id
-               WHERE n.concept_id = ? AND g.archived_at IS NULL
-                 AND (d.id IS NULL OR EXISTS (SELECT 1 FROM galaxy_current_graphs cg WHERE cg.id = g.id))
+               JOIN galaxy_current_graphs g ON g.id = n.graph_id
+               WHERE n.concept_id = ?
                ORDER BY n.created_at DESC LIMIT ?""",
             (concept_id, limit),
         ).fetchall()

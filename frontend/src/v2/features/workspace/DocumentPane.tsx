@@ -101,6 +101,10 @@ import {
 } from "../../stores/notesExtensionStore";
 import { useTaskStore } from "../../stores/taskStore";
 import {
+  READER_FONT_OPTIONS,
+  readerFontClass,
+} from "../../lib/typography";
+import {
   useUiStore,
   type ReaderFont,
   type ReaderHeadingStyle,
@@ -115,6 +119,7 @@ import {
   matchHeadingIndex,
   type DocumentSection,
 } from "../../lib/documentToc";
+import { matchingPosition, type ReadingPoint } from "../../lib/readerViews";
 
 export { extractDocumentSections, type DocumentSection };
 
@@ -216,6 +221,7 @@ function computeClampedPopoverPosition({
 export type ReaderMetaSnapshot = {
   sourceId: string;
   versionId: string;
+  editing: boolean;
   title: string;
   sections: DocumentSection[];
   activeOffset: number;
@@ -290,10 +296,10 @@ type ReaderPreset = {
 };
 
 const READER_PRESETS: ReaderPreset[] = [
-  { id: "tech", label: "论文研读", desc: "无衬线 · 15px · 标准栏", font: "sans", fontSize: 15, lineHeight: 1.8, width: "standard" },
-  { id: "editorial", label: "书刊精读", desc: "衬线 · 16px · 标准栏", font: "serif", fontSize: 16, lineHeight: 1.88, width: "standard" },
-  { id: "scan", label: "宽屏速览", desc: "无衬线 · 14px · 自适应", font: "sans", fontSize: 14, lineHeight: 1.68, width: "auto" },
-  { id: "comfort", label: "护眼大字", desc: "衬线 · 18px · 宽幅", font: "serif", fontSize: 18, lineHeight: 1.95, width: "wide" },
+  { id: "tech", label: "论文研读", desc: "黑体 · 15px · 标准栏", font: "sans", fontSize: 15, lineHeight: 1.8, width: "standard" },
+  { id: "editorial", label: "书刊精读", desc: "宋体 · 16px · 标准栏", font: "serif", fontSize: 16, lineHeight: 1.88, width: "standard" },
+  { id: "literary", label: "人文手札", desc: "楷体 · 16px · 舒朗行距", font: "kai", fontSize: 16, lineHeight: 1.92, width: "standard" },
+  { id: "comfort", label: "护眼大字", desc: "仿宋 · 18px · 宽幅", font: "fangsong", fontSize: 18, lineHeight: 1.95, width: "wide" },
 ];
 
 /** Reader Typography & Surface Theme Controls */
@@ -418,59 +424,74 @@ export function ReaderTypographyPanel() {
         </div>
       </div>
 
-      {/* Font & Line Height */}
-      <div className="grid grid-cols-2 gap-2">
-        <div className="space-y-1.5">
-          <p className="text-xs font-medium text-[var(--ink-muted)]">字体</p>
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
-            {(
-              [
-                { id: "sans", label: "无衬线" },
-                { id: "serif", label: "衬线" },
-              ] as Array<{ id: ReaderFont; label: string }>
-            ).map((opt) => (
+      {/* Font Family Gallery (6 curated local typefaces with live glyph preview) */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-medium text-[var(--ink-muted)]">正文字体</span>
+          <span className="text-[11px] text-[var(--ink-muted)]">
+            {READER_FONT_OPTIONS.find((f) => f.id === readerFont)?.desc ?? ""}
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {READER_FONT_OPTIONS.map((opt) => {
+            const active = readerFont === opt.id;
+            return (
               <button
                 key={opt.id}
                 type="button"
+                title={`${opt.label} · ${opt.desc}`}
                 onClick={() => setReaderFont(opt.id)}
                 className={cn(
-                  "h-7 rounded-lg text-xs transition-colors",
-                  opt.id === "serif" && "reader-serif",
-                  readerFont === opt.id
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
-                    : "text-[var(--ink-secondary)]",
+                  "px-2 py-1.5 rounded-xl text-left transition-colors flex items-center gap-1.5",
+                  active
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/25"
+                    : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
                 )}
               >
-                {opt.label}
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "w-5 text-center text-sm leading-none shrink-0",
+                    opt.className,
+                    active ? "text-[var(--accent)]" : "text-[var(--ink-primary)]",
+                  )}
+                >
+                  {opt.sample}
+                </span>
+                <span className={cn("text-xs truncate", active && "font-medium", opt.className)}>
+                  {opt.shortLabel}
+                </span>
               </button>
-            ))}
-          </div>
+            );
+          })}
         </div>
-        <div className="space-y-1.5">
-          <p className="text-xs font-medium text-[var(--ink-muted)]">行距</p>
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
-            {(
-              [
-                { val: 1.65, label: "紧" },
-                { val: 1.8, label: "中" },
-                { val: 1.95, label: "宽" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.label}
-                type="button"
-                onClick={() => setReaderLineHeight(opt.val)}
-                className={cn(
-                  "h-7 rounded-lg text-xs transition-colors",
-                  Math.abs(readerLineHeight - opt.val) < 0.08
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
-                    : "text-[var(--ink-secondary)]",
-                )}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+      </div>
+
+      {/* Line Height */}
+      <div className="space-y-1.5">
+        <p className="text-xs font-medium text-[var(--ink-muted)]">行距</p>
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+          {(
+            [
+              { val: 1.65, label: "紧" },
+              { val: 1.8, label: "中" },
+              { val: 1.95, label: "宽" },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.label}
+              type="button"
+              onClick={() => setReaderLineHeight(opt.val)}
+              className={cn(
+                "h-7 rounded-lg text-xs transition-colors",
+                Math.abs(readerLineHeight - opt.val) < 0.08
+                  ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-xs"
+                  : "text-[var(--ink-secondary)]",
+              )}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -1215,6 +1236,7 @@ export function DocumentPane({
   sourceId,
   versionId: requestedVersionId,
   locator,
+  restorePoint,
   zenMode = false,
   showPageHeader = false,
   topLevel = true,
@@ -1240,6 +1262,7 @@ export function DocumentPane({
   sourceId: string;
   versionId?: string;
   locator?: DocumentLocator | null;
+  restorePoint?: ReadingPoint;
   zenMode?: boolean;
   showPageHeader?: boolean;
   topLevel?: boolean;
@@ -1326,6 +1349,11 @@ export function DocumentPane({
     [detail, requestedVersionId, editingContent, editBase],
   );
   const activeVersionId = versionState.effectiveVersionId;
+  const position = matchingPosition(restorePoint, sourceId, activeVersionId);
+  const restoreRatio = position?.ratio;
+  const pdfPage = locator?.page ?? (locator ? undefined : position?.pdfPage);
+  const pageSignal = useMemo(() => pdfPage ? { page: pdfPage, nonce: locator?.nonce ?? 0 } : null,
+    [pdfPage, locator?.nonce]);
   const selectedVersion = versionState.activeVersion;
   const historical = versionState.isHistorical;
   const viewing = useRef("");
@@ -1584,7 +1612,7 @@ export function DocumentPane({
 
   useEffect(() => stopScrollStabilization, [stopScrollStabilization]);
 
-  const version = contentData?.version;
+  const version = contentData?.version?.id === activeVersionId ? contentData.version : undefined;
   const text = version?.parsed_content ?? "";
 
   useEffect(() => {
@@ -1665,7 +1693,8 @@ export function DocumentPane({
   useEffect(() => {
     onReaderMetaChange?.({
       sourceId,
-      versionId: activeVersionId,
+      versionId: version?.id ?? "",
+      editing: editingContent,
       title,
       sections,
       activeOffset,
@@ -1677,7 +1706,8 @@ export function DocumentPane({
     });
   }, [
     sourceId,
-    activeVersionId,
+    version?.id,
+    editingContent,
     title,
     sections,
     activeOffset,
@@ -1742,12 +1772,16 @@ export function DocumentPane({
   const setManualViewMode = (mode: "markdown" | "raw") => setManualView({ key: locatorKey, mode });
 
   useEffect(() => {
-    if (locator?.page && isPdfSource && canDownload) {
+    if (!version) {
+      setPdfMode(false);
+      return;
+    }
+    if (pdfPage && isPdfSource && canDownload) {
       setSqueezeMode(false);
       setPdfMode(true);
       return;
     }
-    if (hasLocator) {
+    if (hasLocator || restoreRatio != null) {
       setSqueezeMode(false);
       setPdfMode(false);
       return;
@@ -1759,7 +1793,7 @@ export function DocumentPane({
       // PDF 原件可用时默认打开原件视图，保留原始排版与页码标注，随时可切换至智能排版。
       setPdfMode(isPdfSource && canDownload && version.version_kind !== "edit");
     }
-  }, [hasLocator, locatorKey, locator?.page, isPdfSource, canDownload, sourceId, activeVersionId, version]);
+  }, [hasLocator, locatorKey, pdfPage, restoreRatio, isPdfSource, canDownload, sourceId, activeVersionId, version]);
 
   const renderMode: "markdown" | "raw" =
     manualViewMode ?? (markdownFallbackRaw && activeRange ? "raw" : "markdown");
@@ -1786,7 +1820,6 @@ export function DocumentPane({
     setSelectionPopup(null);
     setMarkPopover(null);
     setSqueezeMode(false);
-    setPdfMode(false);
     setManualView(null);
     setFallbackRawKey("");
     setCiteMatch({ key: "", state: "idle" });
@@ -1994,7 +2027,10 @@ export function DocumentPane({
     };
   }, [flushPendingReadingProgress]);
 
-  // Restore last reading scroll position on document open when no explicit citation/highlight/TOC jump is active.
+  // A return jump may land in the same mounted document, including its very first line.
+  useLayoutEffect(() => {
+    if (restoreRatio != null) restoredScrollKeyRef.current = "";
+  }, [restoreRatio]);
   useEffect(() => {
     if (!sourceId || !text || squeezeMode || pdfMode || mathPending) return;
     if (renderMode === "markdown" && markdownRenderEpoch === 0) return;
@@ -2006,7 +2042,7 @@ export function DocumentPane({
     }
 
     const uiState = useUiStore.getState();
-    const savedScroll = uiState.readingScrollBySource[sourceId];
+    const savedScroll = restoreRatio ?? uiState.readingScrollBySource[sourceId];
     const savedProgress = uiState.readingProgressBySource[sourceId];
     const targetRatio =
       typeof savedScroll === "number" && Number.isFinite(savedScroll)
@@ -2015,7 +2051,7 @@ export function DocumentPane({
           ? savedProgress / 100
           : 0;
 
-    if (targetRatio <= 0.015) {
+    if (restoreRatio == null && targetRatio <= 0.015) {
       restoredScrollKeyRef.current = docContentKey;
       return;
     }
@@ -2033,7 +2069,7 @@ export function DocumentPane({
       const maxTop = container.scrollHeight - container.clientHeight;
       if (maxTop <= 24) return;
       const desiredTop = Math.round(Math.min(1, Math.max(0, targetRatio)) * maxTop);
-      if (Math.abs(container.scrollTop - desiredTop) > 16) {
+      if (Math.abs(container.scrollTop - desiredTop) > (restoreRatio == null ? 16 : 0)) {
         container.scrollTop = desiredTop;
       }
       if (container.scrollTop > 8) {
@@ -2110,6 +2146,7 @@ export function DocumentPane({
     mathPending,
     hasLocator,
     jumpToHighlightSignal,
+    restoreRatio,
     jumpToSectionSignal,
     stopScrollStabilization,
     updateProgressBarDom,
@@ -3157,6 +3194,7 @@ export function DocumentPane({
   return (
     <section
       aria-label="原文阅读"
+      data-reader-editing={editingContent || undefined}
       className={cn(
         "flex flex-col flex-1 h-full min-h-0 overflow-hidden bg-[var(--bg-surface)] transition-colors duration-200",
         compactHeader && "@container/reader",
@@ -3256,14 +3294,13 @@ export function DocumentPane({
       {versionState.requestedMissing ? (
         <div
           role="status"
-          aria-label="版本回退提示"
+          aria-label="引用版本不可用"
           className="mx-4 sm:mx-6 mt-1.5 px-3.5 py-1.5 rounded-xl bg-[var(--warn-soft)] border border-[var(--warn)]/20 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-primary)] shrink-0"
         >
           <span className="inline-flex items-center gap-1.5 min-w-0">
             <AlertCircle className="h-3.5 w-3.5 text-[var(--warn)] shrink-0" aria-hidden="true" />
             <span className="truncate">
-              原引用版本不可用，正在查看可用版本（第 {selectedVersion?.version_number ?? 1} 版
-              {selectedVersion?.captured_at ? ` · ${formatDate(selectedVersion.captured_at)}` : ""}）· 定位仅供参考
+              原引用版本不可用，未替换正文或引用位置。
             </span>
           </span>
           {versionState.latestVersionId && onVersionChange ? (
@@ -3300,7 +3337,7 @@ export function DocumentPane({
       ) : null}
 
       {/* Citation Locator Strip */}
-      {hasLocator && !pdfMode ? (
+      {hasLocator && !pdfMode && !versionState.requestedMissing ? (
         <div
           role="status"
           className="mx-4 sm:mx-6 mt-1.5 px-3.5 py-1.5 rounded-full bg-[var(--accent-soft)] flex items-center justify-between gap-2 text-xs text-[var(--accent)] shrink-0"
@@ -3308,11 +3345,7 @@ export function DocumentPane({
           <span className="truncate">
             {locatorLoading
               ? "正在定位原文引用…"
-              : versionState.requestedMissing
-                ? renderMode === "markdown" && citeMatchState === "markdown"
-                  ? "原引用版本不可用，已在可用版本中匹配相近段落（仅供参考）"
-                  : "原引用版本不可用，已打开可用版本（仅供参考）"
-                : renderMode === "markdown" && citeMatchState === "markdown"
+              : renderMode === "markdown" && citeMatchState === "markdown"
                   ? "已定位原文对应段落"
                   : renderMode === "raw" && activeRange
                     ? "已定位至精确字符偏移视图"
@@ -3421,9 +3454,7 @@ export function DocumentPane({
               versionId={activeVersionId}
               filename={version?.original_filename}
               sourceTitle={title}
-              jumpToPageSignal={
-                locator?.page ? { page: locator.page, nonce: locator.nonce ?? 0 } : null
-              }
+              jumpToPageSignal={pageSignal}
               onScrolledChange={setHeaderScrolled}
               onSwitchToMarkdown={() => setPdfMode(false)}
               onSendExcerptToBoard={onSendExcerptToBoard}
@@ -3516,7 +3547,7 @@ export function DocumentPane({
                       "--doc-line-height": String(readerLineHeight),
                     } as CSSProperties
                   }
-                  className={cn("max-w-3xl mx-auto", readerFont === "serif" && "reader-serif")}
+                  className={cn("max-w-3xl mx-auto", readerFontClass(readerFont))}
                 >
                   <MarkdownView
                     content={editDraft}
@@ -3674,6 +3705,7 @@ export function DocumentPane({
           ) : null}
           <div
             ref={scrollWrapRef}
+            data-reader-scroll=""
             data-width-scrollport="true"
             onScroll={handleScroll}
             onMouseUp={handleSelectionCheck}
@@ -3955,6 +3987,12 @@ export function DocumentPane({
 
           {detailLoading || contentLoading ? (
             <DocumentSkeleton />
+          ) : versionState.requestedMissing || (contentData && !version) ? (
+            <EmptyState
+              icon={<AlertCircle className="h-5 w-5" />}
+              title="无法显示引用版本"
+              description="请检查原资料的版本记录。切换版本后将清除这条引用的定位。"
+            />
           ) : detailError || contentError ? (
             <EmptyState
               icon={<AlertCircle className="h-5 w-5 text-[var(--danger)]" />}
@@ -3967,7 +4005,7 @@ export function DocumentPane({
                     variant="secondary"
                     onClick={() => {
                       void refetchDetail();
-                      void refetchContent();
+                      if (activeVersionId) void refetchContent();
                     }}
                   >
                     重试

@@ -387,11 +387,14 @@ class BudgetFlowTest(unittest.TestCase):
 
     def test_better_input_count_does_not_promote_to_single_response(self):
         from app.services import graph_generation as graph
-        budget = tb.TokenBudget(8192, 2048, 256, "fixture", lambda text: max(1, len(text) // 5))
         body = "资料入库后，需核对原文与索引。" * 12
-        prompt = graph._single_prompt(body, "学习目标：理解主线；展开深度：overview")
+        prompt = graph._single_prompt(body, graph._directives("理解主线", "overview", ""))
+        # Bind to the real contract prompt even when its instructions get shorter.
+        required = tb.TokenBudget(8192, 2048, 256).cost(prompt)
+        budget = tb.TokenBudget(required - 1 + 2048 + 256, 2048, 256, "fixture", lambda text: max(1, len(text) // 5))
+        self.assertEqual(graph.classify_content(body), "S")
         self.assertTrue(budget.fits(prompt))
-        self.assertFalse(tb.TokenBudget(8192, 2048, 256).fits(prompt))
+        self.assertFalse(budget.conservative().fits(prompt))
         summary = {"mermaid": "", "markdown": "# OK", "report": {"tier": "M"}, "node_payloads": [{"label": "核对"}]}
         with patch.object(graph, "model_budget", return_value=budget), \
              patch.object(graph, "map_reduce", return_value=summary) as reduced, \

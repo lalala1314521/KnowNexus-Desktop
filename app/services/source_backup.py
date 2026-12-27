@@ -32,6 +32,7 @@ BACKUP_LABEL_MAX_LENGTH = 120
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _BACKUP_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _NOTE_ATTACHMENTS_DIR_NAME = "note_attachments"
+_PRESERVED_SHELL_FILES = ("preferences.json", "window-state.json", "recent.json")
 
 
 def _is_safe_attachment_relpath(relpath: str) -> bool:
@@ -853,8 +854,13 @@ def prepare_restore_staging(
         if manifest_attachments is None and existing_attachments.is_dir() and not is_link_like(existing_attachments)
         else 0
     )
+    preserved_shell_bytes = sum(
+        (target_data_dir / name).stat().st_size
+        for name in _PRESERVED_SHELL_FILES
+        if (target_data_dir / name).is_file() and not is_link_like(target_data_dir / name)
+    )
     total_bytes = db_size + sum(item["size"] for item in manifest_objects.values()) + attachment_bytes
-    required_bytes = int((total_bytes + preserved_attachment_bytes) * 1.2) + 4 * 1024 * 1024
+    required_bytes = int((total_bytes + preserved_attachment_bytes + preserved_shell_bytes) * 1.2) + 4 * 1024 * 1024
 
     parent.mkdir(parents=True, exist_ok=True)
     free_bytes = shutil.disk_usage(parent).free
@@ -914,6 +920,12 @@ def prepare_restore_staging(
             for secret_file in existing_secrets.iterdir():
                 if secret_file.is_file() and not is_link_like(secret_file):
                     shutil.copyfile(secret_file, staged_secrets / secret_file.name)
+
+        # Preserve desktop shell state files when data_dir shares app_config_dir (default Windows AppData).
+        for shell_name in _PRESERVED_SHELL_FILES:
+            shell_src = target_data_dir / shell_name
+            if shell_src.is_file() and not is_link_like(shell_src):
+                shutil.copyfile(shell_src, staging / shell_name)
 
         _emit("checking", bytes_done, total_bytes, "正在复核暂存数据库完整性…")
         _sqlite_check(staged_db)

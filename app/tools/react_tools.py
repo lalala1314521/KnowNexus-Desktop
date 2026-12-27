@@ -226,14 +226,14 @@ def tool_parse_url(url: str) -> str:
 
 @tool
 def tool_ask_knowledge(question: str) -> str:
-    """基于知识库回答问题；知识库覆盖不足时自动联网检索补充，综合推理后返回回答。
+    """仅基于本地知识库回答问题，证据不足时不自动联网。
 
     Args:
         question: 用户的知识性问题
     """
     from app.services.knowledge import answer_question
 
-    result = answer_question(question)
+    result = answer_question(question, web_fallback=False)
     suffix = ""
     if result["web_fallback_used"]:
         suffix = "\n\n（注：已自动联网搜索补充，请核实具体来源链接。）"

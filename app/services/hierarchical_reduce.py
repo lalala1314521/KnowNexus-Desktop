@@ -42,8 +42,16 @@ def _order_keys(data, count):
     order = data.get("order") if isinstance(data, dict) else None
     if isinstance(order, str) and re.fullmatch(r"P\d+(?:[\s,，、]+P\d+)*", order.strip()):
         order = re.findall(r"P\d+", order)
-    if isinstance(order, list) and all(isinstance(key, str) and re.fullmatch(r"P[0-9]+", key) for key in order):
-        return order
+    # Explicit P labels name zero-based identities, including abbreviated numbers
+    # in the same list. Callers still intersect them with the exact visible set.
+    if isinstance(order, list) and any(isinstance(k, str) and re.fullmatch(r"P[0-9]+", k) for k in order):
+        keys = []
+        for key in order:
+            if type(key) is int and 0 <= key < count:
+                keys.append(f"P{key}")
+            elif isinstance(key, str) and re.fullmatch(r"P?[0-9]+", key):
+                keys.append(key if key.startswith("P") else f"P{key}")
+        return keys
     return [f"P{i}" for i in normalize_order(order, count)]
 
 
@@ -111,22 +119,27 @@ def order_retry(points, allowed, budget, directives):
 
 def retry_order(data, visible, points=None):
     raw = data.get("order") if isinstance(data, dict) else None
-    indexes = normalize_order(raw, len(visible), limit=4)
-    if indexes:
-        return [visible[i] for i in indexes]
-    if not isinstance(raw, list) or not raw:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 6 or not visible:
         return []
     if all(isinstance(key, str) and re.fullmatch(r"P[0-9]+", key) for key in raw):
         return list(dict.fromkeys(raw))[:4] if all(key in visible for key in raw) else []
-    if points is None or not all(
-        isinstance(quote, str) and 12 <= len(quote) <= 320 and not quote.strip().isdigit()
-        for quote in raw
-    ):
-        return []
-    # A copied phrase must identify a unique visible point. Render the original evidence.
+    # Retry prompts show 1..N. Accept an isolated zero for the first item,
+    # but never let a stray zero silently shift the rest of a retry.
     result = []
-    for quote in raw:
-        matches = [key for key in visible if quote in points[int(key[1:])]["text"]]
+    for item in raw:
+        if type(item) is int or (isinstance(item, str) and item.isascii() and item.isdigit()):
+            if item in (0, "0") and len(raw) == 1:
+                return visible[:1]
+            if isinstance(item, str) and len(item) > len(str(len(visible))):
+                return []
+            index = int(item) - 1
+            if not 0 <= index < len(visible):
+                return []
+            result.append(visible[index])
+            continue
+        if points is None or not isinstance(item, str) or not 12 <= len(item) <= 320 or item.strip().isdigit():
+            return []
+        matches = [key for key in visible if item in points[int(key[1:])]["text"]]
         if len(matches) != 1:
             return []
         result.append(matches[0])

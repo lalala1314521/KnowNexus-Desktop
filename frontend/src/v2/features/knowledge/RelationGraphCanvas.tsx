@@ -154,20 +154,87 @@ export type PendingBoardExcerpt = {
   imageAlt?: string;
 };
 
-type ElkLayoutEngine = {
-  layout: (graph: Record<string, unknown>) => Promise<{
-    children?: Array<{ id: string; x?: number; y?: number }>;
-  }>;
+type ElkLayoutResult = {
+  children?: Array<{ id: string; x?: number; y?: number }>;
 };
+
+type ElkLayoutEngine = {
+  layout: (graph: Record<string, unknown>) => Promise<ElkLayoutResult>;
+};
+
+type ElkApiConstructor = new (options: {
+  algorithms?: string[];
+  workerFactory?: () => Worker;
+}) => ElkLayoutEngine & { terminateWorker?: () => void };
+
+const ELK_USED_ALGORITHMS = ["layered", "rectpacking"];
 
 let elkInstancePromise: Promise<ElkLayoutEngine> | null = null;
 
 async function getLazyElk(): Promise<ElkLayoutEngine> {
   if (!elkInstancePromise) {
-    elkInstancePromise = import("elkjs/lib/elk.bundled.js").then((mod) => {
-      const ElkCtor = mod.default as unknown as new () => ElkLayoutEngine;
-      return new ElkCtor();
-    });
+    const current: Promise<ElkLayoutEngine> = import("elkjs/lib/elk-api.js")
+      .then((mod) => {
+        if (typeof Worker === "undefined") {
+          throw new Error("Web Worker unavailable for ELK layout");
+        }
+        const rawDefault = mod.default as unknown;
+        const ElkCtor = (
+          typeof rawDefault === "function"
+            ? rawDefault
+            : (rawDefault as { default?: unknown } | null)?.default
+        ) as ElkApiConstructor | undefined;
+        if (typeof ElkCtor !== "function") {
+          throw new Error("ELK layout API constructor unavailable");
+        }
+
+        let failure: Error | null = null;
+        let idle: ReturnType<typeof setTimeout> | undefined;
+        const pending = new Set<(error: Error) => void>();
+        const worker = new Worker(new URL("elkjs/lib/elk-worker.min.js", import.meta.url));
+        function stop(message: string) {
+          if (failure) return;
+          failure = new Error(message);
+          if (elkInstancePromise === current) elkInstancePromise = null;
+          clearTimeout(idle);
+          worker.terminate();
+          for (const reject of pending) reject(failure);
+          pending.clear();
+        }
+        worker.onerror = (event) => stop(event.message || "ELK layout worker failed to load");
+        worker.onmessageerror = () => stop("ELK layout worker message error");
+        const engine = new ElkCtor({
+          algorithms: ELK_USED_ALGORITHMS,
+          workerFactory: () => worker,
+        });
+        return {
+          layout(graph: Record<string, unknown>) {
+            if (failure) return Promise.reject(failure);
+            clearTimeout(idle);
+            return new Promise<ElkLayoutResult>((resolve, reject) => {
+              const timeout = setTimeout(() => stop("ELK layout timed out"), 30_000);
+              const abort = (error: Error) => { clearTimeout(timeout); reject(error); };
+              pending.add(abort);
+              const finish = () => {
+                clearTimeout(timeout);
+                pending.delete(abort);
+                if (!failure && pending.size === 0) {
+                  idle = setTimeout(() => stop("ELK worker idle"), 60_000);
+                }
+              };
+              Promise.resolve().then(() => engine.layout(graph)).then(
+                (result) => { finish(); resolve(result); },
+                (error: unknown) => { finish(); reject(error); },
+              );
+            });
+          },
+        };
+      })
+      .catch((err) => {
+        if (elkInstancePromise === current) elkInstancePromise = null;
+        throw err;
+      });
+    elkInstancePromise = current;
   }
   return elkInstancePromise;
 }

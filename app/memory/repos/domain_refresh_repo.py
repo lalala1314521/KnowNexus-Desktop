@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-ALGORITHM_VERSION = "label-propagation/v1"
+ALGORITHM_VERSION = "weighted-label-propagation/v2"
+# Membership identity stays stable when the algorithm changes but the group does not.
+_MEMBERSHIP_VERSION = "label-propagation/v1"
 PALETTE: tuple[str, ...] = (
     "#4A8DFF", "#10B981", "#FF7A45", "#F59E0B",
     "#7B5CD6", "#EC4899", "#14B8A6", "#8B5CF6",
@@ -62,6 +64,7 @@ class DomainLinkInput:
     from_concept: str
     to_concept: str
     status: str | None
+    weight: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +139,7 @@ def _input_payload(
         ],
         "links": [
             {"id": row.id, "from_concept": row.from_concept,
-             "to_concept": row.to_concept, "status": row.status}
+             "to_concept": row.to_concept, "status": row.status, "weight": row.weight}
             for row in sorted(links, key=lambda item: item.id)
         ],
     }
@@ -156,10 +159,10 @@ def generated_key_for_members(member_ids: Iterable[str]) -> str:
     if not members or len(set(members)) != len(members):
         raise DomainRefreshPlanInvalid("generated domain members must be non-empty and unique")
     digest = hashlib.sha256(_canonical_json({
-        "algorithm_version": ALGORITHM_VERSION,
+        "algorithm_version": _MEMBERSHIP_VERSION,
         "members": list(members),
     })).hexdigest()
-    return f"{ALGORITHM_VERSION}:{digest}"
+    return f"{_MEMBERSHIP_VERSION}:{digest}"
 
 
 def plan_sha256(
@@ -221,10 +224,11 @@ def capture_domain_input(
             from_concept=str(row["from_concept"]),
             to_concept=str(row["to_concept"]),
             status=None if row["status"] is None else str(row["status"]),
+            weight=int(row["cluster_weight"]),
         )
         for row in conn.execute(
-            """SELECT l.id, l.from_concept, l.to_concept, l.status
-                 FROM galaxy_current_links l
+            """SELECT l.id, l.from_concept, l.to_concept, l.status, l.cluster_weight
+                 FROM galaxy_projected_links l
                  JOIN concepts a ON a.id = l.from_concept
                  LEFT JOIN domains da ON da.id = a.domain_id
                  JOIN concepts b ON b.id = l.to_concept
@@ -275,6 +279,7 @@ def _validate_snapshot(snapshot: DomainInputSnapshot) -> None:
     concept_id_set = set(concept_ids)
     if any(
         item.status == "rejected"
+        or type(item.weight) is not int or item.weight not in (0, 1, 2, 4)
         or item.from_concept not in concept_id_set
         or item.to_concept not in concept_id_set
         for item in snapshot.links

@@ -81,6 +81,7 @@ import { scrollIntoViewSafe } from "../../lib/motion";
 import { ALLOWED_RETENTION_DAYS, formatRetentionLabel } from "../../lib/trashUtils";
 import { exportWorkspaceBundleJson, importWorkspaceBundleJson } from "../../lib/workspaceHydrator";
 import { useUiStore, type ReaderPaper, type ThemePreference } from "../../stores/uiStore";
+import { READER_FONT_OPTIONS } from "../../lib/typography";
 import {
   isLocalEndpointUrl,
   MODEL_PRESETS,
@@ -260,6 +261,8 @@ export default function SettingsPage() {
   const setTheme = useUiStore((s) => s.setTheme);
   const readerPaper = useUiStore((s) => s.readerPaper);
   const setReaderPaper = useUiStore((s) => s.setReaderPaper);
+  const readerFont = useUiStore((s) => s.readerFont);
+  const setReaderFont = useUiStore((s) => s.setReaderFont);
   const reducedMotion = useUiStore((s) => s.reducedMotion);
   const setReducedMotion = useUiStore((s) => s.setReducedMotion);
   const closeAction = useUiStore((s) => s.closeAction);
@@ -1337,6 +1340,40 @@ export default function SettingsPage() {
                           };
                         })}
                       />
+                    </div>
+
+                    <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <p className="text-sm font-medium text-[var(--ink-primary)]">默认阅读字体</p>
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                          提供 6 款本地高清排版字体（黑体 / 宋体 / 楷体 / 仿宋 / 人文 / 等宽），可随时在阅读器排版坞切换。
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
+                        {READER_FONT_OPTIONS.map((opt) => {
+                          const active = readerFont === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              title={`${opt.label} · ${opt.desc}`}
+                              onClick={() => setReaderFont(opt.id)}
+                              className={cn(
+                                "h-8 px-2.5 rounded-xl text-xs transition-colors inline-flex items-center gap-1.5",
+                                opt.className,
+                                active
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium ring-1 ring-[var(--accent)]/25"
+                                  : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                              )}
+                            >
+                              <span aria-hidden="true" className="text-sm leading-none">
+                                {opt.sample}
+                              </span>
+                              <span>{opt.shortLabel}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
 
                     <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

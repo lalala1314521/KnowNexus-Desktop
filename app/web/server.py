@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from app.logging_config import setup_logging
 from app.memory.database import init_db
 from app.web.api import ApiError, router
+from app.web.routers.system import APP_VERSION
 from app.web.sidecar import (
     SIDECAR_TOKEN_HEADER,
     active_sidecar_token,
@@ -200,7 +201,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="学习脉络智能体 WebUI",
-        version="0.6.0",
+        version=APP_VERSION,
         description="本地学习脉络可视化与管理界面",
         lifespan=lifespan,
     )

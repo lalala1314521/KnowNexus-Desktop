@@ -51,6 +51,7 @@ import { CompactSelect } from "../../components/ui/Select";
 import { AnimatedTabs } from "../../components/ui/Tabs";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
+import { READER_FONT_OPTIONS, readerFontClass } from "../../lib/typography";
 import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
 import { registerPendingFlush } from "../../lib/flushRegistry";
 import { cleanDisplayTitle, cleanPlainSummary } from "../../lib/format";
@@ -786,9 +787,8 @@ export default function NotesStudioPage() {
       if (annLatest.id && (annDirtyRef.current || annSaveTimerRef.current !== null)) {
         tasks.push(flushAnnotationDraftNow());
       }
-      if (tasks.length > 0) {
-        await Promise.all(tasks);
-      }
+      const results = await Promise.all(tasks);
+      return results.every((ok) => ok === true) && !dirtyRef.current && !annDirtyRef.current;
     });
   }, [flushDraftNow, flushAnnotationDraftNow]);
 
@@ -2669,6 +2669,18 @@ export default function NotesStudioPage() {
                                     {activeItem.kind === "standalone" ? "随记" : "划线批注"}
                                   </span>
                                 </div>
+                                {activeItem.kind === "standalone" && activeItem.raw.sourceId && (
+                                  <div className="flex items-center justify-between gap-2 py-1.5 border-t border-[var(--border-default)]">
+                                    <span className="shrink-0 text-[var(--ink-muted)]">关联资料</span>
+                                    <button
+                                      type="button"
+                                      className="truncate text-[var(--accent)] hover:underline"
+                                      onClick={() => navigate("/sources/" + encodeURIComponent(activeItem.raw.sourceId ?? ""))}
+                                    >
+                                      {sourceById.get(activeItem.raw.sourceId)?.title || "打开关联资料"}
+                                    </button>
+                                  </div>
+                                )}
                                 <div className="flex items-center justify-between gap-2 py-1.5 border-t border-[var(--border-default)]">
                                   <span className="text-[var(--ink-muted)]">最近更新</span>
                                   <span className="tabular-nums text-[var(--ink-secondary)]">
@@ -3173,19 +3185,16 @@ export default function NotesStudioPage() {
                             <span className="text-xs font-semibold" style={{ color: "var(--ink-muted)" }}>
                               纸面排版预设
                             </span>
-                            <div className="grid grid-cols-2 gap-1.5">
-                              {(
-                                [
-                                  { id: "sans", label: "无衬线" },
-                                  { id: "serif", label: "衬线纸感" },
-                                ] as const
-                              ).map((opt) => (
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {READER_FONT_OPTIONS.map((opt) => (
                                 <button
                                   key={opt.id}
                                   type="button"
+                                  title={`${opt.label} · ${opt.desc}`}
                                   onClick={() => updatePaperPrefs({ font: opt.id })}
                                   className={cn(
-                                    "h-7 rounded-lg text-xs transition-colors",
+                                    "h-7 rounded-lg text-xs transition-colors inline-flex items-center justify-center gap-1",
+                                    opt.className,
                                     paperPrefs.font === opt.id && "font-medium",
                                   )}
                                   style={
@@ -3194,7 +3203,7 @@ export default function NotesStudioPage() {
                                       : { backgroundColor: "var(--bg-subtle)", color: "var(--ink-secondary)" }
                                   }
                                 >
-                                  {opt.label}
+                                  <span>{opt.shortLabel}</span>
                                 </button>
                               ))}
                             </div>
@@ -3469,7 +3478,7 @@ export default function NotesStudioPage() {
                           }}
                           className={cn(
                             "ns-editor-textarea flex-1 w-full bg-transparent text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none ns-pane-scroll",
-                            paperPrefs.font === "serif" && "reader-serif",
+                            readerFontClass(paperPrefs.font),
                           )}
                         />
                       </div>
@@ -3487,7 +3496,7 @@ export default function NotesStudioPage() {
                       className={cn(
                         "flex-1 min-w-0 overflow-y-auto ns-pane-scroll px-5 md:px-10 pt-16 pb-16",
                         editorMode === "preview" && "w-full",
-                        paperPrefs.font === "serif" && "reader-serif",
+                        readerFontClass(paperPrefs.font),
                       )}
                       style={
                         {

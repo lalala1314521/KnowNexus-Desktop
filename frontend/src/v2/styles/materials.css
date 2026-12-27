@@ -170,8 +170,21 @@
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
   }
 
-  /* Local Serif Stack (zero external CDN, CJK-safe Windows/macOS fallbacks) */
-  .reader-serif {
+  /* Local Multi-Script Editorial Font Stacks (zero external CDN, crisp Windows/macOS/Linux fallbacks) */
+  .reader-font-sans {
+    font-family:
+      "PingFang SC",
+      "Hiragino Sans GB",
+      "Microsoft YaHei UI",
+      "Microsoft YaHei",
+      "Segoe UI",
+      "Inter",
+      system-ui,
+      sans-serif;
+  }
+
+  .reader-serif,
+  .reader-font-serif {
     font-family:
       "Georgia",
       "Iowan Old Style",
@@ -180,10 +193,58 @@
       "Noto Serif CJK SC",
       "Noto Serif SC",
       "Songti SC",
+      "STSong",
       "SimSun",
       "NSimSun",
-      "STSong",
       serif;
+  }
+
+  .reader-font-kai {
+    font-family:
+      "LXGW WenKai",
+      "LXGW WenKai Screen",
+      "Kaiti SC",
+      "STKaiti",
+      "KaiTi",
+      "BiauKai",
+      "DFKai-SB",
+      "Georgia",
+      serif;
+  }
+
+  .reader-font-fangsong {
+    font-family:
+      "FZFangSong-Z02S",
+      "STFangsong",
+      "FangSong",
+      "FangSong_GB2312",
+      "Noto Serif CJK SC",
+      "Georgia",
+      serif;
+  }
+
+  .reader-font-humanist {
+    font-family:
+      "HarmonyOS Sans SC",
+      "MiSans",
+      "DengXian",
+      "PingFang SC",
+      "Optima",
+      "Segoe UI",
+      "Microsoft YaHei UI",
+      sans-serif;
+  }
+
+  .reader-font-mono {
+    font-family:
+      "JetBrains Mono",
+      "Cascadia Code",
+      "Fira Code",
+      "SF Mono",
+      "Consolas",
+      "PingFang SC",
+      "Microsoft YaHei UI",
+      monospace;
   }
 
   [cmdk-group-heading] {

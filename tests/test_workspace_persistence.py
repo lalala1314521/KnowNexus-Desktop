@@ -459,6 +459,29 @@ class WorkspacePersistenceTests(unittest.TestCase):
         self.assertEqual(answer, "第一段第二段")
         self.assertEqual(tokens, ["第一段", "第二段"])
 
+    def test_workspace_create_space_duplicate_custom_id_returns_409(self) -> None:
+        first = workspace_create_space(
+            SpaceCreateRequest(id="spc_custom_dup", name="专题一", icon="folder", color="amber")
+        )
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["data"]["id"], "spc_custom_dup")
+
+        with self.assertRaises(ApiError) as dup_active:
+            workspace_create_space(
+                SpaceCreateRequest(id="spc_custom_dup", name="专题二", icon="folder", color="sky")
+            )
+        self.assertEqual(dup_active.exception.status, 409)
+        self.assertIn("已存在", str(dup_active.exception))
+
+        # Soft-deleting the space still keeps its primary key in trash; reusing the ID returns 409.
+        self.assertTrue(repository.delete_space("spc_custom_dup"))
+        with self.assertRaises(ApiError) as dup_trashed:
+            workspace_create_space(
+                SpaceCreateRequest(id="spc_custom_dup", name="专题三", icon="folder", color="rose")
+            )
+        self.assertEqual(dup_trashed.exception.status, 409)
+        self.assertIn("回收站", str(dup_trashed.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

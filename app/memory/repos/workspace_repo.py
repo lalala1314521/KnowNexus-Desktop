@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from app.memory.database import (
+    write_transaction,
     delete_workspace_fts,
     get_connection,
     upsert_workspace_fts,
@@ -23,6 +25,19 @@ _VALID_HIGHLIGHT_STYLES = frozenset({
 })
 _VALID_SPACE_ITEM_TYPES = frozenset({"source", "graph", "note", "annotation"})
 _VALID_LINK_TYPES = frozenset({"annotation", "note", "concept", "source", "graph"})
+
+
+class NoteFieldConflictError(RuntimeError):
+    """A field being edited changed since it was read."""
+
+
+class SpaceAlreadyExistsError(ValueError):
+    """Raised when creating a space with an explicit custom ID that already exists."""
+
+    def __init__(self, message: str, *, space_id: str, in_trash: bool = False):
+        super().__init__(message)
+        self.space_id = space_id
+        self.in_trash = in_trash
 
 
 class BoardVersionConflictError(RuntimeError):
@@ -143,9 +158,13 @@ def _vault_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def list_spaces() -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+def _reader(connection: sqlite3.Connection | None):
+    """Borrow the snapshot transaction, or own and close a standalone reader."""
+    return nullcontext(connection) if connection is not None else closing(get_connection())
+
+
+def list_spaces(*, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT id, name, icon, color, description, sort_order, created_at, updated_at
                FROM spaces
@@ -166,8 +185,6 @@ def list_spaces() -> list[dict[str, Any]]:
                 "added_at": item["added_at"],
             })
         return [_space_row_to_dict(row, grouped.get(row["id"], [])) for row in rows]
-    finally:
-        conn.close()
 
 
 def create_space(
@@ -186,11 +203,26 @@ def create_space(
     now = _now()
     conn = get_connection()
     try:
-        conn.execute(
-            """INSERT INTO spaces (id, name, icon, color, description, sort_order, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (sid, clean_name, icon or "folder", color or "amber", description or "", int(sort_order), now, now),
-        )
+        try:
+            conn.execute(
+                """INSERT INTO spaces (id, name, icon, color, description, sort_order, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (sid, clean_name, icon or "folder", color or "amber", description or "", int(sort_order), now, now),
+            )
+        except sqlite3.IntegrityError:
+            existing = conn.execute(
+                "SELECT deleted_at FROM spaces WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            if existing is not None:
+                in_trash = existing["deleted_at"] is not None
+                msg = (
+                    "该专题空间 ID 已在回收站中，请恢复原空间或改用新 ID"
+                    if in_trash
+                    else "专题空间 ID 已存在，请改用其他 ID"
+                )
+                raise SpaceAlreadyExistsError(msg, space_id=sid, in_trash=in_trash) from None
+            raise
         upsert_workspace_fts(conn, "space", sid, clean_name, "")
         conn.commit()
         row = conn.execute(
@@ -211,8 +243,7 @@ def update_space(
     description: str | None = None,
     sort_order: int | None = None,
 ) -> dict[str, Any] | None:
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         row = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ? AND deleted_at IS NULL",
             (space_id,),
@@ -234,7 +265,6 @@ def update_space(
             (next_name, next_icon, next_color, next_desc, next_order, now, space_id),
         )
         upsert_workspace_fts(conn, "space", space_id, next_name, "")
-        conn.commit()
         updated = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
             (space_id,),
@@ -253,8 +283,6 @@ def update_space(
             ).fetchall()
         ]
         return _space_row_to_dict(updated, items)
-    finally:
-        conn.close()
 
 
 def reorder_spaces(space_ids: list[str]) -> list[dict[str, Any]]:
@@ -405,9 +433,30 @@ def purge_expired_spaces(cutoff_iso: str | None) -> int:
         conn.close()
 
 
-def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str, Any] | None:
-    conn = get_connection()
-    try:
+def replace_space_items(
+    space_id: str,
+    items: list[dict[str, str]],
+    *,
+    sources_only: bool = False,
+    source_delta: Literal["add", "remove"] | None = None,
+) -> dict[str, Any] | None:
+    if source_delta is not None and (not sources_only or source_delta not in ("add", "remove")):
+        raise ValueError("资料增删仅支持仅资料模式中的 add 或 remove。")
+    normalized = [
+        (str(item.get("item_type") or "").strip(), str(item.get("item_id") or "").strip())
+        for item in items
+    ]
+    if sources_only and any(item_type != "source" for item_type, _ in normalized):
+        raise ValueError("仅替换资料时不能提交其他类型的专题成员。")
+    if source_delta is not None and any(not item_id for _, item_id in normalized):
+        raise ValueError("资料 ID 不能为空。")
+    unique_items = dict.fromkeys(
+        (item_type, item_id) for item_type, item_id in normalized
+        if item_type in _VALID_SPACE_ITEM_TYPES and item_id
+    )
+    requested_ids = json.dumps([item_id for _, item_id in unique_items]) if sources_only else "[]"
+
+    with write_transaction() as conn:
         row = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ? AND deleted_at IS NULL",
             (space_id,),
@@ -415,26 +464,30 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
         if not row:
             return None
         now = _now()
-        # The visible snapshot omits trashed members. Preserve them across unrelated edits.
-        conn.execute(
-            """DELETE FROM space_items WHERE space_id = ?
-               AND (item_type, item_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)""", (space_id,),
-        )
-        seen: set[tuple[str, str]] = set()
-        for item in items:
-            itype = str(item.get("item_type") or "").strip()
-            iid = str(item.get("item_id") or "").strip()
-            if itype not in _VALID_SPACE_ITEM_TYPES or not iid:
-                continue
-            if (itype, iid) in seen:
-                continue
-            seen.add((itype, iid))
+        if source_delta != "add":
+            # A removal targets requested IDs. A replacement keeps those IDs.
             conn.execute(
-                "INSERT OR IGNORE INTO space_items (space_id, item_type, item_id, added_at) VALUES (?, ?, ?, ?)",
-                (space_id, itype, iid, now),
+                """DELETE FROM space_items WHERE space_id = ?
+                   AND (item_type, item_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
+                   AND (NOT ? OR (
+                       item_type = 'source'
+                       AND item_id NOT IN (SELECT id FROM source_documents WHERE archived_at IS NOT NULL)
+                       AND (item_id IN (SELECT value FROM json_each(?))) = ?
+                   ))""",
+                (space_id, sources_only, requested_ids, source_delta == "remove"),
+            )
+        if source_delta != "remove":
+            conn.executemany(
+                """INSERT OR IGNORE INTO space_items (space_id, item_type, item_id, added_at)
+                   SELECT ?, ?, ?, ?
+                   WHERE NOT ? OR NOT EXISTS (
+                       SELECT 1 FROM source_documents
+                       WHERE id = ? AND (archived_at IS NOT NULL OR deleted_at IS NOT NULL)
+                   )""",
+                ((space_id, item_type, item_id, now, sources_only, item_id)
+                 for item_type, item_id in unique_items),
             )
         conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
-        conn.commit()
         updated = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
             (space_id,),
@@ -453,8 +506,6 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
             ).fetchall()
         ]
         return _space_row_to_dict(updated, saved_items)
-    finally:
-        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -462,9 +513,8 @@ def replace_space_items(space_id: str, items: list[dict[str, str]]) -> dict[str,
 # ---------------------------------------------------------------------------
 
 
-def list_standalone_notes(*, limit: int = 500) -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_standalone_notes(*, limit: int = 500, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes
@@ -474,8 +524,6 @@ def list_standalone_notes(*, limit: int = 500) -> list[dict[str, Any]]:
             (int(limit),),
         ).fetchall()
         return [_note_row_to_dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def create_standalone_note(
@@ -488,6 +536,7 @@ def create_standalone_note(
     source_id: str | None = None,
     space_id: str | None = None,
     note_id: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     clean_content = (content or "").strip()
     clean_title = (title or "").strip()
@@ -498,16 +547,21 @@ def create_standalone_note(
     clean_space = (space_id or "").strip() or None
     nid = (note_id or "").strip() or f"note_{uuid.uuid4().hex[:12]}"
     now = _now()
-    conn = get_connection()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_transaction(connection) as conn:
+        if note_id:
+            existing = conn.execute(
+                "SELECT deleted_at FROM standalone_notes WHERE id = ?", (nid,)
+            ).fetchone()
+            if existing:
+                if existing["deleted_at"] is not None:
+                    raise ValueError("笔记已移至回收站，请先恢复")
+                raise ValueError("笔记 ID 已存在，请刷新后再编辑")
         if clean_space:
             space_row = conn.execute(
                 "SELECT id FROM spaces WHERE id = ? AND deleted_at IS NULL",
                 (clean_space,),
             ).fetchone()
             if not space_row:
-                conn.rollback()
                 raise ValueError("指定的专题空间不存在或已被删除")
         resolved_source = None
         if source_id:
@@ -539,7 +593,6 @@ def create_standalone_note(
                 (clean_space, nid, now),
             )
         upsert_workspace_fts(conn, "note", nid, clean_title, clean_content)
-        conn.commit()
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ?""",
@@ -549,12 +602,14 @@ def create_standalone_note(
         if clean_space:
             result["space_id"] = clean_space
         return result
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    finally:
-        conn.close()
+
+
+def get_standalone_note(note_id: str) -> dict[str, Any] | None:
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            "SELECT * FROM standalone_notes WHERE id = ? AND deleted_at IS NULL", (note_id,),
+        ).fetchone()
+        return _note_row_to_dict(row) if row else None
 
 
 def update_standalone_note(
@@ -565,9 +620,9 @@ def update_standalone_note(
     color: str | None = None,
     tags: list[str] | None = None,
     pinned: bool | None = None,
+    expected: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ? AND deleted_at IS NULL""",
@@ -577,8 +632,6 @@ def update_standalone_note(
             return None
         next_title = title.strip() if title is not None else row["title"]
         next_content = content.strip() if content is not None else row["content"]
-        if not next_title and not next_content:
-            raise ValueError("笔记标题与内容不能同时为空")
         next_color = (
             color if color in _VALID_NOTE_COLORS else row["color"]
         ) if color is not None else row["color"]
@@ -588,6 +641,26 @@ def update_standalone_note(
             else row["tags_json"]
         )
         next_pinned = (1 if pinned else 0) if pinned is not None else int(row["pinned"])
+        if expected is not None:
+            changed = {"title": title, "content": content, "color": color, "tags": tags, "pinned": pinned}
+            if not expected or expected.keys() != {k for k, v in changed.items() if v is not None}:
+                raise ValueError("笔记原值必须与本次修改的字段一一对应")
+            current = _note_row_to_dict(row)
+            target = {
+                "title": next_title, "content": next_content, "color": next_color,
+                "tags": _parse_json(next_tags_json, []), "pinned": bool(next_pinned),
+            }
+            # Compare under the same write lock as the note and FTS updates. A
+            # replay after a lost response is safe when the intent already holds.
+            labels = {"title": "标题", "content": "正文", "color": "颜色", "tags": "标签", "pinned": "置顶"}
+            conflicts = [labels[k] for k, old in expected.items()
+                         if current[k] != old and current[k] != target[k]]
+            if conflicts:
+                raise NoteFieldConflictError(f"笔记的{'、'.join(conflicts)}已在其他窗口修改")
+            if all(current[k] == target[k] for k in expected):
+                return current
+        if not next_title and not next_content:
+            raise ValueError("笔记标题与内容不能同时为空")
         now = _now()
         conn.execute(
             """UPDATE standalone_notes
@@ -596,15 +669,12 @@ def update_standalone_note(
             (next_title, next_content, next_color, next_tags_json, next_pinned, now, note_id),
         )
         upsert_workspace_fts(conn, "note", note_id, next_title, next_content)
-        conn.commit()
         updated = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ?""",
             (note_id,),
         ).fetchone()
         return _note_row_to_dict(updated)
-    finally:
-        conn.close()
 
 
 def delete_standalone_note(note_id: str) -> bool:
@@ -760,9 +830,8 @@ def trash_page(limit: int, offset: int) -> tuple[list[dict], int]:
         conn.close()
 
 
-def list_annotation_extensions() -> dict[str, dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_annotation_extensions(*, connection: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT ae.annotation_id, ae.style, ae.tags_json, ae.pinned, ae.updated_at
                FROM annotation_extensions ae
@@ -780,8 +849,6 @@ def list_annotation_extensions() -> dict[str, dict[str, Any]]:
             }
             for row in rows
         }
-    finally:
-        conn.close()
 
 
 def upsert_annotation_extension(
@@ -791,8 +858,7 @@ def upsert_annotation_extension(
     tags: list[str] | None = None,
     pinned: bool | None = None,
 ) -> dict[str, Any] | None:
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         ann = conn.execute(
             "SELECT id FROM source_annotations WHERE id = ? AND deleted_at IS NULL",
             (annotation_id,),
@@ -833,7 +899,6 @@ def upsert_annotation_extension(
                 now,
             ),
         )
-        conn.commit()
         return {
             "annotation_id": annotation_id,
             "style": next_style,
@@ -841,8 +906,6 @@ def upsert_annotation_extension(
             "pinned": next_pinned,
             "updated_at": now,
         }
-    finally:
-        conn.close()
 
 
 def delete_annotation_extension(annotation_id: str) -> bool:
@@ -866,9 +929,9 @@ def list_note_links(
     *,
     entity_type: str | None = None,
     entity_id: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+    with _reader(connection) as conn:
         active_filter = """
             (from_type, from_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
             AND (to_type, to_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
@@ -890,8 +953,6 @@ def list_note_links(
                    ORDER BY created_at DESC"""
             ).fetchall()
         return [_link_row_to_dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def create_note_link(
@@ -914,8 +975,7 @@ def create_note_link(
 
     lid = (link_id or "").strip() or f"nlnk_{uuid.uuid4().hex[:12]}"
     now = _now()
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         existing = conn.execute(
             """SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at
                FROM note_links
@@ -928,27 +988,25 @@ def create_note_link(
                     "UPDATE note_links SET relation_label = ? WHERE id = ?",
                     (relation_label.strip(), existing["id"]),
                 )
-                conn.commit()
                 existing = conn.execute(
                     "SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at FROM note_links WHERE id = ?",
                     (existing["id"],),
                 ).fetchone()
             return _link_row_to_dict(existing)
 
+        if link_id and conn.execute("SELECT 1 FROM note_links WHERE id = ?", (lid,)).fetchone():
+            raise ValueError("链接 ID 已用于其他关联")
         conn.execute(
             """INSERT INTO note_links
                    (id, from_type, from_id, to_type, to_id, relation_label, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (lid, from_type, clean_from, to_type, clean_to, (relation_label or "").strip(), now),
         )
-        conn.commit()
         row = conn.execute(
             "SELECT id, from_type, from_id, to_type, to_id, relation_label, created_at FROM note_links WHERE id = ?",
             (lid,),
         ).fetchone()
         return _link_row_to_dict(row)
-    finally:
-        conn.close()
 
 
 def delete_note_link(link_id: str) -> bool:
@@ -966,17 +1024,14 @@ def delete_note_link(link_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def list_board_overlays() -> dict[str, dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_board_overlays(*, connection: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT graph_id, payload_json, version, updated_at FROM board_overlays
                WHERE NOT EXISTS (SELECT 1 FROM knowledge_graphs g
                                  WHERE g.id = board_overlays.graph_id AND g.deleted_at IS NOT NULL)"""
         ).fetchall()
         return {row["graph_id"]: _board_row_to_dict(row) for row in rows}
-    finally:
-        conn.close()
 
 
 def get_board_overlay(graph_id: str) -> dict[str, Any] | None:
@@ -998,15 +1053,14 @@ def upsert_board_overlay(
     payload: dict[str, Any],
     *,
     expected_version: int | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     clean_gid = (graph_id or "").strip()
     if not clean_gid:
         raise ValueError("graph_id 不能为空")
     encoded = json.dumps(payload or {}, ensure_ascii=False)
     now = _now()
-    conn = get_connection()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_transaction(connection) as conn:
         if conn.execute(
             "SELECT 1 FROM knowledge_graphs WHERE id = ? AND deleted_at IS NOT NULL", (clean_gid,),
         ).fetchone():
@@ -1018,7 +1072,6 @@ def upsert_board_overlay(
         if row is not None:
             current_version = int(row["version"])
             if expected_version is not None and int(expected_version) != current_version:
-                conn.rollback()
                 raise BoardVersionConflictError(clean_gid, int(expected_version), current_version)
             next_version = current_version + 1
             conn.execute(
@@ -1029,7 +1082,6 @@ def upsert_board_overlay(
             )
         else:
             if expected_version is not None and int(expected_version) != 0:
-                conn.rollback()
                 raise BoardVersionConflictError(clean_gid, int(expected_version), 0)
             next_version = 1
             conn.execute(
@@ -1037,19 +1089,12 @@ def upsert_board_overlay(
                    VALUES (?, ?, ?, ?)""",
                 (clean_gid, encoded, next_version, now),
             )
-        conn.commit()
         return {
             "graph_id": clean_gid,
             "payload": payload or {},
             "version": next_version,
             "updated_at": now,
         }
-    except Exception:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1057,15 +1102,12 @@ def upsert_board_overlay(
 # ---------------------------------------------------------------------------
 
 
-def list_window_layouts() -> dict[str, dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_window_layouts(*, connection: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             "SELECT layout_key, payload_json, updated_at FROM window_layouts"
         ).fetchall()
         return {row["layout_key"]: _layout_row_to_dict(row) for row in rows}
-    finally:
-        conn.close()
 
 
 def get_window_layout(layout_key: str) -> dict[str, Any] | None:
@@ -1107,17 +1149,14 @@ def upsert_window_layout(layout_key: str, payload: dict[str, Any]) -> dict[str, 
 # ---------------------------------------------------------------------------
 
 
-def list_ask_ui_sessions() -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_ask_ui_sessions(*, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT thread_id, title, scope_json, messages_json, updated_at
                FROM ask_ui_sessions
                ORDER BY updated_at DESC"""
         ).fetchall()
         return [_ask_session_row_to_dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def upsert_ask_ui_session(
@@ -1178,17 +1217,14 @@ def delete_ask_ui_session(thread_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def list_watched_vaults() -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_watched_vaults(*, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT id, folder_path, enabled, last_scanned_at, created_at
                FROM watched_vaults
                ORDER BY created_at DESC"""
         ).fetchall()
         return [_vault_row_to_dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str, Any]:
@@ -1196,8 +1232,7 @@ def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str,
     if not clean_path:
         raise ValueError("文件夹路径不能为空")
     now = _now()
-    conn = get_connection()
-    try:
+    with write_transaction() as conn:
         existing = conn.execute(
             "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE folder_path = ?",
             (clean_path,),
@@ -1207,7 +1242,6 @@ def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str,
                 "UPDATE watched_vaults SET enabled = ? WHERE id = ?",
                 (1 if enabled else 0, existing["id"]),
             )
-            conn.commit()
             updated = conn.execute(
                 "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE id = ?",
                 (existing["id"],),
@@ -1220,14 +1254,11 @@ def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str,
                VALUES (?, ?, ?, ?)""",
             (vid, clean_path, 1 if enabled else 0, now),
         )
-        conn.commit()
         row = conn.execute(
             "SELECT id, folder_path, enabled, last_scanned_at, created_at FROM watched_vaults WHERE id = ?",
             (vid,),
         ).fetchone()
         return _vault_row_to_dict(row)
-    finally:
-        conn.close()
 
 
 def delete_watched_vault(vault_id: str) -> bool:
@@ -1246,16 +1277,19 @@ def delete_watched_vault(vault_id: str) -> bool:
 
 
 def get_workspace_snapshot() -> dict[str, Any]:
-    return {
-        "spaces": list_spaces(),
-        "standalone_notes": list_standalone_notes(),
-        "annotation_extensions": list_annotation_extensions(),
-        "note_links": list_note_links(),
-        "board_overlays": list_board_overlays(),
-        "window_layouts": list_window_layouts(),
-        "ask_ui_sessions": list_ask_ui_sessions(),
-        "watched_vaults": list_watched_vaults(),
-    }
+    """Read all workspace projections at one SQLite revision, including concurrent undo."""
+    with closing(get_connection()) as conn:
+        conn.execute("BEGIN")
+        return {
+            "spaces": list_spaces(connection=conn),
+            "standalone_notes": list_standalone_notes(connection=conn),
+            "annotation_extensions": list_annotation_extensions(connection=conn),
+            "note_links": list_note_links(connection=conn),
+            "board_overlays": list_board_overlays(connection=conn),
+            "window_layouts": list_window_layouts(connection=conn),
+            "ask_ui_sessions": list_ask_ui_sessions(connection=conn),
+            "watched_vaults": list_watched_vaults(connection=conn),
+        }
 
 
 def migrate_local_payload(payload: dict[str, Any]) -> dict[str, Any]:

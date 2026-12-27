@@ -236,7 +236,8 @@ def smoke_test_sidecar(exe_path: Path) -> None:
             }
         )
         # Ensure we don't leak workspace paths or developer API keys into the clean smoke test
-        for leak_var in ("PYTHONPATH", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "MODEL_VAULT_KEY"):
+        # An inherited DATABASE_PATH wins over KNOWNEXUS_DATA_DIR, even for a frozen build.
+        for leak_var in ("DATABASE_PATH", "PYTHONPATH", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "MODEL_VAULT_KEY"):
             env.pop(leak_var, None)
 
         print(f"[smoke_test] Spawning {exe_path} from neutral cwd {neutral_cwd} ...")

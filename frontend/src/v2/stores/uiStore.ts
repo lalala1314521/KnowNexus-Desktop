@@ -2,9 +2,10 @@ import { create } from "zustand";
 import { api } from "../../api";
 import { desktopBridge, type CloseAction } from "../lib/desktopBridge";
 import { registerPendingFlush } from "../lib/flushRegistry";
+import { normalizeReaderFont, type ReaderFont } from "../lib/typography";
 
 export type ThemePreference = "light" | "dark" | "system";
-export type ReaderFont = "sans" | "serif";
+export type { ReaderFont };
 export type ReaderPaper = "default" | "sepia" | "bamboo";
 export type ReaderHeadingStyle = "modern" | "editorial" | "minimal";
 export type ReaderSize = "sm" | "md" | "lg";
@@ -121,7 +122,7 @@ function initialSidebarCollapsed(): boolean {
 }
 
 function initialReaderFont(): ReaderFont {
-  return readStorage(READER_FONT_KEY) === "serif" ? "serif" : "sans";
+  return normalizeReaderFont(readStorage(READER_FONT_KEY), "sans");
 }
 
 function initialReaderPaper(): ReaderPaper {
@@ -825,14 +826,14 @@ export const useUiStore = create<UiState>((set, get) => {
       const target = get().collections.find((c) => c.id === collectionId);
       if (!target) return false;
       const exists = target.sourceIds.includes(sourceId);
-      const updatedIds = exists
-        ? target.sourceIds.filter((id) => id !== sourceId)
-        : [...target.sourceIds, sourceId];
+      let updatedIds: string[];
       try {
-        await api.workspaceReplaceSpaceItems(
+        const saved = await api.workspaceReplaceSpaceItems(
           collectionId,
-          updatedIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+          [{ item_type: "source", item_id: sourceId }],
+          exists ? "remove" : "add",
         );
+        updatedIds = saved.items.filter((i) => i.item_type === "source").map((i) => i.item_id);
       } catch (err) {
         get().pushToast({
           kind: "error",
@@ -853,16 +854,14 @@ export const useUiStore = create<UiState>((set, get) => {
     batchUpdateCollectionSources: async (collectionId, sourceIds, mode) => {
       const target = get().collections.find((c) => c.id === collectionId);
       if (!target || sourceIds.length === 0) return false;
-      const incoming = new Set(sourceIds);
-      const updatedIds =
-        mode === "add"
-          ? Array.from(new Set([...target.sourceIds, ...sourceIds]))
-          : target.sourceIds.filter((id) => !incoming.has(id));
+      let updatedIds: string[];
       try {
-        await api.workspaceReplaceSpaceItems(
+        const saved = await api.workspaceReplaceSpaceItems(
           collectionId,
-          updatedIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+          sourceIds.map((sid) => ({ item_type: "source" as const, item_id: sid })),
+          mode,
         );
+        updatedIds = saved.items.filter((i) => i.item_type === "source").map((i) => i.item_id);
       } catch (err) {
         get().pushToast({
           kind: "error",
@@ -932,9 +931,12 @@ export const useUiStore = create<UiState>((set, get) => {
         writeStorage(SIDEBAR_KEY, String(payload.sidebarCollapsed));
         patch.sidebarCollapsed = payload.sidebarCollapsed;
       }
-      if (payload.readerFont === "sans" || payload.readerFont === "serif") {
-        writeStorage(READER_FONT_KEY, payload.readerFont);
-        patch.readerFont = payload.readerFont;
+      if (typeof payload.readerFont === "string") {
+        const validFont = normalizeReaderFont(payload.readerFont, "sans");
+        if (validFont === payload.readerFont) {
+          writeStorage(READER_FONT_KEY, validFont);
+          patch.readerFont = validFont;
+        }
       }
       if (
         payload.readerPaper === "default" ||

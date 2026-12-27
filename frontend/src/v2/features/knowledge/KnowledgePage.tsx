@@ -9,7 +9,7 @@ import {
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -348,6 +348,7 @@ function scrollDrawerToHighlight(
 export default function KnowledgePage() {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
+  const routeState = useLocation().state;
   const qc = useQueryClient();
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -423,10 +424,10 @@ export default function KnowledgePage() {
           else next.delete("focus");
           return next;
         },
-        { replace: true },
+        { replace: true, state: routeState },
       );
     },
-    [setParams],
+    [setParams, routeState],
   );
 
   // Canonicalize legacy `?node=` query param into `?focus=`.
@@ -441,9 +442,9 @@ export default function KnowledgePage() {
         if (canonicalFocus) next.set("focus", canonicalFocus);
         return next;
       },
-      { replace: true },
+      { replace: true, state: routeState },
     );
-  }, [params, setParams]);
+  }, [params, setParams, routeState]);
 
   // Parallel Left Document Reader + Multi-Document Excerpt & Image Sync
   const { data: allSources = [] } = useSourcesQuery(false);
@@ -511,7 +512,7 @@ export default function KnowledgePage() {
       next.delete("node");
       next.delete("graph");
       return next;
-    }, { replace: true });
+    }, { replace: true, state: routeState });
   };
 
   const changeArchive = async (graph: Graph, restore: boolean) => {
@@ -757,7 +758,7 @@ export default function KnowledgePage() {
         next.delete("focus");
         return next;
       },
-      { replace: true },
+      { replace: true, state: routeState },
     );
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
@@ -772,7 +773,7 @@ export default function KnowledgePage() {
         else next.delete("view");
         return next;
       },
-      { replace: true },
+      { replace: true, state: routeState },
     );
   };
 
@@ -1143,6 +1144,7 @@ export default function KnowledgePage() {
           title={activeTitle}
           scrolled={view === "outline" && outlineScrolled}
           subtitle={[
+            focusParam && detail && !nodeById.has(focusParam) ? "引用节点已不可用" : "",
             detail?.graph.archived_at ? "已归档" : "",
             detail?.graph.excluded_from_galaxy ? "未纳入当前星图" : "",
             pendingCount > 0 ? `${pendingCount} 条待审关系` : "",

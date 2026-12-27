@@ -1,41 +1,36 @@
-; KnowNexus Desktop NSIS installer/uninstaller hooks.
-; Runs immediately before Tauri's CheckIfAppIsRunning (Restart Manager) in both
-; Install (upgrade/overwrite) and Uninstall sections so tray-resident instances
-; (CloseAction::Tray intercepts WM_CLOSE) and the Python Sidecar exit cleanly
-; instead of causing "Insufficient permissions to close KnowNexus" / locked-file errors.
-
+; The Tauri template may kill a matching process in silent mode. Allow the
+; owning shell to flush its windows and checkpoint SQLite, or fail the
+; operation before the template reaches that fallback. Never taskkill by name.
 !macro KNOWNEXUS_STOP_RUNNING_APP
   Push $0
-
-  ; 1. Gracefully request any running tray-resident instance to quit via single-instance `--quit`,
-  ;    giving Sidecar time to checkpoint SQLite WAL and terminate cleanly.
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+  Push $1
+  nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
+  Pop $0
+  ${If} $0 = 0
+  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     nsExec::ExecToLog /TIMEOUT=5000 '"$INSTDIR\${MAINBINARYNAME}.exe" --quit'
     Pop $0
-    Sleep 1500
   ${EndIf}
-
-  !if "${MAINBINARYNAME}" != "KnowNexus"
-    ${If} ${FileExists} "$INSTDIR\KnowNexus.exe"
-      nsExec::ExecToLog /TIMEOUT=5000 '"$INSTDIR\KnowNexus.exe" --quit'
-      Pop $0
-      Sleep 1500
-    ${EndIf}
-  !endif
-
-  ; 2. Fallback termination for any lingering Sidecar or desktop shell processes holding handles
-  ;    (exit codes are discarded so non-running processes never abort install/uninstall).
-  nsExec::ExecToLog /TIMEOUT=5000 'taskkill /F /T /IM knownexus-sidecar.exe'
-  Pop $0
-  nsExec::ExecToLog /TIMEOUT=5000 'taskkill /F /T /IM "${MAINBINARYNAME}.exe"'
-  Pop $0
-  !if "${MAINBINARYNAME}" != "KnowNexus"
-    nsExec::ExecToLog /TIMEOUT=5000 'taskkill /F /T /IM KnowNexus.exe'
+  StrCpy $1 40
+  ${Do}
+    nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
     Pop $0
-  !endif
-
-  ; Give Windows a brief moment to release executable/DLL handles before file overwrite/deletion.
-  Sleep 300
+    ${If} $0 != 0
+      nsis_tauri_utils::FindProcessCurrentUser "knownexus-sidecar.exe"
+      Pop $0
+    ${EndIf}
+    ${If} $0 != 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $1 $1 - 1
+    ${If} $1 = 0
+      MessageBox MB_ICONSTOP|MB_OK "Please exit KnowNexus before continuing." /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+    Sleep 250
+  ${Loop}
+  Pop $1
   Pop $0
 !macroend
 
@@ -45,4 +40,14 @@
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro KNOWNEXUS_STOP_RUNNING_APP
+  ; Never delete user files during an update. For an explicit purge, make
+  ; the scope of the template's recursive removal visible before proceeding.
+  ${If} $DeleteAppDataCheckboxState = 1
+    ${If} $UpdateMode = 1
+      StrCpy $DeleteAppDataCheckboxState 0
+    ${Else}
+      MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "Permanently delete KnowNexus notes, documents, settings and local backups? Select No to keep them." /SD IDNO IDYES +2
+      StrCpy $DeleteAppDataCheckboxState 0
+    ${EndIf}
+  ${EndIf}
 !macroend

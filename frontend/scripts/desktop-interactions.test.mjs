@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
+import { readFileSync } from "node:fs";
 import { beginTabPointer } from "../src/v2/components/ui/tabPointer.ts";
-import { layoutOrbit, orbitTilt, ORBIT_SIZE, ORBIT_EXTENT } from "../src/v2/features/home/orbitLayout.ts";
+import { layoutOrbit, orbitTilt, radialOrbitTilt, radialOrbitBank, ORBIT_SIZE, ORBIT_EXTENT } from "../src/v2/features/home/orbitLayout.ts";
+import { normalizeReaderFont, readerFontClass, READER_FONT_OPTIONS } from "../src/v2/lib/typography.ts";
 
 function pointerFixture(t) {
   const win = new EventTarget();
@@ -148,4 +150,54 @@ test("orbit bounds include hover, breathing and parallax without entering the re
       }
     }
   }
+});
+
+test("radialOrbitTilt and radialOrbitBank form a concave funnel recessed toward center", () => {
+  assert.ok(radialOrbitTilt(-3, -3) > 0, "top-left tilts clockwise (\\) into center");
+  assert.ok(radialOrbitTilt(3, -3) < 0, "top-right tilts counter-clockwise (/) into center");
+  assert.ok(radialOrbitTilt(-3, 3) < 0, "bottom-left tilts counter-clockwise (/) into center");
+  assert.ok(radialOrbitTilt(3, 3) > 0, "bottom-right tilts clockwise (\\) into center");
+  assert.equal(radialOrbitTilt(0, -3), 0, "top-center stays upright facing center");
+  assert.equal(radialOrbitTilt(0, 3), 0, "bottom-center stays upright facing center");
+  assert.ok(radialOrbitBank(-3, 0, 1).ry > 0, "left edge banks inward");
+  assert.ok(radialOrbitBank(3, 0, 1).ry < 0, "right edge banks inward");
+});
+
+test("typography catalog exposes six curated local fonts with safe normalization", () => {
+  assert.equal(READER_FONT_OPTIONS.length, 6);
+  for (const opt of READER_FONT_OPTIONS) {
+    assert.equal(normalizeReaderFont(opt.id), opt.id);
+    assert.ok(readerFontClass(opt.id).includes(`reader-font-${opt.id}`));
+  }
+  assert.ok(readerFontClass("serif").includes("reader-serif"));
+  assert.equal(normalizeReaderFont("unknown-font"), "sans");
+});
+
+test("QuickCapture handles prepare-close handshake, notes store reports single conflict-copy failure, and galaxy search syncs list-to-canvas immediately", () => {
+  const qcSource = readFileSync(
+    new URL("../src/v2/features/capture/QuickCapturePage.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(qcSource, /desktopBridge\.window\.onPrepareClose/);
+  assert.match(qcSource, /flushAllPendingWrites/);
+  assert.match(qcSource, /desktopBridge\.window\.confirmCloseReady/);
+
+  const notesSource = readFileSync(
+    new URL("../src/v2/stores/notesExtensionStore.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(notesSource, /冲突副本保存失败，本地修改已保留/);
+  assert.match(notesSource, /persistStandaloneNoteRecord/);
+
+  const galaxyPageSource = readFileSync(
+    new URL("../src/v2/features/galaxy/GalaxyPage.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(galaxyPageSource, /canvasMatchIds\(searchIndex,\s*localRes,\s*reusableRemote\)/);
+
+  const galaxySearchControlsSource = readFileSync(
+    new URL("../src/v2/features/galaxy/GalaxySearchControls.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(galaxySearchControlsSource, /remoteMountedWithQueryRef/);
 });

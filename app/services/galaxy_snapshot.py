@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
+from collections import OrderedDict
+from copy import deepcopy
+from threading import Lock
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Iterator
@@ -103,8 +107,35 @@ def _validated_snapshot(conn: sqlite3.Connection, snapshot_token: str | dict[str
     return repo.verify_snapshot(conn, _token_text(snapshot_token), now=now)
 
 
-def _global_totals(conn: sqlite3.Connection, min_confidence: float) -> dict[str, Any]:
-    return repo.global_totals(conn, min_confidence=min_confidence)
+# Search and pagination share an already-issued snapshot. Never cache rows,
+# connection handles, cursor checks or token verification across transactions.
+_totals_cache: OrderedDict[tuple[str, int, int, str, float], dict[str, Any]] = OrderedDict()
+_totals_lock = Lock()
+
+
+def _global_totals(
+    conn: sqlite3.Connection, min_confidence: float, snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Only call after minting or verifying the snapshot inside this read."""
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    try:
+        identity = os.stat(path)
+    except OSError:  # Memory databases and files replaced during an open read.
+        return repo.global_totals(conn, min_confidence=min_confidence)
+    # Copies restored to different files can have identical signed metadata.
+    key = (path, identity.st_dev, identity.st_ino, snapshot["token"], min_confidence)
+    with _totals_lock:
+        cached = _totals_cache.get(key)
+        if cached is not None:
+            _totals_cache.move_to_end(key)
+    if cached is not None:
+        return deepcopy(cached)
+    totals = repo.global_totals(conn, min_confidence=min_confidence)
+    with _totals_lock:
+        _totals_cache[key] = deepcopy(totals)
+        if len(_totals_cache) > 8:
+            _totals_cache.popitem(last=False)
+    return totals
 
 
 def _page_result(
@@ -145,7 +176,7 @@ def open_overview(
     min_confidence = _validate_confidence(None)
     with _read_transaction(database_path) as conn:
         snapshot = repo.create_snapshot(conn, now=_now)
-        totals = _global_totals(conn, min_confidence)
+        totals = _global_totals(conn, min_confidence, snapshot)
         domains = repo.list_domain_overview(conn)
         return {
             "snapshot": snapshot,
@@ -162,26 +193,53 @@ def open_overview(
 
 def _exploration_links(
     conn: sqlite3.Connection, *, concept_id: str | None = None,
-) -> tuple[list[dict[str, Any]], bool, int]:
+) -> tuple[list[dict[str, Any]], bool]:
     """Keep source relation identities. Only the renderer groups parallel lines."""
     limit = LEGACY_GALAXY_LINK_LIMIT
-    stored = repo.fetch_legacy_links(
+    links = repo.fetch_legacy_links(
         conn, limit=limit + 1, min_confidence=_validate_confidence(None), concept_id=concept_id,
     )
-    if len(stored) > limit:
-        return stored[:limit], True, 0
-    remaining = limit - len(stored)
-    derived = repo.fetch_derived_graph_relation_links(
-        conn, limit=remaining + 1, concept_id=concept_id,
-    )
-    return stored + derived[:remaining], len(derived) > remaining, len(derived)
+    return links[:limit], len(links) > limit
+
+
+def _merged_targets(conn: sqlite3.Connection) -> dict[str, str]:
+    """Only active merges with a single live target can redirect read references."""
+    # Walk backwards from live concepts. UNION terminates on cycles. A restored
+    # concept always owns its own ID. Never rewrite user text or redirect writes.
+    rows = conn.execute("""
+        WITH RECURSIVE active(old, new) AS (
+            SELECT loser_id, winner_id FROM concept_merges m
+            WHERE state = 'applied' AND NOT EXISTS (SELECT 1 FROM concepts WHERE id = m.loser_id)
+        ), resolved(old, target) AS (
+            SELECT old, new FROM active JOIN concepts ON concepts.id = active.new
+            UNION
+            SELECT active.old, resolved.target FROM active JOIN resolved ON active.new = resolved.old
+        )
+        SELECT old, min(target) FROM resolved GROUP BY old HAVING count(*) = 1
+    """)
+    return dict(rows)
+
+
+def _read_id(conn: sqlite3.Connection, requested_id: str) -> str:
+    if conn.execute("SELECT 1 FROM concepts WHERE id = ?", (requested_id,)).fetchone():
+        return requested_id
+    return _merged_targets(conn).get(requested_id, requested_id)
+
+
+@contextmanager
+def concept_detail_snapshot(requested_id: str):
+    """Resolve historical links, labels and incident edges in the same read."""
+    with _read_transaction() as conn:
+        concept_id = _read_id(conn, requested_id)
+        links, truncated = _exploration_links(conn, concept_id=concept_id)
+        yield conn, concept_id, links, truncated
 
 
 @contextmanager
 def exploration_snapshot(concept_id: str | None = None):
     """Read labels, mentions and paths at the same revision as the links."""
     with _read_transaction() as conn:
-        links, truncated, _ = _exploration_links(conn, concept_id=concept_id)
+        links, truncated = _exploration_links(conn, concept_id=concept_id)
         yield conn, links, truncated
 
 
@@ -200,7 +258,7 @@ def legacy_galaxy(
     with _read_transaction(database_path) as conn:
         snapshot = repo.create_snapshot(conn, now=_now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
-        totals = _global_totals(conn, min_confidence)
+        totals = _global_totals(conn, min_confidence, snapshot)
         concepts_page = repo.fetch_legacy_concepts(
             conn, limit=LEGACY_GALAXY_CONCEPT_LIMIT + 1,
             as_of=as_of, include_mastery=True,
@@ -228,11 +286,11 @@ def legacy_galaxy(
                 if pair:
                     item["source_graph_id"] = pair[0]
                     item["source_graph_title"] = pair[1]
-        links, links_truncated, derived_count = _exploration_links(conn)
+        links, links_truncated = _exploration_links(conn)
         domains = repo.fetch_legacy_domains(conn)
         mastery = {str(item["id"]): item["mastery"] for item in concepts}
         concept_total = int(totals["explorable_concepts"])
-        link_total = int(totals["explorable_links"]) + derived_count
+        link_total = int(totals["explorable_links"])
         domain_total = int(totals["stored_domains"])
         truncated = concepts_truncated or links_truncated
         truncation = {
@@ -266,6 +324,7 @@ def legacy_galaxy(
         ]
         return {
             "concepts": concepts,
+            "merged_into": {old: live for old, live in _merged_targets(conn).items() if live in mastery},
             "links": links,
             "domains": domains,
             "mastery": mastery,
@@ -296,7 +355,7 @@ def experience_overview(
     with _read_transaction(database_path) as conn:
         snapshot = repo.create_snapshot(conn, now=_now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
-        totals = _global_totals(conn, min_confidence)
+        totals = _global_totals(conn, min_confidence, snapshot)
         graph_total = repo.count_legacy_graphs(conn)
         graphs_page = repo.fetch_legacy_graphs(conn, limit=EXPERIENCE_GRAPH_LIMIT + 1)
         graphs_truncated = len(graphs_page) > EXPERIENCE_GRAPH_LIMIT
@@ -405,7 +464,7 @@ def page_concepts(
         last_key = {"id": str(items[-1]["id"])} if items else None
         return _page_result(
             snapshot=snapshot, items=items, total=total,
-            global_counts=_global_totals(conn, _validate_confidence(None)),
+            global_counts=_global_totals(conn, _validate_confidence(None), snapshot),
             has_more=has_more, last_key=last_key, filters=filters, order=order, conn=conn,
             match_field="matching_concepts",
         )
@@ -444,7 +503,7 @@ def search_concepts(
         last_key = {"id": str(items[-1]["id"])} if items else None
         result = _page_result(
             snapshot=snapshot, items=items, total=total,
-            global_counts=_global_totals(conn, _validate_confidence(None)),
+            global_counts=_global_totals(conn, _validate_confidence(None), snapshot),
             has_more=has_more, last_key=last_key, filters=filters, order=order, conn=conn,
             match_field="matching_concepts",
         )
@@ -486,10 +545,16 @@ def page_links(
         last_key = {"id": str(items[-1]["id"])} if items else None
         return _page_result(
             snapshot=snapshot, items=items, total=total,
-            global_counts=_global_totals(conn, confidence), has_more=has_more,
+            global_counts=_global_totals(conn, confidence, snapshot), has_more=has_more,
             last_key=last_key, filters=filters, order=order, conn=conn,
             match_field="matching_links",
         )
+
+
+def _is_symmetric(row: dict[str, Any]) -> bool:
+    if "directed" in row:
+        return not row["directed"]
+    return str(row.get("relation_type") or "related").strip().lower() in repo.SYMMETRIC_RELATION_TYPES
 
 
 def _traversed_link(
@@ -499,7 +564,7 @@ def _traversed_link(
     to_id: str,
     traversal_direction: str | None = None,
 ) -> dict[str, Any]:
-    symmetric = str(row.get("relation_type") or "related").strip().lower() in repo.SYMMETRIC_RELATION_TYPES
+    symmetric = _is_symmetric(row)
     return {
         **row,
         "stored_from": row["from_concept"],
@@ -564,7 +629,7 @@ def _bounded_bfs(
             examined_edges += 1
             stored_from = str(row["from_concept"])
             stored_to = str(row["to_concept"])
-            symmetric = str(row.get("relation_type") or "related").strip().lower() in repo.SYMMETRIC_RELATION_TYPES
+            symmetric = _is_symmetric(row)
             if stored_from in current:
                 traverse_from, traverse_to = stored_from, stored_to
                 direction = "forward"
@@ -654,6 +719,7 @@ def focus_concept(
     with _read_transaction(database_path) as conn:
         snapshot = _validated_snapshot(conn, snapshot_token, _now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
+        concept_id = _read_id(conn, concept_id)
         concept = repo.fetch_concept(conn, concept_id, as_of=as_of)
         if concept is None:
             raise GalaxyResourceNotFound(f"concept not found: {concept_id}")
@@ -675,7 +741,7 @@ def focus_concept(
             {key: value for key, value in link.items() if key not in traversal_fields}
             for link in traversal["links"]
         ]
-        totals = _global_totals(conn, confidence)
+        totals = _global_totals(conn, confidence, snapshot)
         totals.update({
             "matching_focus_concepts": len(neighbor_ids),
             "matching_focus_links": len(links),
@@ -730,6 +796,7 @@ def find_path(
     with _read_transaction(database_path) as conn:
         snapshot = _validated_snapshot(conn, snapshot_token, _now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
+        start_id, end_id = _read_id(conn, start_id), _read_id(conn, end_id)
         start = repo.fetch_concept(conn, start_id, as_of=as_of)
         end = repo.fetch_concept(conn, end_id, as_of=as_of)
         if start is None:
@@ -793,6 +860,7 @@ def concept_detail(
     with _read_transaction(database_path) as conn:
         snapshot = _validated_snapshot(conn, snapshot_token, _now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
+        concept_id = _read_id(conn, concept_id)
         concept = repo.fetch_concept(conn, concept_id, as_of=as_of)
         if concept is None:
             raise GalaxyResourceNotFound(f"concept not found: {concept_id}")
@@ -838,7 +906,7 @@ def link_source_evidence(
     with _read_transaction(database_path) as conn:
         snapshot = _validated_snapshot(conn, snapshot_token, _now)
         link = repo.fetch_link_by_id(conn, link_id)
-        if link is None:
+        if link is None or link["status"] == "rejected":
             raise GalaxyResourceNotFound(f"link not found: {link_id}")
         # The existing verifier must use this transaction so the link, source
         # version, exact chunks and snapshot all describe one SQLite view.

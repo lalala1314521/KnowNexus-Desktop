@@ -116,7 +116,7 @@ export type SidecarStatus = {
   updatedAt: number;
 };
 
-export type SyncDomain = "notes" | "boards" | "spaces" | "layouts" | "ask" | "sources" | "all";
+export type SyncDomain = "notes" | "boards" | "spaces" | "layouts" | "ask" | "sources" | "galaxy" | "actions" | "all";
 
 export type SidecarConnectionInfo = {
   apiBaseUrl: string;
@@ -133,7 +133,8 @@ export type StateSyncEvent = {
 
 export type PrepareCloseEvent = {
   label: string;
-  reason: "quit" | "close";
+  requestId: number;
+  reason: "quit" | "close" | "restore" | "storage";
 };
 
 interface TauriCurrentWindowApi {
@@ -323,6 +324,7 @@ const syncListeners = new Set<SyncListener>();
 let broadcastChannel: BroadcastChannel | null = null;
 let tauriUnlisten: (() => void) | null = null;
 let syncInitialized = false;
+let syncReady: Promise<boolean> = Promise.resolve(false);
 const pendingFsListenerPromises = new Set<Promise<void>>();
 
 function trackFsListenerRegistration(reg: Promise<void>): void {
@@ -360,16 +362,29 @@ function ensureSyncTransport(): void {
   if (isTauriDesktop()) {
     const win = globals();
     if (win.__TAURI__?.event?.listen) {
-      void win.__TAURI__.event
+      syncReady = win.__TAURI__.event
         .listen<StateSyncEvent>(TAURI_SYNC_EVENT, (ev) => {
           dispatchSyncEvent(ev.payload);
         })
         .then((unlisten) => {
+          // The last component can unmount before listen() returns. A new
+          // subscriber during that interval shares this pending registration.
+          if (!syncListeners.size) {
+            syncInitialized = false;
+            unlisten();
+            return false;
+          }
           tauriUnlisten = unlisten;
+          return true;
         })
         .catch((err) => {
+          syncInitialized = false;
           console.debug("[KnowNexus][bridge] state-sync listener unavailable", err);
+          return false;
         });
+    } else {
+      syncInitialized = false;
+      syncReady = Promise.resolve(false);
     }
     return;
   }
@@ -377,6 +392,7 @@ function ensureSyncTransport(): void {
   if (typeof BroadcastChannel !== "undefined") {
     try {
       broadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      syncReady = Promise.resolve(true);
       broadcastChannel.onmessage = (ev: MessageEvent<unknown>) => {
         dispatchSyncEvent(ev.data);
       };
@@ -785,18 +801,10 @@ export const desktopBridge = {
       let disposed = false;
       let unlisten: (() => void) | null = null;
       void win.__TAURI__.event
-        .listen<Partial<PrepareCloseEvent> | string>("knownexus://prepare-close", (ev) => {
-          const payload = ev.payload;
-          if (typeof payload === "string" && payload.trim()) {
-            cb({ label: payload.trim(), reason: "close" });
-            return;
-          }
-          if (payload && typeof payload === "object" && typeof payload.label === "string") {
-            cb({
-              label: payload.label,
-              reason: payload.reason === "quit" ? "quit" : "close",
-            });
-          }
+        .listen<PrepareCloseEvent>("knownexus://prepare-close", ({ payload }) => {
+          if (disposed || !payload || typeof payload.label !== "string" ||
+              !Number.isSafeInteger(payload.requestId) || payload.requestId <= 0) return;
+          cb(payload);
         })
         .then((fn) => {
           if (disposed) fn();
@@ -814,11 +822,10 @@ export const desktopBridge = {
       };
     },
 
-    async confirmCloseReady(label?: string): Promise<boolean> {
+    async confirmCloseReady(requestId: number, ok: boolean): Promise<boolean> {
       if (!isTauriDesktop()) return false;
       try {
-        await tauriInvoke("confirm_close_ready", { label: label ?? null });
-        return true;
+        return (await tauriInvoke<boolean>("confirm_close_ready", { requestId, ok })) === true;
       } catch (err) {
         console.debug("[KnowNexus][bridge] confirm_close_ready failed", err);
         return false;
@@ -866,10 +873,10 @@ export const desktopBridge = {
       }
     },
 
-    onStateSync(cb: SyncListener): () => void {
-      ensureSyncTransport();
+    onStateSync(cb: SyncListener) {
       syncListeners.add(cb);
-      return () => {
+      ensureSyncTransport();
+      const unsubscribe = () => {
         syncListeners.delete(cb);
         if (syncListeners.size === 0 && tauriUnlisten) {
           tauriUnlisten();
@@ -877,6 +884,7 @@ export const desktopBridge = {
           syncInitialized = false;
         }
       };
+      return Object.assign(unsubscribe, { ready: syncReady });
     },
   },
 

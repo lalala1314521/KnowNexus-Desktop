@@ -243,12 +243,17 @@ class GalaxySnapshotApiContracts(unittest.TestCase):
         with closing(self._connect()) as conn:
             return [tuple(row) for row in conn.execute("SELECT id,name,owner_kind,concept_count FROM domains ORDER BY id")]
 
-    def _assert_error_envelope(self, response, status: int):
+    def _assert_error_envelope(self, response, status: int, code: str | None = None):
         self.assertEqual(response.status_code, status, response.text)
         body = response.json()
         self.assertIs(body["ok"], False)
         self.assertIsNone(body["data"])
-        self.assertIsInstance(body["error"], str)
+        if code is not None:
+            self.assertEqual(body["error"]["code"], code)
+            self.assertIsInstance(body["error"]["details"], dict)
+            self.assertTrue(body["error"]["message"])
+        else:
+            self.assertIsInstance(body["error"], str)
         self.assertTrue(body["error"])
         return body
 
@@ -467,6 +472,180 @@ class GalaxySnapshotApiContracts(unittest.TestCase):
             self.client.get("/api/v1/galaxy/focus", params={"snapshot_token": "invalid", "concept_id": "c-a"}),
             409,
         )
+
+    def _seed_graph_relation(self):
+        self._seed()
+        with closing(self._connect()) as conn:
+            conn.execute("""INSERT INTO source_documents(id,canonical_key,title,source_type)
+                            VALUES('s','test:source','Source','file')""")
+            conn.execute("""INSERT INTO source_versions(id,source_id,version_number,content_hash,parsed_content)
+                            VALUES('v','s',1,'hash','Alpha supports Beta')""")
+            conn.execute("UPDATE source_documents SET current_version_id='v' WHERE id='s'")
+            conn.execute("""INSERT INTO knowledge_graphs(id,title,raw_content,source_id,source_version_id)
+                            VALUES('g','Graph','Alpha supports Beta','s','v')""")
+            conn.execute("""INSERT INTO source_version_chunks
+                            (source_version_id,legacy_chunk_id,graph_id,chunk_index,text,char_start,char_end,locator_status)
+                            VALUES('v','chunk','g',0,'Alpha supports Beta',0,19,'exact')""")
+            conn.execute("""INSERT INTO graph_nodes(id,graph_id,label,concept_id)
+                            VALUES('a','g','Alpha','c-a'), ('b','g','Beta','c-b')""")
+            conn.execute("""INSERT INTO graph_relations
+                            (id,graph_id,from_node_id,to_node_id,relation_type,evidence)
+                            VALUES('r','g','a','b','supports',?)""",
+                         ('[{"quote":"Alpha supports Beta","start":0,"end":19,"valid":true}]',))
+            conn.commit()
+    def _token(self):
+        return self.client.get("/api/v1/galaxy").json()["data"]["snapshot"]["token"]
+
+    def _reviews(self, **params):
+        return self.client.get("/api/v1/galaxy/concepts/c-a/reviews",
+                               params={"snapshot_token": self._token(), **params}).json()["data"]
+
+    def _review(self, link, old, new, **changes):
+        return self.client.patch(f"/api/v1/galaxy/links/{link}/review", json={
+            "snapshot_token": self._token(), "concept_id": "c-a",
+            "expected_status": old, "status": new, **changes,
+        })
+
+    def test_review_queue_pages_and_restores_rejected_document_edge(self):
+        self._seed_graph_relation()
+        page = self._reviews(limit=1)
+        self.assertEqual((page["total"], len(page["items"])), (3, 1))
+        self.assertEqual(len(self._reviews(status="pending")["items"]), 2)
+        self.assertNotEqual(page["items"], self._reviews(limit=1, offset=1)["items"])
+        token = self._token()
+        response = self._review("gr:r", "pending", "confirmed")
+        self.assertEqual(response.status_code, 200, response.text)
+        self._assert_error_envelope(self._review("gr:r", "confirmed", "rejected", snapshot_token=token), 409)
+        self.assertEqual(self._review("gr:r", "confirmed", "rejected").status_code, 200)
+        self.assertNotIn("gr:r", [e["id"] for e in self.client.get("/api/v1/galaxy").json()["data"]["links"]])
+        edge, = self._reviews(status="rejected")["items"]
+        self.assertEqual((edge["id"], edge["graph_id"], edge["from_label"]), ("gr:r", "g", "Alpha"))
+        self._assert_error_envelope(self._review("gr:r", "rejected", "confirmed"), 409, "review_conflict")
+        self.assertEqual(self._review("gr:r", "rejected", "pending").status_code, 200)
+        restored = self.client.get("/api/v1/galaxy/links/gr:r/source-evidence",
+                                   params={"snapshot_token": self._token()}).json()["data"]
+        self.assertEqual(restored["items"][0]["source_version_id"], "v")
+
+    def test_legacy_review_status_remains_read_only(self):
+        self._seed()
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE concept_links SET status='awaiting-review' WHERE id='l-c'")
+            conn.commit()
+        self.assertIn("awaiting-review", [item["status"] for item in self._reviews()["items"]])
+        self.assertEqual(self._reviews(status="pending")["items"], [])
+        self._assert_error_envelope(self._review("l-c", "pending", "confirmed"), 409)
+
+    def test_review_checks_membership_expected_state_and_prefix_collision(self):
+        self._seed_graph_relation()
+        self._assert_error_envelope(self._review("l-b", "pending", "confirmed"), 404)
+        self._assert_error_envelope(self._review("l-c", "confirmed", "pending"), 409)
+        self._assert_error_envelope(self._review("l-c", "pending", "unknown"), 422)
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE concept_links SET id='gr:r' WHERE id='l-c'")
+            conn.commit()
+        self.assertEqual(self._review("gr:r", "pending", "rejected").status_code, 200)
+        with closing(self._connect()) as conn:
+            self.assertEqual(conn.execute("SELECT review_status FROM graph_relations").fetchone()[0], "pending")
+            self.assertEqual(conn.execute("SELECT status FROM concept_links WHERE id='gr:r'").fetchone()[0], "rejected")
+        self.assertEqual(self._review("gr:r", "rejected", "pending").status_code, 200)
+
+    def test_confirmation_requires_exact_current_version_and_valid_evidence(self):
+        self._seed_graph_relation()
+        with closing(self._connect()) as conn:
+            conn.execute("DELETE FROM source_version_chunks")
+            conn.commit()
+        self._assert_error_envelope(self._review("gr:r", "pending", "confirmed"), 409, "review_conflict")
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE graph_relations SET evidence='[]'")
+            conn.commit()
+        self._assert_error_envelope(self._review("gr:r", "pending", "confirmed"), 409, "review_conflict")
+        self.assertEqual(self._review("gr:r", "pending", "rejected").status_code, 200)
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE source_documents SET archived_at=CURRENT_TIMESTAMP WHERE id='s'")
+            conn.commit()
+        self._assert_error_envelope(self._review("gr:r", "rejected", "pending"), 404)
+
+    def test_document_confirmation_honors_node_types_and_normalizes_unique_quote(self):
+        self._seed_graph_relation()
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE graph_nodes SET node_type='question' WHERE id='a'")
+            conn.execute("UPDATE graph_relations SET evidence=?", ('[{"quote":"Alpha supports Beta"}]',))
+            conn.commit()
+        self._assert_error_envelope(self._review("gr:r", "pending", "confirmed"), 409, "review_conflict")
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE graph_nodes SET node_type='concept' WHERE id='a'")
+            conn.commit()
+        self.assertEqual(self._review("gr:r", "pending", "confirmed").status_code, 200)
+        with closing(self._connect()) as conn:
+            self.assertEqual(conn.execute("SELECT json_extract(evidence, '$[0].end') FROM graph_relations")
+                             .fetchone()[0], 19)
+
+    def test_legacy_chapter_without_version_coordinates_cannot_confirm(self):
+        self._seed_graph_relation()
+        with closing(self._connect()) as conn:
+            conn.execute("""INSERT INTO knowledge_graphs(id,title,source_id,source_version_id)
+                            VALUES('root','Parent','s','v')""")
+            conn.execute("""UPDATE knowledge_graphs SET parent_graph_id='root', source_type='long_text',
+                            source_id=NULL, source_version_id=NULL WHERE id='g'""")
+            conn.commit()
+        self._assert_error_envelope(self._review("gr:r", "pending", "confirmed"), 409, "review_conflict")
+        self.assertIn("gr:r", [item["id"] for item in self._reviews(status="pending")["items"]])
+
+    def test_merge_bound_to_displayed_snapshot_and_durable_undo(self):
+        self._seed_graph_relation()
+        pair = {"winner_id": "c-a", "loser_id": "c-b", "snapshot_token": self._token()}
+        url = "/api/v1/concepts/merge"
+        plan = self.client.post(url + "/preview", json=pair).json()["data"]
+        self.assertEqual(plan["effects"]["graph_relation_count"], 1)
+        self._assert_error_envelope(self.client.post(url, json={
+            "winner_id": "c-a", "loser_id": "c-b", "preview_token": plan["preview_token"]}), 409, "preview_stale")
+        self.assertEqual(self._review("gr:r", "pending", "confirmed").status_code, 200)
+        self._assert_error_envelope(self.client.post(url, json={**pair, "preview_token": plan["preview_token"]}),
+                                    409, "preview_stale")
+        pair["snapshot_token"] = self._token()
+        preview = self.client.post(url + "/preview", json=pair).json()["data"]
+        result = self.client.post(url, json={**pair, "preview_token": preview["preview_token"]})
+        self.assertEqual(result.status_code, 200, result.text)
+        history = "/api/v1/galaxy/concepts/c-a/merges"
+        item, = self.client.get(history, params={"snapshot_token": self._token()}).json()["data"]["items"]
+        self.assertEqual((item["winner_label"], item["loser_label"], item["state"]), ("Alpha", "Beta", "applied"))
+        self.assertNotIn("before_snapshot_json", item)
+        undo = f"/api/v1/concepts/merges/{item['merge_id']}/undo"
+        self.assertEqual(self.client.post(undo).status_code, 200)
+        self.assertTrue(self.client.post(undo).json()["data"]["already_undone"])
+        self.assertEqual(self.client.get(history, params={"snapshot_token": self._token()})
+                         .json()["data"]["items"][0]["state"], "undone")
+        self.assertIn("gr:r", [row["id"] for row in self._reviews(status="confirmed")["items"]])
+
+    def test_merge_undo_refuses_to_reassign_reviewed_relation(self):
+        self._seed_graph_relation()
+        pair = {"winner_id": "c-c", "loser_id": "c-b", "snapshot_token": self._token()}
+        url = "/api/v1/concepts/merge"
+        pair["preview_token"] = self.client.post(url + "/preview", json=pair).json()["data"]["preview_token"]
+        merge = self.client.post(url, json=pair).json()["data"]
+        self.assertEqual(self._review("gr:r", "pending", "rejected").status_code, 200)
+        undo = f"/api/v1/concepts/merges/{merge['merge_id']}/undo"
+        self._assert_error_envelope(self.client.post(undo), 409, "merge_after_state_changed")
+        self.assertEqual(self._reviews(status="rejected")["items"][0]["to_concept"], "c-c")
+
+    def test_graph_relation_evidence_is_addressable_then_stale_and_hidden(self):
+        self._seed_graph_relation()
+        url = "/api/v1/galaxy/links/gr%3Ar/source-evidence"
+        params = {"snapshot_token": self.client.get("/api/v1/galaxy/overview").json()["data"]["snapshot"]["token"]}
+        response = self.client.get(url, params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        evidence = response.json()["data"]
+        self.assertEqual((evidence["link_id"], evidence["status"]), ("gr:r", "exact"))
+        item, = evidence["items"]
+        self.assertEqual(item["source_name"], "Source")
+        self.assertEqual((item["relation_id"], item["source_version_id"], item["quote"]),
+                         ("r", "v", "Alpha supports Beta"))
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE source_documents SET archived_at=CURRENT_TIMESTAMP WHERE id='s'")
+            conn.commit()
+        self._assert_error_envelope(self.client.get(url, params=params), 409)
+        params["snapshot_token"] = self.client.get("/api/v1/galaxy/overview").json()["data"]["snapshot"]["token"]
+        self._assert_error_envelope(self.client.get(url, params=params), 404)
 
     def test_tampered_expired_cross_query_cross_database_and_stale_tokens_return_409(self):
         self._seed()

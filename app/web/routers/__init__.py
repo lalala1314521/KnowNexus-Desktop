@@ -15,6 +15,7 @@ from app.web.routers.weather import router as weather_router
 from app.web.routers.models import router as models_router
 from app.web.routers.system import router as system_router
 from app.web.routers.trash import router as trash_router
+from app.web.routers.actions import router as actions_router
 from app.web.routers.workspace import router as workspace_router
 
 router = APIRouter()
@@ -30,4 +31,5 @@ router.include_router(system_router)
 router.include_router(trash_router)
 router.include_router(backup_router)
 router.include_router(search_router)
+router.include_router(actions_router)
 router.include_router(workspace_router)

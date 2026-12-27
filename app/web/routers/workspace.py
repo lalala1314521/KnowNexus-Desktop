@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, File, Query, Response, UploadFile
 from fastapi.responses import FileResponse
@@ -12,7 +13,12 @@ from fastapi.responses import FileResponse
 from app.config import config
 from app.memory import repository
 from app.memory.database import init_db
-from app.memory.repos.workspace_repo import BoardVersionConflictError
+from app.memory.repos.workspace_repo import (
+    BoardVersionConflictError,
+    NoteFieldConflictError,
+    SpaceAlreadyExistsError,
+    get_standalone_note,
+)
 from app.web.routers.common import ApiError, ok
 from app.web.schemas import (
     AnnotationExtensionUpsertRequest,
@@ -69,6 +75,8 @@ def workspace_create_space(payload: SpaceCreateRequest):
             sort_order=payload.sort_order,
             space_id=payload.id,
         )
+    except SpaceAlreadyExistsError as exc:
+        raise ApiError(str(exc), status=409) from None
     except ValueError as exc:
         raise ApiError(str(exc), status=400) from None
     return ok(created)
@@ -109,12 +117,22 @@ def workspace_reorder_spaces(payload: SpaceOrderUpdateRequest):
 
 
 @router.put("/workspace/spaces/{space_id}/items")
-def workspace_replace_space_items(space_id: str, payload: SpaceItemsReplaceRequest):
+def workspace_replace_space_items(
+    space_id: str,
+    payload: SpaceItemsReplaceRequest,
+    sources_only: bool = False,
+    source_delta: Literal["add", "remove"] | None = None,
+):
     init_db()
-    updated = repository.replace_space_items(
-        space_id,
-        [item.model_dump() for item in payload.items],
-    )
+    try:
+        updated = repository.replace_space_items(
+            space_id,
+            [item.model_dump() for item in payload.items],
+            sources_only=sources_only,
+            source_delta=source_delta,
+        )
+    except ValueError as exc:
+        raise ApiError(str(exc), status=400) from None
     if not updated:
         raise ApiError("空间不存在", status=404)
     return ok(updated)
@@ -150,6 +168,15 @@ def workspace_create_note(payload: StandaloneNoteCreateRequest):
     return ok(created)
 
 
+@router.get("/workspace/notes/{note_id}")
+def workspace_get_note(note_id: str):
+    init_db()
+    note = get_standalone_note(note_id)
+    if not note:
+        raise ApiError("独立笔记不存在", status=404)
+    return ok(note)
+
+
 @router.patch("/workspace/notes/{note_id}")
 def workspace_update_note(note_id: str, payload: StandaloneNoteUpdateRequest):
     init_db()
@@ -161,7 +188,10 @@ def workspace_update_note(note_id: str, payload: StandaloneNoteUpdateRequest):
             color=payload.color,
             tags=payload.tags,
             pinned=payload.pinned,
+            expected=payload.expected.model_dump(exclude_unset=True) if payload.expected else None,
         )
+    except NoteFieldConflictError as exc:
+        raise ApiError(str(exc), status=409) from None
     except ValueError as exc:
         raise ApiError(str(exc), status=400) from None
     if not updated:

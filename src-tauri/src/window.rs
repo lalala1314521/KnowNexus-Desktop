@@ -2,9 +2,9 @@ use crate::window_state::WindowStateStore;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -23,18 +23,22 @@ pub enum CloseIntent {
 struct PrepareClosePayload {
     label: String,
     reason: &'static str,
+    request_id: u64,
 }
 
 pub(crate) struct PendingCloseToken {
-    done: Mutex<bool>,
+    request_id: u64,
+    done: Mutex<Option<bool>>,
     cvar: Condvar,
     finalized: AtomicBool,
 }
 
 impl PendingCloseToken {
     fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
-            done: Mutex::new(false),
+            request_id: NEXT.fetch_add(1, Ordering::Relaxed),
+            done: Mutex::new(None),
             cvar: Condvar::new(),
             finalized: AtomicBool::new(false),
         }
@@ -42,10 +46,11 @@ impl PendingCloseToken {
 }
 
 /// Coordinates per-window exit-flush handshakes so pending frontend writes flush cleanly
-/// before quit/close, bounded by a hard timeout so a frozen WebView can never hang exit.
+/// before quit/close/restore, bounded by a hard timeout so a frozen WebView can never hang exit.
 pub struct CloseCoordinator {
     pending: Mutex<HashMap<String, Arc<PendingCloseToken>>>,
     bypass_labels: Mutex<HashSet<String>>,
+    quit_in_progress: AtomicBool,
 }
 
 impl CloseCoordinator {
@@ -53,7 +58,16 @@ impl CloseCoordinator {
         Self {
             pending: Mutex::new(HashMap::new()),
             bypass_labels: Mutex::new(HashSet::new()),
+            quit_in_progress: AtomicBool::new(false),
         }
+    }
+
+    pub fn try_begin_quit(&self) -> bool {
+        !self.quit_in_progress.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn is_quit_in_progress(&self) -> bool {
+        self.quit_in_progress.load(Ordering::SeqCst)
     }
 
     pub fn is_bypassed(&self, label: &str) -> bool {
@@ -73,7 +87,22 @@ impl CloseCoordinator {
         Some(token)
     }
 
-    pub fn confirm_ready(&self, label: &str) -> bool {
+    /// Register a flush token for `label`, reusing an already-in-flight token when one exists.
+    /// Returns `(token, freshly_registered)`.
+    pub(crate) fn begin_or_join_prepare_close(
+        &self,
+        label: &str,
+    ) -> Option<(Arc<PendingCloseToken>, bool)> {
+        let mut guard = self.pending.lock().ok()?;
+        if let Some(existing) = guard.get(label) {
+            return Some((Arc::clone(existing), false));
+        }
+        let token = Arc::new(PendingCloseToken::new());
+        guard.insert(label.to_string(), Arc::clone(&token));
+        Some((token, true))
+    }
+
+    pub fn confirm_ready(&self, label: &str, request_id: u64, ok: bool) -> bool {
         let token = self
             .pending
             .lock()
@@ -83,7 +112,10 @@ impl CloseCoordinator {
             return false;
         };
         let notified = if let Ok(mut done) = token.done.lock() {
-            *done = true;
+            if token.request_id != request_id || done.is_some() {
+                return false;
+            }
+            *done = Some(ok);
             token.cvar.notify_all();
             true
         } else {
@@ -99,13 +131,42 @@ impl CloseCoordinator {
         let Ok(guard) = token.done.lock() else {
             return false;
         };
-        if *guard {
-            return true;
+        if let Some(ok) = *guard {
+            return ok;
         }
-        match token.cvar.wait_timeout_while(guard, timeout, |done| !*done) {
-            Ok((done_guard, _)) => *done_guard,
+        match token
+            .cvar
+            .wait_timeout_while(guard, timeout, |done| done.is_none())
+        {
+            Ok((done_guard, _)) => *done_guard == Some(true),
             Err(_) => false,
         }
+    }
+
+    /// Wait for every `(label, token)` pair up to a single shared `timeout` budget.
+    /// Returns labels that failed to confirm before the deadline.
+    pub(crate) fn wait_all_ready_or_timeout(
+        tokens: &[(String, Arc<PendingCloseToken>)],
+        timeout: Duration,
+    ) -> Vec<String> {
+        let deadline = Instant::now() + timeout;
+        let mut failed = Vec::new();
+        for (label, token) in tokens {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let confirmed = if remaining.is_zero() {
+                token
+                    .done
+                    .lock()
+                    .map(|done| *done == Some(true))
+                    .unwrap_or(false)
+            } else {
+                Self::wait_for_ready_or_timeout(token, remaining)
+            };
+            if !confirmed {
+                failed.push(label.clone());
+            }
+        }
+        failed
     }
 
     pub(crate) fn claim_finalization(
@@ -144,64 +205,174 @@ impl CloseCoordinator {
     }
 }
 
-fn finalize_window_close(app: AppHandle, label: &str, intent: CloseIntent) {
-    match intent {
-        CloseIntent::QuitApp => crate::commands::quit_app(app),
-        CloseIntent::DestroyWindow => {
-            if let Some(webview) = app.get_webview_window(label) {
-                if webview.destroy().is_err() {
-                    let _ = webview.close();
-                }
-            }
+/// Disable editing from the start of a coordinated save until the storage operation
+/// completes. Only re-enable windows this guard actually disabled.
+#[derive(Default)]
+pub(crate) struct PausedWindows(Vec<tauri::WebviewWindow>);
+
+impl Drop for PausedWindows {
+    fn drop(&mut self) {
+        for window in &self.0 {
+            let _ = window.set_enabled(true);
         }
     }
 }
 
-/// Emit `knownexus://prepare-close` to `label` once, wait up to `CLOSE_FLUSH_TIMEOUT_MS`
-/// for frontend `confirm_close_ready`, then proceed cleanly with quit or window destroy.
-pub fn request_window_close_with_flush(app: AppHandle, label: String, intent: CloseIntent) {
-    let Some(coord_state) = app.try_state::<Arc<CloseCoordinator>>() else {
-        finalize_window_close(app, &label, intent);
+impl PausedWindows {
+    fn pause(&mut self, window: &tauri::WebviewWindow) -> Result<(), String> {
+        if window.is_enabled().map_err(|e| e.to_string())? {
+            window.set_enabled(false).map_err(|e| e.to_string())?;
+            self.0.push(window.clone());
+        }
+        Ok(())
+    }
+}
+
+fn flush_round(
+    coordinator: &CloseCoordinator,
+    labels: impl Iterator<Item = String>,
+    reason: &'static str,
+    timeout: Duration,
+    mut emit: impl FnMut(PrepareClosePayload) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut tracked = Vec::new();
+    let mut failed = Vec::new();
+    for label in labels {
+        let Some((token, fresh)) = coordinator.begin_or_join_prepare_close(&label) else {
+            failed.push(label);
+            continue;
+        };
+        if fresh {
+            let request_id = token.request_id;
+            if let Err(err) = emit(PrepareClosePayload {
+                label: label.clone(),
+                reason,
+                request_id,
+            }) {
+                eprintln!("[KnowNexus] 发送刷盘事件失败 ({label}): {err}");
+                coordinator.confirm_ready(&label, request_id, false);
+            }
+        }
+        tracked.push((label, token, fresh));
+    }
+    let waiting: Vec<_> = tracked
+        .iter()
+        .map(|(l, t, _)| (l.clone(), Arc::clone(t)))
+        .collect();
+    failed.extend(CloseCoordinator::wait_all_ready_or_timeout(
+        &waiting, timeout,
+    ));
+    for (label, token, fresh) in tracked {
+        if fresh {
+            coordinator.claim_finalization(&label, &token, false);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "以下窗口保存失败或超时，操作已取消。请检查修改后重试。\n{}",
+            failed.join("、")
+        ))
+    }
+}
+
+pub(crate) fn flush_all_windows_blocking(
+    app: &AppHandle,
+    reason: &'static str,
+    timeout: Duration,
+) -> Result<PausedWindows, String> {
+    let coordinator = app.state::<Arc<CloseCoordinator>>();
+    let windows = app.webview_windows();
+    let mut paused = PausedWindows::default();
+    for window in windows.values() {
+        paused.pause(window)?;
+    }
+    flush_round(
+        &coordinator,
+        windows.into_keys(),
+        reason,
+        timeout,
+        |payload| {
+            app.emit_to(&payload.label, PREPARE_CLOSE_EVENT, &payload)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    Ok(paused)
+}
+
+fn report_save_failure(app: &AppHandle, message: String) {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .message(message)
+        .title("KnowNexus")
+        .show(|_| {});
+}
+
+pub fn request_app_quit_with_flush(app: AppHandle) {
+    let coordinator = Arc::clone(app.state::<Arc<CloseCoordinator>>().inner());
+    if !coordinator.try_begin_quit() {
         return;
-    };
-    let coordinator = Arc::clone(coord_state.inner());
+    }
+    std::thread::spawn(move || {
+        let result = crate::commands::StorageSwitchGuard::try_acquire().and_then(|guard| {
+            let _paused = flush_all_windows_blocking(
+                &app,
+                "quit",
+                Duration::from_millis(CLOSE_FLUSH_TIMEOUT_MS),
+            )?;
+            crate::commands::finalize_app_quit(app.clone());
+            drop(guard);
+            Ok(())
+        });
+        if let Err(err) = result {
+            coordinator.quit_in_progress.store(false, Ordering::SeqCst);
+            report_save_failure(&app, err);
+        }
+    });
+}
+
+pub fn request_window_close_with_flush(app: AppHandle, label: String, intent: CloseIntent) {
+    if intent == CloseIntent::QuitApp {
+        request_app_quit_with_flush(app);
+        return;
+    }
+    let coordinator = Arc::clone(app.state::<Arc<CloseCoordinator>>().inner());
+    if coordinator.is_quit_in_progress() || crate::commands::storage_switch_in_progress() {
+        return;
+    }
     let Some(token) = coordinator.begin_prepare_close(&label) else {
         return;
     };
-
-    let reason = match intent {
-        CloseIntent::QuitApp => "quit",
-        CloseIntent::DestroyWindow => "close",
-    };
-
-    if let Err(err) = app.emit_to(
-        &label,
-        PREPARE_CLOSE_EVENT,
-        PrepareClosePayload {
-            label: label.clone(),
-            reason,
-        },
-    ) {
-        eprintln!("[KnowNexus] 发送退出前刷盘事件失败 ({label}): {err}，直接继续关闭");
-        if coordinator.claim_finalization(&label, &token, intent == CloseIntent::DestroyWindow) {
-            finalize_window_close(app, &label, intent);
-        }
-        return;
-    }
-
     std::thread::spawn(move || {
-        let confirmed = CloseCoordinator::wait_for_ready_or_timeout(
-            &token,
-            Duration::from_millis(CLOSE_FLUSH_TIMEOUT_MS),
-        );
-        if !confirmed {
-            eprintln!(
-                "[KnowNexus] 窗口 {label} 退出前刷盘超过 {}ms 未确认，继续安全关闭",
-                CLOSE_FLUSH_TIMEOUT_MS
+        let Some(webview) = app.get_webview_window(&label) else {
+            coordinator.claim_finalization(&label, &token, false);
+            return;
+        };
+        let mut paused = PausedWindows::default();
+        let payload = PrepareClosePayload {
+            label: label.clone(),
+            reason: "close",
+            request_id: token.request_id,
+        };
+        let confirmed = paused.pause(&webview).is_ok()
+            && app.emit_to(&label, PREPARE_CLOSE_EVENT, payload).is_ok()
+            && CloseCoordinator::wait_for_ready_or_timeout(
+                &token,
+                Duration::from_millis(CLOSE_FLUSH_TIMEOUT_MS),
             );
-        }
-        if coordinator.claim_finalization(&label, &token, intent == CloseIntent::DestroyWindow) {
-            finalize_window_close(app, &label, intent);
+        if !confirmed {
+            coordinator.confirm_ready(&label, token.request_id, false);
+            coordinator.claim_finalization(&label, &token, false);
+            drop(paused);
+            report_save_failure(
+                &app,
+                "窗口保存失败或超时，已取消关闭。请检查修改后重试。".into(),
+            );
+        } else if coordinator.claim_finalization(&label, &token, true) {
+            if webview.destroy().is_err() && webview.close().is_err() {
+                coordinator.clear_label(&label);
+            }
         }
     });
 }
@@ -367,6 +538,9 @@ pub fn hide_quick_capture_window(app: &AppHandle) {
 }
 
 pub fn toggle_quick_capture(app: &AppHandle) {
+    if crate::commands::storage_switch_in_progress() {
+        return;
+    }
     if let Some(win) = app.get_webview_window(QUICK_CAPTURE_LABEL) {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
@@ -429,6 +603,9 @@ pub fn open_detached_window(
     height: f64,
     label: Option<String>,
 ) -> Result<String, String> {
+    if crate::commands::storage_switch_in_progress() {
+        return Err("应用正在保存或切换资料库，请稍后再打开窗口".into());
+    }
     let clean_route = validate_safe_route(&route)?;
     let safe_w = if width.is_finite() {
         width.clamp(480.0, 2000.0)
@@ -558,18 +735,76 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn rejects_stale_cross_window_and_duplicate_acknowledgements() {
+        let coord = CloseCoordinator::new();
+        let old = coord.begin_prepare_close("main").unwrap();
+        assert!(coord.claim_finalization("main", &old, false));
+        let next = coord.begin_prepare_close("main").unwrap();
+        let other = coord.begin_prepare_close("quick-capture").unwrap();
+        assert_ne!(old.request_id, next.request_id);
+        assert!(!coord.confirm_ready("main", old.request_id, true));
+        assert!(!coord.confirm_ready("main", other.request_id, true));
+        assert!(coord.confirm_ready("main", next.request_id, false));
+        assert!(!coord.confirm_ready("main", next.request_id, true));
+        assert!(!CloseCoordinator::wait_for_ready_or_timeout(
+            &next,
+            Duration::ZERO
+        ));
+    }
+
+    #[test]
+    fn failed_flush_cancels_operation_and_allows_new_request_on_same_window() {
+        let coord = CloseCoordinator::new();
+        let mut advanced = Vec::new();
+        for reason in ["restore", "storage", "close", "quit"] {
+            let result = super::flush_round(
+                &coord,
+                ["main", "quick-capture"].into_iter().map(String::from),
+                reason,
+                Duration::from_millis(5),
+                |p| {
+                    if p.label == "quick-capture" {
+                        match reason {
+                            "restore" => return Err("simulated emit failure".into()),
+                            "storage" => return Ok(()), // no acknowledgement
+                            "close" => {
+                                assert!(coord.confirm_ready(&p.label, p.request_id, false));
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(coord.confirm_ready(&p.label, p.request_id, true));
+                    Ok(())
+                },
+            );
+            if let Err(err) = result {
+                assert!(err.contains("quick-capture"));
+                assert!(!err.contains("main"));
+            } else {
+                advanced.push(reason);
+            }
+            assert!(coord.pending.lock().unwrap().is_empty());
+        }
+        assert_eq!(advanced, ["quit"]);
+    }
+
+    #[test]
     fn close_coordinator_wakes_immediately_on_confirm_and_finalizes_once() {
         let coord = Arc::new(CloseCoordinator::new());
-        let token = coord.begin_prepare_close("main").expect("first begin succeeds");
+        let token = coord
+            .begin_prepare_close("main")
+            .expect("first begin succeeds");
         assert!(
             coord.begin_prepare_close("main").is_none(),
             "duplicate close request while pending must be ignored"
         );
 
         let coord_bg = Arc::clone(&coord);
+        let id = token.request_id;
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            assert!(coord_bg.confirm_ready("main"));
+            assert!(coord_bg.confirm_ready("main", id, true));
         });
 
         let started = Instant::now();
@@ -603,7 +838,57 @@ mod tests {
             CloseCoordinator::wait_for_ready_or_timeout(&token, Duration::from_millis(40));
         assert!(!confirmed, "unconfirmed window must time out cleanly");
         assert!(coord.claim_finalization("workspace-doc", &token, true));
-        assert!(!coord.confirm_ready("workspace-doc"));
+        assert!(!coord.confirm_ready("workspace-doc", token.request_id, true));
+    }
+
+    #[test]
+    fn close_coordinator_flushes_multiple_windows_under_shared_deadline_and_dedups_quit() {
+        let coord = Arc::new(CloseCoordinator::new());
+        assert!(coord.try_begin_quit(), "first quit trigger acquires guard");
+        assert!(
+            !coord.try_begin_quit(),
+            "concurrent quit trigger must be deduplicated"
+        );
+        assert!(coord.is_quit_in_progress());
+
+        let (main_tok, main_fresh) = coord.begin_or_join_prepare_close("main").unwrap();
+        assert!(main_fresh);
+        let (dup_tok, dup_fresh) = coord.begin_or_join_prepare_close("main").unwrap();
+        assert!(
+            !dup_fresh,
+            "joining an already-flushing window reuses its token"
+        );
+        assert!(Arc::ptr_eq(&main_tok, &dup_tok));
+
+        let (det_tok, det_fresh) = coord.begin_or_join_prepare_close("workspace-note").unwrap();
+        assert!(det_fresh);
+        let (qc_tok, qc_fresh) = coord.begin_or_join_prepare_close("quick-capture").unwrap();
+        assert!(qc_fresh);
+
+        let coord_bg = Arc::clone(&coord);
+        let (main_id, det_id) = (main_tok.request_id, det_tok.request_id);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            assert!(coord_bg.confirm_ready("main", main_id, true));
+            assert!(coord_bg.confirm_ready("workspace-note", det_id, true));
+            // quick-capture intentionally left unconfirmed to verify shared deadline.
+        });
+
+        let started = Instant::now();
+        let tracked = vec![
+            ("main".to_string(), main_tok),
+            ("workspace-note".to_string(), det_tok),
+            ("quick-capture".to_string(), qc_tok),
+        ];
+        let failed =
+            CloseCoordinator::wait_all_ready_or_timeout(&tracked, Duration::from_millis(70));
+        handle.join().unwrap();
+
+        assert_eq!(failed, vec!["quick-capture".to_string()]);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "multi-window wait must use a shared deadline rather than multiplying per window"
+        );
     }
 
     #[test]

@@ -2,17 +2,20 @@ import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
 import { useUiStore } from "../../stores/uiStore";
 import { getBookCoverStyle } from "../library/BookCoverCard";
-import { layoutOrbit, ORBIT_SIZE, orbitTilt } from "./orbitLayout";
+import { layoutOrbit, ORBIT_SIZE, radialOrbitBank, radialOrbitTilt } from "./orbitLayout";
 
 export type OrbitCardItem = {
   id: string;
   kind: "source" | "note";
   title: string;
+  excerpt?: string;
+  metaLabel?: string;
   accent: string;
   badge: string;
   sourceId?: string;
   sourceType?: string;
   readPct?: number;
+  stamped?: boolean;
   onClick: () => void;
 };
 
@@ -55,50 +58,16 @@ export function selectOrbitBatch<T>(
   }
   return out.slice(0, maxSlots);
 }
-function CoverArt({ variant }: { variant: number }) {
-  return (
-    <svg aria-hidden="true" viewBox="0 0 100 80" preserveAspectRatio="none" width="100%" height="100%">
-      {variant === 0 ? (
-        <>
-          <circle cx="70" cy="25" r="11" fill="#fff4cf" />
-          <path d="M0 52 23 35 31 40 49 19 68 38 77 32 100 57V80H0Z" fill="var(--tint)" opacity=".6" />
-          <path d="M0 46 21 35 56 59 79 47 100 60V80H0Z" fill="var(--ground)" opacity=".7" />
-          <path d="M0 62Q28 53 53 66T100 51V80H0Z" fill="var(--ground)" />
-        </>
-      ) : variant === 1 ? (
-        <g transform="rotate(-28 52 40)">
-          <circle cx="52" cy="40" r="24" fill="var(--ground)" />
-          <path d="M52 16A24 24 0 0 1 76 40Q62 57 28 40A24 24 0 0 1 52 16" fill="var(--tint)" />
-          <ellipse cx="52" cy="40" rx="48" ry="9" stroke="#fff4cf" strokeWidth="1.6" fill="none" />
-          <circle cx="91" cy="25" r="4" fill="#fff4cf" />
-        </g>
-      ) : variant === 2 ? (
-        <>
-          <path d="M0 80V38A44 44 0 0 1 88 38V80Z" fill="var(--tint)" opacity=".7" />
-          <path d="M18 80V44A28 28 0 0 1 74 44V80Z" fill="var(--paper)" />
-          <path d="M32 80V46A20 20 0 0 1 72 46V80Z" fill="var(--ground)" />
-          <path d="M100 24 46 80H100Z" fill="var(--tint)" />
-          <circle cx="70" cy="30" r="9" fill="#fff4cf" />
-        </>
-      ) : (
-        <>
-          <circle cx="59" cy="33" r="20" fill="#fff4cf" />
-          <path d="M0 36H100V80H0Z" fill="var(--tint)" opacity=".7" />
-          <path d="M0 44Q32 77 70 53L100 33V80H0Z" fill="var(--ground)" opacity=".85" />
-          <path d="M0 62Q28 53 53 66T100 51M0 66Q28 57 53 70T100 55M45 40H74M48 44H69M53 48H64" stroke="var(--paper)" fill="none" />
-        </>
-      )}
-    </svg>
-  );
-}
 
 export function OrbitCardsRing({
   items,
   batchKey = 0,
+  dimmed = false,
   onCapacityChange,
 }: {
   items: OrbitCardItem[];
   batchKey?: number;
+  dimmed?: boolean;
   onCapacityChange: (count: number) => void;
 }) {
   const layerRef = useRef<HTMLDivElement>(null);
@@ -107,18 +76,20 @@ export function OrbitCardsRing({
 
   useLayoutEffect(() => {
     const layer = layerRef.current;
-    const safe = layer?.parentElement?.querySelector<HTMLElement>("[data-orbit-safe-zone]");
-    if (!layer || !safe) return;
+    if (!layer) return;
+    // Measure ONLY on stage/viewport resize using a stable reserved central sanctuary
+    // so focusing search, expanding scope pills, or opening quick-note NEVER causes cards to jump.
     const measure = () => {
       const rect = layer.getBoundingClientRect();
-      const center = safe.getBoundingClientRect();
+      const safeW = Math.min(580, rect.width * 0.56);
+      const safeH = Math.min(350, Math.max(250, rect.height * 0.44));
       const next = layoutOrbit({
         width: rect.width,
         height: rect.height,
-        safeLeft: center.left - rect.left,
-        safeRight: center.right - rect.left,
-        safeTop: center.top - rect.top,
-        safeBottom: center.bottom - rect.top,
+        safeLeft: (rect.width - safeW) / 2,
+        safeRight: (rect.width + safeW) / 2,
+        safeTop: (rect.height - safeH) / 2,
+        safeBottom: (rect.height + safeH) / 2,
       });
       setCards(next);
       onCapacityChange(next.length);
@@ -126,7 +97,6 @@ export function OrbitCardsRing({
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(layer);
-    observer.observe(safe);
     return () => observer.disconnect();
   }, [onCapacityChange]);
 
@@ -136,36 +106,44 @@ export function OrbitCardsRing({
       role="group"
       aria-label="书桌环绕资料与随记"
       aria-hidden={cards.length === 0}
+      data-dimmed={dimmed ? "true" : undefined}
       className="v2-orbit-layer"
     >
       {items.slice(0, cards.length).map((item, index) => {
         const { x, y, depth, dx, dy } = cards[index];
-        const rotation = orbitTilt(item.id);
+        const rotation = radialOrbitTilt(dx, dy);
+        const { rx, ry } = radialOrbitBank(dx, dy, depth);
         const { width, height } = ORBIT_SIZE[item.kind];
         const override = item.sourceId ? covers[item.sourceId] : undefined;
         const cover = item.sourceId ? getBookCoverStyle(item.sourceId, item.sourceType, override) : null;
         const book = item.kind === "source";
         const progress = Math.max(0, Math.min(100, item.readPct ?? 0));
-        const hint = book ? (progress ? `已读 ${Math.round(progress)}%` : "打开资料") : item.badge;
+        const hint = book
+          ? item.stamped
+            ? "已落印 · 点击重温"
+            : progress > 0
+              ? `已读 ${Math.round(progress)}%`
+              : "打开资料"
+          : item.metaLabel || item.badge;
         const style = {
           left: x,
           top: y,
           width,
           height,
           "--tilt": `${rotation}deg`,
-          "--scale": (0.62 + 0.37 * depth).toFixed(3),
-          "--opacity": (0.14 + 0.78 * Math.pow(depth, 0.85)).toFixed(3),
-          "--blur": `${(1.8 * (1 - depth) ** 2).toFixed(2)}px`,
-          "--caption-o": depth > 0.48 ? Math.min(0.92, (depth - 0.42) * 1.55).toFixed(2) : "0",
-          "--parallax": `${2 + 6 * depth}px`,
+          "--bank-x": `${rx}deg`,
+          "--bank-y": `${ry}deg`,
+          "--scale": (0.56 + 0.48 * Math.pow(depth, 0.9)).toFixed(3),
+          "--opacity": (0.14 + 0.84 * Math.pow(depth, 1.15)).toFixed(3),
+          "--blur": `${(1.9 * (1 - depth) ** 2).toFixed(2)}px`,
+          "--parallax": `${2 + 7 * depth}px`,
           "--drift-x": `${dx}px`,
           "--drift-y": `${dy}px`,
           "--phase": `${-index * 2.7}s`,
           "--tint": cover?.palette.motif ?? item.accent,
-          "--paper": cover?.watercolor.b,
-          "--ground": cover?.watercolor.ink,
-          "--sky": cover?.watercolor.a,
         } as CSSProperties;
+        const hasCustomImage = Boolean(book && override?.customImage && cover?.coverStyle);
+
         return (
           <div key={`${batchKey}:${item.id}`} className="v2-orbit-anchor" style={style}>
             <SimpleTooltip label={`${item.title} · ${hint}`} side={dy < 0 ? "bottom" : "top"}>
@@ -176,19 +154,48 @@ export function OrbitCardsRing({
                 aria-label={`${item.title} · ${hint}`}
               >
                 {book ? (
-                  <>
-                    <span
-                      className="v2-orbit-wash"
-                      style={override?.customImage ? cover?.coverStyle : override?.customBg ? { background: override.customBg } : undefined}
-                    >
-                      {!override?.customBg && !override?.customImage && <CoverArt variant={cover?.motifIndex ?? 0} />}
-                    </span>
-                    <span className="v2-orbit-caption">
-                      <span className="v2-orbit-title">{item.title}</span>
-                    </span>
-                  </>
+                  hasCustomImage ? (
+                    <>
+                      <span className="v2-orbit-plate-img" style={cover?.coverStyle} />
+                      <span className="v2-orbit-plate-caption">
+                        <span className="v2-orbit-book-title reader-serif">{item.title}</span>
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="v2-orbit-folio-head">
+                        <span className="v2-orbit-folio-badge">{item.badge}</span>
+                        {item.stamped ? (
+                          <span className="v2-orbit-seal-dot" title="已落印" aria-hidden="true">
+                            印
+                          </span>
+                        ) : progress > 0 ? (
+                          <span className="v2-orbit-folio-pct tabular-nums">{Math.round(progress)}%</span>
+                        ) : null}
+                      </span>
+                      <span className="v2-orbit-book-title reader-serif">{item.title}</span>
+                      {item.excerpt ? (
+                        <span className="v2-orbit-book-excerpt">{item.excerpt}</span>
+                      ) : null}
+                      <span className="v2-orbit-folio-foot" aria-hidden="true">
+                        <span
+                          className="v2-orbit-folio-rule"
+                          style={{ width: progress > 0 ? `${Math.max(18, Math.round(progress))}%` : "28%" }}
+                        />
+                      </span>
+                    </>
+                  )
                 ) : (
-                  <span className="v2-orbit-title reader-serif">“{item.title}”</span>
+                  <>
+                    <span className="v2-orbit-note-head">
+                      <span className="v2-orbit-note-quote" aria-hidden="true">“</span>
+                      <span className="v2-orbit-note-kind">{item.badge}</span>
+                    </span>
+                    <span className="v2-orbit-note-body reader-font-kai">{item.title}</span>
+                    {item.metaLabel ? (
+                      <span className="v2-orbit-note-meta">{item.metaLabel}</span>
+                    ) : null}
+                  </>
                 )}
               </button>
             </SimpleTooltip>
