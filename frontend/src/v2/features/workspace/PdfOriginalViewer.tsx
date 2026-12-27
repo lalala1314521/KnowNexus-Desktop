@@ -24,14 +24,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import {
-  GlobalWorkerOptions,
-  TextLayer,
-  getDocument,
-  type PDFDocumentLoadingTask,
-  type PDFDocumentProxy,
-  type RenderTask,
+import type {
+  PDFDocumentLoadingTask,
+  PDFDocumentProxy,
+  RenderTask,
+  TextLayer as PdfTextLayer,
 } from "pdfjs-dist";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?worker&url";
 import { api } from "../../../api";
 import { LiquidGlassDock } from "../../components/tactile";
 import { Button } from "../../components/ui/Button";
@@ -68,19 +67,25 @@ import {
 import { useUiStore } from "../../stores/uiStore";
 import "../../styles/pdf-viewer.css";
 
-let workerInitialized = false;
+type PdfjsModule = typeof import("pdfjs-dist");
+type PdfTextLayerCtor = PdfjsModule["TextLayer"];
 
-function ensurePdfWorker(): void {
-  if (workerInitialized) return;
-  workerInitialized = true;
-  try {
-    GlobalWorkerOptions.workerPort = new Worker(
-      new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url),
-      { type: "module" },
-    );
-  } catch {
-    // Fallback gracefully if worker creation fails in restricted environments.
+let pdfjsModulePromise: Promise<PdfjsModule> | null = null;
+
+function loadPdfjs(): Promise<PdfjsModule> {
+  if (!pdfjsModulePromise) {
+    pdfjsModulePromise = import("pdfjs-dist").catch((err) => {
+      pdfjsModulePromise = null;
+      throw err;
+    });
   }
+  return pdfjsModulePromise;
+}
+
+function ensurePdfWorker(workerOptions: PdfjsModule["GlobalWorkerOptions"]): void {
+  // A shared workerPort may still be tearing down when the next document
+  // opens. Give PDF.js the local URL so it owns each document's worker.
+  workerOptions.workerSrc = pdfWorkerUrl;
 }
 
 const PDF_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5] as const;
@@ -178,6 +183,7 @@ type PendingDraftAnnotation = {
 
 type PdfPageCardProps = {
   pdfDoc: PDFDocumentProxy;
+  textLayerCtor: PdfTextLayerCtor | null;
   pageNumber: number;
   scale: number;
   rotation: PdfRotation;
@@ -193,6 +199,7 @@ type PdfPageCardProps = {
 
 function PdfPageCard({
   pdfDoc,
+  textLayerCtor,
   pageNumber,
   scale,
   rotation,
@@ -240,7 +247,7 @@ function PdfPageCard({
     if (!shouldRender) return;
     let cancelled = false;
     let renderTask: RenderTask | null = null;
-    let textLayerInstance: TextLayer | null = null;
+    let textLayerInstance: PdfTextLayer | null = null;
 
     void pdfDoc
       .getPage(pageNumber)
@@ -299,8 +306,8 @@ function PdfPageCard({
             return acc + str.length;
           }, 0);
           onTextLayerStats(pageNumber, totalChars > 0);
-          if (totalChars > 0) {
-            textLayerInstance = new TextLayer({
+          if (totalChars > 0 && textLayerCtor) {
+            textLayerInstance = new textLayerCtor({
               textContentSource: textContent,
               container: textContainer,
               viewport,
@@ -318,7 +325,7 @@ function PdfPageCard({
       renderTask?.cancel();
       textLayerInstance?.cancel();
     };
-  }, [pdfDoc, pageNumber, scale, rotation, shouldRender, onTextLayerStats]);
+  }, [pdfDoc, textLayerCtor, pageNumber, scale, rotation, shouldRender, onTextLayerStats]);
 
   const handleTextMouseUp = () => {
     if (toolMode !== "text") return;
@@ -505,6 +512,7 @@ export function PdfOriginalViewer({
 
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [textLayerCtor, setTextLayerCtor] = useState<PdfTextLayerCtor | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [visibleRange, setVisibleRange] = useState<{ min: number; max: number }>({ min: 1, max: 3 });
@@ -760,10 +768,10 @@ export function PdfOriginalViewer({
         setBlobUrl(objectUrl);
 
         try {
-          ensurePdfWorker();
-          const buf = await pdfBlob.arrayBuffer();
+          const [pdfjs, buf] = await Promise.all([loadPdfjs(), pdfBlob.arrayBuffer()]);
           if (!alive) return;
-          loadingTask = getDocument({
+          ensurePdfWorker(pdfjs.GlobalWorkerOptions);
+          loadingTask = pdfjs.getDocument({
             data: new Uint8Array(buf),
             useSystemFonts: true,
           });
@@ -775,6 +783,7 @@ export function PdfOriginalViewer({
           const savedPage = readSavedPdfPage(sourceId, versionId);
           const initialPage =
             savedPage && savedPage >= 1 && savedPage <= loadedDoc.numPages ? savedPage : 1;
+          setTextLayerCtor(() => pdfjs.TextLayer);
           setPdfDoc(loadedDoc);
           setNumPages(loadedDoc.numPages);
           setCurrentPage(initialPage);
@@ -1087,6 +1096,7 @@ export function PdfOriginalViewer({
             <PdfPageCard
               key={pageNumber}
               pdfDoc={pdfDoc}
+              textLayerCtor={textLayerCtor}
               pageNumber={pageNumber}
               scale={scale}
               rotation={rotation}

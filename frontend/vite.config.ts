@@ -26,6 +26,55 @@ function omitUnusedBuildSourceMaps(): Plugin {
 
 const nodeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
 
+const REACT_VENDOR_PACKAGES = new Set([
+  "react",
+  "react-dom",
+  "scheduler",
+  "react-router",
+  "react-router-dom",
+]);
+
+const GRAPHOLOGY_VENDOR_PACKAGES = new Set([
+  "graphology",
+  "mnemonist",
+  "obliterator",
+  "pandemonium",
+  "events",
+]);
+
+const XYFLOW_SUPPORT_PACKAGES = new Set(["classcat"]);
+
+export function resolveNodeModulePackage(id: string): string | null {
+  const normalized = id.replace(/\\/g, "/");
+  const marker = "/node_modules/";
+  const idx = normalized.lastIndexOf(marker);
+  if (idx === -1) return null;
+  const rest = normalized.slice(idx + marker.length);
+  const parts = rest.split("/");
+  if (parts[0]?.startsWith("@") && parts.length >= 2) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return parts[0] || null;
+}
+
+export function resolveManualChunk(id: string): string | undefined {
+  const pkg = resolveNodeModulePackage(id);
+  if (!pkg) return undefined;
+  if (REACT_VENDOR_PACKAGES.has(pkg)) return "vendor-react";
+  if (pkg.startsWith("@tanstack/")) return "vendor-query";
+  if (pkg === "sigma" || pkg.startsWith("@sigma/")) return "vendor-sigma";
+  if (GRAPHOLOGY_VENDOR_PACKAGES.has(pkg) || pkg.startsWith("graphology-")) {
+    return "vendor-graphology";
+  }
+  // A worker URL is a tiny asset reference. Putting it in the PDF runtime
+  // chunk would make the viewer import the entire parser synchronously.
+  if (pkg === "pdfjs-dist") return id.includes("?worker") ? undefined : "vendor-pdfjs";
+  if (pkg.startsWith("@xyflow/") || pkg.startsWith("d3-") || XYFLOW_SUPPORT_PACKAGES.has(pkg)) {
+    return "vendor-xyflow";
+  }
+  return undefined;
+}
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), omitUnusedBuildSourceMaps()],
   base: "/static/app/",
@@ -38,18 +87,7 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks(id) {
-          if (!id.includes("node_modules")) return undefined;
-          if (
-            /[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom)[\\/]/.test(id)
-          ) {
-            return "vendor-react";
-          }
-          if (/[\\/]node_modules[\\/]@tanstack[\\/]/.test(id)) {
-            return "vendor-query";
-          }
-          return undefined;
-        },
+        manualChunks: resolveManualChunk,
       },
     },
   },

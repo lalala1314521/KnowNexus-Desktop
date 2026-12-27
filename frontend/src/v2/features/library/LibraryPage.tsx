@@ -2,12 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Archive,
-  ArchiveRestore,
   BookOpen,
-  Check,
-  Download,
   ExternalLink,
-  Eye,
   FileText,
   FolderOpen,
   FolderPlus,
@@ -15,13 +11,9 @@ import {
   Layers,
   Loader2,
   MessageSquare,
-  Minus,
-  MoreHorizontal,
-  Palette,
   Plus,
   Search,
   Sparkles,
-  Stamp,
   Trash2,
   X,
 } from "lucide-react";
@@ -38,10 +30,8 @@ import {
 import { useDebouncedValue } from "../search/useSearchQuery";
 import {
   ExLibrisSeal,
-  FormatPaperIcon,
   GlassFolder,
   LiquidGlassDock,
-  ReadingStatusBadge,
   formatHumanRelativeTime,
   type LiquidGlassOrbAction,
 } from "../../components/tactile";
@@ -49,13 +39,6 @@ import { animateSpatialZoom } from "../../components/tactile/optics";
 import { AssociativeGlyph } from "../../components/ui/AssociativeGlyphs";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "../../components/ui/DropdownMenu";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import { LibraryEmptyArt } from "../../components/ui/EmptyIllustrations";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -74,7 +57,6 @@ import {
   cleanDisplayTitle,
   cleanPlainSummary,
   errorMessage,
-  extractSourceDisplayMeta,
   groupSourcesByFolder,
   indexStatusLabel,
   matchesFuzzySourceQuery,
@@ -82,7 +64,7 @@ import {
   sourceChunkCount,
   sourceTypeLabel,
 } from "../../lib/format";
-import { scrollIntoViewSafe, useFlipList } from "../../lib/motion";
+import { useFlipList } from "../../lib/motion";
 import { formatObjectEmbed } from "../../lib/noteSyntax";
 import { matchesReadingFlow } from "../../lib/studioLogic";
 import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationStore";
@@ -90,7 +72,18 @@ import { useContextMenuStore } from "../../stores/contextMenuStore";
 import { useTaskStore } from "../../stores/taskStore";
 import { useUiStore, type SourceCoverOverride } from "../../stores/uiStore";
 import "../../styles/library.css";
-import { BookCoverCard } from "./BookCoverCard";
+import {
+  LibrarySourceCollection,
+  getCachedSourceDisplayMeta,
+  resolveCachedSourceHeadline,
+  type SourceActionHandlers,
+} from "./LibrarySourceCollection";
+import {
+  FLIP_ANIMATION_MAX_ITEMS,
+  buildCollectionsBySourceId,
+  computeSelectionSummary,
+  shouldLoadNextLibraryPage,
+} from "./libraryWindowing";
 import {
   LibraryContextStrip,
   LibraryToolbar,
@@ -120,17 +113,6 @@ function indexBadgeVariant(status?: string | null): "success" | "warning" | "dan
   if (status === "building" || status === "pending") return "warning";
   if (status === "failed" || status === "needs_rebuild") return "danger";
   return "neutral";
-}
-
-function resolveSourceHeadline(
-  source: SourceSummary,
-  meta?: ReturnType<typeof extractSourceDisplayMeta>,
-): string {
-  const resolvedMeta = meta ?? extractSourceDisplayMeta(source);
-  const rawTitle = cleanDisplayTitle(source.title || source.source_name);
-  const hasCustomTitle =
-    rawTitle && rawTitle !== source.source_name && !/^[a-z0-9_.-]{1,36}$/i.test(rawTitle);
-  return hasCustomTitle ? rawTitle : resolvedMeta.displayTitle;
 }
 
 export default function LibraryPage() {
@@ -338,7 +320,8 @@ export default function LibraryPage() {
   const [activeFolderLabel, setActiveFolderLabel] = useState("");
   const [peekId, setPeekId] = useState<string | null>(null);
   const [flashHighlightId, setFlashHighlightId] = useState<string | null>(null);
-  const handledHighlightRef = useRef<string>("");
+  const [scrollSyncNonce, setScrollSyncNonce] = useState(0);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const isBatchSelecting = batchSelectMode || selectedIds.length > 0;
 
@@ -434,6 +417,7 @@ export default function LibraryPage() {
       if (Number.isFinite(saved) && saved > 0) {
         el.scrollTop = saved;
         setHeaderScrolled(saved > 6);
+        setScrollSyncNonce((n) => n + 1);
       } else {
         setHeaderScrolled(false);
       }
@@ -456,11 +440,16 @@ export default function LibraryPage() {
     } catch {
       // Ignore storage errors.
     }
-    if (hasNextPage && !isFetchingNextPage) {
-      const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (remaining < 320) {
-        void fetchNextPage();
-      }
+    if (
+      shouldLoadNextLibraryPage({
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+        hasNextPage: Boolean(hasNextPage),
+        isFetchingNextPage,
+      })
+    ) {
+      void fetchNextPage();
     }
   };
 
@@ -540,7 +529,7 @@ export default function LibraryPage() {
     const copy = [...filtered];
     if (sortBy === "title") {
       copy.sort((a, b) =>
-        resolveSourceHeadline(a).localeCompare(resolveSourceHeadline(b), "zh-CN"),
+        resolveCachedSourceHeadline(a).localeCompare(resolveCachedSourceHeadline(b), "zh-CN"),
       );
       return copy;
     }
@@ -577,31 +566,38 @@ export default function LibraryPage() {
   }, [inDrilledFolder, activeFolder, showFolderShelf, rootBucket, sortedFiltered]);
 
   const visibleIds = useMemo(() => visibleFlatItems.map((s) => s.id), [visibleFlatItems]);
-  const selectedVisibleCount = useMemo(
-    () => visibleIds.filter((id) => selectedIds.includes(id)).length,
+  const collectionsBySourceId = useMemo(
+    () => buildCollectionsBySourceId(collections),
+    [collections],
+  );
+  const { selectedSet: selectedIdSet, allVisibleSelected, someVisibleSelected } = useMemo(
+    () => computeSelectionSummary(visibleIds, selectedIds),
     [visibleIds, selectedIds],
   );
-  const allVisibleSelected = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
-  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
 
   const dockSelectPoolIds = useMemo(
     () => (visibleIds.length > 0 ? visibleIds : sortedFiltered.map((s) => s.id)),
     [visibleIds, sortedFiltered],
   );
-  const allDockPoolSelected =
-    dockSelectPoolIds.length > 0 && dockSelectPoolIds.every((id) => selectedIds.includes(id));
+  const allDockPoolSelected = useMemo(
+    () => dockSelectPoolIds.length > 0 && dockSelectPoolIds.every((id) => selectedIdSet.has(id)),
+    [dockSelectPoolIds, selectedIdSet],
+  );
 
   const activeFilterCount =
     (readingFlow !== "all" ? 1 : 0) + (activeType !== "全部" ? 1 : 0) + (archivedOnly ? 1 : 0);
 
   const archivableSelectedCount = useMemo(
-    () => sources.filter((s) => selectedIds.includes(s.id) && !s.archived_at).length,
-    [sources, selectedIds],
+    () => sources.reduce((acc, s) => acc + (selectedIdSet.has(s.id) && !s.archived_at ? 1 : 0), 0),
+    [sources, selectedIdSet],
   );
 
-  // Smooth FLIP reflow on filter / archive / restore in both grid and list views
+  // Smooth FLIP reflow on small lists; skip O(N) layout measurements when lists are large/windowed
   const sourceFlipKeys = useMemo(
-    () => visibleFlatItems.map((s) => `${libraryView}:${s.id}`),
+    () =>
+      visibleFlatItems.length <= FLIP_ANIMATION_MAX_ITEMS
+        ? visibleFlatItems.map((s) => `${libraryView}:${s.id}`)
+        : [],
     [visibleFlatItems, libraryView],
   );
   const getSourceFlipRef = useFlipList<HTMLDivElement>(sourceFlipKeys);
@@ -609,42 +605,43 @@ export default function LibraryPage() {
   const collectionFlipKeys = useMemo(() => collections.map((c) => c.id), [collections]);
   const getCollectionFlipRef = useFlipList<HTMLElement>(collectionFlipKeys);
 
-  // Scroll to and briefly highlight matching source card/row when arriving via ?highlight=<id>
+  // Auto-drill into directory folder if deep-linked `?highlight=<id>` sits inside a folder on the shelf
   useEffect(() => {
     if (!highlightParam) {
-      handledHighlightRef.current = "";
       setFlashHighlightId(null);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
       return;
     }
-    if (activeSpace !== "all") return;
-    if (!sortedFiltered.some((s) => s.id === highlightParam)) return;
-
-    // If the highlighted source sits inside a directory folder on the shelf, auto-drill into it
-    if (showFolderShelf) {
-      const ownerFolder = realFolders.find((f) => f.items.some((s) => s.id === highlightParam));
-      if (ownerFolder) {
-        setActiveFolderKey(ownerFolder.key);
-        setActiveFolderLabel(ownerFolder.label);
-        return;
-      }
+    if (activeSpace !== "all" || !showFolderShelf) return;
+    const ownerFolder = realFolders.find((f) => f.items.some((s) => s.id === highlightParam));
+    if (ownerFolder) {
+      setActiveFolderKey(ownerFolder.key);
+      setActiveFolderLabel(ownerFolder.label);
     }
+  }, [highlightParam, activeSpace, showFolderShelf, realFolders]);
 
-    const token = `${highlightParam}:${libraryView}:${activeFolderKey ?? "root"}`;
-    if (handledHighlightRef.current === token) return;
-    const container = listScrollRef.current;
-    if (!container) return;
-    const targetNode = Array.from(container.querySelectorAll<HTMLElement>("[data-source-id]")).find(
-      (node) => node.dataset.sourceId === highlightParam,
-    );
-    if (!targetNode) return;
-    handledHighlightRef.current = token;
-    scrollIntoViewSafe(targetNode, { block: "center" });
-    setFlashHighlightId(highlightParam);
-    const timer = window.setTimeout(() => {
-      setFlashHighlightId((cur) => (cur === highlightParam ? null : cur));
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const handleHighlightReady = useCallback((sourceId: string) => {
+    setFlashHighlightId(sourceId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setFlashHighlightId((cur) => (cur === sourceId ? null : cur));
     }, 2600);
-    return () => window.clearTimeout(timer);
-  }, [highlightParam, activeSpace, sortedFiltered, libraryView, showFolderShelf, realFolders, activeFolderKey]);
+  }, []);
 
   const peekSource = useMemo(
     () =>
@@ -664,13 +661,13 @@ export default function LibraryPage() {
     [collections, peekSource],
   );
 
-  const toggleSelect = (id: string) => {
+  const toggleSelect = useCallback((id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
-  };
+  }, []);
 
-  const toggleSelectAllVisible = () => {
+  const toggleSelectAllVisible = useCallback(() => {
     if (visibleIds.length === 0) return;
     if (allVisibleSelected) {
       const visibleSet = new Set(visibleIds);
@@ -678,7 +675,7 @@ export default function LibraryPage() {
     } else {
       setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
     }
-  };
+  }, [visibleIds, allVisibleSelected]);
 
   const toggleSelectDockPool = () => {
     if (dockSelectPoolIds.length === 0) return;
@@ -952,9 +949,9 @@ export default function LibraryPage() {
   const resolveDroppedPreview = useCallback((sourceId: string) => {
     const found = sourcesRef.current.find((s) => s.id === sourceId);
     if (!found) return null;
-    const itemMeta = extractSourceDisplayMeta(found);
+    const itemMeta = getCachedSourceDisplayMeta(found);
     return {
-      title: resolveSourceHeadline(found, itemMeta),
+      title: resolveCachedSourceHeadline(found, itemMeta),
       format: itemMeta.format,
     };
   }, []);
@@ -1078,332 +1075,119 @@ export default function LibraryPage() {
     });
   };
 
-  const renderSourceActionsMenu = (source: SourceSummary, title: string, isArchived: boolean) => {
-    const chunks = sourceChunkCount(source);
-    return (
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button size="icon" variant="ghost" aria-label={`更多操作：${title}`}>
-            <MoreHorizontal className="h-4 w-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => openWorkspace(source)}>
-            <FileText className="h-3.5 w-3.5" />
-            打开阅读与伴读
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setPeekId(source.id)}>
-            <Eye className="h-3.5 w-3.5" />
-            资料速览
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setCustomizeSource(source)}>
-            <Palette className="h-3.5 w-3.5" />
-            自定义标题与封面
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => openDetachedSource(source, title)}>
-            <ExternalLink className="h-3.5 w-3.5" />
-            拆出独立桌面窗口
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            onSelect={() => {
-              const gid = graphIdBySource.get(source.id);
-              navigate(gid ? `/knowledge?graph=${encodeURIComponent(gid)}` : "/knowledge");
-            }}
-          >
-            <GitBranch className="h-3.5 w-3.5" />
-            {graphIdBySource.has(source.id) ? "在白板中打开" : "前往线索白板"}
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => navigate("/galaxy")}>
-            <Layers className="h-3.5 w-3.5" />
-            在星图中查看
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => void handleGenerateGraph(source)}>
-            <Sparkles className="h-3.5 w-3.5" />
-            生成线索脉络
-          </DropdownMenuItem>
-          {isTauriDesktop() ? (
-            <DropdownMenuItem onSelect={() => void handleRevealSourceFile(source)}>
-              <FolderOpen className="h-3.5 w-3.5" />
-              定位本地原件
-            </DropdownMenuItem>
-          ) : null}
-          {source.latest_version_id ? (
-            <DropdownMenuItem onSelect={() => void handleDownload(source)}>
-              <Download className="h-3.5 w-3.5" />
-              下载原件
-            </DropdownMenuItem>
-          ) : null}
-          {collections.length > 0 ? (
-            <>
-              <DropdownMenuSeparator />
-              {collections.map((col) => {
-                const inCol = col.sourceIds.includes(source.id);
-                return (
-                  <DropdownMenuItem
-                    key={col.id}
-                    onSelect={() => toggleSourceInCollection(col.id, source.id)}
-                  >
-                    <span
-                      className="h-2.5 w-2.5 rounded-full shrink-0"
-                      style={{ backgroundColor: col.color }}
-                    />
-                    <span className="flex-1 truncate">{col.name}</span>
-                    {inCol ? <Check className="h-3.5 w-3.5 text-[var(--accent)]" /> : null}
-                  </DropdownMenuItem>
-                );
-              })}
-            </>
-          ) : null}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={() => void handleArchiveToggle(source)}>
-            {isArchived ? (
-              <ArchiveRestore className="h-3.5 w-3.5" />
-            ) : (
-              <Archive className="h-3.5 w-3.5" />
-            )}
-            {isArchived ? "取消归档" : "归档资料"}
-          </DropdownMenuItem>
-          <DropdownMenuItem danger onSelect={() => setTrashTarget({ id: source.id, title })}>
-            <Trash2 className="h-3.5 w-3.5" />
-            移入回收站
-          </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <div className="px-2.5 py-1.5 text-xs text-[var(--ink-muted)] tabular-nums flex items-center justify-between gap-3">
-            <span>
-              第 {source.version || 1} 版 · {chunks} 片段
-            </span>
-            <span>{indexStatusLabel(source.index_state?.status)}</span>
-          </div>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    );
+  // Keep row/card callback props referentially stable so React.memo skips unchanged visible items
+  const latestActionRefs = useRef({
+    openWorkspace,
+    openDetachedSource,
+    handleGenerateGraph,
+    handleRevealSourceFile,
+    handleDownload,
+    handleArchiveToggle,
+    openSourceContextMenu,
+    graphIdBySource,
+  });
+  latestActionRefs.current = {
+    openWorkspace,
+    openDetachedSource,
+    handleGenerateGraph,
+    handleRevealSourceFile,
+    handleDownload,
+    handleArchiveToggle,
+    openSourceContextMenu,
+    graphIdBySource,
   };
 
-  const renderMinimalTable = (items: SourceSummary[]) => (
-    <div
-      className="kn-minimal-table-wrap kn-lib-table"
-      data-selecting={isBatchSelecting ? "true" : undefined}
-    >
-      <div className="kn-minimal-table-head" role="row">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={
-              allVisibleSelected ? true : someVisibleSelected ? "mixed" : false
-            }
-            aria-label={allVisibleSelected ? "取消全选当前列表" : "全选当前列表"}
-            onClick={toggleSelectAllVisible}
-            className="kn-lib-checkbox"
-          >
-            {allVisibleSelected ? (
-              <Check className="h-2.5 w-2.5" strokeWidth={3} />
-            ) : someVisibleSelected ? (
-              <Minus className="h-2.5 w-2.5" strokeWidth={3} />
-            ) : null}
-          </button>
-          <span>名称</span>
-        </div>
-        <span className="kn-minimal-col-hide-sm">阅读状态</span>
-        <span className="kn-minimal-col-hide-sm">更新时间</span>
-        <span aria-hidden="true" />
-      </div>
-
-      <div role="rowgroup">
-        {items.map((source) => {
-          const meta = extractSourceDisplayMeta(source);
-          const title = resolveSourceHeadline(source, meta);
-          const itemSpaces = collections.filter((c) => c.sourceIds.includes(source.id));
-          const isSelected = selectedIds.includes(source.id);
-          const isPeeked = peekId === source.id;
-          const isHighlighted = flashHighlightId === source.id;
-          const isArchived = Boolean(source.archived_at);
-          const runningTask = activeTaskBySource.get(source.id);
-          const readPct = readingProgress[source.id] ?? 0;
-          const exLibris = exLibrisBySource[source.id];
-          const annotationCount = getAnnotationCount(source.id);
-          const primarySpace = itemSpaces[0] ?? null;
-          const fallbackSubtitle = meta.folderName || meta.fileName;
-          const flipKey = `list:${source.id}`;
-
-          return (
-            <div
-              key={source.id}
-              ref={getSourceFlipRef(flipKey)}
-              role="row"
-              data-source-id={source.id}
-              data-selected={isSelected ? "true" : undefined}
-              data-peeked={isPeeked ? "true" : undefined}
-              draggable
-              onDragStart={(e) => {
-                e.dataTransfer.setData("application/x-knownexus-source-id", source.id);
-                e.dataTransfer.setData("application/x-knownexus-source-title", title);
-                e.dataTransfer.setData("application/x-knownexus-source-format", meta.format);
-                e.dataTransfer.setData("text/plain", source.id);
-                e.dataTransfer.effectAllowed = "link";
-              }}
-              onClick={() => (isBatchSelecting ? toggleSelect(source.id) : setPeekId(source.id))}
-              onDoubleClick={() => openWorkspace(source)}
-              onContextMenu={(e) => openSourceContextMenu(e, source, title, isArchived)}
-              className={cn(
-                "kn-minimal-row group",
-                isHighlighted && "v2-source-highlighted",
-              )}
-            >
-              {/* Column 1: Checkbox + Folded-Corner Paper Icon + Bold Title + Quiet 1-Line Subtitle */}
-              <div className="flex items-center gap-3 min-w-0">
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={isSelected}
-                  aria-label={`选择 ${title}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleSelect(source.id);
-                  }}
-                  className="kn-lib-checkbox"
-                >
-                  {isSelected ? <Check className="h-2.5 w-2.5" strokeWidth={3} /> : null}
-                </button>
-
-                <FormatPaperIcon format={meta.format} />
-
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openWorkspace(source);
-                      }}
-                      className="kn-lib-row-title truncate"
-                    >
-                      {title}
-                    </button>
-                    {isArchived ? (
-                      <span className="text-xs text-[var(--ink-muted)] shrink-0">
-                        已归档
-                      </span>
-                    ) : null}
-                    {runningTask ? (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          focusTask(runningTask.id);
-                        }}
-                        className="inline-flex items-center gap-1 h-5 px-2 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium tabular-nums shrink-0"
-                      >
-                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                        {Math.round(runningTask.progress ?? 0)}%
-                      </button>
-                    ) : null}
-                  </div>
-                  {primarySpace ? (
-                    <div className="kn-lib-row-sub flex items-center gap-1.5 min-w-0">
-                      <span
-                        className="h-1.5 w-1.5 rounded-full shrink-0"
-                        style={{ backgroundColor: primarySpace.color }}
-                      />
-                      <span className="truncate">{primarySpace.name}</span>
-                    </div>
-                  ) : fallbackSubtitle ? (
-                    <p className="kn-lib-row-sub truncate">{fallbackSubtitle}</p>
-                  ) : null}
-                </div>
-              </div>
-
-              {/* Column 2: Clean 3-State Reading Status */}
-              <div className="kn-minimal-col-hide-sm">
-                <ReadingStatusBadge readPct={readPct} stamped={Boolean(exLibris)} />
-              </div>
-
-              {/* Column 3: Human Relative Timestamp */}
-              <span className="kn-minimal-col-hide-sm text-xs text-[var(--ink-muted)] tabular-nums truncate">
-                {formatHumanRelativeTime(source.captured_at)}
-              </span>
-
-              {/* Column 4: Wax-Glass Ex-Libris Seal / Hover Quick-Stamp + Overflow Menu */}
-              <div
-                className="flex items-center justify-end gap-1.5"
-                onClick={(e) => e.stopPropagation()}
-              >
-                {exLibris ? (
-                  <ExLibrisSeal
-                    size="icon"
-                    reflection={exLibris.reflection}
-                    stampedAt={exLibris.stampedAt}
-                    onClick={() => setPeekId(source.id)}
-                  />
-                ) : (
-                  <SimpleTooltip label="一键落藏书印">
-                    <button
-                      type="button"
-                      aria-label={`为《${title}》落藏书印`}
-                      onClick={() => {
-                        stampExLibris({
-                          sourceId: source.id,
-                          title,
-                          reflection: "",
-                          annotationCount,
-                        });
-                        pushToast({
-                          kind: "success",
-                          title: `已为《${title}》落藏书印`,
-                        });
-                      }}
-                      className="kn-lib-stamp-ghost opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                    >
-                      <Stamp className="h-3.5 w-3.5" />
-                    </button>
-                  </SimpleTooltip>
-                )}
-                {renderSourceActionsMenu(source, title, isArchived)}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </div>
+  const sourceActionHandlers = useMemo<SourceActionHandlers>(
+    () => ({
+      onOpen: (source) => latestActionRefs.current.openWorkspace(source),
+      onPeek: (sourceId) => setPeekId(sourceId),
+      onCustomize: (source) => setCustomizeSource(source),
+      onDetach: (source, title) => latestActionRefs.current.openDetachedSource(source, title),
+      onOpenBoard: (sourceId) => {
+        const gid = latestActionRefs.current.graphIdBySource.get(sourceId);
+        navigate(gid ? `/knowledge?graph=${encodeURIComponent(gid)}` : "/knowledge");
+      },
+      onOpenGalaxy: () => navigate("/galaxy"),
+      onGenerateGraph: (source) => void latestActionRefs.current.handleGenerateGraph(source),
+      onRevealFile: (source) => void latestActionRefs.current.handleRevealSourceFile(source),
+      onDownload: (source) => void latestActionRefs.current.handleDownload(source),
+      onToggleCollection: (collectionId, sourceId) =>
+        void toggleSourceInCollection(collectionId, sourceId),
+      onArchiveToggle: (source) => void latestActionRefs.current.handleArchiveToggle(source),
+      onTrash: (target) => setTrashTarget(target),
+    }),
+    [navigate, toggleSourceInCollection],
   );
 
-  const renderCoverGrid = (items: SourceSummary[]) => (
-    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
-      {items.map((source) => {
-        const title = cleanDisplayTitle(source.title || source.source_name);
-        const isSelected = selectedIds.includes(source.id);
-        const isArchived = Boolean(source.archived_at);
-        const isHighlighted = flashHighlightId === source.id;
-        const flipKey = `grid:${source.id}`;
-        return (
-          <div
-            key={source.id}
-            ref={getSourceFlipRef(flipKey)}
-            data-source-id={source.id}
-            className={cn(isHighlighted && "v2-source-highlighted")}
-            onContextMenu={(e) => openSourceContextMenu(e, source, title, isArchived)}
-          >
-            <BookCoverCard
-              source={source}
-              title={title}
-              coverOverride={sourceCoversById[source.id]}
-              exLibris={exLibrisBySource[source.id]}
-              readPct={readingProgress[source.id] ?? 0}
-              graphCount={getGraphCount(source)}
-              annotationCount={getAnnotationCount(source.id)}
-              collections={collections.filter((c) => c.sourceIds.includes(source.id))}
-              runningTask={activeTaskBySource.get(source.id)}
-              selectionMode={isBatchSelecting}
-              selected={isSelected}
-              onOpen={() => openWorkspace(source)}
-              onToggleSelect={() => toggleSelect(source.id)}
-              onFocusTask={(taskId) => focusTask(taskId)}
-              actionsSlot={renderSourceActionsMenu(source, title, isArchived)}
-            />
-          </div>
-        );
-      })}
-    </div>
+  const handleStampExLibris = useCallback(
+    (source: SourceSummary, title: string, annotationCount: number) => {
+      stampExLibris({
+        sourceId: source.id,
+        title,
+        reflection: "",
+        annotationCount,
+      });
+      pushToast({
+        kind: "success",
+        title: `已为《${title}》落藏书印`,
+      });
+    },
+    [stampExLibris, pushToast],
+  );
+
+  const handleRowContextMenu = useCallback(
+    (e: React.MouseEvent, source: SourceSummary, title: string, isArchived: boolean) => {
+      latestActionRefs.current.openSourceContextMenu(e, source, title, isArchived);
+    },
+    [],
+  );
+
+  const highlightInFolderShelf = Boolean(
+    highlightParam &&
+      showFolderShelf &&
+      realFolders.some((f) => f.items.some((s) => s.id === highlightParam)),
+  );
+
+  const highlightRequestToken =
+    highlightParam && activeSpace === "all" && !highlightInFolderShelf
+      ? `${highlightParam}:${libraryView}:${activeFolderKey ?? "root"}`
+      : "";
+
+  const offsetSignature = `${libraryView}:${activeSpace}:${showFolderShelf ? realFolders.length : 0}:${activeFolderKey ?? "root"}:${activeFilterCount}:${tagParam}:${activeCollection?.id ?? ""}:${batchSelectMode && selectedIds.length === 0 ? 1 : 0}`;
+
+  const renderSourceCollection = (items: SourceSummary[]) => (
+    <LibrarySourceCollection
+      mode={libraryView}
+      items={items}
+      scrollContainerRef={listScrollRef}
+      offsetSignature={offsetSignature}
+      scrollSyncNonce={scrollSyncNonce}
+      highlightTargetId={highlightParam || null}
+      highlightRequestToken={highlightRequestToken}
+      onHighlightReady={handleHighlightReady}
+      flashHighlightId={flashHighlightId}
+      selectedIdSet={selectedIdSet}
+      allVisibleSelected={allVisibleSelected}
+      someVisibleSelected={someVisibleSelected}
+      onToggleSelectAllVisible={toggleSelectAllVisible}
+      isBatchSelecting={isBatchSelecting}
+      peekId={peekId}
+      readingProgress={readingProgress}
+      exLibrisBySource={exLibrisBySource}
+      sourceCoversById={sourceCoversById}
+      collections={collections}
+      collectionsBySourceId={collectionsBySourceId}
+      activeTaskBySource={activeTaskBySource}
+      graphIdBySource={graphIdBySource}
+      graphCountBySource={graphCountBySource}
+      annotationCountBySource={annotationCountBySource}
+      actionHandlers={sourceActionHandlers}
+      onToggleSelect={toggleSelect}
+      onFocusTask={focusTask}
+      onStampExLibris={handleStampExLibris}
+      onContextMenu={handleRowContextMenu}
+      getFlipRef={getSourceFlipRef}
+    />
   );
 
   if (isLegacyNotesTab) {
@@ -1573,7 +1357,7 @@ export default function LibraryPage() {
                   const spaceCount = members.length || col.sourceIds.length;
                   const previews = members.slice(0, 3).map((m) => ({
                     id: m.id,
-                    title: resolveSourceHeadline(m),
+                    title: resolveCachedSourceHeadline(m),
                     format: resolveSourceFormat(m),
                     progress: readingProgress[m.id] ?? 0,
                   }));
@@ -1790,10 +1574,8 @@ export default function LibraryPage() {
                         </div>
                       }
                     />
-                  ) : libraryView === "grid" ? (
-                    renderCoverGrid(visibleFlatItems)
                   ) : (
-                    renderMinimalTable(visibleFlatItems)
+                    renderSourceCollection(visibleFlatItems)
                   )}
                 </div>
               ) : showFolderShelf ? (
@@ -1814,10 +1596,10 @@ export default function LibraryPage() {
                     <div className="kn-folder-shelf">
                       {realFolders.map((folder) => {
                         const previews = folder.items.slice(0, 3).map((item) => {
-                          const itemMeta = extractSourceDisplayMeta(item);
+                          const itemMeta = getCachedSourceDisplayMeta(item);
                           return {
                             id: item.id,
-                            title: resolveSourceHeadline(item, itemMeta),
+                            title: resolveCachedSourceHeadline(item, itemMeta),
                             format: itemMeta.format,
                             progress: readingProgress[item.id] ?? 0,
                           };
@@ -1896,9 +1678,7 @@ export default function LibraryPage() {
                           <span className="kn-lib-count-pill">{rootBucket.items.length}</span>
                         </span>
                       </div>
-                      {libraryView === "grid"
-                        ? renderCoverGrid(rootBucket.items)
-                        : renderMinimalTable(rootBucket.items)}
+                      {renderSourceCollection(rootBucket.items)}
                     </section>
                   ) : null}
                 </div>
@@ -1909,9 +1689,7 @@ export default function LibraryPage() {
                   className="mx-auto px-5 sm:px-7 pt-3 pb-6"
                 >
                   {contextStrip}
-                  {libraryView === "grid"
-                    ? renderCoverGrid(sortedFiltered)
-                    : renderMinimalTable(sortedFiltered)}
+                  {renderSourceCollection(sortedFiltered)}
                 </div>
               )}
 

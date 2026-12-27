@@ -275,6 +275,7 @@ function insightBorderSpec(
 }
 
 interface NodeAttrs {
+  dark: boolean;
   x: number;
   y: number;
   score: number;
@@ -299,6 +300,7 @@ interface NodeAttrs {
 const layoutCache = new WeakMap<GalaxyData, LayoutResult>();
 
 interface EdgeAttrs {
+  dark: boolean;
   overview?: boolean;
   confirmed: boolean;
   edgeKind: "directed" | "undirected";
@@ -339,7 +341,8 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       getNormalizationFunction: Sigma["getNormalizationFunction"];
       setNodeState: (node: string, state: Partial<{ status: NodeStatus; isHighlighted: boolean }>) => void;
       setEdgeState: (edge: string, state: Partial<{ status: EdgeStatus }>) => void;
-      setGraphState: (state: Partial<{ hasActiveSubgraph: boolean; isDark: boolean; fewActive: boolean }>) => void;
+      setNodesState: (keys: string[], state: { dimmed: boolean; fewActive: boolean }) => void;
+      setEdgesState: (keys: string[], state: { muted: boolean }) => void;
       refresh: (opts?: { skipIndexation?: boolean }) => void;
       kill: () => void;
     } | null>(null);
@@ -392,6 +395,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         const border = insightBorderSpec(initialTier, initialDark);
 
         g.addNode(c.id, {
+          dark: initialDark,
           x: 0,
           y: 0,
           score: 1,
@@ -421,6 +425,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           return link.status === "confirmed" ? label : label + "（待确认）";
         }));
         g.addEdgeWithKey(first.id, first.from_concept, first.to_concept, {
+          dark: initialDark,
           confirmed: group.some((link) => link.status === "confirmed"),
           edgeKind: directed ? "directed" : "undirected",
           relationType: first.relation_type || "related",
@@ -473,6 +478,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
           const mod = partition.nodePaletteIdx[id];
           return {
             ...attrs,
+            dark: isDark,
             rank: ranks.get(id)!,
             degree: next.degrees[index],
             score: graph.order >= 240
@@ -486,10 +492,10 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
             color: (darkRef.current ? DARK_NODES_PALETTE : LIGHT_NODES_PALETTE)[mod % 6],
           };
         });
-        if (graph.size >= 1600) {
-          const overview = overviewEdges(graph, core);
-          graph.updateEachEdgeAttributes((key, attrs) => ({ ...attrs, overview: overview.has(key) }));
-        }
+        const overview = graph.size >= 1600 ? overviewEdges(graph, core) : null;
+        graph.updateEachEdgeAttributes((key, attrs) => ({
+          ...attrs, dark: isDark, overview: overview?.has(key),
+        }));
         layoutCache.set(data, next);
         setFinished({ graph, result: next });
         return true;
@@ -619,19 +625,20 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       const edgeBaseWidth = graphSpan * 0.0022 * densityScale;
       const edgeActiveWidth = graphSpan * 0.0046 * Math.max(0.5, densityScale);
 
+      // Sigma treats any function predicate as depending on the entire graph.
+      // Its internal isZooming flag would then restyle every node and edge at
+      // every animation boundary. Bind only to item state and display attributes.
+      const focusedStyle = {
+        depth: "focusedNodes", labelVisibility: "visible",
+        labelAttachment: "conceptMeta", backdropVisibility: "visible",
+      } as const;
       const createSigma = () =>
         new Sigma(graph, container, {
           customNodeState: {
-            status: "normal" as NodeStatus,
+            status: "normal" as NodeStatus, dimmed: false, fewActive: false,
           },
           customEdgeState: {
-            status: "normal" as EdgeStatus,
-          },
-          customGraphState: {
-            hasActiveSubgraph: false,
-            fewActive: false,
-            overview: graph.size >= 1600,
-            isDark: darkRef.current,
+            status: "normal" as EdgeStatus, muted: false, detail: false,
           },
           primitives: {
             depthLayers: [
@@ -701,7 +708,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                 },
               },
               {
-                when: (_attributes, _state, { isDark }) => Boolean(isDark),
+                whenData: "dark",
                 then: {
                   labelColor: "#f2f0ea",
                   backdropColor: "#1b1d23",
@@ -713,38 +720,20 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
               {
                 matchState: "status",
                 cases: {
-                  normal: { depth: "nodes" },
-                  active: { depth: "activeNodes" },
+                  normal: {
+                    depth: "nodes",
+                    labelVisibility: "auto",
+                  },
+                  active: {
+                    depth: "activeNodes",
+                    labelVisibility: graph.order > 80 ? "auto" : "visible",
+                  },
                 },
               },
-              {
-                when: (_attributes, { status }, { hasActiveSubgraph }) =>
-                  Boolean(hasActiveSubgraph) && status === "active",
-                then: {
-                  labelVisibility: graph.order > 80 ? "auto" : "visible",
-                },
-              },
-              {
-                when: (_attributes, { status }, { fewActive }) => fewActive && status === "active",
-                then: { labelVisibility: "visible" },
-              },
-              {
-                when: (_attributes, { isHovered, isHighlighted }) =>
-                  isHovered || isHighlighted,
-                then: {
-                  depth: "focusedNodes",
-                  labelVisibility: "visible",
-                  labelAttachment: "conceptMeta",
-                  backdropVisibility: "visible",
-                },
-              },
-              {
-                when: (_attributes, { status }, { hasActiveSubgraph }) =>
-                  hasActiveSubgraph && status === "normal",
-                then: {
-                  labelVisibility: "hidden",
-                },
-              },
+              { whenState: { status: "active", fewActive: true }, then: { labelVisibility: "visible" } },
+              { whenState: "isHovered", then: focusedStyle },
+              { whenState: "isHighlighted", then: focusedStyle },
+              { whenState: { status: "normal", dimmed: true }, then: { labelVisibility: "hidden" } },
               // Each depth rule also resets labelDepth. Override it last so all
               // glyphs share one text buffer even on an idle redraw.
               { labelDepth: "focusedNodes" },
@@ -764,7 +753,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                 },
               },
               {
-                when: (_attributes, _state, { isDark }) => Boolean(isDark),
+                whenData: "dark",
                 then: { opacity: graph.size > 2000 ? 0.2 : 0.36 },
               },
               {
@@ -773,27 +762,24 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
                   directed: { head: "arrow" },
                 },
               },
+              { whenData: { overview: false }, then: { visibility: "hidden" } },
+              { whenState: "detail", then: { visibility: "visible" } },
               {
-                when: (attrs, { status }, { overview, hasActiveSubgraph }) =>
-                  status === "normal" && (hasActiveSubgraph || (overview && !attrs.overview)),
+                whenState: "muted",
                 then: { visibility: "hidden" },
               },
               {
                 matchState: "status",
                 cases: {
-                  direct: { depth: "activeEdges", opacity: 1, size: edgeActiveWidth },
-                  indirect: { depth: "activeEdges", opacity: 0.5, size: edgeActiveWidth * 0.85 },
+                  direct: { visibility: "visible", depth: "activeEdges", opacity: 1, size: edgeActiveWidth },
+                  indirect: { visibility: "visible", depth: "activeEdges", opacity: 0.5, size: edgeActiveWidth * 0.85 },
                   path: {
-                    depth: "activeEdges",
+                    visibility: "visible", depth: "activeEdges",
                     opacity: 1,
                     size: edgeActiveWidth * 1.35,
-                    color: "#1d4ed8",
+                    color: { attribute: "dark", dict: { true: "#60a5fa", false: "#1d4ed8" } },
                   },
                 },
-              },
-              {
-                when: (_attributes, { status }, { isDark }) => status === "path" && Boolean(isDark),
-                then: { color: "#60a5fa" },
               },
             ],
           },
@@ -835,6 +821,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       const hasRegionLabels = result?.partition?.communities.some((c) =>
         !c.isIsolatedGroup && !c.id.startsWith("louvain-micro-") && c.count >= 4);
       let overview = graph.size >= 1600;
+      const detailEdges = overview ? graph.filterEdges((_key, attrs) => attrs.overview === false) : [];
       let lastZoomTier = -1;
       let lastAppliedDensity = -1;
       let lastAppliedThreshold = -1;
@@ -843,7 +830,7 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
         const nextOverview = graph.size >= 1600 && ratio >= 0.42;
         if (nextOverview !== overview) {
           overview = nextOverview;
-          instance.setGraphState({ overview });
+          instance.setEdgesState(detailEdges, { detail: !overview });
         }
         const next = resolveZoomLabelProfile({
           nodeCount: graph.order,
@@ -1104,18 +1091,20 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
     // Keep the renderer and layout alive when a note or theme changes.
     useEffect(() => {
       if (!graphSpan || (appearance.current?.dark === dark && appearance.current.tiers === insightTierById)) return;
+      if (appearance.current?.dark !== dark) {
+        graph.updateEachEdgeAttributes((_key, attrs) => ({ ...attrs, dark }), { attributes: ["dark"] });
+      }
       appearance.current = { dark, tiers: insightTierById };
       graph.updateEachNodeAttributes((id, attrs) => {
         const tier = insightTierById?.[id] ?? resolveDefaultInsightTier();
         const border = insightBorderSpec(tier, dark);
         return {
-          ...attrs, insightTier: tier, color: palette[attrs.modularityClass % 6],
+          ...attrs, dark, insightTier: tier, color: palette[attrs.modularityClass % 6],
           surfaceColor: surface, borderColor: border.borderColor, borderSize: border.borderSize,
           statusDotColor: border.dotColor,
           metaText: buildConceptMetaText(attrs.sourceTag, tier, attrs.mentions, attrs.degree),
         };
       });
-      sigmaRef.current?.setGraphState({ isDark: dark });
     }, [graph, graphSpan, dark, palette, surface, insightTierById]);
 
     const selection = useRef(emptySelection());
@@ -1156,12 +1145,16 @@ export const GalaxySigmaCanvas = forwardRef<GalaxyCanvasHandle, GalaxySigmaCanva
       }
       replayFilter.current = timelapseVisibleIds ? edgeKindFilter : null;
       const fewActive = next.active && next.nodes.size <= 12;
-      const toggle = selection.current.active !== next.active ||
+      const maskChanged = selection.current.active !== next.active;
+      const toggle = maskChanged ||
         fewActive !== (selection.current.active && selection.current.nodes.size <= 12);
       applySelectionDelta(renderer, selection.current, next);
       selection.current = next;
       overlay.setColor(next.active ? `${background}cc` : `${background}00`);
-      if (toggle) renderer.setGraphState({ hasActiveSubgraph: next.active, fewActive });
+      // Synchronous graph attribute updates would overwrite the previous depths
+      // before Sigma moves the new selection above the overlay in its state pass.
+      if (toggle) renderer.setNodesState(graph.nodes(), { dimmed: next.active, fewActive });
+      if (maskChanged) renderer.setEdgesState(graph.edges(), { muted: next.active });
     }, [
       graph, graphSpan, focusId, selectedId, domainFilter, edgeKindFilter, egoDepth,
       timelapseVisibleIds, timelapseHighlightId, query, pathNodeIds, pathEdgeIds, background,

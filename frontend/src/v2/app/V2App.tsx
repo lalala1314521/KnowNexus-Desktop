@@ -105,12 +105,12 @@ export function V2App() {
       }
       return;
     }
-    if (domain !== "sources") return;
+    if (domain !== "sources" && domain !== "all") return;
     for (const key of ["sources", "libraryOverview", "askScopePreview", "search", "graphs", "graph", "galaxy", "conceptDetail"]) {
       void queryClient.invalidateQueries({ queryKey: [key] });
     }
     for (const key of ["source", "sourceIndex", "relatedSources"]) {
-      void queryClient.invalidateQueries({ queryKey: entityId ? [key, entityId] : [key] });
+      void queryClient.invalidateQueries({ queryKey: domain === "sources" && entityId ? [key, entityId] : [key] });
     }
   }), []);
   const location = useLocation();

@@ -93,7 +93,7 @@ def _load_vector_extension(conn: sqlite3.Connection) -> bool:
         return False
 
 
-def get_connection(database_path: str | Path | None = None) -> sqlite3.Connection:
+def get_connection(database_path: str | Path | None = None, *, load_vector: bool = True) -> sqlite3.Connection:
     """Open the configured SQLite DB, or an explicit isolated DB path.
 
     The optional path lets persistent job workers stay bound to the database
@@ -105,10 +105,11 @@ def get_connection(database_path: str | Path | None = None) -> sqlite3.Connectio
         Path(target_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(target_path, timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=15000")
+    # sqlite3.connect(timeout=15.0) already sets busy_timeout to 15000 ms.
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
-    _load_vector_extension(conn)
+    if load_vector:
+        _load_vector_extension(conn)
     return conn
 
 

@@ -104,12 +104,27 @@ class OrganizationTests(ProposalFixture):
         self.sql("UPDATE source_documents SET archived_at='yesterday' WHERE id='doc'")
         self.assertEqual(organization.scan()["items"], [])
 
+    def test_full_posting_buckets_do_not_hide_a_match_in_the_overlap_prefilter(self):
+        def doc(index, sample):
+            return dict(id=str(index), version=str(index), title="同一标题", revision=1,
+                        features={"hash": str(index), "sample": sample})
+
+        # Saturate the 36 shared header buckets. Only 59 of 95 matching
+        # shingles on the final pair can then be counted via postings.
+        header = list(range(36))
+        docs = [doc(i, header + list(range(1000 + i * 60, 1060 + i * 60))) for i in range(32)]
+        docs.extend((doc(32, list(range(96))), doc(33, list(range(95)) + [96])))
+        for reuse in (False, True):
+            pairs = [(r.view["source_id"], r.view["other_id"]) for r in engine._duplicates(docs, reuse=reuse)]
+            self.assertEqual(pairs, [("32", "33")])
+
     def test_similarity_is_advisory_and_common_buckets_are_bounded(self):
         body = " ".join(f"章节{i}描述材料的来源和判断依据" for i in range(250))
         features = [engine._source_features(body + str(i)) for i in range(45)]
         docs = [dict(id=str(i), version=str(i), title="同名文章" if i < 2 else "别名",
                      features=f, revision=1) for i, f in enumerate(features)]
         results = list(engine._duplicates(docs))
+        self.assertEqual(list(engine._duplicates([docs[0], {"features": None}, *docs[1:]])), results)
         self.assertEqual(results[0].view["label"], "疑似修订版本")
         self.assertEqual(results[1].view["label"], "正文相似")
         self.assertTrue(all(not r.view["actionable"] for r in results))

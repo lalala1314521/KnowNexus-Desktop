@@ -6,71 +6,96 @@ import secrets
 import sqlite3
 import time
 from contextlib import closing
+from typing import Sequence
 
+from app.config import config
 from app.memory.database import get_connection, write_transaction
+from app.memory.repos import organization_repo as repo
 from app.services.action_history import ActionConflict
-from app.services.organization_candidates import Suggestion, candidates, update_features
+from app.services.organization_candidates import (
+    Suggestion,
+    candidates,
+    continuing,
+    scan_candidates,
+    update_features,
+)
 
 
 def _history(conn, batch_id=None) -> list[dict]:
-    batches = {}
-    query = "SELECT * FROM organization_inbox WHERE batch_id IS NOT NULL"
-    params = ()
-    if batch_id is not None:
-        query += " AND batch_id=?"
-        params = (batch_id,)
-    for row in conn.execute(query + " ORDER BY applied_at DESC, rowid DESC", params):
-        batch = batches.setdefault(row["batch_id"], {
-            "id": row["batch_id"], "created_at": row["applied_at"],
-            "undone_at": row["undone_at"], "items": [],
-        })
-        batch["items"].append(json.loads(row["effect_json"])["item"])
-    return list(batches.values())
+    return repo.fetch_history(conn, batch_id)
+
+
+def _is_busy_error(error: sqlite3.OperationalError) -> bool:
+    return getattr(error, "sqlite_errorcode", None) in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_BUSY_SNAPSHOT,
+    )
 
 
 def scan() -> dict:
-    # 主动打开时才检查，分批释放写锁。没有完整特征前不对外发放部分结果。
-    with write_transaction() as conn:
-        processed, more = update_features(conn)
-        if more:
-            return {"processed": processed, "more": True, "items": [], "history": []}
+    """短写事务分批填充特征，之后只在完整的 SQLite 快照上发布提案。"""
+    key = str(config.DATABASE_PATH)
+    with closing(get_connection(key, load_vector=False)) as conn:
+        fill = continuing(key)
+        processed = 0
+        for _ in range(2):
+            try:
+                if not fill:
+                    conn.execute("BEGIN")
+                    inputs = repo.snapshot(conn)
+                    if inputs is not None:
+                        result = _publish(conn, scan_candidates(inputs), processed)
+                        conn.commit()
+                        return result
+                    conn.rollback()
+                conn.execute("BEGIN IMMEDIATE")
+                count, more = update_features(conn, key=key)
+                conn.commit()
+                processed += count
+                if more:
+                    return {"processed": processed, "more": True, "items": [], "history": []}
 
-        # 先提交特征缓存。关闭后重开可以继续，跨库对照不持有写锁。
-    for _ in range(2):
-        try:
-            with closing(get_connection()) as conn, conn:
+                # A concurrent edit may invalidate a feature between transactions.
+                fill = False
                 conn.execute("BEGIN")
-                proposals = list(candidates(conn))
-                return _publish(conn, proposals, processed)
-        except sqlite3.OperationalError as error:
-            # 另一窗口在读取期间提交，旧 WAL 快照无法升级为写事务。
-            if getattr(error, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT):
-                raise
-    raise ActionConflict("资料库正在变化，请稍后检查更新。")
+                inputs = repo.snapshot(conn)
+                if inputs is None:
+                    conn.rollback()
+                    if processed:
+                        return {"processed": processed, "more": True, "items": [], "history": []}
+                    continue
+                result = _publish(conn, scan_candidates(inputs), processed)
+                conn.commit()
+                return result
+            except sqlite3.OperationalError as error:
+                conn.rollback()
+                if not _is_busy_error(error):
+                    raise
+        raise ActionConflict("资料库正在变化，请稍后检查更新。")
 
 
-def _publish(conn, proposals: list[Suggestion], processed: int) -> dict:
-    existing = {r["signature"]: r for r in conn.execute(
-        "SELECT signature,id,snapshot,state FROM organization_inbox")}
+def _publish(conn, proposals: Sequence[Suggestion], processed: int) -> dict:
+    existing, history = repo.fetch_inbox_and_history(conn)
     items = []
+    to_upsert: list[tuple[str, str, str, str]] = []
     for suggestion in proposals:
         key = suggestion.signature
         row = existing.pop(key, None)
-        if row and row["state"] != "pending":
+        if row and row[2] != "pending":
             continue
-        if row and row["snapshot"] == suggestion.snapshot:
-            identifier = row["id"]
+        if row and row[1] == suggestion.snapshot:
+            identifier = row[0]
         else:
             identifier = secrets.token_urlsafe(18)
             scope = [suggestion.view[k] for k in ("kind", "source_id", "other_id")]
-            conn.execute("""INSERT INTO organization_inbox(id,signature,snapshot,state,scope_json)
-                    VALUES(?,?,?,'pending',?) ON CONFLICT(signature) DO UPDATE SET
-                    id=excluded.id,snapshot=excluded.snapshot,scope_json=excluded.scope_json
-                    WHERE state='pending'""", (identifier, key, suggestion.snapshot, json.dumps(scope)))
+            to_upsert.append((identifier, key, suggestion.snapshot, json.dumps(scope)))
         items.append({"id": identifier, **suggestion.view})
-    conn.executemany("DELETE FROM organization_inbox WHERE id=? AND state='pending'",
-                     ((r["id"],) for r in existing.values() if r["state"] == "pending"))
-    return {"processed": processed, "more": False, "items": items, "history": _history(conn)}
+    if to_upsert:
+        repo.upsert_pending_inbox_batch(conn, to_upsert)
+    to_delete = [r[0] for r in existing.values() if r[2] == "pending"]
+    if to_delete:
+        repo.delete_pending_inbox_batch(conn, to_delete)
+    return {"processed": processed, "more": False, "items": items, "history": history}
 
 
 def dismiss(key: str) -> dict:

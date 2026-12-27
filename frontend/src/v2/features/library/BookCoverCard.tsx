@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from "react";
+import { memo, type CSSProperties, type ReactNode } from "react";
 import { Check, FileCode2, FileText, Globe, Highlighter, GitBranch, Loader2 } from "lucide-react";
 import type { SourceSummary } from "../../../types";
 import { cn } from "../../lib/cn";
@@ -248,6 +248,7 @@ export function FormatGlyph({ format, className }: { format: string; className?:
 export type BookCoverCardProps = {
   source: SourceSummary;
   title: string;
+  displayMeta?: ReturnType<typeof extractSourceDisplayMeta>;
   coverOverride?: SourceCoverOverride;
   exLibris?: ExLibrisEntry | null;
   readPct: number;
@@ -269,9 +270,10 @@ export type BookCoverCardProps = {
  * - Clean paper body with promoted heading, stripped plain-text excerpt, real file format pill & filename context
  * - Subtle hover elevation without harsh opaque color blocks
  */
-export function BookCoverCard({
+export const BookCoverCard = memo(function BookCoverCard({
   source,
   title,
+  displayMeta,
   coverOverride,
   exLibris,
   readPct,
@@ -292,7 +294,7 @@ export function BookCoverCard({
     source.type,
     coverOverride,
   );
-  const meta = extractSourceDisplayMeta(source);
+  const meta = displayMeta ?? extractSourceDisplayMeta(source);
   const hasCustomTitle = title && title !== source.source_name && !/^[a-z0-9_.-]{1,36}$/i.test(title);
   const headline = hasCustomTitle ? title : meta.displayTitle;
   const excerpt =
@@ -504,4 +506,4 @@ export function BookCoverCard({
       </div>
     </article>
   );
-}
+});

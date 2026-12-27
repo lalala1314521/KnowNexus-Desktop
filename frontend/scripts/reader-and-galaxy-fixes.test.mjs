@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import Graph from "graphology";
 import { actionBoardHref } from "../src/v2/lib/navigation.ts";
@@ -13,6 +14,20 @@ import {
 import {
   citationDocument, citationView, comparisonItems, matchingPosition, originHref, readTarget, readerHref, withReaderTarget,
 } from "../src/v2/lib/readerViews.ts";
+
+test("Sigma zoom cannot invalidate every node and edge through a function-valued style predicate", () => {
+  const source = readFileSync(new URL("../src/v2/features/galaxy/GalaxySigmaCanvas.tsx", import.meta.url), "utf8");
+  const rules = source.match(/styles:\s*\{([\s\S]+?)\n\s*settings:/)?.[1];
+  assert.ok(rules, "check Sigma style dependencies when moving renderer initialization");
+  // In Sigma v4 a generic predicate implicitly depends on camera state, including isZooming.
+  assert.doesNotMatch(rules, /\bwhen\s*:/);
+  assert.match(rules, /whenState:\s*"muted"/);
+  const selection = source.slice(source.indexOf("applySelectionDelta(renderer,"), source.indexOf("}, [", source.indexOf("applySelectionDelta(renderer,")));
+  assert.match(selection, /renderer\.setNodesState/);
+  assert.match(selection, /renderer\.setEdgesState/);
+  assert.doesNotMatch(selection, /updateEach(Node|Edge)Attributes/);
+  assert.match(rules, /matchState:\s*"status"/);
+});
 
 test("action history returns to the recorded board without selecting a newer graph", () => {
   const target = { graph_id: "source-board:a#1", source_id: "a#1", source_version_id: "v+1" };

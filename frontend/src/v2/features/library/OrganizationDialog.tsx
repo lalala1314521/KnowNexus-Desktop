@@ -17,6 +17,7 @@ export type OrganizationDialogProps = {
 
 type OrgTab = "pending" | "history";
 const MAX_SELECT = 20;
+const PAGE_SIZE = 40;
 const KIND_META: Record<OrganizationItem["kind"], { label: string; variant: BadgeVariant }> = {
   title: { label: "标题清理", variant: "brand" },
   space: { label: "专题归类", variant: "warm" },
@@ -62,15 +63,29 @@ export function OrganizationDialog({
   const [expandedBatchId, setExpandedBatchId] = useState<string | null>(null);
   const [undoConfirmId, setUndoConfirmId] = useState<string | null>(null);
 
-  const itemsKey = useMemo(
-    () => items.map((i) => `${i.id}\0${i.kind}\0${i.actionable ? 1 : 0}\0${i.label}\0${i.subject}\0${i.before}\0${i.after}\0${i.reason}`).join("\n"),
-    [items],
-  );
+  const [pendingPage, setPendingPage] = useState(0);
+  const [historyPage, setHistoryPage] = useState(0);
+  const total = tab === "pending" ? items.length : history.length;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const page = Math.min(pages - 1, tab === "pending" ? pendingPage : historyPage);
+  const start = page * PAGE_SIZE;
+  const turnPage = (next: number) => {
+    setUndoConfirmId(null);
+    setExpandedBatchId(null);
+    if (tab === "pending") setPendingPage(next);
+    else setHistoryPage(next);
+  };
 
   useEffect(() => {
     if (!open) { setTab("pending"); setSelectedIds([]); setReviewingApply(false); setExpandedBatchId(null); setUndoConfirmId(null); }
   }, [open]);
-  useEffect(() => { setSelectedIds([]); setReviewingApply(false); }, [itemsKey, loading]);
+  // A scan replaces the array. Do not serialize every title and excerpt on each update.
+  useEffect(() => {
+    setSelectedIds([]);
+    setReviewingApply(false);
+    setPendingPage(0);
+  }, [items, loading, open]);
+  useEffect(() => { setHistoryPage(0); }, [loading, open]);
   useEffect(() => {
     if (undoConfirmId && !history.some((b) => b.id === undoConfirmId && b.undone_at === null)) setUndoConfirmId(null);
   }, [history, undoConfirmId]);
@@ -138,8 +153,8 @@ export function OrganizationDialog({
             ) : loading || items.length === 0 ? (
               renderEmpty("正在本地检查整理建议…", "暂无待处理整理建议，可点击「检查更新」重新扫描。")
             ) : (
-              <ul className="max-h-80 overflow-y-auto space-y-2 pr-0.5">
-                {items.map((item) => {
+              <ul key={`items-${page}`} className="max-h-80 overflow-y-auto space-y-2 pr-0.5">
+                {items.slice(start, start + PAGE_SIZE).map((item) => {
                   const checked = item.actionable && selectedSet.has(item.id);
                   return (
                     <li key={item.id} className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3 space-y-2">
@@ -178,8 +193,8 @@ export function OrganizationDialog({
           ) : loading || history.length === 0 ? (
             renderEmpty("正在加载整理记录…", "暂无整理记录。")
           ) : (
-            <ul className="max-h-80 overflow-y-auto space-y-2 pr-0.5">
-              {history.map((batch) => {
+            <ul key={`history-${page}`} className="max-h-80 overflow-y-auto space-y-2 pr-0.5">
+              {history.slice(start, start + PAGE_SIZE).map((batch) => {
                 const isUndone = batch.undone_at !== null;
                 const expanded = expandedBatchId === batch.id;
                 const confirming = !isUndone && undoConfirmId === batch.id;
@@ -221,6 +236,14 @@ export function OrganizationDialog({
                 );
               })}
             </ul>
+          )}
+
+          {!loading && !inPreview && pages > 1 && (
+            <nav aria-label="整理分页" className="flex items-center justify-center gap-3 text-xs">
+              <Button size="sm" variant="ghost" disabled={busy || page === 0} onClick={() => turnPage(page - 1)}>上一页</Button>
+              <span aria-live="polite" className="tabular-nums">{page + 1} / {pages}</span>
+              <Button size="sm" variant="ghost" disabled={busy || page + 1 >= pages} onClick={() => turnPage(page + 1)}>下一页</Button>
+            </nav>
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-default)]">
