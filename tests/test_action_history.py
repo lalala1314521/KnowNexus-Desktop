@@ -45,6 +45,39 @@ class HistoryTests(ProposalFixture):
             if workspace_fts_available(conn):
                 self.assertEqual(conn.execute("SELECT count(*) FROM workspace_search_fts").fetchone()[0], 0)
 
+    def test_removing_center_card_does_not_release_active_receipt(self):
+        board = self.execute(BOARD)["record"]["payload"]
+        board["pinnedNotes"].pop(0)
+        board["customEdges"].clear()
+        repo.upsert_board_overlay("g", board)
+        init_db()
+        path, ticket, _ = self.preview(dict(BOARD, expected_version=2))
+        self.post(path + "/confirm", dict(ticket, confirmed=True), 409)
+        self.assertEqual(repo.get_board_overlay("g")["payload"], board)
+        self.assertEqual(len(self.history()), 1)
+
+    def test_workspace_snapshot_cannot_mix_revisions_across_confirm_and_undo(self):
+        read_spaces = repo.list_spaces
+        operations = []
+
+        def read_then_change(**kwargs):
+            spaces = read_spaces(**kwargs)
+            if operations:
+                self.undo(operations[0])
+            else:
+                operations.append(self.execute()["operation"])
+            return spaces
+
+        before = repo.get_workspace_snapshot()
+        with patch.object(repo, "list_spaces", side_effect=read_then_change):
+            self.assertEqual(repo.get_workspace_snapshot(), before)
+        committed = repo.get_workspace_snapshot()
+        self.assertTrue(committed["standalone_notes"])
+        self.assertTrue(committed["board_overlays"]["g"]["payload"]["pinnedNotes"])
+        with patch.object(repo, "list_spaces", side_effect=read_then_change):
+            self.assertEqual(repo.get_workspace_snapshot(), committed)
+        self.assertFalse(repo.get_workspace_snapshot()["standalone_notes"])
+
     def test_preview_freezes_destination_and_cancel_never_writes(self):
         path, ticket, preview = self.preview(BUNDLE)
         self.assertIn("专题一", preview["destination"])

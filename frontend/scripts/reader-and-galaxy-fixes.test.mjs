@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import Graph from "graphology";
+import { actionBoardHref } from "../src/v2/lib/navigation.ts";
+import { refreshGalaxyViews } from "../src/v2/lib/galaxySync.ts";
 import { canApplyMerge, evidenceLocator, reviewActions, reviewStatus } from "../src/v2/features/galaxy/curationRules.ts";
 import { sourceLocatorHref } from "../src/v2/features/search/searchUtils.ts";
 import {
@@ -11,6 +13,27 @@ import {
 import {
   citationDocument, citationView, comparisonItems, matchingPosition, originHref, readTarget, readerHref, withReaderTarget,
 } from "../src/v2/lib/readerViews.ts";
+
+test("action history returns to the recorded board without selecting a newer graph", () => {
+  const target = { graph_id: "source-board:a#1", source_id: "a#1", source_version_id: "v+1" };
+  const url = new URL(actionBoardHref(target), "https://local.invalid");
+  assert.equal(decodeURIComponent(url.pathname), "/sources/a#1");
+  assert.equal(url.searchParams.get("board_id"), target.graph_id);
+  assert.equal(url.searchParams.get("version_id"), target.source_version_id);
+  assert.equal(actionBoardHref({ ...target, source_id: "unrelated" }), null);
+  assert.equal(actionBoardHref({ ...target, source_version_id: null }), null);
+  assert.equal(actionBoardHref({ ...target, graph_id: null }), null);
+  assert.equal(actionBoardHref({ ...target, graph_id: "g#2" }), "/knowledge?graph=g%232");
+});
+
+test("galaxy changes invalidate the snapshot and derived views without reading expired token queries", async () => {
+  const keys = [];
+  await refreshGalaxyViews({ invalidateQueries: async ({ queryKey }) => keys.push(queryKey[0]) });
+  for (const key of ["galaxy", "graph", "graphs", "conceptDetail", "conceptReviews", "askScopePreview"]) {
+    assert.equal(keys.filter((k) => k === key).length, 1);
+  }
+  assert.ok(!keys.includes("mergePreview") && !keys.includes("galaxyEvidence"));
+});
 
 test("comparison binds each side's version, chunk, zero offset and Unicode snippet through a complete swap", () => {
   const left = { sourceId: "左#1", versionId: "v+1", locator: { chunkId: "a&b", start: 0, end: 3, snippet: "甲🪐乙" } };

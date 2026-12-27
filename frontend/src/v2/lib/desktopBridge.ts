@@ -116,7 +116,7 @@ export type SidecarStatus = {
   updatedAt: number;
 };
 
-export type SyncDomain = "notes" | "boards" | "spaces" | "layouts" | "ask" | "sources" | "all";
+export type SyncDomain = "notes" | "boards" | "spaces" | "layouts" | "ask" | "sources" | "galaxy" | "actions" | "all";
 
 export type SidecarConnectionInfo = {
   apiBaseUrl: string;

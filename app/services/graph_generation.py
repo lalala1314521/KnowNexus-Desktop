@@ -305,7 +305,7 @@ def _generate_single_shot(content: str, output_format: str, llm, directives: str
         except (ValueError, RecursionError):
             # Older providers sometimes wrap a complete contract in section markers.
             # Read only its evidence-bound data. Never accept generated views or edges.
-            return _extract_knowledge_contract(text) if "【知识合同】" in text else {}
+            return _extract_knowledge_contract(text) if "【知识合同】" in text else None
 
     result = sourced_outline.generate(
         content, [{"text": content, "char_start": 0}], directives, model_budget(llm), read, single=True,
@@ -1071,6 +1071,10 @@ def _generate_graph_fields_impl(
     if result.get("error"):
         return result
     report = result["long_text_report"]
+    recovery = report.get("extraction_recovery") or {}
+    if report.get("incomplete_chunks") and report["incomplete_chunks"] == recovery.get("truncated"):
+        # An extract-only preview can diagnose the cut, but has no complete model reading.
+        return {"error": "模型输出已截断，未保存脉络，请提高输出上限或分段重试。", "long_text_report": report}
     if report.get("incomplete_chunks") or report.get("incomplete_chapters"):
         return {"error": "部分正文未能提取有效概念，未保存脉络，请重试。", "long_text_report": report}
     contract = result.get("knowledge_contract") or {}

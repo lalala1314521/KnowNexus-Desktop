@@ -231,7 +231,7 @@ def list_concept_link_source_evidence(
             conn.execute("BEGIN")
         link = conn.execute(
             """SELECT from_concept, to_concept, relation_type, relation_id, directed
-               FROM galaxy_projected_links WHERE id = ?""",
+               FROM galaxy_projected_links WHERE id = ? AND status IS NOT 'rejected'""",
             (link_id,),
         ).fetchone()
         if not link:

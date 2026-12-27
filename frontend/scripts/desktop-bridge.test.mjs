@@ -369,6 +369,84 @@ test("P4-C: an older document annotation response cannot revive an annotation af
   });
 });
 
+test("confirmed annotations fence only their own document while another read is in flight", async () => {
+  await withMockBrowserGlobals(async () => {
+    const reads = new Map();
+    const annotation = (sourceId, id) => ({
+      id, source_id: sourceId, source_version_id: "version",
+      quote: "原文", note: "", color: "amber", created_at: "2026-12-17", updated_at: "2026-12-17",
+    });
+    globalThis.__annotationDocumentRaceApi = {
+      sourceAnnotations: (id) => new Promise((resolve) => { reads.set(id, resolve); }),
+    };
+    try {
+      const { useAnnotationStore } = await loadTsModule("frontend/src/v2/stores/annotationStore.ts", {
+        "../../api": "export const api = globalThis.__annotationDocumentRaceApi;",
+        "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+        "../lib/flushRegistry": "export function registerPendingFlush() {}",
+        "./uiStore": "export function reportWriteFailure() {}",
+      });
+      const get = useAnnotationStore.getState;
+      const oldA = get().loadFromServer("a", "version");
+      const unrelatedB = get().loadFromServer("b", "version");
+      get().acceptAnnotation(annotation("a", "old"));
+      get().removeConfirmedAnnotation("a", "version", "old");
+      get().acceptAnnotation(annotation("a", "new"));
+
+      reads.get("b")([annotation("b", "visible")]);
+      await unrelatedB;
+      reads.get("a")([annotation("a", "old")]);
+      await oldA;
+      assert.deepEqual(get().byDoc["b:version"]?.map(({ id }) => id), ["visible"]);
+      assert.deepEqual(get().byDoc["a:version"]?.map(({ id }) => id), ["new"]);
+    } finally {
+      delete globalThis.__annotationDocumentRaceApi;
+    }
+  });
+});
+
+test("an older annotation snapshot preserves newer document reads and confirmed removals", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
+    const annotation = (sourceId, id) => ({
+      id, source_id: sourceId, source_version_id: "version",
+      quote: "原文", note: "", color: "amber", created_at: "2026-12-17", updated_at: "2026-12-17",
+    });
+    let finishSnapshot;
+    globalThis.__annotationSnapshotRaceApi = {
+      listAllAnnotations: () => new Promise((resolve) => { finishSnapshot = resolve; }),
+      sourceAnnotations: async () => [annotation("b", "fresh")],
+    };
+    try {
+      const { useAnnotationStore } = await loadTsModule("frontend/src/v2/stores/annotationStore.ts", {
+        "../../api": "export const api = globalThis.__annotationSnapshotRaceApi;",
+        "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+        "../lib/flushRegistry": "export function registerPendingFlush() {}",
+        "./uiStore": "export function reportWriteFailure() {}",
+      });
+      const get = useAnnotationStore.getState;
+      const oldSnapshot = get().hydrateAllFromServer();
+      await get().loadFromServer("b", "version");
+      finishSnapshot([annotation("a", "snapshot"), annotation("b", "stale")]);
+      await oldSnapshot;
+
+      const expectedIds = { "a:version": ["snapshot"], "b:version": ["fresh"] };
+      const ids = (byDoc) => Object.fromEntries(
+        Object.entries(byDoc).map(([key, items]) => [key, items.map(({ id }) => id)]),
+      );
+      assert.deepEqual(ids(get().byDoc), expectedIds);
+
+      const snapshotBeforeRemoval = get().hydrateAllFromServer();
+      get().removeConfirmedAnnotation("c", "version", "removed");
+      finishSnapshot([annotation("a", "snapshot"), annotation("b", "fresh"), annotation("c", "removed")]);
+      await snapshotBeforeRemoval;
+      assert.deepEqual(ids(get().byDoc), expectedIds);
+      assert.deepEqual(ids(JSON.parse(storage.getItem("nexus-v2-doc-annotations"))), expectedIds);
+    } finally {
+      delete globalThis.__annotationSnapshotRaceApi;
+    }
+  });
+});
+
 test("Audit #9 & #24: islandStore normalizes zIndex into [30..34] and defers localStorage writes during drag", async () => {
   await withMockBrowserGlobals(async ({ storage }) => {
     const mod = await loadTsModule("frontend/src/v2/stores/islandStore.ts", {
@@ -457,7 +535,7 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
 
     const hydratorMod = await loadTsModule("frontend/src/v2/lib/workspaceHydrator.ts", {
       "../../api": "export const api = { workspaceSnapshot: async () => globalThis.__workspaceSnap };",
-      "./desktopBridge": "export const desktopBridge = { window: { onStateSync: (cb) => { globalThis.__sendWorkspaceSync = cb; return () => {}; } } };",
+      "./desktopBridge": "export const desktopBridge = { window: { emitStateSync: (domain, entityId) => { globalThis.__localUndo = { domain, entityId }; }, onStateSync: (cb) => { globalThis.__sendWorkspaceSync = cb; return () => {}; } } };",
       "../stores/annotationStore": "export const useAnnotationStore = { getState: () => ({ hydrateAllFromServer: async () => {} }) };",
       "../stores/askSessionStore":
         "export const normalizeReasoningEffort = (x) => x; export const sanitizeAskTurns = (x) => x || []; export const sessionDisplayTitle = () => ''; export const useAskSessionStore = { getState: () => ({ sessions: {}, hydrateFromWorkspace: () => {} }) };",
@@ -501,10 +579,15 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
       assert.equal(first.has("receipt-1"), true);
       assert.equal(first.has("receipt-2"), false);
       assert.equal(second.has("receipt-2"), true);
+      hydratorMod.announceActionUndo("local");
+      assert.deepEqual(globalThis.__localUndo, { domain: "notes", entityId: "action:local" });
+      assert.equal(first.has("local"), false);
+      assert.equal(second.has("local"), true);
       assert.equal(second.has("unrelated"), false);
       second.close();
       assert.equal(await hydratorMod.refreshWorkspaceFromBackend("spaces"), populatedSnap);
     } finally {
+      delete globalThis.__localUndo;
       delete globalThis.__sendWorkspaceSync;
       delete globalThis.__workspaceSnap;
     }
@@ -619,6 +702,18 @@ test("Audit #10: notesExtensionStore protects dirty edits and only recreates mis
     assert.equal(createCalls, beforeMissingConfirmed, "a missing confirmed note must never trigger POST recovery");
 
     store.getState().setStandaloneNoteDirty(confirmed.id, true);
+    const dirtyConfirmed = () => store.getState().standaloneNotes.find((n) => n.id === confirmed.id);
+    const remoteConfirmed = { ...dirtyConfirmed(), body: "服务端旧正文" };
+    const otherNotes = store.getState().standaloneNotes.filter((n) => n.id !== confirmed.id);
+    for (const sourceId of ["linked", undefined]) {
+      store.getState().hydrateFromWorkspace({
+        extensionsById: {},
+        standaloneNotes: [...otherNotes, { ...remoteConfirmed, sourceId }],
+        links: [],
+      });
+      assert.equal(dirtyConfirmed()?.sourceId, sourceId);
+      assert.equal(dirtyConfirmed()?.body, "本地修改");
+    }
     store.getState().removeConfirmedNote(confirmed.id);
     const other = store.getState().standaloneNotes.find((n) => n.id === created.id);
     store.getState().hydrateFromWorkspace({ extensionsById: {}, standaloneNotes: [other], links: [] });
@@ -687,7 +782,7 @@ test("P4-D: inbox sends only opaque proposal IDs and explicit confirmations", as
       assert.equal(init.method, "POST");
       assert.match(url, /\/api\/v1\/ai\/actions\/organization\//);
       calls.push([url.split("/").at(-1), JSON.parse(init.body)]);
-      return { ok: true, status: 200, json: async () => ({ ok: true, data: { id: "batch" } }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { id: url.endsWith("/dismiss") ? "ignore" : "batch" } }) };
     };
     const { api } = await loadTsModule("frontend/src/api.ts");
     await api.organizationScan(new AbortController().signal);
@@ -699,6 +794,105 @@ test("P4-D: inbox sends only opaque proposal IDs and explicit confirmations", as
       ["apply", { ids: ["one", "two"], confirmed: true }],
       ["undo", { id: "batch", confirmed: true }],
     ]);
+  });
+});
+
+function loadHistoryHook() {
+  return loadTsModule("frontend/src/v2/features/workspace/useActionHistory.ts", {
+    react: `export const useLayoutEffect = () => {}, useRef = current => ({ current }),
+      useState = x => [Array.isArray(x) ? globalThis.__undoCase.items : x, () => {}];`,
+    "../../../api": `export const api = {
+      undoAction: () => globalThis.__undoCase.api.undoAction(),
+      actionHistory: () => globalThis.__undoCase.api.actionHistory(),
+    }; export class ApiHttpError extends Error {}`,
+    "../../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync: (...args) => globalThis.__undoCase.broadcast?.(...args) } };",
+    "../../lib/workspaceHydrator": `export const invalidateWorkspaceRefresh = () => {},
+      announceActionUndo = id => globalThis.__undoCase.emit(id), refreshWorkspaceFromBackend = async () => {};`,
+    "../../stores/annotationStore": "export const hasPendingAnnotationEdit = () => false, useAnnotationStore = {};",
+    "../../stores/boardStore": "export const hasPendingBoardSync = () => false, useBoardStore = {};",
+    "../../stores/notesExtensionStore": "export const hasPendingNoteEdit = () => false, useNotesExtensionStore = {};",
+    "../../stores/uiStore": "export const useUiStore = {};",
+  });
+}
+
+test("an early empty history cannot consume an unverified write's refresh", async () => {
+  let items = [];
+  const events = [];
+  globalThis.__undoCase = { items, api: { actionHistory: async () => items },
+    broadcast: (domain) => events.push(domain) };
+  try {
+    const { useActionHistory } = await loadHistoryHook();
+    const history = useActionHistory("t", () => {}, () => {});
+    const pending = { action: "create_cards", turn_id: "turn", thread_id: "t",
+      graph_id: "g", source_id: "doc", source_version_id: "v1" };
+    history.checkAfterWrite(pending);
+    events.length = 0;
+    await history.show();
+    items = [{ ...pending, id: "other", graph_id: "g2", undone_at: null }];
+    await history.show();
+    assert.deepEqual(events, []);
+    items = [{ ...pending, id: "committed", undone_at: null }];
+    const other = useActionHistory("another-thread", () => {}, () => {});
+    await other.show();
+    assert.deepEqual(events, []);
+    const remounted = useActionHistory("t", () => {}, () => {});
+    await remounted.show();
+    await remounted.show();
+    assert.deepEqual(events, ["boards", "actions"]);
+  } finally {
+    delete globalThis.__undoCase;
+  }
+});
+
+test("lost undo response fences a delayed confirm only when history verifies that same receipt", async () => {
+  const action = { id: "one", action: "save_note", note_id: "n", turn_id: "turn", undone_at: null };
+  for (const committed of [false, true]) {
+    const calls = [];
+    globalThis.__undoCase = {
+      items: [action],
+      emit: (id) => calls.push(id),
+      api: {
+        undoAction: async () => { calls.push("post"); throw new TypeError("disconnected"); },
+        actionHistory: async () => [
+          { ...action, id: "other", undone_at: 123 },
+          { ...action, undone_at: committed ? 123 : null },
+        ],
+      },
+    };
+    try {
+      const { useActionHistory } = await loadHistoryHook();
+      const history = useActionHistory("thread", (op) => calls.push("confirmed:" + op.id), () => {});
+      await history.dialog.onUndo("one");
+      assert.deepEqual(calls, committed ? ["post", "one", "confirmed:one"] : ["post"]);
+    } finally {
+      delete globalThis.__undoCase;
+    }
+  }
+});
+
+test("action writes require receipts and never replay an ambiguous commit", async () => {
+  await withMockBrowserGlobals(async () => {
+    const { api, ApiHttpError, MutationOutcomeUnknownError } = await loadTsModule("frontend/src/api.ts");
+    let posts = 0;
+    const responses = [
+      () => { throw new TypeError("disconnected"); },
+      () => ({ ok: true, json: async () => { throw new SyntaxError("cut"); } }),
+      () => ({ ok: true, json: async () => ({ ok: true, data: {} }) }),
+      () => ({ ok: true, json: async () => ({ ok: true, data: { operation: { id: "other" } } }) }),
+      () => ({ ok: true, json: async () => ({ ok: true, data: { id: "wrong" } }) }),
+      () => ({ ok: false, status: 409, json: async () => ({ ok: false, error: "conflict" }) }),
+    ];
+    globalThis.fetch = async (_, init) => {
+      assert.equal(init.method, "POST");
+      return responses[posts++]();
+    };
+    await assert.rejects(api.confirmAction("p", "t", "auth"), MutationOutcomeUnknownError);
+    await assert.rejects(api.organizationApply(["id"]), MutationOutcomeUnknownError);
+    await assert.rejects(api.organizationDismiss("id"), MutationOutcomeUnknownError);
+    await assert.rejects(api.undoAction("op", "t"), MutationOutcomeUnknownError);
+    await assert.rejects(api.organizationUndo("batch"), MutationOutcomeUnknownError);
+    await assert.rejects(api.undoAction("op", "t"), (e) => e instanceof ApiHttpError && e.status === 409);
+    assert.equal(posts, responses.length);
   });
 });
 

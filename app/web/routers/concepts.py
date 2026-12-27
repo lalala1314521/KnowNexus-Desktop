@@ -122,9 +122,9 @@ def undo_merge_concepts(merge_id: str):
 
 @router.get("/concepts/{concept_id}")
 def get_concept(concept_id: str):
-    from app.services.galaxy_snapshot import exploration_snapshot
+    from app.services.galaxy_snapshot import concept_detail_snapshot
 
-    with exploration_snapshot(concept_id) as (conn, links, truncated):
+    with concept_detail_snapshot(concept_id) as (conn, concept_id, links, truncated):
         concept = repository.get_concept(concept_id, conn=conn, current_only=True)
         if not concept:
             # A historical deep link may still resolve the identity, without

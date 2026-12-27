@@ -133,6 +133,13 @@ export function hasPendingAnnotationEdit(sourceId: string, versionId: string, id
 
 export const useAnnotationStore = create<AnnotationState>((set, get) => {
   let revision = 0;
+  let latestHydration = 0;
+  const documentRevisions = new Map<string, number>();
+  const activeDocumentLoads = new Map<string, number>();
+
+  const changedSince = (key: string, startedAt: number) =>
+    (documentRevisions.get(key) ?? 0) > startedAt;
+
   const flushNoteEdit = async (
     sourceId: string,
     versionId: string,
@@ -305,9 +312,9 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
   return {
   byDoc: typeof window !== "undefined" ? loadAll() : {},
   acceptAnnotation: (saved) => {
-    revision++;
     const item = fromServer(saved);
     const key = docKey(item.sourceId, item.versionId);
+    documentRevisions.set(key, ++revision);
     const { byDoc } = get();
     const next = { ...byDoc, [key]: [item, ...(byDoc[key] ?? []).filter((x) => x.id !== item.id)] };
     saveAll(next);
@@ -319,13 +326,19 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
   loadFromServer: async (sourceId, versionId) => {
     if (!sourceId || !versionId) return;
     const key = docKey(sourceId, versionId);
+    const startedAt = ++revision;
+    activeDocumentLoads.set(key, startedAt);
     set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: true } }));
     try {
-      const before = revision;
       const remote = await api.sourceAnnotations(sourceId, versionId);
-      if (before !== revision) return;
+      if (
+        activeDocumentLoads.get(key) !== startedAt ||
+        latestHydration > startedAt ||
+        changedSince(key, startedAt)
+      ) return;
       if (!Array.isArray(remote)) return;
       const mapped = remote.map(fromServer);
+      documentRevisions.set(key, startedAt);
       set((state) => {
         const existingList = state.byDoc[key] ?? [];
         const existingById = new Map(existingList.map((item) => [item.id, item]));
@@ -356,16 +369,20 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     } catch (err) {
       console.warn("[KnowNexus][annotations] loadFromServer failed", { sourceId, versionId, err });
     } finally {
-      set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: false } }));
+      if (activeDocumentLoads.get(key) === startedAt) {
+        activeDocumentLoads.delete(key);
+        set((s) => ({ syncingDocs: { ...s.syncingDocs, [key]: false } }));
+      }
     }
   },
 
   hydrateAllFromServer: async () => {
+    // A full refresh fences older document requests, including documents absent from its reply.
+    const startedAt = ++revision;
+    latestHydration = startedAt;
     try {
-      // 全量快照涵盖所有文档，撤销前发出的旧请求不得在此后回填。
-      const before = ++revision;
       const remote = await api.listAllAnnotations();
-      if (before !== revision) return;
+      if (latestHydration !== startedAt) return;
       if (!Array.isArray(remote)) return;
       const mapped = remote.map(fromServer);
       set((state) => {
@@ -374,6 +391,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
 
         for (const item of mapped) {
           const key = docKey(item.sourceId, item.versionId);
+          if (changedSince(key, startedAt)) continue;
           const existingList = state.byDoc[key] ?? [];
           const local = existingList.find((x) => x.id === item.id);
           const timerKey = `${key}:${item.id}`;
@@ -388,8 +406,12 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
           (grouped[key] ??= []).push(protectedItem);
         }
 
-        // Preserve unsynced optimistic local drafts (hl-*) across all documents.
+        // Keep newer document results and unsynced drafts while applying the rest of the snapshot.
         for (const [key, existingList] of Object.entries(state.byDoc)) {
+          if (changedSince(key, startedAt)) {
+            grouped[key] = existingList;
+            continue;
+          }
           const drafts = existingList.filter(
             (item) => (item.synced === false || item.id.startsWith("hl-")) && !remoteIds.has(item.id),
           );
@@ -556,8 +578,8 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
   },
 
   removeConfirmedAnnotation: (sourceId, versionId, id) => {
-    revision++;
     const key = docKey(sourceId, versionId);
+    documentRevisions.set(key, ++revision);
     const timerKey = `${key}:${id}`;
     pendingNoteEdits.delete(timerKey);
     pendingColorEdits.delete(timerKey);

@@ -107,9 +107,9 @@ def _record_id(intent: Action) -> str:
     return prefix + hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:24]
 
 
-def _target(conn: sqlite3.Connection, intent: Action) -> Target:
+def _target(conn: sqlite3.Connection, intent: Action, *, confirming: bool = False) -> Target:
     key = _record_id(intent)
-    generation = action_history.generation(conn, key)
+    generation = action_history.generation(conn, key, confirming=confirming)
     object_id = key if not generation else f"{key}-{generation}"
     return replace(_inspect(conn, intent, object_id), object_id=object_id)
 
@@ -347,7 +347,7 @@ def confirm(key: str, thread_id: str, token: str, *, confirmed: bool) -> dict:
     with write_transaction() as conn:
         if item.deadline <= time.monotonic() or permission(intent.action) != Level.CONFIRM:
             raise ActionConflict("授权已失效，请重新预览。")
-        if _target(conn, intent) != item.target:
+        if _target(conn, intent, confirming=True) != item.target:
             raise ActionConflict("操作目标已变化，请重新预览。")
         record, effects, summary = _apply(conn, intent, item.target)
         title, _ = _describe(intent, item.target)

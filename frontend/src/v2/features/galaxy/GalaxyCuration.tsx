@@ -7,6 +7,8 @@ import type {
   Concept, GalaxyMergeRecord, GalaxyReviewLink, GalaxyReviewStatus, GalaxySnapshotConcept,
 } from "../../../types";
 import { relationTypeLabel } from "../../lib/format";
+import { desktopBridge } from "../../lib/desktopBridge";
+import { refreshGalaxyViews } from "../../lib/galaxySync";
 import { CompactSelect } from "../../components/ui/Select";
 import { sourceLocatorHref } from "../search/searchUtils";
 import { useDebouncedValue } from "../search/useSearchQuery";
@@ -282,13 +284,6 @@ export function GalaxyCuration({ concept, snapshot }: Scope) {
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
 
-  async function refresh() {
-    const keys = ["galaxy", "conceptDetail", "graphs", "graph", "conceptReviews", "conceptReviewDetail",
-      "libraryOverview", "weeklyReport", "achievements", "askScopePreview"];
-    await Promise.all(keys.map((key) =>
-      client.invalidateQueries({ queryKey: [key] }, { throwOnError: true })));
-  }
-
   async function run(write?: () => Promise<void>, success = "", showHistory = false) {
     if (lock.current) return;
     lock.current = true;
@@ -312,7 +307,8 @@ export function GalaxyCuration({ concept, snapshot }: Scope) {
           setFailure("提交结果未能确认，请核对刷新后的关系或合并记录，避免重复操作。");
         }
       }
-      await refresh();
+      if (write) desktopBridge.window.emitStateSync("galaxy");
+      await refreshGalaxyViews(client);
     } catch {
       setFailure("未能刷新全部资料，请刷新星图后核对当前状态。");
     } finally {

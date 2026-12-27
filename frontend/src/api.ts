@@ -421,25 +421,36 @@ type OrganizationScan = {
   more: boolean;
 };
 
+// A lost write response must never cause a second POST. Keep known rejections
+// distinct from a commit whose receipt can only be checked by reading history.
+async function actionWrite<T extends { id: string } | { operation: ActionOperation }>(
+  path: string, body: object, receipt: "id" | "operation", expectedId?: string,
+): Promise<T> {
+  try {
+    const result = await request<T>(path, { method: "POST", body: JSON.stringify(body) });
+    const id = receipt === "operation"
+      ? result && "operation" in result && result.operation?.id
+      : result && "id" in result && result.id;
+    if (typeof id === "string" && id && (!expectedId || expectedId === id)) return result;
+  } catch (error) {
+    if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500) throw error;
+  }
+  throw new MutationOutcomeUnknownError("操作结果未确认，请核对记录，勿重复提交。");
+}
+
 export const api = {
   organizationScan: (signal: AbortSignal) =>
     request<OrganizationScan>("/ai/actions/organization/scan", { method: "POST", body: "{}", signal }),
   organizationApply: (ids: string[]) =>
-    request<OrganizationBatch>("/ai/actions/organization/apply", {
-      method: "POST", body: JSON.stringify({ ids, confirmed: true }),
-    }),
+    actionWrite<OrganizationBatch>("/ai/actions/organization/apply", { ids, confirmed: true }, "id"),
   organizationDismiss: (id: string) =>
-    request<{ id: string }>("/ai/actions/organization/dismiss", { method: "POST", body: JSON.stringify({ id }) }),
+    actionWrite<{ id: string }>("/ai/actions/organization/dismiss", { id }, "id", id),
   organizationUndo: (id: string) =>
-    request<OrganizationBatch>("/ai/actions/organization/undo", {
-      method: "POST", body: JSON.stringify({ id, confirmed: true }),
-    }),
+    actionWrite<OrganizationBatch>("/ai/actions/organization/undo", { id, confirmed: true }, "id", id),
   actionHistory: (threadId: string) =>
     request<ActionOperation[]>(`/ai/actions/history?thread_id=${encodeURIComponent(threadId)}`),
   undoAction: (id: string, thread_id: string) =>
-    request<UndoResult>(`/ai/actions/${encodeURIComponent(id)}/undo`, {
-      method: "POST", body: JSON.stringify({ thread_id, confirmed: true }),
-    }),
+    actionWrite<UndoResult>(`/ai/actions/${encodeURIComponent(id)}/undo`, { thread_id, confirmed: true }, "operation", id),
   previewAction: (intent: ActionIntent) =>
     request<ActionPreview>("/ai/actions/preview", { method: "POST", body: JSON.stringify(intent) }),
   cancelAction: (id: string, thread_id: string, token: string) =>
@@ -447,9 +458,7 @@ export const api = {
       method: "POST", body: JSON.stringify({ thread_id, token }),
     }),
   confirmAction: (id: string, thread_id: string, token: string) =>
-    request<ActionResult>(`/ai/actions/${encodeURIComponent(id)}/confirm`, {
-      method: "POST", body: JSON.stringify({ thread_id, token, confirmed: true }),
-    }),
+    actionWrite<ActionResult>(`/ai/actions/${encodeURIComponent(id)}/confirm`, { thread_id, token, confirmed: true }, "operation"),
   conceptAlignmentReviews: (options: { limit?: number; afterId?: string; graphId?: string; state?: ConceptAlignmentReviewState } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     query.set("limit", String(Math.max(1, Math.min(50, options.limit ?? 50))));

@@ -440,6 +440,7 @@ export type Domain = { id: string; name: string; color?: string; concept_count?:
 export type GalaxyLayer = { id: string; label: string; scope: string; status: string; count?: number | null; note?: string };
 
 export type GalaxyData = {
+  merged_into?: Record<string, string>;
   concepts: Concept[];
   links: ConceptLink[];
   domains: Domain[];

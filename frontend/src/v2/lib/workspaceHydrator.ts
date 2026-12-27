@@ -38,6 +38,15 @@ let refreshSeq = 0;
 
 // 只在确认请求在途期间记住别的窗口撤销的回执，避免迟到的确认覆盖新状态。
 const pendingConfirmations = new Set<Set<string>>();
+function rememberUndo(id: string) {
+  for (const pending of pendingConfirmations) pending.add(id);
+}
+
+export function announceActionUndo(id: string) {
+  rememberUndo(id);
+  desktopBridge.window.emitStateSync("notes", "action:" + id);
+}
+
 export function watchActionUndos() {
   const undone = new Set<string>();
   pendingConfirmations.add(undone);
@@ -381,9 +390,10 @@ export async function initWorkspaceHydration(): Promise<WorkspaceSnapshot | null
 
       if (!syncUnsubscribe) {
         syncUnsubscribe = desktopBridge.window.onStateSync((ev) => {
+          if (ev.domain === "galaxy" || ev.domain === "actions") return;
           invalidateWorkspaceRefresh();
           if (ev.domain === "notes" && ev.entityId?.startsWith("action:")) {
-            for (const pending of pendingConfirmations) pending.add(ev.entityId.slice("action:".length));
+            rememberUndo(ev.entityId.slice("action:".length));
           }
           if (ev.domain === "notes" && (ev.entityId?.startsWith("action:") || ev.entityId?.startsWith("annotation:"))) {
             void import("../stores/annotationStore").then(({ useAnnotationStore }) =>

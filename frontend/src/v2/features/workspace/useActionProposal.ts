@@ -1,11 +1,12 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { api, type ActionIntent, type ActionPreview, type ActionResult } from "../../../api";
+import { api, MutationOutcomeUnknownError, type ActionIntent, type ActionPreview, type ActionResult } from "../../../api";
+import { desktopBridge } from "../../lib/desktopBridge";
 import { useAnnotationStore } from "../../stores/annotationStore";
 import { hasPendingBoardSync, useBoardStore } from "../../stores/boardStore";
 import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import { useUiStore } from "../../stores/uiStore";
 import type { ActionProposal } from "./ActionProposalDialog";
-import { invalidateWorkspaceRefresh, refreshWorkspaceFromBackend, watchActionUndos } from "../../lib/workspaceHydrator";
+import { invalidateWorkspaceRefresh, watchActionUndos } from "../../lib/workspaceHydrator";
 import { acceptActionSpace } from "./useActionHistory";
 
 type Request = {
@@ -34,10 +35,7 @@ function accept(result: ActionResult) {
   switch (result.action) {
     case "organize_answer":
       if (!useBoardStore.getState().acceptConfirmedBoard(result.record.board, true)) {
-        void refreshWorkspaceFromBackend("notes");
-        void refreshWorkspaceFromBackend("spaces");
-        void refreshWorkspaceFromBackend("boards");
-        throw new Error("白板有更新，已请求同步工作区。请在操作记录中核对结果。");
+        throw new MutationOutcomeUnknownError("白板有更新，已请求同步工作区。请在操作记录中核对结果。");
       }
       useNotesExtensionStore.getState().acceptStandaloneNote(result.record.note);
       acceptActionSpace(result.record.space);
@@ -50,13 +48,14 @@ function accept(result: ActionResult) {
       break;
     case "create_cards":
       if (!useBoardStore.getState().acceptConfirmedBoard(result.record)) {
-        throw new Error("卡片已写入，但本地白板有新改动。请核对并刷新白板，勿重复执行。");
+        throw new MutationOutcomeUnknownError("卡片已写入，但本地白板有新改动。请核对并刷新白板，勿重复执行。");
       }
   }
 }
 
 export function useActionProposal(
   contextKey: string,
+  checkAfterWrite: (intent: ActionIntent) => void,
   onSaved: (result: ActionResult, intent: ActionIntent) => void,
 ) {
   const current = useRef<Request | null>(null);
@@ -125,17 +124,22 @@ export function useActionProposal(
     try {
       checkBoard(intent);
       const result = await api.confirmAction(preview.id, intent.thread_id, preview.token);
-      if (result.action !== intent.action) throw new Error("返回的操作类型异常，请刷新核对。");
+      if (!result.record || result.action !== intent.action || result.operation.action !== intent.action
+          || result.operation.turn_id !== intent.turn_id || result.operation.undone_at !== null) {
+        throw new MutationOutcomeUnknownError("操作回执不匹配，请查看操作记录，勿重复提交。");
+      }
       if (undos.has(result.operation.id)) {
         throw new Error("该操作已在其他窗口撤销，请查看操作记录。");
       }
       accept(result);
+      desktopBridge.window.emitStateSync("actions", intent.thread_id);
       if (current.current !== request) return;
       setProposal(null);
       savedCallback.current(result, intent);
       current.current = null;
     } catch (e) {
       request.state = "failed";
+      if (e instanceof MutationOutcomeUnknownError) checkAfterWrite(intent);
       if (current.current === request) {
         setError(e instanceof Error ? e.message : "未能确认执行结果，请核对后再操作。");
       }

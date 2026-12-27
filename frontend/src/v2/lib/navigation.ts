@@ -9,6 +9,17 @@ export type BreadcrumbSegment = {
   to?: string;
 };
 
+/** Open the board saved in the receipt, even after the first graph is generated. */
+export function actionBoardHref(target: {
+  graph_id: string | null; source_id: string | null; source_version_id: string | null;
+}): string | null {
+  const { graph_id: graph, source_id: source, source_version_id: version } = target;
+  if (!graph) return null;
+  if (!graph.startsWith("source-board:")) return buildKnowledgeHref({ graph });
+  if (!source || !version || graph !== `source-board:${source}`) return null;
+  return `/sources/${encodeURIComponent(source)}?${new URLSearchParams({ version_id: version, board_id: graph })}`;
+}
+
 export type KnowledgeViewMode = "graph" | "outline";
 
 export type KnowledgeRouteQuery = {

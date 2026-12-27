@@ -633,9 +633,12 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
         ...dirtyStandaloneNoteIds.values(),
         ...pendingStandaloneSaves.keys(),
       ]);
-      const mergedNotes = data.standaloneNotes.map((srv) =>
-        protectedIds.has(srv.id) ? (localById.get(srv.id) ?? srv) : srv,
-      );
+      const mergedNotes = data.standaloneNotes.map((srv) => {
+        const local = protectedIds.has(srv.id) && localById.get(srv.id);
+        // A draft owns editable fields only. Organization may link or unlink
+        // the note in another window while its body is still being typed.
+        return local ? { ...local, sourceId: srv.sourceId } : srv;
+      });
       const serverNoteIds = new Set(data.standaloneNotes.map((n) => n.id));
       for (const localNote of current.standaloneNotes) {
         if (protectedIds.has(localNote.id) && !serverNoteIds.has(localNote.id)) {

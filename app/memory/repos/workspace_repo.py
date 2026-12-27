@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -144,9 +145,13 @@ def _vault_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def list_spaces() -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+def _reader(connection: sqlite3.Connection | None):
+    """Borrow the snapshot transaction, or own and close a standalone reader."""
+    return nullcontext(connection) if connection is not None else closing(get_connection())
+
+
+def list_spaces(*, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT id, name, icon, color, description, sort_order, created_at, updated_at
                FROM spaces
@@ -167,8 +172,6 @@ def list_spaces() -> list[dict[str, Any]]:
                 "added_at": item["added_at"],
             })
         return [_space_row_to_dict(row, grouped.get(row["id"], [])) for row in rows]
-    finally:
-        conn.close()
 
 
 def create_space(
@@ -486,9 +489,8 @@ def replace_space_items(
 # ---------------------------------------------------------------------------
 
 
-def list_standalone_notes(*, limit: int = 500) -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_standalone_notes(*, limit: int = 500, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes
@@ -498,8 +500,6 @@ def list_standalone_notes(*, limit: int = 500) -> list[dict[str, Any]]:
             (int(limit),),
         ).fetchall()
         return [_note_row_to_dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def create_standalone_note(
@@ -771,9 +771,8 @@ def trash_page(limit: int, offset: int) -> tuple[list[dict], int]:
         conn.close()
 
 
-def list_annotation_extensions() -> dict[str, dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_annotation_extensions(*, connection: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT ae.annotation_id, ae.style, ae.tags_json, ae.pinned, ae.updated_at
                FROM annotation_extensions ae
@@ -791,8 +790,6 @@ def list_annotation_extensions() -> dict[str, dict[str, Any]]:
             }
             for row in rows
         }
-    finally:
-        conn.close()
 
 
 def upsert_annotation_extension(
@@ -877,9 +874,9 @@ def list_note_links(
     *,
     entity_type: str | None = None,
     entity_id: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+    with _reader(connection) as conn:
         active_filter = """
             (from_type, from_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
             AND (to_type, to_id) NOT IN (SELECT kind, id FROM workspace_hidden_items)
@@ -901,8 +898,6 @@ def list_note_links(
                    ORDER BY created_at DESC"""
             ).fetchall()
         return [_link_row_to_dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def create_note_link(
@@ -977,17 +972,14 @@ def delete_note_link(link_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def list_board_overlays() -> dict[str, dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_board_overlays(*, connection: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT graph_id, payload_json, version, updated_at FROM board_overlays
                WHERE NOT EXISTS (SELECT 1 FROM knowledge_graphs g
                                  WHERE g.id = board_overlays.graph_id AND g.deleted_at IS NOT NULL)"""
         ).fetchall()
         return {row["graph_id"]: _board_row_to_dict(row) for row in rows}
-    finally:
-        conn.close()
 
 
 def get_board_overlay(graph_id: str) -> dict[str, Any] | None:
@@ -1058,15 +1050,12 @@ def upsert_board_overlay(
 # ---------------------------------------------------------------------------
 
 
-def list_window_layouts() -> dict[str, dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_window_layouts(*, connection: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             "SELECT layout_key, payload_json, updated_at FROM window_layouts"
         ).fetchall()
         return {row["layout_key"]: _layout_row_to_dict(row) for row in rows}
-    finally:
-        conn.close()
 
 
 def get_window_layout(layout_key: str) -> dict[str, Any] | None:
@@ -1108,17 +1097,14 @@ def upsert_window_layout(layout_key: str, payload: dict[str, Any]) -> dict[str, 
 # ---------------------------------------------------------------------------
 
 
-def list_ask_ui_sessions() -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_ask_ui_sessions(*, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT thread_id, title, scope_json, messages_json, updated_at
                FROM ask_ui_sessions
                ORDER BY updated_at DESC"""
         ).fetchall()
         return [_ask_session_row_to_dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def upsert_ask_ui_session(
@@ -1179,17 +1165,14 @@ def delete_ask_ui_session(thread_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def list_watched_vaults() -> list[dict[str, Any]]:
-    conn = get_connection()
-    try:
+def list_watched_vaults(*, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    with _reader(connection) as conn:
         rows = conn.execute(
             """SELECT id, folder_path, enabled, last_scanned_at, created_at
                FROM watched_vaults
                ORDER BY created_at DESC"""
         ).fetchall()
         return [_vault_row_to_dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def upsert_watched_vault(folder_path: str, *, enabled: bool = True) -> dict[str, Any]:
@@ -1247,16 +1230,19 @@ def delete_watched_vault(vault_id: str) -> bool:
 
 
 def get_workspace_snapshot() -> dict[str, Any]:
-    return {
-        "spaces": list_spaces(),
-        "standalone_notes": list_standalone_notes(),
-        "annotation_extensions": list_annotation_extensions(),
-        "note_links": list_note_links(),
-        "board_overlays": list_board_overlays(),
-        "window_layouts": list_window_layouts(),
-        "ask_ui_sessions": list_ask_ui_sessions(),
-        "watched_vaults": list_watched_vaults(),
-    }
+    """Read all workspace projections at one SQLite revision, including concurrent undo."""
+    with closing(get_connection()) as conn:
+        conn.execute("BEGIN")
+        return {
+            "spaces": list_spaces(connection=conn),
+            "standalone_notes": list_standalone_notes(connection=conn),
+            "annotation_extensions": list_annotation_extensions(connection=conn),
+            "note_links": list_note_links(connection=conn),
+            "board_overlays": list_board_overlays(connection=conn),
+            "window_layouts": list_window_layouts(connection=conn),
+            "ask_ui_sessions": list_ask_ui_sessions(connection=conn),
+            "watched_vaults": list_watched_vaults(connection=conn),
+        }
 
 
 def migrate_local_payload(payload: dict[str, Any]) -> dict[str, Any]:

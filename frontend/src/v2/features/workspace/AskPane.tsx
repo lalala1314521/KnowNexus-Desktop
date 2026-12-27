@@ -72,7 +72,7 @@ import { copyPlainText } from "../../lib/desktopBridge";
 import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cleanDisplayTitle, cleanPlainSummary, sourceTypeTint } from "../../lib/format";
 import { scrollIntoViewSafe } from "../../lib/motion";
-import { buildKnowledgeHref } from "../../lib/navigation";
+import { actionBoardHref, buildKnowledgeHref } from "../../lib/navigation";
 import type { NoteObjectEmbed } from "../../lib/noteSyntax";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
 import { ActionProposalDialog } from "./ActionProposalDialog";
@@ -1128,10 +1128,22 @@ export function AskPane({
     setSelectBoardFor(null);
     setOrganize(null);
   }, [actionContext]);
+  const refreshMembership = () => {
+    for (const key of ["sources", "libraryOverview", "askScopePreview"]) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+  };
   const history = useActionHistory(session.threadId, (item) => {
+    if (item.space_id) refreshMembership();
     if (item.action === "save_note") setSavedThreadTurn((id) => id === item.turn_id ? "" : id);
     if (item.action === "save_annotation") setSavedNoteIds((prev) => ({ ...prev, [item.turn_id]: false }));
     if (item.action === "create_cards") setExportedBoardIds((prev) => ({ ...prev, [item.turn_id]: false }));
+  }, (items) => {
+    if (items.some((op) => op.space_id)) refreshMembership();
+    const active = items.filter((op) => op.undone_at === null);
+    setSavedThreadTurn(active.find((op) => op.action === "save_note")?.turn_id ?? "");
+    setSavedNoteIds(Object.fromEntries(active.filter((op) => op.action === "save_annotation").map((op) => [op.turn_id, true])));
+    setExportedBoardIds(Object.fromEntries(active.filter((op) => op.action === "create_cards").map((op) => [op.turn_id, true])));
   });
   const historyButton = (
     <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" title="操作记录"
@@ -1140,7 +1152,7 @@ export function AskPane({
       <span>操作记录</span>
     </Button>
   );
-  const { propose, dialog } = useActionProposal(actionContext, (result, intent) => {
+  const { propose, dialog } = useActionProposal(actionContext, history.checkAfterWrite, (result, intent) => {
     const turnId = intent.turn_id;
     if (result.action === "save_note") {
       setSavedThreadTurn(turnId);
@@ -1150,6 +1162,7 @@ export function AskPane({
         action: { label: "打开随记", onClick: () => navigate(`/notes?id=${encodeURIComponent(result.record.id)}`) },
       });
     } else if (result.action === "organize_answer") {
+      if (result.record.space) refreshMembership();
       pushToast({
         kind: "success", title: "已保存随记和白板卡片组",
         description: "可在操作记录中整组撤销。",
@@ -1162,14 +1175,10 @@ export function AskPane({
       setExportedBoardIds((prev) => ({ ...prev, [turnId]: true }));
       const id = result.record.graph_id;
       const opened = intent.action === "create_cards" && onBoardCardsCreated?.(id, intent.source_version_id);
-      const href = intent.action === "create_cards" && id === `source-board:${intent.source_id}`
-        ? `/sources/${encodeURIComponent(intent.source_id)}?${new URLSearchParams({
-            version_id: intent.source_version_id, board_id: id,
-          })}`
-        : buildKnowledgeHref({ graph: id });
+      const href = actionBoardHref(result.operation);
       pushToast({
         kind: "success", title: "已生成白板卡片组",
-        action: opened ? undefined : {
+        action: opened || !href ? undefined : {
           label: "前往白板",
           onClick: () => navigate(href),
         },

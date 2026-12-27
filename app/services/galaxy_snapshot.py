@@ -171,6 +171,39 @@ def _exploration_links(
     return links[:limit], len(links) > limit
 
 
+def _merged_targets(conn: sqlite3.Connection) -> dict[str, str]:
+    """Only active merges with a single live target can redirect read references."""
+    # Walk backwards from live concepts. UNION terminates on cycles. A restored
+    # concept always owns its own ID. Never rewrite user text or redirect writes.
+    rows = conn.execute("""
+        WITH RECURSIVE active(old, new) AS (
+            SELECT loser_id, winner_id FROM concept_merges m
+            WHERE state = 'applied' AND NOT EXISTS (SELECT 1 FROM concepts WHERE id = m.loser_id)
+        ), resolved(old, target) AS (
+            SELECT old, new FROM active JOIN concepts ON concepts.id = active.new
+            UNION
+            SELECT active.old, resolved.target FROM active JOIN resolved ON active.new = resolved.old
+        )
+        SELECT old, min(target) FROM resolved GROUP BY old HAVING count(*) = 1
+    """)
+    return dict(rows)
+
+
+def _read_id(conn: sqlite3.Connection, requested_id: str) -> str:
+    if conn.execute("SELECT 1 FROM concepts WHERE id = ?", (requested_id,)).fetchone():
+        return requested_id
+    return _merged_targets(conn).get(requested_id, requested_id)
+
+
+@contextmanager
+def concept_detail_snapshot(requested_id: str):
+    """Resolve historical links, labels and incident edges in the same read."""
+    with _read_transaction() as conn:
+        concept_id = _read_id(conn, requested_id)
+        links, truncated = _exploration_links(conn, concept_id=concept_id)
+        yield conn, concept_id, links, truncated
+
+
 @contextmanager
 def exploration_snapshot(concept_id: str | None = None):
     """Read labels, mentions and paths at the same revision as the links."""
@@ -260,6 +293,7 @@ def legacy_galaxy(
         ]
         return {
             "concepts": concepts,
+            "merged_into": {old: live for old, live in _merged_targets(conn).items() if live in mastery},
             "links": links,
             "domains": domains,
             "mastery": mastery,
@@ -654,6 +688,7 @@ def focus_concept(
     with _read_transaction(database_path) as conn:
         snapshot = _validated_snapshot(conn, snapshot_token, _now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
+        concept_id = _read_id(conn, concept_id)
         concept = repo.fetch_concept(conn, concept_id, as_of=as_of)
         if concept is None:
             raise GalaxyResourceNotFound(f"concept not found: {concept_id}")
@@ -730,6 +765,7 @@ def find_path(
     with _read_transaction(database_path) as conn:
         snapshot = _validated_snapshot(conn, snapshot_token, _now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
+        start_id, end_id = _read_id(conn, start_id), _read_id(conn, end_id)
         start = repo.fetch_concept(conn, start_id, as_of=as_of)
         end = repo.fetch_concept(conn, end_id, as_of=as_of)
         if start is None:
@@ -793,6 +829,7 @@ def concept_detail(
     with _read_transaction(database_path) as conn:
         snapshot = _validated_snapshot(conn, snapshot_token, _now)
         as_of = datetime.fromisoformat(snapshot["as_of"])
+        concept_id = _read_id(conn, concept_id)
         concept = repo.fetch_concept(conn, concept_id, as_of=as_of)
         if concept is None:
             raise GalaxyResourceNotFound(f"concept not found: {concept_id}")
@@ -838,7 +875,7 @@ def link_source_evidence(
     with _read_transaction(database_path) as conn:
         snapshot = _validated_snapshot(conn, snapshot_token, _now)
         link = repo.fetch_link_by_id(conn, link_id)
-        if link is None:
+        if link is None or link["status"] == "rejected":
             raise GalaxyResourceNotFound(f"link not found: {link_id}")
         # The existing verifier must use this transaction so the link, source
         # version, exact chunks and snapshot all describe one SQLite view.

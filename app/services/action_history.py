@@ -49,12 +49,15 @@ def record(conn, intent, intent_key: str, title: str, destination: str, summary:
     return _public(conn.execute("SELECT * FROM ai_action_receipts WHERE id=?", (key,)).fetchone())
 
 
-def generation(conn, intent_key: str) -> int:
-    # 撤销后允许重新整理，但老票据和旧对象不能命中新一轮。
-    return conn.execute(
-        "SELECT count(*) FROM ai_action_receipts WHERE intent_key=? AND undone_at IS NOT NULL",
+def generation(conn, intent_key: str, *, confirming: bool) -> int:
+    # 卡片可能被手工移除。只有正式撤销能释放整次操作，不能只依赖中心卡的存在。
+    total, undone = conn.execute(
+        "SELECT count(*), count(undone_at) FROM ai_action_receipts WHERE intent_key=?",
         (intent_key,),
-    ).fetchone()[0]
+    ).fetchone()
+    if confirming and total != undone:
+        raise ActionConflict("此操作已执行，请在操作记录中核对。")
+    return undone
 
 
 def item_fingerprint(conn, kind: str, key: str) -> str:

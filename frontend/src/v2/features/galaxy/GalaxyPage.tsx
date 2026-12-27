@@ -284,7 +284,10 @@ export default function GalaxyPage() {
   const standaloneNotes = useNotesExtensionStore((s) => s.standaloneNotes);
   const boardsByGraph = useBoardStore((s) => s.byGraph);
 
-  const selectedId = params.get("concept");
+  const requestedId = params.get("concept");
+  const merged = useMemo(() => new Map(Object.entries(data?.merged_into ?? {})), [data?.merged_into]);
+  // Keep the original URL so undo restores the selected concept without replacing the note.
+  const selectedId = requestedId ? merged.get(requestedId) ?? requestedId : null;
   const { data: conceptDetail, isLoading: detailLoading } = useConceptDetailQuery(selectedId);
 
   const canvasRef = useRef<GalaxyCanvasHandle>(null);
@@ -364,7 +367,7 @@ export default function GalaxyPage() {
     for (const note of standaloneNotes) {
       const citedInNote = new Set<string>();
       for (const embed of extractObjectEmbeds(note.body)) {
-        if (embed.kind === "concept") citedInNote.add(embed.id);
+        if (embed.kind === "concept") citedInNote.add(merged.get(embed.id) ?? embed.id);
       }
       for (const cid of citedInNote) {
         noteCounts.set(cid, (noteCounts.get(cid) ?? 0) + 1);
@@ -382,7 +385,7 @@ export default function GalaxyPage() {
       if (hasBoardWork) curatedGraphs.add(graphId);
       for (const pinned of overlay.pinnedNotes) {
         for (const embed of extractObjectEmbeds(pinned.body)) {
-          if (embed.kind === "concept") boardCited.add(embed.id);
+          if (embed.kind === "concept") boardCited.add(merged.get(embed.id) ?? embed.id);
         }
       }
     }
@@ -391,7 +394,7 @@ export default function GalaxyPage() {
       boardCitedConceptIds: boardCited,
       curatedGraphIds: curatedGraphs,
     };
-  }, [standaloneNotes, boardsByGraph]);
+  }, [standaloneNotes, boardsByGraph, merged]);
 
   const insightTierById = useMemo<Record<string, ConceptInsightTier>>(() => {
     const tiers: Record<string, ConceptInsightTier> = {};
@@ -1717,7 +1720,7 @@ export default function GalaxyPage() {
             >
               <div className="h-11 px-4 flex items-center justify-between border-b border-[var(--border-default)] shrink-0">
                 <span className="reader-serif text-sm font-semibold text-[var(--ink-primary)]">
-                  概念详情
+                  {requestedId !== selectedId ? "概念详情 · 原引用已合并" : "概念详情"}
                 </span>
                 <SimpleTooltip label="关闭概念详情" side="left">
                   <button

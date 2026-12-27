@@ -1,17 +1,13 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import type { ActionOperation } from "../../../api";
+import { actionBoardHref } from "../../lib/navigation";
 import { AlertCircle, Loader2, RotateCcw } from "lucide-react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
 
-export type ActionHistoryItem = {
-  id: string;
-  title: string;
-  destination: string;
-  created_at: number;
-  undone_at: number | null;
-  summary: string;
-};
+export type ActionHistoryItem = ActionOperation;
 
 export type ActionHistoryDialogProps = {
   open: boolean;
@@ -37,6 +33,7 @@ export function ActionHistoryDialog({
   open, items, loading, busyId, error, onClose, onUndo,
 }: ActionHistoryDialogProps) {
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const navigate = useNavigate();
   const isBusy = Boolean(busyId);
   const errorText = error?.trim() ?? "";
 
@@ -76,6 +73,7 @@ export function ActionHistoryDialog({
             <ul className="max-h-80 overflow-y-auto space-y-2.5 pr-0.5">
               {items.map((item) => {
                 const isUndone = item.undone_at !== null;
+                const boardHref = isUndone ? null : actionBoardHref(item);
                 const isItemBusy = busyId === item.id;
                 const isConfirming = !isUndone && (confirmId === item.id || isItemBusy);
                 return (
@@ -102,6 +100,12 @@ export function ActionHistoryDialog({
                     <p className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2.5 py-2 text-[var(--ink-primary)] whitespace-pre-wrap break-words leading-relaxed">
                       {item.summary || "（无摘要）"}
                     </p>
+                    {boardHref && !isConfirming ? (
+                      <Button size="sm" variant="ghost" disabled={isBusy}
+                        onClick={() => { handleClose(); navigate(boardHref); }}>
+                        打开原白板
+                      </Button>
+                    ) : null}
                     {isConfirming ? (
                       <div className="rounded-lg border border-[var(--warn)] bg-[var(--warn-soft)] p-2.5 space-y-2">
                         <p className="text-[var(--warn)] leading-relaxed">

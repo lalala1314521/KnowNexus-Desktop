@@ -271,16 +271,23 @@ def generate(source, chunks, directives, budget, invoke, *, single=False):
         try:
             raw = invoke(prompt(body, directives))
         except OutputTruncated:
-            raw = {}
+            data = {}
             truncated.append(i)
-        ensure_job_active()
-        data = raw if isinstance(raw, dict) else {}
-        bound = align(data, body, offset)
-        if not bound:
-            if raw is None:
+        else:
+            data = raw if isinstance(raw, dict) else {}
+            # Recovery requires a recognizable attempt to cite the source.
+            # Empty/error envelopes and free text never become successful graphs.
+            items = data.get("key_points")
+            if data.get("error") or not isinstance(items, list) or not any(
+                isinstance(p, dict) and _clean(p.get("text"))
+                and any(isinstance(p.get(k), list) and p[k] for k in ("cite_ids", "evidence"))
+                for p in items
+            ):
                 failed.append(i)
                 continue
-            # A malformed or cut-off contract never contributes even a partial model claim.
+        ensure_job_active()
+        bound = align(data, body, offset)
+        if not bound:
             recovered.append(i)
             for span in frames(body)[:MAX_OUTLINE_POINTS]:
                 if not is_placeholder(span["quote"]):
@@ -316,7 +323,10 @@ def generate(source, chunks, directives, budget, invoke, *, single=False):
     output["report"] = {
         "tier": "S" if single else "M", "chunks": len(chunks), "source_chars": len(source),
         "overlap_chars": sum(len(c["text"]) for c in chunks) - len(source),
-        "token_budget": budget.report(), "incomplete_chunks": failed, "partial": bool(recovered),
+        # Preserve extractive previews, but a whole chapter without a single
+        # completed reading cannot authorize publication of its parent book.
+        "token_budget": budget.report(), "partial": bool(recovered),
+        "incomplete_chunks": truncated if len(truncated) == len(chunks) else [],
         "extraction_recovery": {"recovered": recovered, "truncated": truncated,
                                 "supplemented": len(final) - len(protected)},
         "reduction": {"groups": calls, "ordered_points": main_count},
