@@ -24,6 +24,126 @@ test("api.ts injects X-KnowNexus-Token across all fetch transports and raises Ap
   assert.doesNotMatch(apiSrc, /fetch\(`\$\{API_ROOT\}/, "No hardcoded static API_ROOT fetch calls should remain");
 });
 
+test("P5-E: retry during a delayed failed write checks fresh state before acknowledging", async () => {
+  const { createPrepareCloseHandler } = await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+  const replies = [];
+  let release;
+  let tries = 0;
+  const first = new Promise(resolve => { release = resolve; });
+  const handle = createPrepareCloseHandler(
+    async () => ++tries === 1 ? first : true,
+    async (id, ok) => { replies.push([id, ok]); return true; },
+  );
+  const a = handle({ requestId: 20 });
+  const b = handle({ requestId: 21 });
+  await new Promise(setImmediate);
+  assert.equal(tries, 1);
+  assert.equal(replies.length, 0);
+  release(false);
+  await Promise.all([a, b]);
+  assert.deepEqual(replies, [[20, false], [21, true]]);
+});
+
+test("P5-E: a failed annotation write cannot pass a second flush just because its timer is gone", async () => {
+  await withMockBrowserGlobals(async () => {
+    let allow = false;
+    let registered;
+    window.captureHandler = (fn, check) => { registered = { fn, check }; };
+    window.updateStub = async () => { if (!allow) throw new Error("disk full"); };
+    const mod = await loadTsModule("frontend/src/v2/stores/annotationStore.ts", {
+      "../../api": "export const api = { updateSourceAnnotation: () => window.updateStub() };",
+      "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+      "../lib/flushRegistry": "export function registerPendingFlush(_, fn, check) { window.captureHandler(fn, check); }",
+      "./uiStore": "export function reportWriteFailure(info) { window.retry = info.onRetry; }",
+    });
+    mod.useAnnotationStore.setState({ byDoc: { "s:v": [{ id: "a", note: "", synced: true }] } });
+    mod.useAnnotationStore.getState().updateNote("s", "v", "a", "keep");
+    await assert.rejects(registered.fn, /disk full/);
+    await registered.fn();
+    assert.equal(registered.check(), false);
+    allow = true;
+    await window.retry();
+    assert.equal(registered.check(), true);
+  });
+});
+
+test("P5-E: check for unsaved edits after concurrent flushes settle, including idle failed queues", async () => {
+  const { registerPendingFlush, flushAllPendingWrites } = await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+  let saved = false;
+  const unregister = registerPendingFlush("queue", async () => {}, () => saved);
+  assert.deepEqual(await flushAllPendingWrites(), { ok: false, failed: ["queue"] });
+  const unregisterDraft = registerPendingFlush("draft", async () => {
+    await Promise.resolve();
+    saved = true;
+  });
+  assert.equal((await flushAllPendingWrites()).ok, true);
+  unregisterDraft();
+  unregister();
+});
+
+test("P5-E: restore failure, duplicate event and a later quit each acknowledge the right request", async () => {
+  await withMockBrowserGlobals(async () => {
+    const acks = [];
+    let receive;
+    window.__TAURI__ = {
+      event: { listen: async (_, listener) => { receive = listener; return () => {}; } },
+      core: { invoke: async (name, args) => {
+        assert.equal(name, "confirm_close_ready");
+        acks.push(args);
+        return true;
+      } },
+    };
+    const { desktopBridge: { window: bridge } } = await loadTsModule("frontend/src/v2/lib/desktopBridge.ts");
+    const { createPrepareCloseHandler } = await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+    const seen = [];
+    let writes = 0;
+    const handle = createPrepareCloseHandler(async () => ++writes > 1, bridge.confirmCloseReady);
+    const stop = bridge.onPrepareClose((ev) => { seen.push(ev.reason); void handle(ev); });
+    const send = (requestId, reason) => receive({ payload: { requestId, reason, label: "main" } });
+    send(0, "close");
+    send(11, "restore");
+    send(11, "restore");
+    await new Promise(setImmediate);
+    send(12, "quit");
+    await new Promise(setImmediate);
+    stop();
+    send(13, "storage");
+    assert.deepEqual(seen, ["restore", "restore", "quit"]);
+    assert.equal(writes, 2);
+    assert.deepEqual(acks, [{ requestId: 11, ok: false }, { requestId: 12, ok: true }]);
+  });
+});
+
+test("P5-E: false, empty rejection, storage quota and outstanding writes fail closed", async () => {
+  const { writeStoredCaptureDraft } = await loadTsModule("frontend/src/v2/lib/quickCaptureSession.ts");
+  const draft = { title: "draft", body: "keep", color: "blue", spaceId: null };
+  assert.equal(writeStoredCaptureDraft(null, draft), false);
+  assert.equal(writeStoredCaptureDraft({ setItem() { throw new Error("quota"); } }, draft), false);
+  assert.equal(writeStoredCaptureDraft(createMemoryStorage(), draft), true);
+  const { createPrepareCloseHandler, flushAllPendingWrites, registerPendingFlush } =
+    await loadTsModule("frontend/src/v2/lib/flushRegistry.ts");
+  const replies = [];
+  const handle = createPrepareCloseHandler(
+    async () => (await flushAllPendingWrites(30)).ok,
+    async (id, ok) => { replies.push([id, ok]); return true; },
+  );
+  const remove = registerPendingFlush("test-false", async () => false);
+  const reject = registerPendingFlush("test-empty-rejection", () => Promise.reject());
+  const failed = await flushAllPendingWrites(100);
+  assert.deepEqual(failed.failed.sort(), ["test-empty-rejection", "test-false"]);
+  remove(); reject();
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const stop = registerPendingFlush("test-timeout", () => pending);
+  await handle({ requestId: 1 });
+  await handle({ requestId: 2 });
+  release(true);
+  await new Promise(setImmediate);
+  stop();
+  await handle({ requestId: 3 });
+  assert.deepEqual(replies, [[1, false], [2, false], [3, true]]);
+});
+
 test("desktopBridge.ts keeps single transport per runtime and Tauri v2 global IPC without npm bloat", () => {
   const bridgeSrc = read("frontend/src/v2/lib/desktopBridge.ts");
   assert.match(bridgeSrc, /export function detectDesktopRuntime\(/);

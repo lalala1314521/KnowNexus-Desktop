@@ -32,6 +32,7 @@ const noteTimers = new Map<
   string,
   { timer: ReturnType<typeof setTimeout>; sourceId: string; versionId: string; id: string }
 >();
+const pendingCreates = new Set<string>();
 const pendingNoteEdits = new Set<string>();
 const pendingColorEdits = new Set<string>();
 const idReconcilers = new Set<IdReconciler>();
@@ -204,9 +205,15 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
       serverId: string,
       patch: { note?: string; color?: HighlightColor },
     ): void => {
+      const editKey = `${key}:${serverId}`;
+      if (patch.note !== undefined) pendingNoteEdits.add(editKey);
+      if (patch.color !== undefined) pendingColorEdits.add(editKey);
       void api
         .updateSourceAnnotation(sourceId, serverId, patch)
         .then(() => {
+          const latest = (get().byDoc[key] ?? []).find((x) => x.id === serverId);
+          if (patch.note !== undefined && latest?.note === patch.note) pendingNoteEdits.delete(editKey);
+          if (patch.color !== undefined && latest?.color === patch.color) pendingColorEdits.delete(editKey);
           desktopBridge.window.emitStateSync("notes", sourceId);
         })
         .catch((err) => {
@@ -219,6 +226,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
         });
     };
 
+    pendingCreates.add(tempId);
     void api
       .createSourceAnnotation(sourceId, {
         source_version_id: versionId,
@@ -231,7 +239,8 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
         rects: current.rects ?? null,
       })
       .then((created) => {
-        if (!created?.id) return;
+        if (!created?.id) throw new Error("本地服务未返回标注 ID");
+        pendingCreates.delete(tempId);
 
         // If user deleted the optimistic draft while POST was in flight, delete the created server record cleanly.
         if (deletedDraftIds.has(tempId)) {
@@ -277,6 +286,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
         });
 
         const tempTimerKey = `${key}:${tempId}`;
+        pendingNoteEdits.delete(tempTimerKey);
         const prevTempTimer = noteTimers.get(tempTimerKey);
         if (prevTempTimer) {
           clearTimeout(prevTempTimer.timer);
@@ -581,6 +591,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     const key = docKey(sourceId, versionId);
     documentRevisions.set(key, ++revision);
     const timerKey = `${key}:${id}`;
+    pendingCreates.delete(id);
     pendingNoteEdits.delete(timerKey);
     pendingColorEdits.delete(timerKey);
     const prevTimer = noteTimers.get(timerKey);
@@ -612,7 +623,11 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
 };
 });
 
-registerPendingFlush("annotations", () => useAnnotationStore.getState().flushPendingSync());
+registerPendingFlush(
+  "annotations",
+  () => useAnnotationStore.getState().flushPendingSync(),
+  () => pendingNoteEdits.size === 0 && pendingColorEdits.size === 0 && pendingCreates.size === 0,
+);
 
 export function getAnnotationsForDoc(
   byDoc: Record<string, DocumentAnnotation[]>,

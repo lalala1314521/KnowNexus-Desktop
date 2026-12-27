@@ -43,7 +43,13 @@ const dismissBootSplash = shouldShowBootSplash
   : () => {};
 
 async function bootstrap() {
+  // The splash is already interactive while Sidecar starts. No editor exists
+  // yet, so close/quit can be acknowledged without waiting for its handshake.
+  const stopBootListener = desktopBridge.window.onPrepareClose(({ requestId, reason }) => {
+    void desktopBridge.window.confirmCloseReady(requestId, reason === "quit" || reason === "close");
+  });
   const connection = await desktopBridge.init();
+  stopBootListener();
   if (connection.apiBaseUrl || connection.authToken) {
     configureApiConnection({
       apiBaseUrl: connection.apiBaseUrl,

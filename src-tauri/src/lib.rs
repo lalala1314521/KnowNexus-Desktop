@@ -154,7 +154,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app_handle, args, _cwd| {
             let forwarded: Vec<String> = args.into_iter().skip(1).collect();
             if has_quit_flag(&forwarded) {
-                commands::quit_app(app_handle.clone());
+                window::request_app_quit_with_flush(app_handle.clone());
                 return;
             }
             window::focus_main_window(app_handle);
@@ -224,7 +224,7 @@ pub fn run() {
                                 );
                             }
                         }
-                    } else if win.label() != window::QUICK_CAPTURE_LABEL {
+                    } else {
                         let bypassed = app
                             .try_state::<Arc<window::CloseCoordinator>>()
                             .map(|coord| coord.is_bypassed(win.label()))
@@ -255,6 +255,11 @@ pub fn run() {
                 return Ok(());
             }
             let boot_started = Instant::now();
+            // Windows stores the shell preferences alongside the default database.
+            // Recover before reading settings or allowing any window-state write.
+            if let Ok(dir) = app.path().app_data_dir() {
+                sidecar::recover_pending_restore_if_needed(&dir).map_err(std::io::Error::other)?;
+            }
             app.manage(PreferencesState::load(app.handle()));
             app.manage(WindowStateStore::load(app.handle()));
             app.manage(RecentFilesStore::load(app.handle()));

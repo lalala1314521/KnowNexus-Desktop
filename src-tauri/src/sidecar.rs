@@ -380,7 +380,7 @@ impl SidecarManager {
             self.finish_async_startup();
             return Err("应用正在退出，已取消本地服务启动".to_string());
         }
-        self.start_locked(app, None)
+        self.start_locked(app, None, None)
     }
 
     /// Start the Sidecar using optional candidate storage directory overrides (so callers can
@@ -394,7 +394,21 @@ impl SidecarManager {
             .lifecycle_lock
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        self.start_locked(app, storage_overrides)
+        self.start_locked(app, storage_overrides, None)
+    }
+
+    /// Only the owner of a just-completed swap may boot the uncommitted directory.
+    pub(crate) fn start_restored(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        dir: &Path,
+    ) -> Result<SidecarConnection, String> {
+        let _lock = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.end_restore();
+        self.start_locked(app, None, Some(dir))
     }
 
     /// Atomically shut down any running Sidecar and start a fresh instance under `lifecycle_lock`.
@@ -407,13 +421,14 @@ impl SidecarManager {
             return Err("正在执行备份恢复，暂不支持手动重启本地服务".to_string());
         }
         self.shutdown_locked();
-        self.start_locked(app, None)
+        self.start_locked(app, None, None)
     }
 
     fn start_locked(
         self: &Arc<Self>,
         app: &AppHandle,
         storage_overrides: Option<&StorageDirOverrides>,
+        restored_dir: Option<&Path>,
     ) -> Result<SidecarConnection, String> {
         if std::env::var("KNOWNEXUS_SKIP_SIDECAR").as_deref() == Ok("1") {
             self.finish_async_startup();
@@ -450,7 +465,7 @@ impl SidecarManager {
         let starting = self.update_status("starting", None, None, 0, None);
         emit_status(app, &starting);
 
-        let result = match self.start_inner(app, storage_overrides) {
+        let result = match self.start_inner(app, storage_overrides, restored_dir) {
             Ok(connection) => {
                 self.stopping.store(false, Ordering::SeqCst);
                 let port = port_from_base_url(&connection.api_base_url);
@@ -483,13 +498,17 @@ impl SidecarManager {
         &self,
         app: &AppHandle,
         storage_overrides: Option<&StorageDirOverrides>,
+        restored_dir: Option<&Path>,
     ) -> Result<SidecarConnection, String> {
         if std::env::var("KNOWNEXUS_SKIP_SIDECAR").as_deref() == Ok("1") {
             return Ok(self.connection());
         }
 
-        let data_dir = resolve_writable_data_dir(app, storage_overrides)?;
-        recover_pending_restore_if_needed(&data_dir);
+        let data_dir = match restored_dir {
+            Some(dir) if dir.is_dir() && dir.join("learning_agent.db").is_file() => dir.to_owned(),
+            Some(_) => return Err("恢复后数据库缺失，已阻止创建空库".into()),
+            None => resolve_writable_data_dir(app, storage_overrides)?,
+        };
         let backup_dir = resolve_writable_backup_dir(app, &data_dir, storage_overrides);
         let log_dir = resolve_writable_log_dir(app, &data_dir, storage_overrides);
 
@@ -578,6 +597,14 @@ impl SidecarManager {
         if self.stopping.load(Ordering::SeqCst) {
             terminate_and_reap(&mut child);
             return Err("应用正在退出，已中止本地服务启动".to_string());
+        }
+
+        if let Some(dir) = restored_dir {
+            if let Err(err) = finish_restore(dir) {
+                terminate_and_reap(&mut child);
+                return Err(err);
+            }
+            let _ = std::fs::remove_file(dir.join(RESTORE_OWNER));
         }
 
         let conn = SidecarConnection {
@@ -796,7 +823,7 @@ fn monitor_sidecar(manager: Arc<SidecarManager>, app: AppHandle, generation: u64
             return;
         }
 
-        match manager.start_inner(&app, None) {
+        match manager.start_inner(&app, None, None) {
             Ok(connection) => {
                 attempt = 0;
                 let port = port_from_base_url(&connection.api_base_url);
@@ -904,7 +931,7 @@ fn resolve_writable_data_dir(
     }
 
     for cand in candidates {
-        if crate::is_dir_writable(&cand) {
+        if prepare_data_candidate(&cand)? {
             eprintln!("[KnowNexus] 应用数据目录已就绪: {}", cand.display());
             return Ok(cand);
         }
@@ -1079,86 +1106,8 @@ pub(crate) fn resolve_writable_log_dir(
     data_dir.join("logs")
 }
 
-fn copy_dir_recursive_no_symlinks(src: &std::path::Path, dst: &std::path::Path) -> Result<bool, String> {
-    if !src.is_dir() {
-        return Ok(false);
-    }
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("无法创建目标子目录 {}: {e}", dst.display()))?;
-    let mut copied_any = false;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| format!("无法读取源目录 {}: {e}", src.display()))?;
-    for entry in entries.flatten() {
-        let src_path = entry.path();
-        let meta = match std::fs::symlink_metadata(&src_path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let dst_path = dst.join(entry.file_name());
-        if meta.is_dir() {
-            if copy_dir_recursive_no_symlinks(&src_path, &dst_path)? {
-                copied_any = true;
-            }
-        } else if meta.is_file() && !dst_path.exists() {
-            std::fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("复制文件失败 ({}): {e}", src_path.display()))?;
-            copied_any = true;
-        }
-    }
-    Ok(copied_any)
-}
-
-/// Non-destructively migrate core KnowNexus files from `old_dir` to `new_dir` when
-/// switching `data_dir`. Skips migration if `new_dir/learning_agent.db` already exists.
-pub(crate) fn migrate_data_dir_non_destructive(
-    old_dir: &Path,
-    new_dir: &Path,
-) -> Result<bool, String> {
-    if normalize_path_for_comparison(old_dir) == normalize_path_for_comparison(new_dir)
-        || !old_dir.is_dir()
-    {
-        return Ok(false);
-    }
-    if are_paths_mutually_nested(old_dir, new_dir) {
-        return Err("目标数据目录不能与当前数据目录相互嵌套".to_string());
-    }
-    let old_norm = old_dir.canonicalize().unwrap_or_else(|_| old_dir.to_path_buf());
-    let new_norm = new_dir.canonicalize().unwrap_or_else(|_| new_dir.to_path_buf());
-    if new_norm.join("learning_agent.db").exists() {
-        return Ok(false);
-    }
-    std::fs::create_dir_all(&new_norm)
-        .map_err(|e| format!("无法创建新数据目录 {}: {e}", new_norm.display()))?;
-    let mut copied = false;
-    for fname in ["learning_agent.db", "learning_agent.db-wal", "learning_agent.db-shm"] {
-        let src = old_norm.join(fname);
-        if src.is_file() {
-            let meta = std::fs::symlink_metadata(&src)
-                .map_err(|e| format!("无法读取源文件属性: {e}"))?;
-            if !meta.file_type().is_symlink() {
-                std::fs::copy(&src, new_norm.join(fname))
-                    .map_err(|e| format!("迁移数据库文件 {fname} 失败: {e}"))?;
-                copied = true;
-            }
-        }
-    }
-    for folder in ["source_objects", "note_attachments", "secrets"] {
-        let src_dir = old_norm.join(folder);
-        if src_dir.is_dir() {
-            let meta = std::fs::symlink_metadata(&src_dir)
-                .map_err(|e| format!("无法读取源目录属性: {e}"))?;
-            if !meta.file_type().is_symlink()
-                && copy_dir_recursive_no_symlinks(&src_dir, &new_norm.join(folder))?
-            {
-                copied = true;
-            }
-        }
-    }
-    Ok(copied)
-}
+mod migration;
+pub(crate) use migration::migrate_data_dir_non_destructive;
 
 pub(crate) fn is_path_inside(candidate: &std::path::Path, root: &std::path::Path) -> bool {
     path_is_inside(candidate, root)
@@ -1170,49 +1119,124 @@ struct PendingRestoreMarker {
     data_dir: String,
     pre_restore_dir: String,
     staging_dir: String,
+    #[serde(default)]
+    owner: Option<String>,
 }
 
-fn pending_restore_marker_path(data_dir: &std::path::Path) -> Option<PathBuf> {
-    data_dir
-        .parent()
-        .map(|parent| parent.join(".knownexus-restore.pending.json"))
-}
+const RESTORE_OWNER: &str = ".knownexus-restore-owner";
 
-/// Startup self-check: never start with a half-swapped data directory.
-/// If a previous restore crashed between moving `data_dir` aside and moving staging into place,
-/// roll `pre_restore_dir` back into `data_dir` and discard incomplete staging files.
-pub fn recover_pending_restore_if_needed(data_dir: &std::path::Path) {
-    let Some(marker_path) = pending_restore_marker_path(data_dir) else {
-        return;
+fn remove_owned_stage(dir: &Path, marker: &PendingRestoreMarker) -> Result<(), String> {
+    let Some(owner) = &marker.owner else {
+        return Ok(());
     };
-    if !marker_path.is_file() {
-        return;
+    if owner.len() != 64 || !migration::metadata(dir)?.is_some_and(|m| m.is_dir()) {
+        return Ok(());
     }
-    let parsed = std::fs::read_to_string(&marker_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<PendingRestoreMarker>(&raw).ok());
+    let sentinel = dir.join(RESTORE_OWNER);
+    if migration::metadata(&sentinel)?.is_some_and(|m| m.is_file())
+        && std::fs::read_to_string(&sentinel).as_ref().ok() == Some(owner)
+    {
+        std::fs::remove_dir_all(dir)
+            .map_err(|e| format!("暂存副本无法清理 {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
 
-    if let Some(marker) = parsed {
+fn pending_restore_marker_path(data_dir: &Path) -> Result<PathBuf, String> {
+    let name = data_dir
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| "无法确定恢复标记所属目录".to_string())?;
+    Ok(data_dir.with_file_name(format!(".{name}.knownexus-restore.pending.json")))
+}
+
+pub(crate) fn finish_restore(data_dir: &Path) -> Result<(), String> {
+    std::fs::remove_file(pending_restore_marker_path(data_dir)?)
+        .map_err(|e| format!("无法提交恢复状态: {e}"))
+}
+
+// A writability probe creates its target. Always recover first, including when
+// an earlier launch already re-created the directory for window preferences.
+fn prepare_data_candidate(dir: &Path) -> Result<bool, String> {
+    recover_pending_restore_if_needed(dir)?;
+    Ok(crate::is_dir_writable(dir))
+}
+
+pub(crate) fn recover_pending_restore_if_needed(data_dir: &Path) -> Result<(), String> {
+    let Some(parent) = data_dir.parent() else {
+        return Ok(());
+    };
+    let scoped = pending_restore_marker_path(data_dir)?;
+    let legacy = parent.join(".knownexus-restore.pending.json");
+    for path in [&scoped, &legacy] {
+        let raw = match std::fs::read(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("无法读取恢复标记 {}: {e}", path.display())),
+        };
+        let marker: PendingRestoreMarker = serde_json::from_slice(&raw)
+            .map_err(|e| format!("恢复标记损坏，已停止启动 {}: {e}", path.display()))?;
+        if normalize_path_for_comparison(Path::new(&marker.data_dir))
+            != normalize_path_for_comparison(data_dir)
+        {
+            if path == &legacy {
+                continue;
+            }
+            return Err("恢复标记与当前资料库不匹配".into());
+        }
         let pre = PathBuf::from(&marker.pre_restore_dir);
         let staging = PathBuf::from(&marker.staging_dir);
-        if !data_dir.exists() && pre.is_dir() {
-            match std::fs::rename(&pre, data_dir) {
-                Ok(()) => eprintln!(
-                    "[KnowNexus] 检测到未完成的恢复标记，已自动回滚原数据目录: {}",
-                    data_dir.display()
-                ),
-                Err(err) => eprintln!(
-                    "[KnowNexus] 自动回滚原数据目录失败 ({} -> {}): {err}",
-                    pre.display(),
-                    data_dir.display()
-                ),
-            }
+        let prefix = format!(
+            "{}.pre-restore-",
+            data_dir.file_name().unwrap().to_string_lossy()
+        );
+        let valid_pre = pre
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| {
+                name.strip_prefix(&prefix)
+                    .or_else(|| {
+                        (path == &legacy)
+                            .then(|| name.strip_prefix("data.pre-restore-"))
+                            .flatten()
+                    })
+                    .is_some_and(|tail| tail.parse::<u64>().is_ok())
+            });
+        let same_parent = |p: &Path| {
+            p.parent().is_some_and(|dir| {
+                normalize_path_for_comparison(dir) == normalize_path_for_comparison(parent)
+            })
+        };
+        if !valid_pre
+            || !same_parent(&pre)
+            || !same_parent(&staging)
+            || !staging
+                .file_name()
+                .is_some_and(|v| v.to_string_lossy().starts_with(".knownexus-restore-"))
+            || staging == data_dir
+            || pre == data_dir
+        {
+            return Err("恢复标记路径异常，已保留现场并阻止启动".into());
         }
-        if staging.is_dir() && staging.parent() == data_dir.parent() && staging != data_dir {
-            let _ = std::fs::remove_dir_all(&staging);
+        migration::metadata(data_dir)?;
+        migration::metadata(&staging)?;
+        if migration::metadata(&pre)?.is_some() {
+            // A durable marker plus a pre-image means the new database has not
+            // passed the Sidecar health check, even if the second rename finished.
+            rollback_swapped_data_dir(data_dir, &pre)?;
+        } else if !data_dir.join("learning_agent.db").is_file() {
+            return Err("恢复前副本和有效数据目录无法确认，已阻止启动空库".into());
+        }
+        if path == &scoped {
+            remove_owned_stage(&staging, &marker)?;
+        }
+        std::fs::remove_file(path).map_err(|e| format!("清理恢复标记失败: {e}"))?;
+        if staging.is_dir() {
+            // A legacy marker does not prove ownership of arbitrary directory contents.
+            let _ = std::fs::remove_dir(&staging);
         }
     }
-    let _ = std::fs::remove_file(&marker_path);
+    Ok(())
 }
 
 /// Swap `data_dir` with a verified sibling `staging_dir`, keeping a timestamped
@@ -1221,48 +1245,124 @@ pub fn swap_data_dir_with_staging(
     data_dir: &std::path::Path,
     staging_dir: &std::path::Path,
 ) -> Result<PathBuf, String> {
-    if !staging_dir.is_dir() {
-        return Err("恢复暂存目录不存在".to_string());
+    if !migration::metadata(staging_dir)?.is_some_and(|m| m.is_dir())
+        || !staging_dir
+            .file_name()
+            .is_some_and(|v| v.to_string_lossy().starts_with(".knownexus-restore-"))
+    {
+        return Err("恢复暂存目录不存在或不属于当前恢复任务".to_string());
     }
     let parent = data_dir
         .parent()
         .ok_or_else(|| "无法确定数据目录的上级目录".to_string())?;
-    if staging_dir.parent() != Some(parent) || staging_dir == data_dir || path_is_inside(staging_dir, data_dir) {
+    if staging_dir.parent() != Some(parent)
+        || staging_dir == data_dir
+        || path_is_inside(staging_dir, data_dir)
+    {
         return Err("恢复暂存目录必须与数据目录同级且不能位于数据目录内部".to_string());
     }
 
-    let pre_restore_dir = parent.join(format!("data.pre-restore-{}", now_ms()));
-    let marker_path = parent.join(".knownexus-restore.pending.json");
+    let dir_stem = data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("data");
+    let pre_restore_dir = parent.join(format!("{dir_stem}.pre-restore-{}", now_ms()));
+    let marker_path = pending_restore_marker_path(data_dir)?;
+    if !migration::metadata(data_dir)?.is_some_and(|m| m.is_dir())
+        || marker_path.try_exists().map_err(|e| e.to_string())?
+        || pre_restore_dir.try_exists().map_err(|e| e.to_string())?
+    {
+        return Err("恢复前目录缺失或已有未完成恢复，请先核对数据目录".into());
+    }
     let marker = PendingRestoreMarker {
         data_dir: data_dir.to_string_lossy().to_string(),
         pre_restore_dir: pre_restore_dir.to_string_lossy().to_string(),
         staging_dir: staging_dir.to_string_lossy().to_string(),
+        owner: Some(generate_hex_token()),
     };
     let marker_json = serde_json::to_string_pretty(&marker)
         .map_err(|err| format!("无法序列化恢复状态标记: {err}"))?;
-    std::fs::write(&marker_path, marker_json)
-        .map_err(|err| format!("无法写入恢复保护标记: {err}"))?;
-
-    let had_existing = data_dir.exists();
-    if had_existing {
-        if let Err(err) = std::fs::rename(data_dir, &pre_restore_dir) {
-            let _ = std::fs::remove_file(&marker_path);
-            let _ = std::fs::remove_dir_all(staging_dir);
-            return Err(format!("无法备份当前数据目录（可能有文件被占用）: {err}"));
-        }
+    let mut owner_file = std::fs::File::create_new(staging_dir.join(RESTORE_OWNER))
+        .map_err(|err| format!("创建暂存归属标记失败: {err}"))?;
+    owner_file
+        .write_all(marker.owner.as_deref().unwrap().as_bytes())
+        .and_then(|()| owner_file.sync_all())
+        .map_err(|err| format!("写入暂存归属标记失败: {err}"))?;
+    drop(owner_file);
+    if let Err(err) = crate::atomic_write_bytes(&marker_path, marker_json.as_bytes()) {
+        remove_owned_stage(staging_dir, &marker)?;
+        return Err(err);
     }
 
+    if let Err(err) = std::fs::rename(data_dir, &pre_restore_dir) {
+        remove_owned_stage(staging_dir, &marker)
+            .and_then(|_| finish_restore(data_dir))
+            .map_err(|cleanup| format!("无法备份当前数据目录: {err}，{cleanup}"))?;
+        return Err(format!("无法备份当前数据目录（可能有文件被占用）: {err}"));
+    }
     if let Err(err) = std::fs::rename(staging_dir, data_dir) {
-        if had_existing && pre_restore_dir.is_dir() {
-            let _ = std::fs::rename(&pre_restore_dir, data_dir);
-        }
-        let _ = std::fs::remove_dir_all(staging_dir);
-        let _ = std::fs::remove_file(&marker_path);
+        rollback_swapped_data_dir(data_dir, &pre_restore_dir)
+            .map_err(|rb| format!("替换目录失败: {err}，回滚失败，已保留恢复标记: {rb}"))?;
+        remove_owned_stage(staging_dir, &marker)
+            .and_then(|_| finish_restore(data_dir))
+            .map_err(|cleanup| format!("替换数据目录失败: {err}，{cleanup}"))?;
         return Err(format!("替换数据目录失败，已自动回滚到恢复前状态: {err}"));
     }
-
-    let _ = std::fs::remove_file(&marker_path);
+    // Leave the marker in place until start_restored completes its health check.
     Ok(pre_restore_dir)
+}
+
+/// Roll back a completed `swap_data_dir_with_staging` when restarting Sidecar on the restored
+/// directory fails. Moves the failed restored directory aside and restores `pre_restore_dir`.
+pub fn rollback_swapped_data_dir(
+    data_dir: &std::path::Path,
+    pre_restore_dir: &std::path::Path,
+) -> Result<(), String> {
+    if !pre_restore_dir.is_dir() {
+        return Err("未找到恢复前数据目录，无法自动回滚".to_string());
+    }
+    let parent = data_dir
+        .parent()
+        .ok_or_else(|| "无法确定数据目录的上级目录".to_string())?;
+    let dir_stem = data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("data");
+    let failed_aside = parent.join(format!(
+        "{dir_stem}.failed-restore-{}",
+        generate_hex_token()
+    ));
+
+    let moved_failed = if data_dir.exists() {
+        std::fs::rename(data_dir, &failed_aside)
+            .map_err(|err| format!("无法移开恢复失败的数据目录: {err}"))?;
+        true
+    } else {
+        false
+    };
+
+    if let Err(err) = std::fs::rename(pre_restore_dir, data_dir) {
+        if moved_failed && failed_aside.is_dir() {
+            let _ = std::fs::rename(&failed_aside, data_dir);
+        }
+        return Err(format!("无法将恢复前副本还原到数据目录: {err}"));
+    }
+
+    // Never recursively remove a directory recreated by the shell or the user.
+    // Only a paired marker and nonce attest that this is our staging copy.
+    if moved_failed {
+        let marker = std::fs::read(pending_restore_marker_path(data_dir)?)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PendingRestoreMarker>(&raw).ok());
+        if let Some(marker) = marker.filter(|m| Path::new(&m.pre_restore_dir) == pre_restore_dir) {
+            if let Err(err) = remove_owned_stage(&failed_aside, &marker) {
+                eprintln!("[KnowNexus] {err}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_sidecar_command(
@@ -1600,7 +1700,7 @@ mod tests {
 
         // Migration to an independent sibling dir succeeds non-destructively.
         assert_eq!(
-            migrate_data_dir_non_destructive(&dir_a, &dir_sibling).unwrap(),
+            migrate_data_dir_non_destructive(&dir_a, &dir_sibling).unwrap().commit(),
             true
         );
         assert!(dir_sibling.join("learning_agent.db").is_file());
@@ -1651,7 +1751,8 @@ mod tests {
 
     #[test]
     fn swaps_data_dir_with_staging_and_recovers_interrupted_restore() {
-        let root = std::env::temp_dir().join(format!("kn-restore-swap-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("kn-restore-swap-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let data_dir = root.join("data");
         let staging_dir = root.join(".knownexus-restore-123");
@@ -1661,10 +1762,17 @@ mod tests {
         std::fs::write(staging_dir.join("marker.txt"), b"new").unwrap();
 
         let pre = swap_data_dir_with_staging(&data_dir, &staging_dir).unwrap();
-        assert_eq!(std::fs::read_to_string(data_dir.join("marker.txt")).unwrap(), "new");
-        assert_eq!(std::fs::read_to_string(pre.join("marker.txt")).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("marker.txt")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pre.join("marker.txt")).unwrap(),
+            "old"
+        );
         assert!(!staging_dir.exists());
 
+        super::finish_restore(&data_dir).unwrap();
         // Simulate crash mid-swap: data_dir missing, pre_restore exists, marker left behind.
         std::fs::remove_dir_all(&data_dir).unwrap();
         let stray_staging = root.join(".knownexus-restore-stray");
@@ -1674,13 +1782,178 @@ mod tests {
             data_dir: data_dir.to_string_lossy().to_string(),
             pre_restore_dir: pre.to_string_lossy().to_string(),
             staging_dir: stray_staging.to_string_lossy().to_string(),
+            owner: None,
         };
         std::fs::write(&marker_path, serde_json::to_string(&marker).unwrap()).unwrap();
 
-        recover_pending_restore_if_needed(&data_dir);
-        assert_eq!(std::fs::read_to_string(data_dir.join("marker.txt")).unwrap(), "old");
+        recover_pending_restore_if_needed(&data_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("marker.txt")).unwrap(),
+            "old"
+        );
         assert!(!stray_staging.exists());
         assert!(!marker_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crash_between_renames_recovers_before_directory_probe_even_with_recreated_config() {
+        for recreated in [true, false] {
+            let root = std::env::temp_dir().join(generate_hex_token());
+            let data = root.join("library");
+            let stage = root.join(".knownexus-restore-test");
+            let pre = root.join("library.pre-restore-123");
+            std::fs::create_dir_all(&pre).unwrap();
+            std::fs::create_dir(&stage).unwrap();
+            std::fs::write(pre.join("learning_agent.db"), b"original").unwrap();
+            if recreated {
+                std::fs::create_dir(&data).unwrap();
+                std::fs::write(data.join("window-state.json"), b"{}").unwrap();
+            }
+            let marker = PendingRestoreMarker {
+                data_dir: data.to_string_lossy().into_owned(),
+                pre_restore_dir: pre.to_string_lossy().into_owned(),
+                staging_dir: stage.to_string_lossy().into_owned(),
+                owner: None,
+            };
+            let path = super::pending_restore_marker_path(&data).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+            assert!(super::prepare_data_candidate(&data).unwrap());
+            assert_eq!(
+                std::fs::read(data.join("learning_agent.db")).unwrap(),
+                b"original"
+            );
+            assert!(!path.exists());
+            assert!(!pre.exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn health_check_is_the_restore_commit_point() {
+        for healthy in [false, true] {
+            let root = std::env::temp_dir().join(generate_hex_token());
+            let data = root.join("library");
+            let stage = root.join(".knownexus-restore-test");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir(&stage).unwrap();
+            std::fs::write(data.join("learning_agent.db"), b"old").unwrap();
+            std::fs::write(stage.join("learning_agent.db"), b"new").unwrap();
+            let pre = swap_data_dir_with_staging(&data, &stage).unwrap();
+            let marker = super::pending_restore_marker_path(&data).unwrap();
+            assert!(marker.is_file());
+            assert!(super::prepare_data_candidate(&root.join("other")).unwrap());
+            assert!(marker.is_file());
+            if healthy {
+                super::finish_restore(&data).unwrap();
+            }
+            assert!(super::prepare_data_candidate(&data).unwrap());
+            let expected = if healthy { b"new" } else { b"old" };
+            assert_eq!(
+                std::fs::read(data.join("learning_agent.db")).unwrap(),
+                expected
+            );
+            assert_eq!(pre.exists(), healthy);
+            assert!(!std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("failed-restore-")));
+            assert!(!marker.exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn corrupt_or_unrecoverable_marker_never_falls_back_to_empty_database() {
+        let root = std::env::temp_dir().join(generate_hex_token());
+        std::fs::create_dir(&root).unwrap();
+        let data = root.join("library");
+        let path = super::pending_restore_marker_path(&data).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(super::prepare_data_candidate(&data).is_err());
+        let mut marker = PendingRestoreMarker {
+            data_dir: data.to_string_lossy().into_owned(),
+            pre_restore_dir: root
+                .join("library.pre-restore-1")
+                .to_string_lossy()
+                .into_owned(),
+            staging_dir: root
+                .join(".knownexus-restore-test")
+                .to_string_lossy()
+                .into_owned(),
+            owner: None,
+        };
+        std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(super::prepare_data_candidate(&data).is_err());
+        std::fs::write(&marker.pre_restore_dir, b"not a directory").unwrap();
+        assert!(super::prepare_data_candidate(&data).is_err());
+        marker.pre_restore_dir = root.join("unrelated").to_string_lossy().into_owned();
+        std::fs::create_dir(&marker.pre_restore_dir).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(super::prepare_data_candidate(&data).is_err());
+        assert!(path.is_file());
+        assert!(!data.exists());
+        assert!(root.join("unrelated").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollback_swapped_data_dir_and_scoped_pre_restore_name() {
+        let root = std::env::temp_dir().join(format!("kn-restore-rb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("com.knownexus.desktop");
+        let staging_dir = root.join(".knownexus-restore-999");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(data_dir.join("marker.txt"), b"original-good").unwrap();
+        std::fs::write(staging_dir.join("marker.txt"), b"broken-restored").unwrap();
+
+        let pre = swap_data_dir_with_staging(&data_dir, &staging_dir).unwrap();
+        let pre_name = pre.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            pre_name.starts_with("com.knownexus.desktop.pre-restore-"),
+            "pre-restore directory must be scoped to data_dir name, got: {pre_name}"
+        );
+        assert_eq!(std::fs::read_to_string(data_dir.join("marker.txt")).unwrap(), "broken-restored");
+
+        super::rollback_swapped_data_dir(&data_dir, &pre).unwrap();
+        assert_eq!(std::fs::read_to_string(data_dir.join("marker.txt")).unwrap(), "original-good");
+        assert!(!pre.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_data_dir_copies_assets_and_cleans_up_on_error() {
+        let root = std::env::temp_dir().join(format!("kn-migrate-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        std::fs::create_dir_all(old_dir.join("source_objects")).unwrap();
+        std::fs::create_dir_all(old_dir.join("secrets")).unwrap();
+        std::fs::write(old_dir.join("learning_agent.db"), b"sqlite-bytes").unwrap();
+        std::fs::write(old_dir.join("source_objects").join("doc1"), b"payload").unwrap();
+        std::fs::write(old_dir.join("secrets").join("vault.key"), b"fernet-key").unwrap();
+
+        assert!(super::migrate_data_dir_non_destructive(&old_dir, &new_dir).unwrap().commit());
+        assert_eq!(std::fs::read(new_dir.join("learning_agent.db")).unwrap(), b"sqlite-bytes");
+        assert_eq!(std::fs::read(new_dir.join("source_objects").join("doc1")).unwrap(), b"payload");
+        assert_eq!(std::fs::read(new_dir.join("secrets").join("vault.key")).unwrap(), b"fernet-key");
+
+        // Second run skips non-destructively when target DB already exists.
+        assert!(!super::migrate_data_dir_non_destructive(&old_dir, &new_dir).unwrap().commit());
+
+        // Failure case: target contains a file blocking `secrets` directory creation -> must not leave learning_agent.db behind.
+        let blocked_dir = root.join("blocked");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::write(blocked_dir.join("secrets"), b"blocking-file").unwrap();
+        assert!(super::migrate_data_dir_non_destructive(&old_dir, &blocked_dir).is_err());
+        assert!(!blocked_dir.join("learning_agent.db").exists());
+        assert!(!blocked_dir.join("source_objects").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

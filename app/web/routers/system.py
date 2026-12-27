@@ -46,7 +46,13 @@ GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/release
 
 _STARTED_AT = time.time()
 _SENSITIVE_LINE_RE = re.compile(
-    r"(api[_-]?key|x-knownexus-token|authorization|bearer\s+\S+|sk-[a-zA-Z0-9_-]{8,}|token\s*[:=]\s*\S+)",
+    r"("
+    r"api[_-]?key|x-api-key|x-knownexus-token|authorization|bearer\s+\S+"
+    r"|sk-(?:ant-)?[a-zA-Z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}"
+    r"|model_vault_key|vault\.key|\bgAAAAA[A-Za-z0-9_-]{20,}"
+    r"|(?:token|secret|password|passwd|private[_-]?key|cookie)\s*[:=]\s*\S+"
+    r"|https?://[^/\s:@]+:[^/\s@]+@"
+    r")",
     re.IGNORECASE,
 )
 

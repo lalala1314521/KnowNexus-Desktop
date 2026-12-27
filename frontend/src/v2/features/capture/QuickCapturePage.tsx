@@ -5,6 +5,7 @@ import { CompactSelect } from "../../components/ui/Select";
 import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { WatercolorHeroWash } from "../../components/ui/WatercolorArt";
 import { desktopBridge } from "../../lib/desktopBridge";
+import { createPrepareCloseHandler, flushAllPendingWrites, registerPendingFlush } from "../../lib/flushRegistry";
 import { motionDuration } from "../../lib/motion";
 import { extractNoteTags } from "../../lib/noteSyntax";
 import {
@@ -97,9 +98,7 @@ export default function QuickCapturePage() {
 
   const flushDraftToStorage = () => {
     const current = coordinatorRef.current?.getDraft();
-    if (current) {
-      writeStoredCaptureDraft(getStorage(), current);
-    }
+    return !current || writeStoredCaptureDraft(getStorage(), current);
   };
 
   const hideCaptureNow = () => {
@@ -139,10 +138,23 @@ export default function QuickCapturePage() {
         flushDraftToStorage();
       }
     };
+    const unregisterSubmit = registerPendingFlush("capture-submit", async () => {
+      const saved = await coordinatorRef.current?.waitForInFlight();
+      return saved !== false && flushDraftToStorage();
+    });
+    const unlistenClose = desktopBridge.window.onPrepareClose(
+      createPrepareCloseHandler(async () => {
+        const persisted = flushDraftToStorage();
+        const result = await flushAllPendingWrites(1800);
+        return persisted && result.ok && !coordinatorRef.current?.isInFlight();
+      }, desktopBridge.window.confirmCloseReady),
+    );
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("pagehide", onPageHide);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      unlistenClose();
+      unregisterSubmit();
       window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener("pagehide", onPageHide);
       document.removeEventListener("visibilitychange", onVisibilityChange);

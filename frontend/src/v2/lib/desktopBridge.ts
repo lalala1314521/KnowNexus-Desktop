@@ -133,7 +133,8 @@ export type StateSyncEvent = {
 
 export type PrepareCloseEvent = {
   label: string;
-  reason: "quit" | "close";
+  requestId: number;
+  reason: "quit" | "close" | "restore" | "storage";
 };
 
 interface TauriCurrentWindowApi {
@@ -800,18 +801,10 @@ export const desktopBridge = {
       let disposed = false;
       let unlisten: (() => void) | null = null;
       void win.__TAURI__.event
-        .listen<Partial<PrepareCloseEvent> | string>("knownexus://prepare-close", (ev) => {
-          const payload = ev.payload;
-          if (typeof payload === "string" && payload.trim()) {
-            cb({ label: payload.trim(), reason: "close" });
-            return;
-          }
-          if (payload && typeof payload === "object" && typeof payload.label === "string") {
-            cb({
-              label: payload.label,
-              reason: payload.reason === "quit" ? "quit" : "close",
-            });
-          }
+        .listen<PrepareCloseEvent>("knownexus://prepare-close", ({ payload }) => {
+          if (disposed || !payload || typeof payload.label !== "string" ||
+              !Number.isSafeInteger(payload.requestId) || payload.requestId <= 0) return;
+          cb(payload);
         })
         .then((fn) => {
           if (disposed) fn();
@@ -829,11 +822,10 @@ export const desktopBridge = {
       };
     },
 
-    async confirmCloseReady(label?: string): Promise<boolean> {
+    async confirmCloseReady(requestId: number, ok: boolean): Promise<boolean> {
       if (!isTauriDesktop()) return false;
       try {
-        await tauriInvoke("confirm_close_ready", { label: label ?? null });
-        return true;
+        return (await tauriInvoke<boolean>("confirm_close_ready", { requestId, ok })) === true;
       } catch (err) {
         console.debug("[KnowNexus][bridge] confirm_close_ready failed", err);
         return false;

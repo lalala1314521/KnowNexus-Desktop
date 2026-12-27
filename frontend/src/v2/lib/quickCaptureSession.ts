@@ -126,16 +126,18 @@ export function readStoredCaptureDraft(
 export function writeStoredCaptureDraft(
   storage: Pick<Storage, "setItem" | "removeItem"> | null | undefined,
   draft: CaptureDraft,
-): void {
-  if (!storage) return;
+): boolean {
+  const hasDraft = hasPersistableCaptureDraft(draft);
+  if (!storage) return !hasDraft;
   try {
-    if (!hasPersistableCaptureDraft(draft)) {
+    if (!hasDraft) {
       storage.removeItem(QUICK_CAPTURE_DRAFT_KEY);
     } else {
       storage.setItem(QUICK_CAPTURE_DRAFT_KEY, JSON.stringify(draft));
     }
+    return true;
   } catch {
-    // Ignore restricted/quota storage errors.
+    return false;
   }
 }
 
@@ -171,6 +173,7 @@ export interface QuickCaptureSubmitCoordinator {
   getDraft: () => CaptureDraft;
   getRevision: () => number;
   isInFlight: () => boolean;
+  waitForInFlight: () => Promise<boolean>;
   updateDraft: (patch: Partial<CaptureDraft>) => CaptureDraft;
   cancelPendingHide: () => void;
   submit: (closeAfter: boolean) => Promise<QuickCaptureSubmitResult>;
@@ -231,6 +234,7 @@ export function createQuickCaptureSubmitCoordinator(
     return draft;
   };
 
+  let pendingSave: Promise<boolean> | null = null;
   const submit = async (closeAfter: boolean): Promise<QuickCaptureSubmitResult> => {
     if (disposed || inFlight) {
       return { status: "ignored", reason: "in-flight" };
@@ -244,6 +248,9 @@ export function createQuickCaptureSubmitCoordinator(
 
     const submittedRevision = revision;
     inFlight = true;
+    let settle!: (saved: boolean) => void;
+    pendingSave = new Promise<boolean>((resolve) => { settle = resolve; });
+    let saved = false;
     cancelPendingHide();
     options.onSavingChange?.(true);
     options.onErrorChange?.("");
@@ -284,6 +291,7 @@ export function createQuickCaptureSubmitCoordinator(
         }
       }
 
+      saved = true;
       return { status: "saved", noteId: created.id, decision };
     } catch (err) {
       const message =
@@ -297,6 +305,8 @@ export function createQuickCaptureSubmitCoordinator(
       }
       return { status: "failed", errorMessage: message };
     } finally {
+      settle(saved);
+      pendingSave = null;
       inFlight = false;
       if (!disposed) {
         options.onSavingChange?.(false);
@@ -318,6 +328,7 @@ export function createQuickCaptureSubmitCoordinator(
     getDraft: () => ({ ...draft }),
     getRevision: () => revision,
     isInFlight: () => inFlight,
+    waitForInFlight: () => pendingSave ?? Promise.resolve(true),
     updateDraft,
     cancelPendingHide,
     submit,

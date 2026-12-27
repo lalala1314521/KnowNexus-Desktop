@@ -41,7 +41,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     COMMAND_NAV_SETTINGS,
                 );
             }
-            COMMAND_APP_QUIT => crate::commands::quit_app(app_handle.clone()),
+            COMMAND_APP_QUIT => crate::window::request_app_quit_with_flush(app_handle.clone()),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

@@ -28,7 +28,7 @@ import {
   isMacPlatform,
   isTauriDesktop,
 } from "../lib/desktopBridge";
-import { flushAllPendingWrites } from "../lib/flushRegistry";
+import { createPrepareCloseHandler, flushAllPendingWrites } from "../lib/flushRegistry";
 import { useLibraryOverviewQuery } from "../api/queries";
 import { LAST_ROUTE_KEY, shouldPersistLastRoute } from "../lib/lastRoute";
 import { useUiStore } from "../stores/uiStore";
@@ -192,18 +192,12 @@ export function AppShell({
   }, [hydrateCloseAction]);
 
   useEffect(() => {
-    let flushing = false;
-    const unlistenClose = desktopBridge.window.onPrepareClose((ev) => {
-      if (flushing) return;
-      flushing = true;
-      void (async () => {
-        try {
-          await flushAllPendingWrites(1800);
-        } finally {
-          await desktopBridge.window.confirmCloseReady(ev.label);
-        }
-      })();
-    });
+    const unlistenClose = desktopBridge.window.onPrepareClose(
+      createPrepareCloseHandler(
+        async () => (await flushAllPendingWrites(1800)).ok,
+        desktopBridge.window.confirmCloseReady,
+      ),
+    );
 
     const onWebExit = () => {
       void flushAllPendingWrites(1200);

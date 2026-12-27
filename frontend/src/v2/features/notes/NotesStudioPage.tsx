@@ -787,9 +787,8 @@ export default function NotesStudioPage() {
       if (annLatest.id && (annDirtyRef.current || annSaveTimerRef.current !== null)) {
         tasks.push(flushAnnotationDraftNow());
       }
-      if (tasks.length > 0) {
-        await Promise.all(tasks);
-      }
+      const results = await Promise.all(tasks);
+      return results.every((ok) => ok === true) && !dirtyRef.current && !annDirtyRef.current;
     });
   }, [flushDraftNow, flushAnnotationDraftNow]);
 

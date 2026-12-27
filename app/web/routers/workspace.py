@@ -13,7 +13,12 @@ from fastapi.responses import FileResponse
 from app.config import config
 from app.memory import repository
 from app.memory.database import init_db
-from app.memory.repos.workspace_repo import BoardVersionConflictError, NoteFieldConflictError, get_standalone_note
+from app.memory.repos.workspace_repo import (
+    BoardVersionConflictError,
+    NoteFieldConflictError,
+    SpaceAlreadyExistsError,
+    get_standalone_note,
+)
 from app.web.routers.common import ApiError, ok
 from app.web.schemas import (
     AnnotationExtensionUpsertRequest,
@@ -70,6 +75,8 @@ def workspace_create_space(payload: SpaceCreateRequest):
             sort_order=payload.sort_order,
             space_id=payload.id,
         )
+    except SpaceAlreadyExistsError as exc:
+        raise ApiError(str(exc), status=409) from None
     except ValueError as exc:
         raise ApiError(str(exc), status=400) from None
     return ok(created)

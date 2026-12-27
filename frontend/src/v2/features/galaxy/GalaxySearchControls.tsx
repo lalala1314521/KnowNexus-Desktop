@@ -20,9 +20,157 @@ import {
 } from "./galaxySearchIndex";
 
 export const CANVAS_SEARCH_DROPDOWN_LIMIT = 6;
-const CANVAS_DEBOUNCE_MS = 180;
-const REMOTE_SEARCH_DEBOUNCE_MS = 220;
-const REMOTE_SEARCH_LIMIT = 20;
+export const CANVAS_DEBOUNCE_MS = 180;
+export const REMOTE_SEARCH_DEBOUNCE_MS = 220;
+export const REMOTE_SEARCH_LIMIT = 20;
+
+export interface CanvasRemoteSearchState {
+  query: string;
+  snapshotToken: string | null;
+  domainId: string | null;
+  items: GalaxySnapshotConcept[];
+  loading: boolean;
+  stale: boolean;
+}
+
+export interface CanvasRemoteSearchMountGuard {
+  pendingInitialQuery: string;
+}
+
+export function createCanvasRemoteSearchMountGuard(
+  initialQuery: string,
+): CanvasRemoteSearchMountGuard {
+  return { pendingInitialQuery: initialQuery.trim() };
+}
+
+export function consumeCanvasRemoteSearchMountGuard(
+  guard: CanvasRemoteSearchMountGuard,
+): void {
+  guard.pendingInitialQuery = "";
+}
+
+export function resolveCanvasRemoteSearchDelayMs(
+  guard: Readonly<CanvasRemoteSearchMountGuard>,
+  trimmedQuery: string,
+): number {
+  return guard.pendingInitialQuery !== "" && guard.pendingInitialQuery === trimmedQuery
+    ? 0
+    : REMOTE_SEARCH_DEBOUNCE_MS;
+}
+
+export interface CanvasRemoteSearchEffectOptions {
+  trimmedQuery: string;
+  snapshotToken: string | null;
+  remoteDomainId: string | null;
+  mountGuard: CanvasRemoteSearchMountGuard;
+  searchClient: Pick<GalaxySnapshotSearchClient, "isSnapshotStale" | "search">;
+  setRemoteState: (
+    updater:
+      | CanvasRemoteSearchState
+      | ((prev: CanvasRemoteSearchState) => CanvasRemoteSearchState),
+  ) => void;
+  onSnapshotStale: (staleToken: string) => void;
+  setTimeoutFn?: typeof window.setTimeout;
+  clearTimeoutFn?: typeof window.clearTimeout;
+}
+
+export function startCanvasRemoteSearchEffect({
+  trimmedQuery,
+  snapshotToken,
+  remoteDomainId,
+  mountGuard,
+  searchClient,
+  setRemoteState,
+  onSnapshotStale,
+  setTimeoutFn = window.setTimeout,
+  clearTimeoutFn = window.clearTimeout,
+}: CanvasRemoteSearchEffectOptions): (() => void) | undefined {
+  if (!trimmedQuery || !snapshotToken || trimmedQuery.length > 256) {
+    if (!trimmedQuery) {
+      consumeCanvasRemoteSearchMountGuard(mountGuard);
+    }
+    setRemoteState((prev) =>
+      prev.loading || prev.items.length > 0 || prev.stale
+        ? { query: "", snapshotToken, domainId: remoteDomainId, items: [], loading: false, stale: false }
+        : prev,
+    );
+    return undefined;
+  }
+
+  if (searchClient.isSnapshotStale(snapshotToken)) {
+    consumeCanvasRemoteSearchMountGuard(mountGuard);
+    setRemoteState({
+      query: trimmedQuery,
+      snapshotToken,
+      domainId: remoteDomainId,
+      items: [],
+      loading: false,
+      stale: true,
+    });
+    return undefined;
+  }
+
+  let cancelled = false;
+  const controller = new AbortController();
+  const delayMs = resolveCanvasRemoteSearchDelayMs(mountGuard, trimmedQuery);
+  const timer = setTimeoutFn(() => {
+    if (cancelled) return;
+    // Consume the zero-delay mount privilege only when the timer actually runs so
+    // React StrictMode's mount -> cleanup -> remount cycle still gets 0ms.
+    consumeCanvasRemoteSearchMountGuard(mountGuard);
+    setRemoteState((prev) => ({
+      ...prev,
+      query: trimmedQuery,
+      snapshotToken,
+      domainId: remoteDomainId,
+      loading: true,
+      stale: false,
+    }));
+    searchClient
+      .search(
+        {
+          snapshotToken,
+          query: trimmedQuery,
+          limit: REMOTE_SEARCH_LIMIT,
+          domainId: remoteDomainId,
+        },
+        controller.signal,
+      )
+      .then((page) => {
+        if (cancelled) return;
+        setRemoteState({
+          query: trimmedQuery,
+          snapshotToken,
+          domainId: remoteDomainId,
+          items: page.items,
+          loading: false,
+          stale: false,
+        });
+      })
+      .catch((err: unknown) => {
+        if (cancelled || isAbortError(err)) return;
+        if (isSnapshotConflictError(err)) {
+          setRemoteState({
+            query: trimmedQuery,
+            snapshotToken,
+            domainId: remoteDomainId,
+            items: [],
+            loading: false,
+            stale: true,
+          });
+          onSnapshotStale(snapshotToken);
+          return;
+        }
+        setRemoteState((prev) => ({ ...prev, loading: false }));
+      });
+  }, delayMs);
+
+  return () => {
+    cancelled = true;
+    clearTimeoutFn(timer);
+    controller.abort();
+  };
+}
 
 export interface GalaxyCanvasSearchBoxProps {
   initialQuery: string;
@@ -72,14 +220,7 @@ export const GalaxyCanvasSearchBox = memo(function GalaxyCanvasSearchBox({
   const [inputValue, setInputValue] = useState(initialQuery);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dropdownDismissed, setDropdownDismissed] = useState(false);
-  const [remoteState, setRemoteState] = useState<{
-    query: string;
-    snapshotToken: string | null;
-    domainId: string | null;
-    items: GalaxySnapshotConcept[];
-    loading: boolean;
-    stale: boolean;
-  }>({
+  const [remoteState, setRemoteState] = useState<CanvasRemoteSearchState>({
     query: "",
     snapshotToken: null,
     domainId: null,
@@ -90,6 +231,9 @@ export const GalaxyCanvasSearchBox = memo(function GalaxyCanvasSearchBox({
 
   const lastLocalResultRef = useRef<LocalGalaxySearchResult | null>(null);
   const lastIndexRef = useRef<GalaxySearchIndex | null>(null);
+  const remoteMountedWithQueryRef = useRef<CanvasRemoteSearchMountGuard>(
+    createCanvasRemoteSearchMountGuard(initialQuery),
+  );
 
   // Reset incremental candidate cache when the underlying snapshot index changes.
   if (lastIndexRef.current !== searchIndex) {
@@ -126,84 +270,19 @@ export const GalaxyCanvasSearchBox = memo(function GalaxyCanvasSearchBox({
 
   // Debounced, abortable, deduplicated `/api/v1/galaxy/search` for SQLite aliases
   // and concepts beyond the 10k `legacy_galaxy` truncation cap.
-  useEffect(() => {
-    if (!trimmedQuery || !snapshotToken || trimmedQuery.length > 256) {
-      setRemoteState((prev) =>
-        prev.loading || prev.items.length > 0 || prev.stale
-          ? { query: "", snapshotToken, domainId: remoteDomainId, items: [], loading: false, stale: false }
-          : prev,
-      );
-      return;
-    }
-
-    if (searchClient.isSnapshotStale(snapshotToken)) {
-      setRemoteState({
-        query: trimmedQuery,
+  useEffect(
+    () =>
+      startCanvasRemoteSearchEffect({
+        trimmedQuery,
         snapshotToken,
-        domainId: remoteDomainId,
-        items: [],
-        loading: false,
-        stale: true,
-      });
-      return;
-    }
-
-    let cancelled = false;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      setRemoteState((prev) => ({
-        ...prev,
-        query: trimmedQuery,
-        snapshotToken,
-        domainId: remoteDomainId,
-        loading: true,
-        stale: false,
-      }));
-      searchClient
-        .search(
-          {
-            snapshotToken,
-            query: trimmedQuery,
-            limit: REMOTE_SEARCH_LIMIT,
-            domainId: remoteDomainId,
-          },
-          controller.signal,
-        )
-        .then((page) => {
-          if (cancelled) return;
-          setRemoteState({
-            query: trimmedQuery,
-            snapshotToken,
-            domainId: remoteDomainId,
-            items: page.items,
-            loading: false,
-            stale: false,
-          });
-        })
-        .catch((err: unknown) => {
-          if (cancelled || isAbortError(err)) return;
-          if (isSnapshotConflictError(err)) {
-            setRemoteState({
-              query: trimmedQuery,
-              snapshotToken,
-              domainId: remoteDomainId,
-              items: [],
-              loading: false,
-              stale: true,
-            });
-            onSnapshotStale(snapshotToken);
-            return;
-          }
-          setRemoteState((prev) => ({ ...prev, loading: false }));
-        });
-    }, REMOTE_SEARCH_DEBOUNCE_MS);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [trimmedQuery, snapshotToken, remoteDomainId, searchClient, onSnapshotStale]);
+        remoteDomainId,
+        mountGuard: remoteMountedWithQueryRef.current,
+        searchClient,
+        setRemoteState,
+        onSnapshotStale,
+      }),
+    [trimmedQuery, snapshotToken, remoteDomainId, searchClient, onSnapshotStale],
+  );
 
   const effectiveRemoteItems =
     remoteState.query === trimmedQuery &&
@@ -212,22 +291,21 @@ export const GalaxyCanvasSearchBox = memo(function GalaxyCanvasSearchBox({
       ? remoteState.items
       : null;
 
-  const mountedWithQueryRef = useRef(Boolean(initialQuery.trim()));
+  const mountedWithQueryRef = useRef(initialQuery.trim());
   // A cached server result may beat the local timer. Never overwrite its
   // alias matches with an older local-only selection.
   useEffect(() => {
     if (!trimmedQuery) {
-      mountedWithQueryRef.current = false;
+      mountedWithQueryRef.current = "";
       onCanvasQueryChange("");
       return;
     }
     if (effectiveRemoteItems) {
-      mountedWithQueryRef.current = false;
+      mountedWithQueryRef.current = "";
       onCanvasQueryChange(trimmedQuery, canvasMatchIds(searchIndex, localResult, effectiveRemoteItems));
       return;
     }
-    if (mountedWithQueryRef.current) {
-      mountedWithQueryRef.current = false;
+    if (mountedWithQueryRef.current !== "" && mountedWithQueryRef.current === trimmedQuery) {
       onCanvasQueryChange(trimmedQuery, canvasMatchIds(searchIndex, localResult, []));
       return;
     }
@@ -272,12 +350,16 @@ export const GalaxyCanvasSearchBox = memo(function GalaxyCanvasSearchBox({
   }, [trimmedQuery, domainFilter]);
 
   const updateInput = (next: string) => {
+    consumeCanvasRemoteSearchMountGuard(remoteMountedWithQueryRef.current);
+    mountedWithQueryRef.current = "";
     setInputValue(next);
     setDropdownDismissed(false);
     onQueryMirrorChange(next);
   };
 
   const handleSelectMatch = (match: GalaxySearchMatch) => {
+    consumeCanvasRemoteSearchMountGuard(remoteMountedWithQueryRef.current);
+    mountedWithQueryRef.current = "";
     onSelectConcept(match.concept);
     setInputValue("");
     setDropdownDismissed(false);

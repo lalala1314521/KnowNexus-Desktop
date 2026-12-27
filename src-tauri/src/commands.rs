@@ -5,8 +5,8 @@ use crate::preferences::{AppPreferences, CloseAction, PreferencesState};
 use crate::shortcut::{GlobalShortcutStatus, ShortcutRegistryState};
 use crate::sidecar::{
     are_paths_mutually_nested, is_path_inside, migrate_data_dir_non_destructive,
-    port_from_base_url, sidecar_http_json, swap_data_dir_with_staging, SidecarConnection,
-    SidecarManager, SidecarStatus, StorageDirOverrides,
+    port_from_base_url, rollback_swapped_data_dir, sidecar_http_json, swap_data_dir_with_staging,
+    SidecarConnection, SidecarManager, SidecarStatus, StorageDirOverrides,
 };
 use crate::window::{
     hide_quick_capture_window, open_detached_window, validate_safe_route, CloseCoordinator,
@@ -27,12 +27,16 @@ const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 
 static STORAGE_SWITCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-struct StorageSwitchGuard;
+pub(crate) struct StorageSwitchGuard;
+
+pub(crate) fn storage_switch_in_progress() -> bool {
+    STORAGE_SWITCH_IN_PROGRESS.load(Ordering::SeqCst)
+}
 
 impl StorageSwitchGuard {
-    fn try_acquire() -> Result<Self, String> {
+    pub(crate) fn try_acquire() -> Result<Self, String> {
         if STORAGE_SWITCH_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-            return Err("正在切换存储目录，请等待当前操作完成".to_string());
+            return Err("正在退出、切换存储目录或恢复备份，请等待当前操作完成".to_string());
         }
         Ok(Self)
     }
@@ -400,6 +404,7 @@ pub fn get_sidecar_status(state: State<'_, Arc<SidecarManager>>) -> SidecarStatu
 pub fn restart_sidecar(app: AppHandle, state: State<'_, Arc<SidecarManager>>) {
     let manager = state.inner().clone();
     std::thread::spawn(move || {
+        let Ok(_guard) = StorageSwitchGuard::try_acquire() else { return; };
         if let Err(err) = manager.restart(&app) {
             eprintln!("[KnowNexus] 手动重启 Sidecar 失败: {err}");
         }
@@ -459,6 +464,9 @@ fn validate_custom_dir_input(raw: &str, label: &str) -> Result<PathBuf, String> 
         if !meta.is_dir() {
             return Err(format!("{label}目标已存在且不是目录"));
         }
+    }
+    if label == "数据目录" {
+        crate::sidecar::recover_pending_restore_if_needed(&path)?;
     }
     if !crate::is_dir_writable(&path) {
         return Err(format!("{label}不可写，请检查文件夹权限"));
@@ -567,6 +575,7 @@ pub async fn set_storage_directories(
         let Some(ref def_dir) = default_data_dir else {
             return Err("无法解析系统默认应用数据目录，无法恢复默认目录".to_string());
         };
+        crate::sidecar::recover_pending_restore_if_needed(def_dir)?;
         if !crate::is_dir_writable(def_dir) {
             return Err(format!(
                 "默认应用数据目录不可写，无法恢复默认目录: {}",
@@ -618,7 +627,12 @@ pub async fn set_storage_directories(
     let manager = sidecar.inner().clone();
     let app_handle = app.clone();
     let candidate_overrides = next_overrides.clone();
-    let (connection, migrated) = tauri::async_runtime::spawn_blocking(move || {
+    let (connection, migration, _paused) = tauri::async_runtime::spawn_blocking(move || {
+        let paused = crate::window::flush_all_windows_blocking(
+            &app_handle,
+            "storage",
+            Duration::from_millis(crate::window::CLOSE_FLUSH_TIMEOUT_MS),
+        )?;
         manager.shutdown();
 
         let migrate_res = if should_migrate {
@@ -627,13 +641,13 @@ pub async fn set_storage_directories(
             {
                 migrate_data_dir_non_destructive(old_d, new_d)
             } else {
-                Ok(false)
+                Ok(Default::default())
             }
         } else {
-            Ok(false)
+            Ok(Default::default())
         };
 
-        let did_migrate = match migrate_res {
+        let migration = match migrate_res {
             Ok(m) => m,
             Err(migrate_err) => {
                 let rollback_note = match manager.start(&app_handle) {
@@ -644,10 +658,24 @@ pub async fn set_storage_directories(
             }
         };
 
-        match manager.start_with_storage_dirs(&app_handle, Some(&candidate_overrides)) {
-            Ok(conn) => Ok::<(SidecarConnection, bool), String>((conn, did_migrate)),
+        let trial = manager
+            .start_with_storage_dirs(&app_handle, Some(&candidate_overrides))
+            .and_then(|conn| {
+                if let Some(expected) = target_new_data.as_deref() {
+                    let actual = conn.data_dir.as_deref().map(Path::new);
+                    if actual.map(crate::sidecar::normalize_path_for_comparison)
+                        != Some(crate::sidecar::normalize_path_for_comparison(expected))
+                    {
+                        return Err("本地服务未使用指定目录，已取消切换".to_string());
+                    }
+                }
+                Ok(conn)
+            });
+        match trial {
+            Ok(conn) => Ok::<_, String>((conn, migration, paused)),
             Err(start_err) => {
                 manager.shutdown();
+                let start_err = migration.rollback(start_err);
                 let rollback_note = match manager.start(&app_handle) {
                     Ok(_) => "，已回滚并恢复原目录服务".to_string(),
                     Err(rb_err) => format!("，且回滚重启原目录服务失败: {rb_err}"),
@@ -666,20 +694,21 @@ pub async fn set_storage_directories(
         Err(save_err) => {
             let rb_manager = sidecar.inner().clone();
             let rb_app = app.clone();
-            let rollback_note = match tauri::async_runtime::spawn_blocking(move || {
+            let error = tauri::async_runtime::spawn_blocking(move || {
                 rb_manager.shutdown();
-                rb_manager.start(&rb_app)
+                let error = migration.rollback(format!("保存存储目录偏好失败: {save_err}"));
+                match rb_manager.start(&rb_app) {
+                    Ok(_) => format!("{error}，已回滚恢复原目录服务"),
+                    Err(err) => format!("{error}，且回滚重启原目录服务失败: {err}"),
+                }
             })
             .await
-            {
-                Ok(Ok(_)) => "，已回滚恢复原目录服务".to_string(),
-                Ok(Err(rb_err)) => format!("，且回滚重启原目录服务失败: {rb_err}"),
-                Err(join_err) => format!("，且回滚任务异常: {join_err}"),
-            };
-            return Err(format!("保存存储目录偏好失败: {save_err}{rollback_note}"));
+            .unwrap_or_else(|err| format!("存储目录回滚任务异常: {err}"));
+            return Err(error);
         }
     };
 
+    let migrated = migration.commit();
     Ok(StorageDirectoriesResult {
         connection,
         preferences: next_prefs,
@@ -754,6 +783,9 @@ pub fn restore_backup(
         return Err("备份 ID 不合法".to_string());
     }
 
+    let storage_guard = StorageSwitchGuard::try_acquire()
+        .map_err(|_| "正在切换存储目录，请等待完成后再执行备份恢复".to_string())?;
+
     let conn = state.connection();
     let port = port_from_base_url(&conn.api_base_url)
         .ok_or_else(|| "本地服务尚未就绪，无法准备恢复".to_string())?;
@@ -766,11 +798,9 @@ pub fn restore_backup(
     let token = conn.auth_token.clone();
 
     let manager = state.inner().clone();
-    if !manager.begin_restore(&app) {
-        return Err("已有正在进行的恢复任务，请等待完成".to_string());
-    }
 
     std::thread::spawn(move || {
+        let _storage_guard = storage_guard;
         let emit_progress = |phase: &str, bytes_done: u64, bytes_total: u64, message: &str| {
             let _ = app.emit(
                 "knownexus://backup-progress",
@@ -783,7 +813,21 @@ pub fn restore_backup(
             );
         };
 
-        emit_progress("preparing", 0, 0, "正在校验备份清单并准备暂存目录…");
+        emit_progress("preparing", 0, 0, "正在刷盘各窗口未保存修改并校验备份清单…");
+        let paused = crate::window::flush_all_windows_blocking(
+            &app, "restore", Duration::from_millis(crate::window::CLOSE_FLUSH_TIMEOUT_MS),
+        );
+        let _paused = match paused {
+            Ok(guard) if manager.begin_restore(&app) => guard,
+            other => {
+                let _ = app.emit("knownexus://restore-finished", RestoreFinishedPayload {
+                    ok: false,
+                    pre_restore_path: None,
+                    error: Some(other.err().unwrap_or_else(|| "已有正在进行的恢复任务".into())),
+                });
+                return;
+            }
+        };
 
         let poll_stop = Arc::new(AtomicBool::new(false));
         let poll_stop_bg = Arc::clone(&poll_stop);
@@ -918,8 +962,12 @@ pub fn restore_backup(
         let swap_result = swap_data_dir_with_staging(&data_dir, &staging_path);
 
         emit_progress("restarting", 0, 0, "正在重启本地服务…");
-        manager.end_restore();
-        let restart_result = manager.start(&app);
+        let restart_result = if swap_result.is_ok() {
+            manager.start_restored(&app, &data_dir)
+        } else {
+            manager.end_restore();
+            manager.start(&app)
+        };
 
         match (swap_result, restart_result) {
             (Ok(pre_path), Ok(_)) => {
@@ -944,12 +992,26 @@ pub fn restore_backup(
                 );
             }
             (Ok(pre_path), Err(start_err)) => {
+                // Restored directory failed to boot Sidecar: roll back automatically so the app
+                // never stays stuck on an unbootable dataset.
+                manager.shutdown();
+                let rollback_msg = match rollback_swapped_data_dir(&data_dir, &pre_path)
+                    .and_then(|()| crate::sidecar::finish_restore(&data_dir))
+                {
+                    Ok(()) => match manager.start(&app) {
+                        Ok(_) => "；已自动回滚到恢复前数据目录并重启服务".to_string(),
+                        Err(rb_start_err) => {
+                            format!("；已自动回滚原数据目录，但重启服务仍失败: {rb_start_err}")
+                        }
+                    },
+                    Err(rb_err) => format!("；且自动回滚失败（恢复前副本仍位于 {}）: {rb_err}", pre_path.display()),
+                };
                 let _ = app.emit(
                     "knownexus://restore-finished",
                     RestoreFinishedPayload {
                         ok: false,
-                        pre_restore_path: Some(pre_path.to_string_lossy().to_string()),
-                        error: Some(format!("数据目录已切换，但重启本地服务失败: {start_err}")),
+                        pre_restore_path: pre_path.exists().then(|| pre_path.to_string_lossy().to_string()),
+                        error: Some(format!("数据目录切换后启动本地服务失败: {start_err}{rollback_msg}")),
                     },
                 );
             }
@@ -963,33 +1025,32 @@ pub fn restore_backup(
 pub fn confirm_close_ready(
     window: tauri::WebviewWindow,
     coordinator: State<'_, Arc<CloseCoordinator>>,
-    label: Option<String>,
+    request_id: u64,
+    ok: bool,
 ) -> bool {
-    let target = label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| window.label());
-    coordinator.confirm_ready(target)
+    // Bind acknowledgements to the actual IPC caller, never a client-provided label.
+    coordinator.confirm_ready(window.label(), request_id, ok)
 }
 
-/// Shut the Sidecar down off the caller thread, then exit the whole application.
-/// Repeated calls are safe because `SidecarManager::shutdown` is idempotent.
-#[tauri::command]
-pub fn quit_app(app: AppHandle) {
+/// Finalize application exit after windows have flushed: hide windows, shut down Sidecar, exit.
+pub(crate) fn finalize_app_quit(app: AppHandle) {
     if let Some(store) = app.try_state::<Arc<WindowStateStore>>() {
         store.flush();
     }
-    std::thread::spawn(move || {
-        // Hide first so a slow Sidecar shutdown never looks like a frozen window.
-        for window in app.webview_windows().values() {
-            let _ = window.hide();
-        }
-        if let Some(sidecar) = app.try_state::<Arc<SidecarManager>>() {
-            sidecar.shutdown();
-        }
-        app.exit(0);
-    });
+    // The caller is already on the dedicated quit thread and holds the storage guard.
+    for window in app.webview_windows().values() {
+        let _ = window.hide();
+    }
+    if let Some(sidecar) = app.try_state::<Arc<SidecarManager>>() {
+        sidecar.shutdown();
+    }
+    app.exit(0);
+}
+
+/// Request a coordinated application exit: flush every live window before shutting down Sidecar.
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    crate::window::request_app_quit_with_flush(app);
 }
 
 #[tauri::command]

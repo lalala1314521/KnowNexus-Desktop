@@ -383,6 +383,36 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
     return note;
   };
 
+  const persistStandaloneNoteRecord = async (input: {
+    title?: string;
+    body: string;
+    color?: HighlightColor;
+    tags?: string[];
+    pinned?: boolean;
+    sourceId?: string;
+    spaceId?: string | null;
+  }): Promise<StandaloneNote> => {
+    const localNote = buildLocalNote(input);
+    const createPayload = {
+      id: localNote.id,
+      title: localNote.title,
+      content: localNote.body,
+      color: localNote.color,
+      tags: localNote.tags,
+      pinned: Boolean(localNote.pinned),
+      source_id: localNote.sourceId ?? null,
+      ...(input.spaceId ? { space_id: input.spaceId } : {}),
+    };
+    const saved = await api.workspaceCreateNote(createPayload);
+    const note = mergeSavedStandaloneNote(localNote, saved);
+    const { extensionsById, standaloneNotes, links } = get();
+    const nextNotes = [note, ...standaloneNotes.filter((n) => n.id !== note.id)];
+    savePersisted({ extensionsById, standaloneNotes: nextNotes, links });
+    set({ standaloneNotes: nextNotes });
+    desktopBridge.window.emitStateSync(input.spaceId ? "all" : "notes", note.id);
+    return note;
+  };
+
   const runSerializedPatch = async (
     id: string,
     patch: StandaloneNotePatch,
@@ -401,6 +431,7 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
     const safeTitle =
       !mergedTitle.trim() && !mergedBody.trim() ? "未命名笔记" : mergedTitle;
 
+    let conflictCopyFailed = false;
     try {
       let saved: Partial<WorkspaceStandaloneNoteRecord> | undefined;
       let forked = false;
@@ -434,10 +465,16 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
             return false;
           }
           const suffix = "（冲突副本）";
-          const copy = await get().addStandaloneNoteAsync({
-            ...draft,
-            title: draft.title.length + suffix.length <= 200 ? draft.title + suffix : draft.title,
-          });
+          let copy: StandaloneNote;
+          try {
+            copy = await persistStandaloneNoteRecord({
+              ...draft,
+              title: draft.title.length + suffix.length <= 200 ? draft.title + suffix : draft.title,
+            });
+          } catch (copyErr) {
+            conflictCopyFailed = true;
+            throw copyErr;
+          }
           forked = true;
           useUiStore.getState().pushToast({
             kind: "info",
@@ -526,7 +563,9 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
       const failedKeys = Object.keys(patch) as Array<keyof StandaloneNotePatch>;
       reportWriteFailure({
         scope: `notes:update:${id}`,
-        title: "保存笔记修改失败",
+        title: conflictCopyFailed
+          ? "冲突副本保存失败，本地修改已保留"
+          : "保存笔记修改失败",
         error: err,
         onRetry: () => {
           const latest = get().standaloneNotes.find((n) => n.id === id);
@@ -710,26 +749,8 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
     },
 
     addStandaloneNoteAsync: async (input) => {
-      const localNote = buildLocalNote(input);
-      const createPayload = {
-        id: localNote.id,
-        title: localNote.title,
-        content: localNote.body,
-        color: localNote.color,
-        tags: localNote.tags,
-        pinned: Boolean(localNote.pinned),
-        source_id: localNote.sourceId ?? null,
-        ...(input.spaceId ? { space_id: input.spaceId } : {}),
-      };
       try {
-        const saved = await api.workspaceCreateNote(createPayload);
-        const note = mergeSavedStandaloneNote(localNote, saved);
-        const { extensionsById, standaloneNotes, links } = get();
-        const nextNotes = [note, ...standaloneNotes.filter((n) => n.id !== note.id)];
-        savePersisted({ extensionsById, standaloneNotes: nextNotes, links });
-        set({ standaloneNotes: nextNotes });
-        desktopBridge.window.emitStateSync(input.spaceId ? "all" : "notes", note.id);
-        return note;
+        return await persistStandaloneNoteRecord(input);
       } catch (err) {
         reportWriteFailure({
           scope: "notes:create",
@@ -951,8 +972,10 @@ export const useNotesExtensionStore = create<NotesExtensionState>((set, get) => 
 });
 
 // Flush queued standalone note writes before detached/main desktop window close completes.
-registerPendingFlush("notes-extension-store", () =>
-  useNotesExtensionStore.getState().flushPendingSync(),
+registerPendingFlush(
+  "notes-extension-store",
+  () => useNotesExtensionStore.getState().flushPendingSync(),
+  () => unsavedFields.size === 0 && unpersistedCreateIds.size === 0 && dirtyStandaloneNoteIds.size === 0,
 );
 
 // Keep styles and LiquidText cross-note links synchronized when optimistic annotations receive server UUIDs.

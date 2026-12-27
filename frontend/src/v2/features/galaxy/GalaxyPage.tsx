@@ -82,6 +82,7 @@ import {
 } from "./galaxySearchController";
 import {
   buildGalaxySearchIndex,
+  canvasMatchIds,
   computeConceptConnectivity,
   createConceptCopyCleaner,
   mergeLocalAndRemoteGalaxyMatches,
@@ -1090,8 +1091,25 @@ export default function GalaxyPage() {
                     setListSettledQuery(mirrored);
                     setTimelapseActive(false);
                     setTimelapsePlaying(false);
+                  } else if (mirrored) {
+                    const localRes = queryGalaxySearchIndex(searchIndex, {
+                      query: mirrored,
+                      domainFilter,
+                      mode: "canvas",
+                      limit: 6,
+                    });
+                    const reusableRemote =
+                      listRemoteState.query === mirrored &&
+                      listRemoteState.snapshotToken === snapshotToken &&
+                      listRemoteState.domainId === listRemoteDomainId
+                        ? listRemoteState.items
+                        : [];
+                    applyCanvasQuery(
+                      mirrored,
+                      canvasMatchIds(searchIndex, localRes, reusableRemote),
+                    );
                   } else {
-                    applyCanvasQuery(mirrored);
+                    applyCanvasQuery("");
                   }
                   setViewMode(mode);
                 }}

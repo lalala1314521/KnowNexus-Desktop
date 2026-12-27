@@ -230,6 +230,7 @@ test("RC-Q-1: rapid double-click and Enter bursts submit at most once while in f
 
       // Fire 4 rapid submits in the exact same tick before any React re-render could disable buttons.
       const p1 = coordinator.submit(true);
+      const pendingFlush = coordinator.waitForInFlight();
       const p2 = coordinator.submit(true);
       const p3 = coordinator.submit(false);
       const p4 = coordinator.submit(true);
@@ -241,6 +242,7 @@ test("RC-Q-1: rapid double-click and Enter bursts submit at most once while in f
       assert.equal(coordinator.isInFlight(), true);
 
       createGate.resolve();
+      assert.equal(await pendingFlush, true);
       const r1 = await p1;
       assert.equal(r1.status, "saved");
       assert.equal(coordinator.isInFlight(), false);
@@ -347,7 +349,9 @@ test("RC-Q-2: failed capture retains all input, persists draft, creates no ghost
         getHideDelayMs: () => 15,
       });
 
-      const failedRes = await coordinator.submit(true);
+      const submitted = coordinator.submit(true);
+      assert.equal(await coordinator.waitForInFlight(), false);
+      const failedRes = await submitted;
       assert.equal(failedRes.status, "failed");
       assert.equal(currentError, "本地服务暂时不可用 (503)");
       assert.equal(clearCalls, 0, "failed save must NOT clear form inputs");

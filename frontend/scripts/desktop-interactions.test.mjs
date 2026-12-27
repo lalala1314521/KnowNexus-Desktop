@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
+import { readFileSync } from "node:fs";
 import { beginTabPointer } from "../src/v2/components/ui/tabPointer.ts";
 import { layoutOrbit, orbitTilt, radialOrbitTilt, radialOrbitBank, ORBIT_SIZE, ORBIT_EXTENT } from "../src/v2/features/home/orbitLayout.ts";
 import { normalizeReaderFont, readerFontClass, READER_FONT_OPTIONS } from "../src/v2/lib/typography.ts";
@@ -170,4 +171,33 @@ test("typography catalog exposes six curated local fonts with safe normalization
   }
   assert.ok(readerFontClass("serif").includes("reader-serif"));
   assert.equal(normalizeReaderFont("unknown-font"), "sans");
+});
+
+test("QuickCapture handles prepare-close handshake, notes store reports single conflict-copy failure, and galaxy search syncs list-to-canvas immediately", () => {
+  const qcSource = readFileSync(
+    new URL("../src/v2/features/capture/QuickCapturePage.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(qcSource, /desktopBridge\.window\.onPrepareClose/);
+  assert.match(qcSource, /flushAllPendingWrites/);
+  assert.match(qcSource, /desktopBridge\.window\.confirmCloseReady/);
+
+  const notesSource = readFileSync(
+    new URL("../src/v2/stores/notesExtensionStore.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(notesSource, /冲突副本保存失败，本地修改已保留/);
+  assert.match(notesSource, /persistStandaloneNoteRecord/);
+
+  const galaxyPageSource = readFileSync(
+    new URL("../src/v2/features/galaxy/GalaxyPage.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(galaxyPageSource, /canvasMatchIds\(searchIndex,\s*localRes,\s*reusableRemote\)/);
+
+  const galaxySearchControlsSource = readFileSync(
+    new URL("../src/v2/features/galaxy/GalaxySearchControls.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(galaxySearchControlsSource, /remoteMountedWithQueryRef/);
 });

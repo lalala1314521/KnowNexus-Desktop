@@ -31,6 +31,15 @@ class NoteFieldConflictError(RuntimeError):
     """A field being edited changed since it was read."""
 
 
+class SpaceAlreadyExistsError(ValueError):
+    """Raised when creating a space with an explicit custom ID that already exists."""
+
+    def __init__(self, message: str, *, space_id: str, in_trash: bool = False):
+        super().__init__(message)
+        self.space_id = space_id
+        self.in_trash = in_trash
+
+
 class BoardVersionConflictError(RuntimeError):
     """Raised when board_overlays optimistic concurrency version check fails."""
 
@@ -194,11 +203,26 @@ def create_space(
     now = _now()
     conn = get_connection()
     try:
-        conn.execute(
-            """INSERT INTO spaces (id, name, icon, color, description, sort_order, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (sid, clean_name, icon or "folder", color or "amber", description or "", int(sort_order), now, now),
-        )
+        try:
+            conn.execute(
+                """INSERT INTO spaces (id, name, icon, color, description, sort_order, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (sid, clean_name, icon or "folder", color or "amber", description or "", int(sort_order), now, now),
+            )
+        except sqlite3.IntegrityError:
+            existing = conn.execute(
+                "SELECT deleted_at FROM spaces WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            if existing is not None:
+                in_trash = existing["deleted_at"] is not None
+                msg = (
+                    "该专题空间 ID 已在回收站中，请恢复原空间或改用新 ID"
+                    if in_trash
+                    else "专题空间 ID 已存在，请改用其他 ID"
+                )
+                raise SpaceAlreadyExistsError(msg, space_id=sid, in_trash=in_trash) from None
+            raise
         upsert_workspace_fts(conn, "space", sid, clean_name, "")
         conn.commit()
         row = conn.execute(
