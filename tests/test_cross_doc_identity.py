@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import os
 import unittest
 import uuid
 from unittest.mock import patch
 
+
+if importlib.util.find_spec("app.services.review") is None:
+    raise unittest.SkipTest(
+        "app.services.review 已随独立复习板块下线，跨文档概念身份由 "
+        "test_concept_merge_identity 与 test_galaxy_consistency_closure 覆盖"
+    )
 
 if os.environ.get("CODEX_ISOLATED_TEST_RUNNER") != "cross-doc-identity-2026-10-24":
     raise unittest.SkipTest(
@@ -19,7 +27,8 @@ if _identity_fixture.ISOLATION_READY is not True:
     raise RuntimeError("cross-document contracts require the shared isolated concept fixture first")
 
 from app.memory import database, repository
-from app.services import review
+
+review = importlib.import_module("app.services.review")
 
 ISOLATION_READY = True
 config = _identity_fixture.config

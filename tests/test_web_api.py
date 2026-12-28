@@ -1,6 +1,8 @@
 """WebUI API 冒烟测试（不依赖 LLM 网络）。"""
 
+import json
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -50,16 +52,16 @@ class WebApiTestCase(unittest.TestCase):
     def test_index_and_vendor_assets(self):
         index = self.client.get("/")
         self.assertEqual(index.status_code, 200)
-        self.assertIn("脉络 · 知识书房", index.text)
-        self.assertIn('data-page="galaxy"', index.text)
-        self.assertRegex(index.text, r'/static/app/assets/index-[^" ]+\.js')
-        self.assertRegex(index.text, r'/static/app/assets/index-[^" ]+\.css')
+        self.assertIn("脉络 · 个人资料与知识工作台", index.text)
+        self.assertIn('<div id="root"></div>', index.text)
+        script_match = re.search(r'src="(/static/app/assets/index-[^" ]+\.js)"', index.text)
+        style_match = re.search(r'href="(/static/app/assets/index-[^" ]+\.css)"', index.text)
+        self.assertIsNotNone(script_match)
+        self.assertIsNotNone(style_match)
         self.assertEqual(self.client.get("/galaxy").status_code, 200)
         self.assertEqual(self.client.get("/knowledge").status_code, 200)
-        script_path = index.text.split('src="', 1)[1].split('"', 1)[0]
-        style_path = index.text.split('href="', 1)[1].split('"', 1)[0]
-        self.assertEqual(self.client.get(script_path).status_code, 200)
-        self.assertEqual(self.client.get(style_path).status_code, 200)
+        self.assertEqual(self.client.get(script_match.group(1)).status_code, 200)
+        self.assertEqual(self.client.get(style_match.group(1)).status_code, 200)
         galaxy_js = self.client.get("/static/js/components/galaxyPanel.js")
         self.assertEqual(galaxy_js.status_code, 200)
         self.assertIn("showGalaxy", galaxy_js.text)
@@ -172,22 +174,79 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(data["memory_snapshot_id"], "m1")
 
     def test_async_generation_job(self):
-        fake_chunks = [
-            {"tools": {
-                "current_graph_id": "g2",
-                "graph_mermaid": "graph TD\nA[x] --> B[y]",
-                "graph_markdown": "# x\n- y",
-                "long_text_report": {},
-                "long_text_chapter_graph_ids": [],
-                "intermediate_steps": [{"tool": "tool_generate_graph", "tool_input": {}, "observation": "ok"}],
-            }},
-            {"align_concepts": {"concept_report": {}}},
-            {"persist_graph_memory": {"memory_snapshot_id": "m2"}},
-        ]
+        from app.services import generation_postprocess, graph_generation
+
+        saved_ids: list[str] = []
+
+        def fake_stream(_initial, _config_ctx):
+            node = {
+                "id": "async-node-1",
+                "label": "异步概念",
+                "note": "用于验证持久化异步生成任务。",
+                "node_type": "concept",
+                "order_index": 0,
+                "evidence": [],
+            }
+            saved = graph_generation.save_generated_graph(
+                content="异步内容",
+                input_type="text",
+                source_name="async-smoke-source",
+                graph_mermaid="graph TD\nA[x] --> B[y]",
+                graph_markdown="# x\n- y",
+                node_payloads=json.dumps([node], ensure_ascii=False),
+                long_text_tier="S",
+                long_text_chunks=[{
+                    "text": "异步内容",
+                    "chunk_index": 0,
+                    "char_start": 0,
+                    "char_end": len("异步内容"),
+                }],
+                chapter_payloads=[],
+                knowledge_contract={
+                    "schema_version": "knowledge-contract/v1",
+                    "main_question": "异步内容核心说明？",
+                    "key_points": ["异步任务核心保存校验"],
+                    "nodes": [node],
+                    "relations": [],
+                    "sources": [],
+                    "quality_issues": [],
+                },
+            )
+            graph_id = str(saved["current_graph_id"])
+            saved_ids.append(graph_id)
+            yield {
+                "tools": {
+                    "current_graph_id": graph_id,
+                    "graph_mermaid": "graph TD\nA[x] --> B[y]",
+                    "graph_markdown": "# x\n- y",
+                    "long_text_report": {},
+                    "long_text_chapter_graph_ids": [],
+                    "intermediate_steps": [{"tool": "tool_generate_graph", "tool_input": {}, "observation": "ok"}],
+                }
+            }
+            yield {"align_concepts": {"concept_report": {}}}
+            yield {"persist_graph_memory": {"memory_snapshot_id": "m2"}}
+
         fake_graph = mock.Mock()
-        fake_graph.stream.return_value = fake_chunks
+        fake_graph.stream.side_effect = fake_stream
         # 后台线程会异步读取 get_graph_runner，因此 mock 需覆盖整个轮询期
-        with mock.patch("app.web.routers.graphs.get_graph_runner", return_value=fake_graph):
+        with (
+            mock.patch("app.web.routers.graphs.get_graph_runner", return_value=fake_graph),
+            mock.patch.object(
+                graph_generation,
+                "embed_texts_detailed",
+                return_value={"vectors": [], "semantic_available": False, "space": None},
+            ),
+            mock.patch.object(
+                generation_postprocess,
+                "_memory_runtime",
+                return_value=({"code_sha256": "a" * 64, "mode": "stub"}, object()),
+            ),
+            mock.patch(
+                "app.services.llm.invoke_structured",
+                return_value={"summary": "异步摘要", "key_points": ["要点"]},
+            ),
+        ):
             started = self.client.post(
                 "/api/v1/graphs/generate/async",
                 json={"content": "异步内容", "output_format": "both"},
@@ -195,15 +254,16 @@ class WebApiTestCase(unittest.TestCase):
             self.assertEqual(started.status_code, 200)
             job_id = started.json()["data"]["id"]
             data = None
-            for _ in range(20):
+            for _ in range(40):
                 job = self.client.get(f"/api/v1/jobs/{job_id}").json()["data"]
                 if job["status"] in ("done", "error"):
                     data = job
                     break
                 time.sleep(0.05)
         self.assertIsNotNone(data)
-        self.assertEqual(data["status"], "done")
-        self.assertEqual(data["result"]["id"], "g2")
+        self.assertEqual(data["status"], "done", data)
+        self.assertEqual(len(saved_ids), 1)
+        self.assertEqual(data["result"]["id"], saved_ids[0])
         self.assertTrue(data["result"]["trace"])
 
     def test_node_crud_and_memories(self):

@@ -66,7 +66,7 @@ import {
 } from "../../lib/studioLogic";
 import { deleteAnnotationWithUndo } from "../../lib/trashActions";
 import {
-  citationDocument, citationView, readTarget, readerHref, withReaderTarget,
+  citationDocument, citationView, readTarget, readerHref, shouldEnsureSourceAskSession, withReaderTarget,
   type ReaderTarget, type ReadingOrigin,
 } from "../../lib/readerViews";
 import {
@@ -745,6 +745,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const hideCompanion = mode === "source" && Boolean(navState?.readerOrigin) && !reopenCompanion &&
     (islands.ask.mode === "floating" || Boolean(compareSourceId));
   const askIslandOpen = !hideCompanion && islands.ask.mode !== "closed";
+  const askDockPopoverOpen = !askIslandOpen && activeDockPanel === "ask";
 
   useEffect(() => {
     if (mode === "ask" && questionParam) return;
@@ -758,15 +759,24 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     if (mode === "source" && routeSourceId) {
       // Do not eagerly spawn empty "xxx · 新会话" drafts while merely browsing documents;
       // only create a source-scoped session lazily when the user opens AI companion or asks AI.
-      if ((!askIslandOpen && !selectionAsk) || !readerVersionId) return;
+      if (
+        !shouldEnsureSourceAskSession({
+          askIslandOpen,
+          askDockPopoverOpen,
+          hasSelectionAsk: Boolean(selectionAsk),
+          readerVersionId,
+        })
+      ) {
+        return;
+      }
       const src = sources.find((s) => s.id === routeSourceId);
       const scope: V2AskScope = src
-        ? buildSourceScope(src, readerVersionId)
+        ? buildSourceScope(src, readerVersionId!)
         : {
             kind: "source",
             label: "当前资料",
             sourceIds: [routeSourceId],
-            sourceVersionIds: [readerVersionId],
+            sourceVersionIds: [readerVersionId!],
             sourceScopeId: null,
           };
       const created = ensureSourceSession(scope);
@@ -780,6 +790,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     activeSession,
     activeThreadId,
     askIslandOpen,
+    askDockPopoverOpen,
     selectionAsk,
     mode,
     questionParam,
@@ -956,6 +967,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         focus: { source_version_id: version, quote: quoted.trim() },
       });
       if (mode === "source") {
+        setActiveDockPanel((cur) => (cur === "ask" ? null : cur));
         setReopenCompanion(true);
         openIsland("ask", compareSourceId ? "floating" : undefined);
       } else {
@@ -1245,7 +1257,10 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
           variant="panel"
           title="伴读面板渲染异常"
           resetKey={activeSession.threadId}
-          onClosePanel={() => closeIsland("ask")}
+          onClosePanel={() => {
+            closeIsland("ask");
+            setActiveDockPanel((cur) => (cur === "ask" ? null : cur));
+          }}
         >
           <AskPane
             session={activeSession}
@@ -1272,7 +1287,11 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
             }}
           />
         </ErrorBoundary>
-      ) : null;
+      ) : (
+        <div className="flex flex-1 min-h-0 items-center justify-center p-6 text-xs text-[var(--ink-muted)]">
+          正在准备伴读会话…
+        </div>
+      );
     }
     if (id === "notes") {
       return (

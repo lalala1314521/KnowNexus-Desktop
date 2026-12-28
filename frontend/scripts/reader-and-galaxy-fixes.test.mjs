@@ -12,7 +12,7 @@ import {
   resolveReaderVersion,
 } from "../src/v2/lib/sourceRevision.ts";
 import {
-  citationDocument, citationView, comparisonItems, matchingPosition, originHref, readTarget, readerHref, withReaderTarget,
+  citationDocument, citationView, comparisonItems, matchingPosition, originHref, readTarget, readerHref, shouldEnsureSourceAskSession, withReaderTarget,
 } from "../src/v2/lib/readerViews.ts";
 
 test("Sigma zoom cannot invalidate every node and edge through a function-valued style predicate", () => {
@@ -710,4 +710,59 @@ test("framing a core includes distant neighbors, tolerates stale IDs and does no
   assert.ok(frame.ratio > 0.8 && frame.ratio < 1);
   assert.equal(frameNodes(["a"], (id) => points.get(id), 0.32).ratio, 0.32);
   assert.equal(frameNodes(["missing"], (id) => points.get(id), 0.16), null);
+});
+
+test("reader dock companion popover materializes a source-scoped ask session instead of opening blank", () => {
+  assert.equal(
+    shouldEnsureSourceAskSession({
+      askIslandOpen: false,
+      askDockPopoverOpen: false,
+      hasSelectionAsk: false,
+      readerVersionId: "v1",
+    }),
+    false,
+  );
+  assert.equal(
+    shouldEnsureSourceAskSession({
+      askIslandOpen: false,
+      askDockPopoverOpen: true,
+      hasSelectionAsk: false,
+      readerVersionId: "v1",
+    }),
+    true,
+  );
+  assert.equal(
+    shouldEnsureSourceAskSession({
+      askIslandOpen: true,
+      askDockPopoverOpen: false,
+      hasSelectionAsk: false,
+      readerVersionId: "v1",
+    }),
+    true,
+  );
+  assert.equal(
+    shouldEnsureSourceAskSession({
+      askIslandOpen: false,
+      askDockPopoverOpen: false,
+      hasSelectionAsk: true,
+      readerVersionId: "v1",
+    }),
+    true,
+  );
+  assert.equal(
+    shouldEnsureSourceAskSession({
+      askIslandOpen: false,
+      askDockPopoverOpen: true,
+      hasSelectionAsk: true,
+      readerVersionId: undefined,
+    }),
+    false,
+  );
+
+  const workspaceSource = readFileSync(
+    new URL("../src/v2/features/workspace/WorkspacePage.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(workspaceSource, /const askDockPopoverOpen = !askIslandOpen && activeDockPanel === "ask"/);
+  assert.match(workspaceSource, /shouldEnsureSourceAskSession\(\{[\s\S]*askDockPopoverOpen[\s\S]*\}\)/);
 });

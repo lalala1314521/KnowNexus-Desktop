@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.3)"
+        description: "Release tag (e.g. v0.6.4)"
         required: false
-        default: "v0.6.3"
+        default: "v0.6.4"
 
 permissions:
   contents: write
@@ -167,44 +167,32 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **数据安全与备份恢复（P5-A、P5-E）**
-            - 退出、恢复备份和切换存储目录前逐窗确认保存。若有窗口未响应或保存失败，操作将取消。升级旧版本前请先手动保存并退出。
-            - 恢复备份时保留 Windows 桌面设置与本机密钥，服务通过健康检查后才确认恢复。恢复中断后启动时优先还原原库。迁移时最后写入主库，复制失败会清理本轮新增文件。
-            - 加固诊断日志凭据脱敏覆盖范围（补充 `MODEL_VAULT_KEY`、Fernet 令牌、`x-api-key`、口令与 URL 鉴权），优化跨窗口笔记同字段冲突副本保存失败后的提示与重试恢复，修复专题创建重复自定义 ID 错误映射为 `409`。
-          - **概念星图架构重构与万节点级性能跃升（P3-A / P3-B / P3-C）**：
-            - 统一星图跨资料与单篇派生关系、版本失效、加权领域聚类与原文证据追溯，修复概念合并撤销时 `concept_link_supports` 级联丢失问题；
-            - 上线自适应星域布局、图例内嵌「核心概念」导航列表、概念合并与安全撤销、关系审核抽屉与版本化原文回溯；
-            - 重构 Sigma WebGL 热路径消除万节点常规缩放长帧（`>50ms` 长帧归零），万节点点击详情标题响应降至约 `23ms`，带搜索词从列表返回画布时立即发起匹配。
-          - **AI 伴读跨页面联动、权限提案与资料库智能整理（P4-A / P4-B / P4-C / P4-D）**：
-            - 打通伴读引用与指定历史版本双文档对照、原白板定位、星图聚焦及一键返回原阅读位置；
-            - 落地四级 AI 操作权限（查询 / 视图联动 / 确认创作 / 整理提案箱），支持预览差异确认、单事务跨对象写入（随记 + 白板卡片组 + 专题归属）与完整操作记录整组撤销；
-            - 新增本地优先的资料库「整理提案箱」，支持标题去噪、专题归类、随记补链、重复资料对照与概念核对，万条资料热扫描提速至约 `278ms`，资料库长列表与提案箱引入虚拟化窗口渲染。
-          - **多窗口并发一致性、工程分包与桌面体验升级**：
-            - 补齐真实双窗口 IPC 同步、快捷捕获防重入、跨窗笔记字段级 CAS 冲突保护与 `ELK` 独立 Worker 异步分包（主线程超线分块归零，入口 JS 约 `230 KB`）；
-            - 升级首页内凹书页星环与液态玻璃展台、6 套本地中文阅读字体、双工具坞源点液态动效与原创「光脉汇聚」启动动画。
+          - **阅读器工具坞「伴读」弹层修复**：
+            - 修复无历史伴读会话的资料在点击阅读器右侧工具坞「伴读」图标时，液态弹层主体空白的问题（此前仅切换到分离浮窗或右侧分屏时才会初始化会话）；
+            - 统一外置伴读、工具坞内嵌弹层与划词提问的资料会话懒创建逻辑，会话瞬时初始化期间显示清晰占位提示，并补齐前端回归单测。
+          - **全套文档与界面展示图更新**：
+            - 基于合成演示数据重新截取并更新 README 与图文导览中的全部 9 张实景界面图，完整呈现内凹书页星环、底部「书桌展台」、书架「整理提案箱」、停靠式伴读、三栏笔记室、精简白板工具坞与新版概念星图。
+          - **测试套件与 Windows 兼容性维护**：
+            - 同步更新 `tests/test_web_api.py` 以对齐现行 Vite 前端入口与持久化异步生成核心校验；
+            - 修复 `tests/test_concept_review_creation_http.py` 在 Windows 下 `asyncio` 回环 `socketpair` 隔离夹具兼容问题，并妥善处理已下线旧复习模块的遗留测试跳过逻辑。
           - **Windows 安装包与校验说明**：
+            - 本补丁继承 `v0.6.3` 的全部架构与数据安全能力（多窗口退出落盘握手、自愈离线恢复、万节点概念星图、AI 伴读跨版本联动与资料库整理提案箱）；
             - 提供 Windows x64 `MSI` 与 `NSIS` 两种安装包及对应 `SHA256SUMS.txt` 校验清单；升级时请保持同格式覆盖（`MSI → MSI` 或 `NSIS → NSIS`），开源未签名安装包首次运行如遇 Windows SmartScreen 提示，可先核对 `SHA256SUMS.txt` 后继续安装。
 
           ---
 
           ### English Highlights
 
-          - **Data Safety, All-Window Flush-on-Exit & Resilient Restore (P5-A)**:
-            - Require each window to confirm its writes before quitting, restoring a backup or changing storage. A timeout or save failure cancels the operation. Save and quit older versions manually before upgrading.
-            - Keep local preferences and vault keys during restore. Commit the swap after the local service passes its health check. On an interrupted restore, recover the previous directory before opening the library. Migrations publish the main database last.
-            - Expanded diagnostic log credential redaction (`MODEL_VAULT_KEY`, Fernet tokens, `x-api-key`, passwords, URL credentials), refined single-toast retry recovery when conflict-copy creation fails, and mapped duplicate custom space IDs to HTTP `409`.
-          - **Concept Galaxy Overhaul & 10k-Node Performance (P3-A / P3-B / P3-C)**:
-            - Unified cross-document and single-graph relation provenance, version-aware invalidation, quality-weighted domain clustering, and `concept_link_supports` restoration on concept-merge undo;
-            - Added adaptive domain layout, an embedded legend Core Concepts navigator, direct concept merge/undo, relation review drawer, and versioned evidence deep-linking;
-            - Eliminated `>50ms` zoom long frames on 10,000-node / 30,000-edge WebGL graphs, cut detail-title latency to ~23ms, and removed the initial debounce when returning to the canvas with a query.
-          - **AI Companion Cross-View Navigation, Permissioned Proposals & Library Organization Inbox (P4-A / P4-B / P4-C / P4-D)**:
-            - Wired AI citations to open exact historical document versions, side-by-side comparisons, originating whiteboards, and Galaxy focus with one-click return to prior reading positions;
-            - Implemented 4-tier AI action permissions, preview-before-write proposals, atomic cross-object transactions (notes + whiteboard card groups + spaces), and batch undo history;
-            - Introduced a local-first Library Organization Proposal Inbox for title cleanup, space suggestions, note linking, duplicate comparison, and concept verification (~278ms warm rescan on 10k sources) paired with windowed list/grid rendering.
-          - **Multi-Window Concurrency, Worker Chunking & Desktop Craft**:
-            - Verified real multi-window IPC sync, field-level CAS conflict protection for concurrent note editors, and off-thread ELK Worker chunking (zero oversized main-thread chunks, ~230 KB entry JS);
-            - Refined the editorial Explore star ring, upward liquid-glass shelf, 6 local typography presets, origin-anchored reader/board docks, and the "Meridians of Thought" cold-start splash.
+          - **Reader Dock AI Companion Popover Fix**:
+            - Fixed an issue where clicking the right-edge ReaderDock AI Companion button on a document without an existing thread opened a blank popover body (previously only materializing the session after switching to a floating window or right split pane);
+            - Unified lazy source-scoped session creation across docked/floating islands, dock-anchored liquid popovers, and selection-ask triggers, added a clean preparing placeholder during initial hydration, and covered the behavior with regression unit tests.
+          - **Refreshed Documentation & Showcase Screenshots**:
+            - Regenerated all 9 synthetic-data screenshots across the bilingual READMEs and Visual Feature Showcases to reflect the current Explore star ring, upward liquid shelf, Library Organization Proposal Inbox, docked AI Companion, Notes Studio, decluttered Whiteboard, and updated Concept Galaxy.
+          - **Test Suite & Windows Compatibility Maintenance**:
+            - Updated `tests/test_web_api.py` to match the current Vite production index and persisted async generation core-manifest verification;
+            - Fixed Windows `asyncio` loopback `socketpair` allowance (`bind`/`listen`) in `tests/test_concept_review_creation_http.py` and cleanly gated the retired `app.services.review` legacy test module.
           - **Windows Installers & Verification**:
+            - Includes all `v0.6.3` architecture and data-safety improvements (all-window flush-on-exit, self-healing offline restore, 10k-node Concept Galaxy, version-pinned AI Companion navigation, and Library Organization Proposal Inbox);
             - Ships Windows x64 `MSI` and `NSIS` installers alongside `SHA256SUMS.txt`. Upgrade using the same installer format (`MSI → MSI` or `NSIS → NSIS`); verify checksums if Windows SmartScreen prompts on unsigned open-source builds.
           '@
           $notes = $notes.Replace("__TAG__", $tag)

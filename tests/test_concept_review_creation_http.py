@@ -32,6 +32,8 @@ def _install_socketpair_loopback_allowance() -> list:
     """Permit only loopback work performed inside socket.socketpair creation."""
     originals = _identity_fixture._network_originals
     required = (
+        (socket.socket, "bind"),
+        (socket.socket, "listen"),
         (socket.socket, "connect"),
         (socket.socket, "connect_ex"),
         (socket.socket, "sendall"),
@@ -43,6 +45,8 @@ def _install_socketpair_loopback_allowance() -> list:
 
     depth = threading.local()
     original_socketpair = socket.socketpair
+    original_bind = originals[(socket.socket, "bind")]
+    original_listen = originals[(socket.socket, "listen")]
     original_connect = originals[(socket.socket, "connect")]
     original_connect_ex = originals[(socket.socket, "connect_ex")]
     original_sendall = originals[(socket.socket, "sendall")]
@@ -60,6 +64,16 @@ def _install_socketpair_loopback_allowance() -> list:
             and bool(address)
             and address[0] in loopback_hosts
         )
+
+    def guarded_bind(sock, address):
+        if allowed_address(address) and len(address) >= 2 and address[1] == 0:
+            return original_bind(sock, address)
+        raise RuntimeError("network bind is blocked outside socketpair loopback setup")
+
+    def guarded_listen(sock, *args):
+        if in_socketpair():
+            return original_listen(sock, *args)
+        raise RuntimeError("network listen is blocked outside socketpair loopback setup")
 
     def guarded_connect(sock, address):
         if allowed_address(address):
@@ -94,6 +108,8 @@ def _install_socketpair_loopback_allowance() -> list:
             depth.value -= 1
 
     replacements = (
+        ("socket.socket.bind", guarded_bind),
+        ("socket.socket.listen", guarded_listen),
         ("socket.socket.connect", guarded_connect),
         ("socket.socket.connect_ex", guarded_connect_ex),
         ("socket.socket.sendall", guarded_sendall),

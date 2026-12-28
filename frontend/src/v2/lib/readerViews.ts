@@ -148,3 +148,18 @@ export function formatThreadCitationMarkdown(
   const safeHref = href.replace(/\(/g, "%28").replace(/\)/g, "%29");
   return `- [${index + 1}] [${escapedLabel}](${safeHref})`;
 }
+
+/**
+ * Determine whether the reader should lazily materialize a source-scoped AI companion
+ * session. Covers docked/floating islands, dock-anchored liquid popovers, and explicit
+ * selection-ask triggers while avoiding eager empty draft creation during passive reading.
+ */
+export function shouldEnsureSourceAskSession(state: {
+  askIslandOpen: boolean;
+  askDockPopoverOpen: boolean;
+  hasSelectionAsk: boolean;
+  readerVersionId?: string | null;
+}): boolean {
+  if (!state.readerVersionId) return false;
+  return state.askIslandOpen || state.askDockPopoverOpen || state.hasSelectionAsk;
+}
