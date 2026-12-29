@@ -29,7 +29,7 @@ class Page(Arguments):
 
 
 class Titles(Page):
-    query: Term = Field("", description="仅限用户指定的标题子串。列出全部时必须省略或传空字符串。")
+    query: Term = Field("", description="标题子串，省略列全部。")
 
 
 class Members(Titles):
@@ -61,25 +61,29 @@ class ReadNote(Read):
 _SOURCE = {
     "find_sources": (Members, "按标题查找资料。省略 query 列出当前范围。可按专题 space_id 筛选。"),
     "source_versions": (Versions, "列出指定资料版本链。只有 readable 版本可读取。"),
-    "read_source": (ReadSource, "按 source_version_id 读取原文，start 从 0 开始，可用 next_start 续读。"),
+    "read_source": (ReadSource, "读原文，next_start 续读。"),
     "search_passages": (Search, "按关键词检索当前范围内的原文片段。只返回相关候选，不代表全文。"),
 }
 _WORKSPACE = {
     "find_notes": (Members, "按标题查找笔记，可用 space_id 限定专题，省略 query 列出全部。"),
-    "read_note": (ReadNote, "按 note_id 分段读笔记正文，可用 next_start 续读。"),
-    "find_spaces": (Titles, "按名称查找专题，省略 query 列出全部。"),
+    "read_note": (ReadNote, "分段读笔记，next_start 续读。"),
+    "find_spaces": (Titles, "查找专题。"),
 }
 
 
 def _compact(schema):
-    # Keep argument names (including "title") and constraints. Pydantic's
-    # generated display titles and empty defaults add no protocol information.
+    # Empty filters and platform integer ceilings still have strict validators.
+    # Keep identifiers, edit sizes, array bounds and all enums.
     result = {}
     for key, value in schema.items():
         if key == "properties":
             result[key] = {name: _compact(field) for name, field in value.items()}
         elif key == "items":
             result[key] = _compact(value)
+        elif key == "maxLength" and value == 200 and schema.get("default") == "":
+            continue
+        elif key == "maximum" and value == 2**31 - 1:
+            continue
         elif key != "title" and not (key == "default" and value in ("", [])):
             result[key] = value
     return result
@@ -100,6 +104,7 @@ class Library:
         self.tools = {}
         self.focus = None
         self.note_versions = {}
+        self.complete_text = {}
         if focus:
             if not enabled:
                 raise scopes.ScopeError("聚焦原文需要启用资料检索。", status=400)
@@ -263,6 +268,8 @@ class Library:
         self.note_versions[args.note_id] = version
         text = row["content"][args.start:args.start + args.length]
         total, end = len(row["content"]), args.start + len(text)
+        if args.start == 0 and end == total:
+            self.complete_text[args.note_id] = version["content"]
         return {"note_id": row["id"], "title": row["title"][:160], "text": text, "total": total,
                 "updated_at": row["updated_at"], "start": args.start, "next_start": end if end < total else None,
                 **self._note_details(conn, row, args)}

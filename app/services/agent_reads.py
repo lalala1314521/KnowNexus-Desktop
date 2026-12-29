@@ -19,6 +19,7 @@ class ReadWindow:
         self.observer = None
         self.version = None
         self.results = {}
+        self.inline_notes = {}
 
     def close(self):
         if self.observer is not None:
@@ -27,6 +28,7 @@ class ReadWindow:
 
     def invalidate(self):
         self.results.clear()
+        self.inline_notes.clear()
 
     def persist(self, progress):
         if self.observer is None:
@@ -61,7 +63,7 @@ class ReadWindow:
             return False
         args = json.loads(key[1])
         sid = args["space_id"]
-        if not sid or args["space_name"] or args["cursor"] or not args["query"]:
+        if args.get("include_text") or not sid or args["space_name"] or args["cursor"] or not args["query"]:
             return False
         full = self.results.get(self.library.read_key("find_notes", {"query": args["query"]}))
         if not full or sid not in self.library.spaces:
@@ -73,6 +75,8 @@ class ReadWindow:
         page["filters"]["space_id"] = sid
         page["items"] = [{k: v for k, v in item.items() if k != "spaces"}
                          for item in page["items"] if any(s["space_id"] == sid for s in item["spaces"])]
+        for item in page["items"]:
+            self.library.note_scopes.setdefault(item["note_id"], set()).add(sid)
         self.remember(key, exchange, page)
         exchange.append(ToolMessage(content=json.dumps(page, ensure_ascii=False, separators=(",", ":")),
                                     tool_call_id=call_id))
@@ -97,6 +101,13 @@ class ReadWindow:
             hit = self.results.get((key[0], args.get("note_id") or args.get("source_version_id"), args["start"]))
             if hit and args["length"] < hit[2]:
                 return False
+            if not hit and key[0] == "read_note" and not args["start"]:
+                page = self.inline_notes.get(args["note_id"])
+                if page and args["length"] >= page["total"]:
+                    self.remember(key, exchange, page)
+                    exchange.append(ToolMessage(content=json.dumps(page, ensure_ascii=False, separators=(",", ":")),
+                                                tool_call_id=call_id))
+                    return True
         if not hit:
             return self._members(key, exchange, call_id)
         previous, index, _ = hit
@@ -114,3 +125,11 @@ class ReadWindow:
             for alias in self._aliases(key, result):
                 if alias:
                     self.results[alias] = hit
+            if key[0] == "find_notes" and len(result["items"]) == 1:
+                item = result["items"][0]
+                # Keep the lookup intact when moving a later read_note response.
+                # A title hit without *all* first-page metadata is not a note read.
+                required = {"note_id", "title", "text", "total", "updated_at", "next_start",
+                            "source_id", "source_version_ids", "spaces"}
+                if required <= item.keys() and item["next_start"] is None and len(item["text"]) == item["total"]:
+                    self.inline_notes[item["note_id"]] = dict(item, start=0)

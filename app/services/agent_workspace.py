@@ -12,11 +12,21 @@ from app.memory.repos import source_scope_repo as scopes
 from app.services import action_history as legacy, agent_changes, agent_history
 from app.services.action_history import ActionConflict, fingerprint
 from app.services.agent_planning import UpdatePlan, effect_areas
-from app.services.agent_tools import Arguments, CurrentSource, Library, Members, Term, _WORKSPACE
+from app.services.agent_tools import Arguments, CurrentSource, Library, Members, ReadNote, Term, _WORKSPACE
+
+
+_INLINE_NOTE_LIMIT = 600
 
 
 class ScopedMembers(Members):
     space_name: Term = Field("", description="唯一专题全名，可代替 space_id，无需先查专题。")
+
+
+class FindNotes(ScopedMembers):
+    include_text: bool = Field(
+        False,
+        description="需要正文传 true，首屏按标题唯一命中且不超过600字则附全文。",
+    )
 
 
 class Board(CurrentSource):
@@ -37,11 +47,10 @@ class Operations(Arguments):
 
 WRITE = {"change_workspace", "undo_changes"}
 
-GUIDE = """只执行本轮明确授权的部分，instruction 摘录本轮原话。先看、草稿、禁止修改时只读。先核实前提，条件不符按用户备选要求处理，无备选则停止。用专题和已知定位消歧，仍不唯一再问。
-复杂任务可随情况调整计划，与独立读取同轮发起。计划不授权写入，无需为标完成单独调用。回答用标题与所属专题区分对象，不展示内部编号。
-只查缺失信息，编辑前读当前对象。按标题查笔记即附所属专题，可一次消歧、核对归属，无需逐篇重查。已有专题全名时直接用 space_name。非资料事实无需读原文。
-每轮只提交一个写工具，依赖项及同类新建合并到一次 change_workspace。@1 指第1项创建的对象。已有专题复用。追加 old 为空，其他修改 old 必须唯一，不重复追加。
-只需执行时传 finish=true，仍需解释或继续工作则等回执。未提交不得宣称成功，冲突停止。撤销先查 list_operations，仅撤销明确指定组。"""
+GUIDE = """遵循本轮授权，分清目标、排除项、条件边界和所需答复。只核对、草稿或禁止修改均只读。前提逐项有据才执行，否则按备选或停下。已满足就不重复操作。
+按专题全名直接用 space_name 消歧。数量、标题、归属只查列表，勿读正文。需要笔记内容时按标题查并传 include_text=true，缺正文才另读。指定卡片用 titles 一次查齐。非资料问题不查原文。
+计划不授权。用户指定计划与调整时机时分别公示，初始计划可与查阅同轮，调整用 reason 说明依据。写前定位目标，同组变更合并，写工具单独调用。只撤销 list_operations 核实的指定组。
+仅需回执用 finish=true。否则对照 verified 的生效数 changed、未变项序号 unchanged 和返回的终稿核实要求，缺证才重查。冲突停止，未提交勿报成功。只答所问，用名称代替内部编号，不补推未经核实的细节。"""
 
 
 class Workspace(Library):
@@ -49,6 +58,7 @@ class Workspace(Library):
         super().__init__(**kwargs)
         self.task = task
         self.versions, self.notes, self.members, self.boards, self.spaces = {}, {}, {}, {}, {}
+        self.note_scopes = {}
         self.operations = set()
         self.reads = []
         self.last_areas = []
@@ -60,9 +70,11 @@ class Workspace(Library):
             "list_operations": (Operations, "查看本会话最近的操作组、对象和撤销状态。"),
             "undo_changes": (agent_changes.Undo, "撤销已查到的一组操作。instruction 必须引用用户本次撤销指令。"),
         })
-        for name in ("find_notes", "find_sources"):
-            self.tools[name] = (ScopedMembers, self.tools[name][1])
-        self.tools["find_notes"] = (ScopedMembers, "按标题查笔记。指定 query 时附所属专题，指定专题时仅列其成员。")
+        self.tools["find_sources"] = (ScopedMembers, self.tools["find_sources"][1])
+        self.tools["find_notes"] = (
+            FindNotes,
+            "按标题查笔记。指定专题仅列其成员，否则按标题查询附所属专题。",
+        )
 
     def prepare_snapshot(self):
         # Creating a lazy scope can itself commit. Observe data_version only
@@ -81,8 +93,7 @@ class Workspace(Library):
             with database.storage_lock:
                 self.task.check_storage()
                 result = super().call(name, raw)
-                if name in ("read_source", "find_sources", "search_passages", "find_spaces",
-                            "find_notes") and not result.get("error"):
+                if name in ("read_source", "find_sources", "search_passages", "find_spaces") and not result.get("error"):
                     self._remember(name, result)
                 if not result.get("error") and name in ("read_source", "read_board", "read_note"):
                     ref = {k: result[k] for k in ("source_version_id", "graph_id", "note_id") if result.get(k)}
@@ -103,12 +114,15 @@ class Workspace(Library):
             if effect["op"] in ("create_note", "patch_note"):
                 nid = effect["note_id"]
                 self.note_versions.pop(nid, None)
+                self.complete_text.pop(nid, None)
                 self.notes.pop(nid, None)
             elif effect["op"] == "create_space":
                 self.spaces.pop(effect["space_id"], None)
             elif effect["op"] in ("remove_member", "add_member"):
                 kind = effect["kind"]
                 self.members.pop((effect["space_id"], kind, effect[kind + "_id"]), None)
+                if kind == "note":
+                    self.note_scopes.get(effect["note_id"], set()).discard(effect["space_id"])
             elif "graph_id" in effect:
                 self.boards.pop(effect["graph_id"], None)
 
@@ -148,24 +162,12 @@ class Workspace(Library):
                     key = item["space_id"]
                     self.spaces[key] = agent_history.space_hash(conn, key)
                     continue
-                if name == "find_notes":
-                    kind, key = "note", item["note_id"]
-                    row = conn.execute("SELECT title,source_id FROM standalone_notes WHERE id=? AND deleted_at IS NULL",
-                                       (key,)).fetchone()
-                    if not row or row["title"][:160] != item["title"]:
-                        raise ActionConflict("笔记已变化。")
-                    seen = self.notes.setdefault(key, {})
-                    seen["title"] = fingerprint(row["title"])
-                    item["source_id"] = row["source_id"]
-                    if filters.get("query") and not space:
-                        self._observe_spaces(conn, kind, key, item)
-                else:
-                    version = item["source_version_id"]
-                    row = conn.execute("SELECT source_id,content_hash FROM source_versions WHERE id=?", (version,)).fetchone()
-                    if not row:
-                        raise ActionConflict("来源已变化。")
-                    kind, key = "source", row["source_id"]
-                    self.versions[version] = (key, row["content_hash"])
+                version = item["source_version_id"]
+                row = conn.execute("SELECT source_id,content_hash FROM source_versions WHERE id=?", (version,)).fetchone()
+                if not row:
+                    raise ActionConflict("来源已变化。")
+                kind, key = "source", row["source_id"]
+                self.versions[version] = (key, row["content_hash"])
                 if space:
                     args = (space, kind, key)
                     self.members[args] = agent_history.membership(conn, *args)
@@ -191,9 +193,68 @@ class Workspace(Library):
     def _source(self, conn, name, args):
         return super()._source(conn, name, self._by_space(conn, args))
 
+    def _find_notes(self, conn, args):
+        resolved = self._by_space(conn, args)
+        result = super()._workspace(conn, "find_notes", resolved)
+        if result.get("error"):
+            return result
+        space = resolved.space_id
+        if space and resolved.space_name:
+            self._resolve_space(conn, resolved.space_name, space)
+        if space and (resolved.space_name or result["items"]):
+            self.spaces[space] = agent_history.space_hash(conn, space)
+        items = result["items"]
+        inline = (
+            resolved.include_text
+            and bool(resolved.query)
+            and not resolved.cursor
+            and bool(result.get("exhausted"))
+            and result.get("next_cursor") is None
+            and len(items) == 1
+        )
+        # Avoid loading a long document into Python for an optional preview.
+        cols = ("id,title,updated_at,source_id,CASE WHEN length(content)<=? THEN content END AS content"
+                if inline else "title,source_id")
+        for item in items:
+            key = item["note_id"]
+            row = conn.execute(
+                f"SELECT {cols} FROM standalone_notes WHERE id=? AND deleted_at IS NULL",
+                (_INLINE_NOTE_LIMIT, key) if inline else (key,),
+            ).fetchone()
+            if not row or row["title"][:160] != item["title"] or (inline and row["updated_at"] != item["updated_at"]):
+                raise ActionConflict("笔记已变化。")
+            item["source_id"] = row["source_id"]
+            if space:
+                member_key = (space, "note", key)
+                observed = agent_history.membership(conn, *member_key)
+                if observed is None:
+                    raise ActionConflict("笔记归属已变化，请重新核对。")
+                self.members[member_key] = observed
+                self.note_scopes.setdefault(key, set()).add(space)
+            if inline and row["content"] is not None and len(row["content"]) <= _INLINE_NOTE_LIMIT:
+                version = {field: fingerprint(row[field]) for field in ("title", "content")}
+                self.note_versions[key] = version
+                self.complete_text[key] = version["content"]
+                self.notes[key] = dict(version)
+                if not space:
+                    item.update(self._note_details(conn, row, ReadNote(note_id=key)))
+                text = row["content"]
+                item.update(text=text, total=len(text), next_start=None)
+                ref = {"note_id": key}
+                if ref not in self.reads:
+                    self.reads.append(ref)
+            else:
+                seen = self.notes.setdefault(key, {})
+                seen["title"] = fingerprint(row["title"])
+                if resolved.query and not space:
+                    self._observe_spaces(conn, "note", key, item)
+        return result
+
     def _workspace(self, conn, name, args):
         if name == "read_board":
             return self._board(conn, args)
+        if name == "find_notes":
+            return self._find_notes(conn, args)
         if name == "list_operations":
             rows = conn.execute("""SELECT * FROM agent_action_receipts WHERE thread_id=?
                 ORDER BY created_at DESC,rowid DESC LIMIT 20""", (self.task.thread,)).fetchall()
