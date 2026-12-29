@@ -386,13 +386,20 @@ def ask_knowledge_async(payload: AskRequest):
             event["ms"] = int((time.time() - started) * 1000)
             trace.append(event)
             if job is not None:
+                # Extend only a planned task with an actual successful operation.
+                # Anchor to submission time, never slide the deadline on retries.
+                if (payload.agent_mode and job.get("timeout_seconds") == 120.0
+                        and any(e["type"] == "agent_plan" and len(e["steps"]) > 1 for e in trace)
+                        and any(e["type"] == "tool" and e.get("status") in {"read", "committed", "undone"}
+                                for e in trace)):
+                    update_job_fields(job, timeout_seconds=240.0, deadline_at=job["created_at"] + 240.0)
                 update_job_fields(
                     job,
                     trace=list(trace),
                     total_tokens=sum(int(e.get("tokens") or 0) for e in trace),
                     elapsed_ms=int((time.time() - started) * 1000),
                     stage=str(event.get("text") or "知识问答")[:48],
-                    progress=min(85, 10 + len(trace) * 14),
+                    **({} if payload.agent_mode else {"progress": min(85, 10 + len(trace) * 14)}),
                 )
 
         def on_reasoning(delta: str) -> None:
@@ -406,7 +413,7 @@ def ask_knowledge_async(payload: AskRequest):
                     partial_reasoning="".join(partial_reasoning_chunks),
                     stage="模型深度思考推理中…",
                     elapsed_ms=int((time.time() - started) * 1000),
-                    progress=max(int(job.get("progress") or 0), 74),
+                    **({} if payload.agent_mode else {"progress": max(int(job.get("progress") or 0), 74)}),
                 )
 
         def on_token(delta: str) -> None:
@@ -420,7 +427,7 @@ def ask_knowledge_async(payload: AskRequest):
                     partial_answer="".join(partial_chunks),
                     stage="正在流式输出回答…",
                     elapsed_ms=int((time.time() - started) * 1000),
-                    progress=max(int(job.get("progress") or 0), 86),
+                    **({} if payload.agent_mode else {"progress": max(int(job.get("progress") or 0), 86)}),
                 )
 
         def on_context(usage: dict) -> None:

@@ -7,6 +7,7 @@ from collections import defaultdict
 from contextlib import aclosing
 
 from langchain_core.messages import AIMessage
+from httpx import NetworkError, TimeoutException
 
 from app.services import knowledge
 from app.services.jobs import JobCancelled, JobTimeout
@@ -15,6 +16,10 @@ from app.services.token_budget import is_truncated, stop_reason
 
 class ProtocolError(RuntimeError):
     pass
+
+
+class BeforeStreamError(ProtocolError):
+    """Transient transport failure before receiving even one provider chunk."""
 
 
 async def _chunks(model, messages):
@@ -58,6 +63,7 @@ async def turn(model, messages, active, on_token, on_reasoning):
     usage = {}
     finish = ""
     streaming = callable(getattr(model, "astream", None))
+    received = False
 
     def emit(text, thought):
         if text:
@@ -70,6 +76,7 @@ async def turn(model, messages, active, on_token, on_reasoning):
     try:
         async with aclosing(_chunks(model, messages)) as stream:
             async for chunk in stream:
+                received = True
                 active()
                 finish = stop_reason(chunk) or finish
                 for key, value in (knowledge._extract_usage_dict(chunk) or {}).items():
@@ -98,7 +105,13 @@ async def turn(model, messages, active, on_token, on_reasoning):
                                 raise ProtocolError("模型工具参数过长。")
     except (JobCancelled, JobTimeout, ProtocolError, asyncio.CancelledError):
         raise
-    except Exception:
+    except Exception as exc:
+        # Provider SDKs wrap transport exceptions. Keep them lazy for offline clients.
+        transport = (TimeoutError, ConnectionError, TimeoutException, NetworkError)
+        if any(isinstance(cause, transport) for cause in (exc, exc.__cause__)):
+            if not received:
+                raise BeforeStreamError("模型连接暂时不可用，请稍后重试。") from None
+            raise ProtocolError("模型响应中途断开，已停止，未重放本轮操作。") from None
         raise ProtocolError("模型通信失败，请检查模型服务和工具调用兼容性。") from None
     emit(*parser.flush())
     if is_truncated(finish):

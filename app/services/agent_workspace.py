@@ -11,7 +11,12 @@ from app.memory import database
 from app.memory.repos import source_scope_repo as scopes
 from app.services import action_history as legacy, agent_changes, agent_history
 from app.services.action_history import ActionConflict, fingerprint
-from app.services.agent_tools import Arguments, CurrentSource, Library, Term, _WORKSPACE
+from app.services.agent_planning import UpdatePlan, effect_areas
+from app.services.agent_tools import Arguments, CurrentSource, Library, Members, Term, _WORKSPACE
+
+
+class ScopedMembers(Members):
+    space_name: Term = Field("", description="唯一专题全名，可代替 space_id，无需先查专题。")
 
 
 class Board(CurrentSource):
@@ -32,7 +37,8 @@ class Operations(Arguments):
 
 WRITE = {"change_workspace", "undo_changes"}
 
-GUIDE = """只执行本轮明确授权的部分，instruction 摘录本轮原话。先看、草稿、禁止修改时只读。先核实前提，条件不符即停止。用专题和已知定位消歧，仍不唯一再问。
+GUIDE = """只执行本轮明确授权的部分，instruction 摘录本轮原话。先看、草稿、禁止修改时只读。先核实前提，条件不符按用户备选要求处理，无备选则停止。用专题和已知定位消歧，仍不唯一再问。
+简单任务直接做。长任务可用 update_plan 随核对结果或遇阻调整，与独立读取同轮发起。计划不授权操作，不必为标完成多调一轮。失败先看原因，勿原样重试或重复已提交操作。
 只查缺失信息，独立读取同轮发起。沿用已知 ID，编辑前读当前对象。本次已读且未变的内容直接用。不涉及资料事实时不必读原文。笔记和原文首页附所属专题 spaces，移出前须已看到归属或按 space_id 查过成员。
 每轮只提交一个写工具，依赖项及同类新建合并到一次 change_workspace。@1 指第1项创建的对象。已有专题复用。追加 old 为空，其他修改 old 必须唯一，不重复追加。
 只需执行时传 finish=true，仍需解释或继续工作则等回执。未提交不得宣称成功，冲突停止。撤销先查 list_operations，仅撤销明确指定组。"""
@@ -45,13 +51,17 @@ class Workspace(Library):
         self.versions, self.notes, self.members, self.boards, self.spaces = {}, {}, {}, {}, {}
         self.operations = set()
         self.reads = []
+        self.last_areas = []
         self.tools.update(_WORKSPACE)
         self.tools.update({
+            "update_plan": (UpdatePlan, "展示或替换简短计划。只写公开目标与调整原因，不含原文、ID、参数或推理。最多一项进行中。"),
             "read_board": (Board, "读白板。单篇可省版本。titles 精确筛选多个标题，保留重名；next_start 续页。多画布选 graph_id。"),
             "change_workspace": (agent_changes.Changes, "按用户要求原子提交工作区变更。先定位已有对象，禁止猜 ID。"),
             "list_operations": (Operations, "查看本会话最近的操作组、对象和撤销状态。"),
             "undo_changes": (agent_changes.Undo, "撤销已查到的一组操作。instruction 必须引用用户本次撤销指令。"),
         })
+        for name in ("find_notes", "find_sources"):
+            self.tools[name] = (ScopedMembers, self.tools[name][1])
 
     def prepare_snapshot(self):
         # Creating a lazy scope can itself commit. Observe data_version only
@@ -62,6 +72,8 @@ class Workspace(Library):
             self._freeze()
 
     def call(self, name, raw):
+        if name == "update_plan":
+            return {"error": "只能在当前对话的执行过程中更新计划。"}
         try:
             if name == "search_web":
                 return super().call(name, raw)
@@ -84,6 +96,7 @@ class Workspace(Library):
     def after_write(self, effects):
         # Only committed effects invalidate the corresponding observations.
         # Keep independent read dependencies for subsequent, conditional work.
+        self.last_areas = effect_areas(effects)
         self.operations.clear()
         for effect in effects:
             if effect["op"] in ("create_note", "patch_note"):
@@ -123,8 +136,12 @@ class Workspace(Library):
         return details
 
     def _remember(self, name, result):
-        space = result.get("filters", {}).get("space_id")
+        filters = result.get("filters", {})
+        space = filters.get("space_id")
         with closing(database.get_connection()) as conn:
+            if space and filters.get("space_name"):
+                self._resolve_space(conn, filters["space_name"], space)
+                self.spaces[space] = agent_history.space_hash(conn, space)
             for item in result.get("items", result.get("matches", [result])):
                 if name == "find_spaces":
                     key = item["space_id"]
@@ -152,6 +169,25 @@ class Workspace(Library):
                 if name == "read_source" and item["char_start"] == 0:
                     self._observe_spaces(conn, kind, key, item)
 
+    @staticmethod
+    def _resolve_space(conn, name, expected):
+        rows = conn.execute("SELECT id FROM spaces WHERE name=? AND deleted_at IS NULL LIMIT 2",
+                            (name,)).fetchall()
+        if len(rows) != 1 or (expected and rows[0][0] != expected):
+            raise ActionConflict("专题全名未唯一匹配或与编号不符，请核对专题。")
+        return rows[0][0]
+
+    def _by_space(self, conn, args):
+        if isinstance(args, ScopedMembers) and args.space_name:
+            # Resolve before pagination so the cursor is bound to the actual
+            # space even if a namesake replaces it between pages.
+            sid = self._resolve_space(conn, args.space_name, args.space_id)
+            return args.model_copy(update={"space_id": sid})
+        return args
+
+    def _source(self, conn, name, args):
+        return super()._source(conn, name, self._by_space(conn, args))
+
     def _workspace(self, conn, name, args):
         if name == "read_board":
             return self._board(conn, args)
@@ -161,7 +197,7 @@ class Workspace(Library):
             self.operations = {row["id"] for row in rows}
             return {"operations": [agent_history.public(row) for row in rows]}
         if name not in WRITE:
-            return super()._workspace(conn, name, args)
+            return super()._workspace(conn, name, self._by_space(conn, args))
         if self.task.replayed:
             raise ActionConflict("此请求已有回执，重试只核对已有结果。请新发指令进行其他操作。")
         if not args.instruction.strip() or args.instruction not in self.task.instruction:

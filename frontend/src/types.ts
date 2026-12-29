@@ -741,6 +741,15 @@ export type AskTraceStep = {
   usage_complete?: boolean;
   ms?: number;
   tool_args?: Record<string, unknown>;
+  steps?: Array<{
+    title: string;
+    status: "pending" | "in_progress" | "completed" | "skipped";
+  }>;
+  plan_version?: number;
+  areas?: string[];
+  ok?: boolean;
+  status?: "read" | "committed" | "undone" | "unchanged" | "failed";
+  summary?: string;
 };
 
 export type AskContextUsage = {
@@ -771,6 +780,7 @@ export type AskContextUsage = {
 export type JobSnapshot = {
   id: string;
   status: string;
+  timeout_seconds?: number;
   stage?: string;
   progress?: number;
   error?: string;

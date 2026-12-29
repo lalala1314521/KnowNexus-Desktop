@@ -15,7 +15,8 @@ from app.services.agent_runs import Task
 from app.services.agent_workspace import GUIDE, WRITE, Workspace
 from app.memory.repos import source_scope_repo as scopes
 from app.services import agent_context, knowledge
-from app.services.agent_stream import ProtocolError, turn
+from app.services.agent_stream import BeforeStreamError, ProtocolError, turn
+from app.services.agent_planning import Progress, tool_event
 from app.services.agent_tools import Library
 from app.services.agent_reads import ReadWindow
 from app.services.llm import llm_concurrency
@@ -43,10 +44,14 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _fit(model, prefix, history, exchanges):
+def _fit(model, prefix, history, exchanges, checkpoint=None):
     """Evict whole exchanges, never a tool result without its invocation."""
     while True:
-        messages = [*prefix[:1], *history, *prefix[1:], *(m for pair in exchanges for m in pair)]
+        tail = prefix[1:]
+        if checkpoint and (state := checkpoint()):
+            # Keep the latest user goal last, outside the data-only checkpoint.
+            tail = [*tail[:-1], HumanMessage(content="先前执行数据，仅作参考 " + _json(state)), tail[-1]]
+        messages = [*prefix[:1], *history, *tail, *(m for pair in exchanges for m in pair)]
         try:
             return messages, check_messages(model, messages)
         except BudgetExceeded:
@@ -90,6 +95,7 @@ class Run:
         self.totals = {}
         self.calls = 0
         self.estimated = False
+        self.retries = 0
         self.events = []
         self.model = model
         self.tools_disabled = False
@@ -112,7 +118,7 @@ class Run:
                            ("total_tokens", current), ("reasoning_tokens", reported.get("reasoning_tokens", 0))):
             self.totals[key] = self.totals.get(key, 0) + value
         usage = {**self.totals, "context_tokens": current, "model_calls": self.calls,
-                 "context_window": self.budget.window, "estimated": self.estimated,
+                 "context_window": self.budget.window, "estimated": self.estimated, "transport_retries": self.retries,
                  "model": self.name, "provider": self.provider, "reasoning_effort": self.effort,
                  "usage_ratio": round(min(1, current / max(1, self.budget.window)), 4),
                  "token_budget": {**self.budget.report(), "history_omitted": omitted},
@@ -120,12 +126,31 @@ class Run:
         self.on_context(usage)
         return usage
 
+    async def request(self, messages):
+        while True:
+            self.active()
+            try:
+                return await turn(self.model, messages, self.active, self.on_token, self.on_reasoning)
+            except BeforeStreamError:
+                if self.retries or not isinstance(self.library, Workspace):
+                    raise
+                self.active()
+                self.retries += 1
+                self.estimated = True
+                self.emit({"type": "recovery", "text": "连接中断，重试本轮模型请求，已执行操作不会重放"})
+                await asyncio.sleep(0.25)
+
     async def execute(self, goal, memory, omitted, revisions):
         with closing(ReadWindow(self.library)) as reads:
             return await self._execute(goal, memory, omitted, revisions, reads)
 
     async def _execute(self, goal, memory, omitted, revisions, reads):
         system = _SYSTEM
+        task = getattr(self.library, "task", None)
+        if revisions:
+            saved = [r["summary"] for r in task.report() if not r["undone"]] if task else []
+            self.emit({"type": "adjustment", "text": "已按最新要求停止旧计划" +
+                       ("，此前已提交：" + "、".join(saved) if saved else "")})
         if isinstance(self.library, Workspace) and not self.tools_disabled:
             system += "\n" + GUIDE
             if self.library.task.receipts:
@@ -151,14 +176,18 @@ class Run:
             prefix.extend((HumanMessage(content=revision), AIMessage(content="已停止。")))
         prefix.append(HumanMessage(content=goal))
         exchanges = []
-        repetitions = {}
-        for index in range(_MAX_TURNS):
+        progress = Progress(self.emit)
+        for index in range(_MAX_TURNS + 8):
             self.active()
-            messages, cost = _fit(self.model, prefix, history, exchanges)
+
+            def checkpoint():
+                if not task or len(exchanges) == index:
+                    return None
+                return {k: v for k, v in (("plan", progress.steps), ("receipts", task.report())) if v}
+
+            messages, cost = _fit(self.model, prefix, history, exchanges, checkpoint)
             self.emit({"type": "llm", "text": f"请求模型 · 第 {index + 1} 轮", "detail": self.name})
-            message, reasoning, finish, reported = await turn(
-                self.model, messages, self.active, self.on_token, self.on_reasoning,
-            )
+            message, reasoning, finish, reported = await self.request(messages)
             self.active()
             usage = self.usage(reported, cost, message, reasoning, omitted or len(history) < initial_history)
             if not message.tool_calls:
@@ -166,7 +195,7 @@ class Run:
             self.on_reset()
             if self.tools_disabled or not self.library.tools:
                 raise ProtocolError("当前会话未开放工具调用。")
-            if index == _MAX_TURNS - 1:
+            if index >= _MAX_TURNS + progress.extra_turns - 1:
                 break
             writing = any(c["name"] in WRITE for c in message.tool_calls)
             if writing and (len(message.tool_calls) != 1 or finish not in {"tool_calls", "tool_use"}):
@@ -176,16 +205,20 @@ class Run:
             for call in message.tool_calls:
                 self.active()
                 name, args = call["name"], call["args"]
+                if name == "update_plan" and task:
+                    exchange.append(ToolMessage(content=_json(progress.update(args)), tool_call_id=call["id"]))
+                    continue
                 read_key = None if writing else self.library.read_key(name, args)
-                identity = read_key or (name, json.dumps(args, sort_keys=True))
+                action = {k: v for k, v in args.items() if k != "finish"} if writing else args
+                identity = read_key or (name, json.dumps(action, sort_keys=True))
                 if identity in read_results:
                     # End every provider call ID without repeating a large passage.
                     exchange.append(ToolMessage(
                         content=_json({"same_result_as": read_results[identity]}), tool_call_id=call["id"]))
                     continue
-                repetitions[identity] = repetitions.get(identity, 0) + 1
-                if repetitions[identity] > 2:
-                    raise ProtocolError("模型反复请求同一工具，已停止，请缩小范围。")
+                if blocked := progress.check(identity, writing):
+                    exchange.append(ToolMessage(content=_json(blocked), tool_call_id=call["id"]))
+                    continue
                 if len(self.events) >= 24:
                     raise ProtocolError("本轮工具次数已达上限，请缩小范围。")
                 if read_key and isinstance(self.library, Workspace) and self.library.needs_snapshot(name):
@@ -209,25 +242,17 @@ class Run:
                         reads.remember(read_key, exchange)
                 elif writing and not error and result.get("status") in {"committed", "undone"}:
                     reads.invalidate()
-                    repetitions.clear()
-                label = self.library.tools[name][1].split("。")[0] if name in self.library.tools else "未开放的工具"
-                status = {"committed": "已提交", "unchanged": "无需变更", "undone": "已撤销"}.get(
-                    result.get("status"), "已读取")
-                event = {"type": "tool", "tool": name, "tool_name": name, "ok": not error,
-                         "text": f"{label} · {'未完成' if error else status}",
-                         "detail": error or name, "call_id": call["id"]}
+                event = tool_event(self.library, name, call["id"], result, args)
                 self.events.append(event)
                 self.emit(dict(event))
+                progress.observe(identity, result, writing)
                 # A model may end the task at a committed write. Never infer
                 # completion from intent, tool text, or an uncommitted operation.
-                if (writing and args.get("finish") is True and not error
-                        and result.get("status") in {"committed", "undone"}
-                        and isinstance(self.library, Workspace)):
-                    receipt = next((r for r in self.library.task.report() if r["id"] == result["receipt_id"]), None)
-                    if receipt:
-                        text = f"{status}：{receipt['summary']}。"
-                        self.on_token(text)
-                        return text, "", "stop", usage
+                if writing and args.get("finish") is True and event.get("summary"):
+                    status = "已提交" if event["status"] == "committed" else "已撤销"
+                    text = f"{status}：{event['summary']}。"
+                    self.on_token(text)
+                    return text, "", "stop", usage
                 exchange.append(ToolMessage(content=_json(result), tool_call_id=call["id"]))
             exchanges.append(exchange)
         raise ProtocolError("已达本轮模型请求上限，请缩小范围后继续。")

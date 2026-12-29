@@ -103,6 +103,7 @@ export type V2AskRuntime = {
   activeAgentTaskId: string | null;
   stageText: string;
   liveTrace: V2AskTraceStep[];
+  stoppedTrace?: V2AskTraceStep[];
   liveReasoning: string;
   liveAnswer: string;
   liveContextUsage: AskContextUsage | null;
@@ -328,6 +329,7 @@ function persistSessions(sessions: Record<string, V2AskSession>): void {
 }
 
 type ActiveAskRun = {
+  latestTrace?: V2AskTraceStep[];
   controller: AbortController;
   requestId: string;
   agentTaskId: string;
@@ -718,6 +720,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
     ...IDLE_ASK_RUNTIME,
     status,
     error,
+    stoppedTrace: runRecord.latestTrace,
     lastQuestion: runRecord.question,
     lastAmendments: [...runRecord.amendments],
     lastAgentTaskId: runRecord.agentTaskId,
@@ -744,14 +747,17 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
 
   const executeAskRun = async (threadId: string, runRecord: ActiveAskRun): Promise<void> => {
     const { controller, requestId, agentTaskId, question, amendments, focus, scopeSnapshot } = runRecord;
-    const deadline = window.setTimeout(() => {
+    const startedAt = Date.now();
+    const expire = () => {
       if (activeRunControllers.get(threadId) !== runRecord) return;
       runRecord.timedOut = true;
       controller.abort();
       void api.cancelAskRequest(requestId).catch((err) => {
         console.debug("[KnowNexus][ask] timeout cancelAskRequest best-effort failed", err);
       });
-    }, ASK_TIMEOUT_MS);
+    };
+    let deadline = window.setTimeout(expire, ASK_TIMEOUT_MS);
+    let extended = false;
 
     try {
       if (!isCurrentRun(threadId, runRecord)) return;
@@ -820,10 +826,16 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         const snap: JobSnapshot = await api.job(started.id, controller.signal);
         if (!isCurrentRun(threadId, runRecord)) return;
         if (controller.signal.aborted) break;
+        if (!extended && snap.timeout_seconds === 240) {
+          extended = true;
+          window.clearTimeout(deadline);
+          deadline = window.setTimeout(expire, Math.max(0, startedAt + 245_000 - Date.now()));
+        }
 
         let traceUpdated = false;
         if (Array.isArray(snap.trace)) {
           latestTrace = snap.trace;
+          runRecord.latestTrace = latestTrace;
           traceUpdated = true;
         }
         const hasPartialReasoning = typeof snap.partial_reasoning === "string";

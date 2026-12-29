@@ -1941,6 +1941,15 @@ export function AskPane({
               </div>
             ) : null}
 
+            {(runStatus === "error" || runStatus === "cancelled") && runtime.stoppedTrace?.length ? (
+              <div className="space-y-2">
+                <p className="text-xs text-[var(--ink-secondary)]">
+                  已停止，以下为最后收到的进度。已提交的变更可在操作记录中核对或撤销。
+                </p>
+                <AgentTraceAccordion trace={runtime.stoppedTrace} />
+              </div>
+            ) : null}
+
             {runStatus === "error" || runStatus === "cancelled" ? (
               <div
                 role="alert"

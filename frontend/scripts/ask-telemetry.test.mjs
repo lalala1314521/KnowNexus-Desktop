@@ -873,7 +873,8 @@ test("askSessionStore preserves standalone stop, failure retry with accumulated 
         job: async (jobId, signal) => {
           jobPollCounts.set(jobId, (jobPollCounts.get(jobId) ?? 0) + 1);
           if (mode === "timeout") {
-            return { id: jobId, status: "timeout", error: "服务端问答超时" };
+            return { id: jobId, status: "timeout", error: "服务端问答超时",
+              trace: [{ type: "tool", status: "committed", summary: "新建笔记", areas: ["笔记"] }] };
           }
           if (mode === "done") {
             return {
@@ -956,6 +957,8 @@ test("askSessionStore preserves standalone stop, failure retry with accumulated 
         const timeoutRt = store.getState().runtimeByThread[session.threadId];
         assert.equal(timeoutRt.status, "error");
         assert.equal(timeoutRt.error, "服务端问答超时");
+        assert.equal(timeoutRt.stoppedTrace[0].summary, "新建笔记");
+        assert.deepEqual(timeoutRt.liveTrace, []);
         assert.equal(timeoutRt.lastAgentTaskId, stableTaskId);
         assert.equal(store.getState().sessions[session.threadId].turns.length, 1, "retry must not duplicate user turn");
 
@@ -966,6 +969,7 @@ test("askSessionStore preserves standalone stop, failure retry with accumulated 
         });
         assert.equal(askCalls[3][6], "req-4");
         assert.deepEqual(askCalls[3][9], focus);
+        assert.equal(store.getState().runtimeByThread[session.threadId].stoppedTrace, undefined);
         assert.deepEqual(askCalls[3][10], {
           agentMode: true,
           agentTaskId: stableTaskId,
