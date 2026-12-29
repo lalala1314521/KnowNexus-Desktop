@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
+from urllib.parse import urlsplit
 
 from app.config import config
 from app.logging_config import get_logger
@@ -112,6 +113,7 @@ def build_llm(
     thinking_mode: str | None = None,
     reasoning_effort: str | None = None,
     timeout: int | None = None,
+    agent: bool = False,
 ):
     """根据显式协议、模型标识、密钥与服务地址构造统一的 LangChain 兼容模型实例。"""
     output_limit = model_budget(model=selected_model, provider=provider).output
@@ -125,6 +127,8 @@ def build_llm(
             raise ValueError("thinking_mode is only supported for DeepSeek")
         if endpoint_url:
             from langchain_openai import ChatOpenAI
+            if agent:
+                from app.services.agent_providers import CompatibleAgentChat as ChatOpenAI
 
             kwargs: dict = {
                 "model": selected_model,
@@ -172,8 +176,14 @@ def build_llm(
         if thinking_mode is not None and not (is_deepseek_endpoint and thinking_mode == "disabled"):
             raise ValueError("thinking_mode is only supported for DeepSeek")
         from langchain_openai import ChatOpenAI
+        if agent:
+            from app.services.agent_providers import CompatibleAgentChat as ChatOpenAI
 
         extra_kwargs: dict = {}
+        if agent and urlsplit(normalized_url).hostname in {
+            "api.minimax.cn", "api.minimaxi.com", "api.minimax.io",
+        }:
+            extra_kwargs["stream_usage"] = True
         if is_deepseek_endpoint and (thinking_mode == "disabled" or effort == "off"):
             extra_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         elif is_deepseek_endpoint and effort in ("low", "medium", "high"):
@@ -196,6 +206,8 @@ def build_llm(
         )
 
     from langchain_deepseek import ChatDeepSeek
+    if agent:
+        from app.services.agent_providers import DeepSeekAgentChat as ChatDeepSeek
 
     if thinking_mode not in (None, "disabled", "low"):
         raise ValueError("thinking_mode must be disabled, low or None")
@@ -233,6 +245,7 @@ def get_llm(
     *,
     thinking_mode: str | None = None,
     reasoning_effort: str | None = None,
+    agent: bool = False,
 ):
     """统一的 LLM 工厂：所有调用点都应从这里获取模型实例。"""
     if model is None:
@@ -250,6 +263,7 @@ def get_llm(
         endpoint_url,
         thinking_mode=thinking_mode,
         reasoning_effort=reasoning_effort,
+        **({"agent": True} if agent else {}),
     )
 
 

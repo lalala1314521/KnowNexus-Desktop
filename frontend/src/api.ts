@@ -357,6 +357,20 @@ export function createAskRequestId(): string {
     ?? `ask_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
+export type AskAsyncOptions = {
+  agentMode?: boolean;
+  amendments?: ReadonlyArray<string>;
+};
+
+function sanitizeAskAsyncAmendments(amendments?: ReadonlyArray<string>): string[] | undefined {
+  if (amendments === undefined) return undefined;
+  return amendments
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter((item) => item.length > 0)
+    .slice(0, 8)
+    .map((item) => item.slice(0, 2000));
+}
+
 export function createJobResumeRequestId(): string {
   return globalThis.crypto?.randomUUID?.()
     ?? `resume_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
@@ -746,8 +760,41 @@ export const api = {
     ),
   ask: (question: string, useDatabase = true, webSearchEnabled = false, sourceVersionIds?: string[], sourceScopeId?: string, reasoningEffort?: AskReasoningEffort, focus?: AskFocus) =>
     request<AskResult>("/ask", { method: "POST", body: JSON.stringify({ question, focus, use_database: useDatabase, web_search_enabled: webSearchEnabled, ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}), ...(sourceScopeId ? { source_scope_id: sourceScopeId } : sourceVersionIds !== undefined ? { source_version_ids: sourceVersionIds } : {}) }) }),
-  askAsync: (question: string, useDatabase = true, signal?: AbortSignal, threadId?: string, webSearchEnabled = false, sourceVersionIds?: string[], requestId = createAskRequestId(), sourceScopeId?: string, reasoningEffort?: AskReasoningEffort, focus?: AskFocus) =>
-    request<{ id: string; request_id: string }>("/ask/async", { method: "POST", body: JSON.stringify({ question, focus, use_database: useDatabase, web_search_enabled: webSearchEnabled, request_id: requestId, ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}), ...(threadId ? { thread_id: threadId } : {}), ...(sourceScopeId ? { source_scope_id: sourceScopeId } : sourceVersionIds !== undefined ? { source_version_ids: sourceVersionIds } : {}) }), signal }),
+  askAsync: (
+    question: string,
+    useDatabase = true,
+    signal?: AbortSignal,
+    threadId?: string,
+    webSearchEnabled = false,
+    sourceVersionIds?: string[],
+    requestId = createAskRequestId(),
+    sourceScopeId?: string,
+    reasoningEffort?: AskReasoningEffort,
+    focus?: AskFocus,
+    options?: AskAsyncOptions,
+  ) => {
+    const cleanAmendments = sanitizeAskAsyncAmendments(options?.amendments);
+    return request<{ id: string; request_id: string }>("/ask/async", {
+      method: "POST",
+      body: JSON.stringify({
+        question,
+        focus,
+        use_database: useDatabase,
+        web_search_enabled: webSearchEnabled,
+        request_id: requestId,
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        ...(threadId ? { thread_id: threadId } : {}),
+        ...(sourceScopeId
+          ? { source_scope_id: sourceScopeId }
+          : sourceVersionIds !== undefined
+            ? { source_version_ids: sourceVersionIds }
+            : {}),
+        ...(typeof options?.agentMode === "boolean" ? { agent_mode: options.agentMode } : {}),
+        ...(cleanAmendments !== undefined ? { amendments: cleanAmendments } : {}),
+      }),
+      signal,
+    });
+  },
   cancelAskRequest: (requestId: string) => request<{ request_id: string; cancelled: boolean; job_id?: string | null; job_status?: string | null }>(`/ask/requests/${encodeURIComponent(requestId)}/cancel`, { method: "POST" }),
   clearAskThread: (threadId: string) => request<{ thread_id: string; cleared: boolean }>(`/ask/thread/${encodeURIComponent(threadId)}`, { method: "DELETE" }),
   parse: (text: string) => request<{ content: string; preview: Record<string, unknown>; source_name?: string; source_id?: string; version_id?: string; index_state?: SourceIndexStatus }>("/graphs/parse", {

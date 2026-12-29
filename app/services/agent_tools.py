@@ -1,0 +1,223 @@
+"""Request-local read capabilities. Only the host chooses scope and issues cursors."""
+from __future__ import annotations
+
+from contextlib import closing
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from app.memory.database import get_connection
+from app.memory.repos import source_repo, source_scope_repo as scopes
+from app.services import knowledge
+
+Id = Annotated[str, Field(min_length=1, max_length=128)]
+Term = Annotated[str, Field(max_length=200)]
+
+
+class Arguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+
+class Search(Arguments):
+    query: Annotated[str, Field(min_length=1, max_length=200)]
+
+
+class Page(Arguments):
+    cursor: Term = ""
+
+
+class Titles(Page):
+    query: Term = Field("", description="仅限用户指定的标题子串。列出全部时必须省略或传空字符串。")
+
+
+class Members(Titles):
+    space_id: Term = ""
+
+
+class Versions(Page):
+    source_id: Id
+
+
+class Read(Arguments):
+    start: int = Field(0, ge=0, le=2**31 - 1)
+    length: int = Field(2400, ge=1, le=4800)
+
+
+class ReadSource(Read):
+    source_version_id: Id
+
+
+class CurrentSource(Read):
+    source_version_id: Term = ""
+
+
+class ReadNote(Read):
+    note_id: Id
+
+
+# Name, schema and callable form a closed registry. No imports or SQL from the model.
+_SOURCE = {
+    "find_sources": (Members, "按标题查找资料。省略 query 列出当前范围。可按专题 space_id 筛选。"),
+    "source_versions": (Versions, "列出指定资料版本链。只有 readable 版本可读取。"),
+    "read_source": (ReadSource, "按 source_version_id 读取原文，start 从 0 开始，可用 next_start 续读。"),
+    "search_passages": (Search, "按关键词检索当前范围内的原文片段。只返回相关候选，不代表全文。"),
+}
+_WORKSPACE = {
+    "find_notes": (Members, "按标题查找笔记，可用 space_id 限定专题，省略 query 列出全部。"),
+    "read_note": (ReadNote, "按 note_id 分段读笔记正文，可用 next_start 续读。"),
+    "find_spaces": (Titles, "按名称查找专题，省略 query 列出全部。"),
+}
+
+
+class Library:
+    def __init__(self, *, enabled, ids, scope_id, workspace, web, focus=None):
+        self.ids = ids
+        self.scope_id = scope_id
+        self.sources = []
+        self.queries = []
+        self.cursors = {}
+        self.tools = {}
+        self.focus = None
+        self.note_versions = {}
+        if focus:
+            if not enabled:
+                raise scopes.ScopeError("聚焦原文需要启用资料检索。", status=400)
+            self._freeze()
+            self.focus = source_repo.read_focused_passage(focus, ids, self.scope_id)
+            self._cite(self.focus)
+            return
+        if enabled and ids != []:
+            self.tools.update(_SOURCE)
+            if ids and len(ids) == 1:
+                self.tools["read_source"] = (CurrentSource, "直接读取当前这篇资料的正文。参数可全部省略。")
+            if workspace and ids is None:
+                self.tools.update(_WORKSPACE)
+        if web:
+            self.tools["search_web"] = (Search, "按用户明确要求搜索公开网页。禁止发送资料内容或个人信息。")
+
+    def _freeze(self):
+        if self.ids is None and self.scope_id is None:
+            self.scope_id = scopes.create_all_latest_scope()["id"]
+
+    def schemas(self):
+        return [{"type": "function", "function": {
+            "name": name, "description": description, "parameters": schema.model_json_schema(),
+        }} for name, (schema, description) in self.tools.items()]
+
+    def _cite(self, passage):
+        source = {key: passage[key] for key in ("source_id", "source_version_id", "title", "version_number")}
+        start, end = passage["char_start"], passage["char_end"]
+        text = passage["text"]
+        self.sources.append({
+            **source, "type": "chunk", "id": f"{source['source_version_id']}:{start}:{end}",
+            "locator": {"kind": "source_version_chunk", "locator_status": "exact",
+                        "char_start": start, "char_end": end},
+            "context_excerpt": f"[{source['title']}]\n{text}", "snippet": text[:240],
+        })
+        return len(self.sources)
+
+    def call(self, name, raw):
+        if name not in self.tools:
+            return {"error": "当前范围没有这个工具。"}
+        try:
+            args = self.tools[name][0].model_validate(raw)
+        except ValidationError:
+            return {"error": "参数不符合声明，请核对字段名、类型与范围。"}
+        if name in _SOURCE:
+            self._freeze()
+        if name in ("search_passages", "search_web"):
+            self.queries.append(args.query)
+            if name == "search_passages":
+                _, hits, _ = knowledge.build_knowledge_context_detailed(
+                    args.query, self.ids, context_budget=3600, source_scope_id=self.scope_id,
+                )
+            else:
+                _, hits = knowledge._web_retrieval(args.query, fetch_top=0)
+            excerpts = []
+            for hit in hits[:8]:
+                if name == "search_passages" and not hit.get("source_version_id"):
+                    continue
+                self.sources.append(hit)
+                excerpts.append({"citation": len(self.sources), "source_version_id": hit.get("source_version_id"),
+                                 "text": hit.get("context_excerpt") or hit.get("snippet", "")})
+            return {"matches": excerpts, "coverage": "ranked_candidates"}
+        with closing(get_connection()) as conn:
+            if name in _SOURCE:
+                return self._source(conn, name, args)
+            return self._workspace(conn, name, args)
+
+    def _page(self, conn, name, args, sql, params, key, *, frozen=False):
+        signature = (name, args.model_dump(exclude={"cursor"}))
+        if args.cursor:
+            previous, after = self.cursors.get(args.cursor, (None, None))
+            if signature != previous:
+                return {"error": "游标不属于本次查询，请从第一页开始。"}
+        else:
+            after = ""
+        rows = conn.execute(f"{sql} AND {key} > ? ORDER BY {key} LIMIT 13", (*params, after)).fetchall()
+        items = [dict(row) for row in rows[:12]]
+        cursor = None
+        if len(rows) > 12:
+            cursor = f"page-{len(self.cursors) + 1}"
+            self.cursors[cursor] = (signature, rows[11][0])
+        return {"items": items, "filters": args.model_dump(exclude={"cursor"}),
+                "next_cursor": cursor, "exhausted": not cursor,
+                "consistency": "fixed_versions" if frozen else "实时列表，跨页可能变化，不能保证完整"}
+
+    def _source(self, conn, name, args):
+        predicate, params = scopes.scope_sql(conn, source_version_ids=self.ids, source_scope_id=self.scope_id)
+        visible = f"""FROM source_versions v JOIN source_documents d ON d.id=v.source_id
+                      WHERE d.deleted_at IS NULL AND v.parse_status='ready' AND ({predicate})"""
+        if name == "source_versions":
+            if not conn.execute(f"SELECT 1 {visible} AND d.id=?", (*params, args.source_id)).fetchone():
+                return {"error": "当前范围无此资料。"}
+            return self._page(conn, name, args, f"""
+                SELECT h.id source_version_id, h.version_number, h.parent_version_id, h.original_version_id,
+                       EXISTS(SELECT 1 {visible} AND v.id=h.id) readable
+                FROM source_versions h WHERE h.source_id=?""", (*params, args.source_id), "h.id")
+        projection = "v.id source_version_id, d.id source_id, substr(d.title,1,160) title, v.version_number"
+        if name == "find_sources":
+            if args.space_id and "find_spaces" not in self.tools:
+                return {"error": "请在全库范围内查询专题。"}
+            return self._page(conn, name, args, f"""
+                SELECT {projection} {visible} AND instr(lower(d.title),lower(?))>0
+                AND {self._membership("source", "d.id")}""",
+                (*params, args.query, args.space_id, args.space_id), "v.id", frozen=not args.space_id)
+        row = conn.execute(f"""
+            SELECT {projection}, substr(v.parsed_content,?,?) text, length(v.parsed_content) total
+            {visible} AND v.id=?""",
+            (args.start + 1, args.length, *params, args.source_version_id or self.ids[0])).fetchone()
+        if not row or not row["text"]:
+            return {"error": "版本不可读、超出范围或已到末尾。"}
+        end = args.start + len(row["text"])
+        result = {**dict(row), "char_start": args.start, "char_end": end,
+                  "next_start": end if end < row["total"] else None}
+        result["citation"] = self._cite(result)
+        return result
+
+    @staticmethod
+    def _membership(kind, column):
+        return f"""(?='' OR EXISTS(SELECT 1 FROM space_items i JOIN spaces s ON s.id=i.space_id
+                  WHERE s.deleted_at IS NULL AND s.id=? AND i.item_type='{kind}' AND i.item_id={column}))"""
+
+    def _workspace(self, conn, name, args):
+        if name == "find_spaces":
+            return self._page(conn, name, args, """
+                SELECT id space_id, substr(name,1,160) name FROM spaces
+                WHERE deleted_at IS NULL AND instr(lower(name),lower(?))>0""", (args.query,), "id")
+        if name == "find_notes":
+            return self._page(conn, name, args, f"""
+                SELECT n.id note_id, substr(n.title,1,160) title, n.updated_at
+                FROM standalone_notes n WHERE n.deleted_at IS NULL AND instr(lower(n.title),lower(?))>0
+                AND {self._membership("note", "n.id")}""", (args.query, args.space_id, args.space_id), "n.id")
+        row = conn.execute("""
+            SELECT id note_id, substr(title,1,160) title, substr(content,?,?) text, length(content) total,
+                   updated_at FROM standalone_notes WHERE deleted_at IS NULL AND id=?""",
+            (args.start + 1, args.length, args.note_id)).fetchone()
+        if not row:
+            return {"error": "未找到该笔记。"}
+        version = (row["updated_at"], row["total"])
+        if self.note_versions.setdefault(args.note_id, version) != version:
+            return {"error": "笔记已修改，请重新发起阅读。"}
+        end = args.start + len(row["text"])
+        return {**dict(row), "start": args.start, "next_start": end if end < row["total"] else None}

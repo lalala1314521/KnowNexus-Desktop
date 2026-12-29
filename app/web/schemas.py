@@ -1,6 +1,6 @@
 """API 请求 / 响应模型。"""
 
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
@@ -112,6 +112,10 @@ class AskFocus(BaseModel):
 
 
 class AskRequest(BaseModel):
+    agent_mode: bool = False
+    amendments: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]] = Field(
+        default_factory=list, max_length=8,
+    )
     focus: AskFocus | None = None
     question: str = Field(..., min_length=1, max_length=2000)
     use_database: bool = True

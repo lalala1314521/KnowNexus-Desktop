@@ -55,6 +55,8 @@ import {
   describeTraceStep,
   formatCompactTokens,
   getReasoningEffortMeta,
+  MAX_ASK_AMENDMENTS,
+  MAX_ASK_AMENDMENT_LENGTH,
   REASONING_EFFORT_OPTIONS,
 } from "../../lib/askTelemetry";
 import { cn } from "../../lib/cn";
@@ -118,7 +120,7 @@ function AgentTraceAccordion({
       ? ` · ${(elapsedMs / 1000).toFixed(1)}s`
       : "";
   const effortMeta = reasoningEffort ? getReasoningEffortMeta(reasoningEffort) : null;
-  const toolStepsCount = trace.filter((s) => s.type !== "done").length;
+  const toolStepsCount = trace.filter((s) => s.type === "tool" || s.type === "tool_result").length;
 
   const renderStepIcon = (kind: ReturnType<typeof describeTraceStep>["kind"]) => {
     switch (kind) {
@@ -149,25 +151,29 @@ function AgentTraceAccordion({
             <span className="inline-flex items-center gap-1.5 min-w-0">
               <Cpu className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
               <span className="truncate">
-                {live ? "正在执行工具链与推理" : "工具链与检索轨迹"}（{toolStepsCount} 步{secLabel}）
+                {live ? "执行中" : "执行记录"}（工具调用 {toolStepsCount} 次{secLabel}）
               </span>
             </span>
-            {effortMeta ? (
-              <span className="px-1.5 py-0.5 rounded-full bg-[var(--bg-surface)] text-[10px] text-[var(--ink-muted)] shrink-0">
-                {effortMeta.label}
-              </span>
-            ) : null}
           </summary>
 
           <ol className="mt-2.5 space-y-2 pl-2.5 border-l border-[var(--border-default)]">
             {trace.map((step, idx) => {
               const meta = describeTraceStep(step);
               const items = Array.isArray(step.items) ? step.items.filter(Boolean) : [];
+              const rawToolId = (step.tool_name || step.tool || "").trim();
+              const visibleDetail =
+                typeof step.detail === "string" &&
+                step.detail.trim() &&
+                step.detail.trim() !== rawToolId
+                  ? step.detail.trim()
+                  : "";
               const queries = Array.isArray(step.tool_args?.queries)
                 ? (step.tool_args.queries as unknown[]).filter((q): q is string => typeof q === "string" && q.trim().length > 0)
                 : typeof step.tool_args?.query === "string" && step.tool_args.query.trim()
                   ? [step.tool_args.query.trim()]
-                  : [];
+                  : typeof step.tool_args?.q === "string" && step.tool_args.q.trim()
+                    ? [step.tool_args.q.trim()]
+                    : [];
               const timingMs = typeof step.duration_ms === "number" && step.duration_ms > 0
                 ? step.duration_ms
                 : typeof step.ms === "number" && step.ms > 0
@@ -188,9 +194,9 @@ function AgentTraceAccordion({
                             {step.text || step.type || `步骤 ${idx + 1}`}
                           </span>
                         </div>
-                        {step.detail && items.length === 0 ? (
+                        {visibleDetail && items.length === 0 ? (
                           <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] break-words">
-                            {step.detail}
+                            {visibleDetail}
                           </p>
                         ) : null}
                       </div>
@@ -205,7 +211,7 @@ function AgentTraceAccordion({
 
                   {queries.length > 0 && meta.kind !== "plan" ? (
                     <div className="pl-4 flex flex-wrap items-center gap-1">
-                      <span className="text-[10px] text-[var(--ink-muted)]">检索词：</span>
+                      <span className="text-[10px] text-[var(--ink-muted)]">查询词：</span>
                       {queries.slice(0, 3).map((q, qIdx) => (
                         <span
                           key={qIdx}
@@ -235,12 +241,6 @@ function AgentTraceAccordion({
               );
             })}
           </ol>
-
-          {!live && !cleanReasoning && reasoningEffort && reasoningEffort !== "off" ? (
-            <p className="mt-2 pt-1.5 border-t border-[var(--border-default)] text-[11px] text-[var(--ink-muted)]">
-              当前模型未输出原生思维链文本，已按「{effortMeta?.label}」策略完成检索与推理。
-            </p>
-          ) : null}
         </details>
       ) : null}
 
@@ -252,10 +252,15 @@ function AgentTraceAccordion({
           <summary className="cursor-pointer select-none flex items-center justify-between gap-2 font-medium text-[var(--ink-primary)]">
             <span className="inline-flex items-center gap-1.5 min-w-0">
               <Brain className={cn("h-3.5 w-3.5 text-[var(--accent)] shrink-0", live && "animate-pulse")} />
-              <span>{live ? "模型正在深度思考…" : "模型思考链"}</span>
+              <span>{live ? "模型思考中…" : "模型思考链"}</span>
             </span>
-            <span className="text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
-              {cleanReasoning.length} 字
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
+              {effortMeta ? (
+                <span className="px-1.5 py-0.5 rounded-full bg-[var(--bg-surface)] text-[10px]">
+                  {effortMeta.label}
+                </span>
+              ) : null}
+              <span>{cleanReasoning.length} 字</span>
             </span>
           </summary>
           <div className="mt-2 pl-2.5 border-l-2 border-[var(--accent)] text-xs leading-relaxed text-[var(--ink-secondary)] whitespace-pre-wrap max-h-64 overflow-y-auto">
@@ -289,15 +294,21 @@ function findSessionContentSnippet(session: V2AskSession, rawQuery: string): str
   const q = rawQuery.trim().toLowerCase();
   if (!q) return null;
   for (const turn of session.turns) {
-    const clean = (turn.text ?? "").replace(/\s+/g, " ").trim();
-    if (!clean) continue;
-    const hit = clean.toLowerCase().indexOf(q);
-    if (hit >= 0) {
-      const start = Math.max(0, hit - 14);
-      const end = Math.min(clean.length, hit + q.length + 28);
-      const prefix = start > 0 ? "…" : "";
-      const suffix = end < clean.length ? "…" : "";
-      return `${prefix}${clean.slice(start, end)}${suffix}`;
+    const candidates = [
+      turn.text ?? "",
+      ...(Array.isArray(turn.amendments) ? turn.amendments : []),
+    ];
+    for (const candidate of candidates) {
+      const clean = candidate.replace(/\s+/g, " ").trim();
+      if (!clean) continue;
+      const hit = clean.toLowerCase().indexOf(q);
+      if (hit >= 0) {
+        const start = Math.max(0, hit - 14);
+        const end = Math.min(clean.length, hit + q.length + 28);
+        const prefix = start > 0 ? "…" : "";
+        const suffix = end < clean.length ? "…" : "";
+        return `${prefix}${clean.slice(start, end)}${suffix}`;
+      }
     }
   }
   return null;
@@ -504,6 +515,23 @@ const AskTurnRow = memo(function AskTurnRow({
                 </div>
               ) : null}
               <div>{turn.text}</div>
+              {turn.amendments && turn.amendments.length > 0 ? (
+                <div className="mt-2 pt-2 border-t border-[var(--border-default)] space-y-1.5">
+                  <div className="text-[11px] font-medium text-[var(--accent)]">
+                    已补充调整（{turn.amendments.length}）
+                  </div>
+                  <ol className="space-y-1 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                    {turn.amendments.map((item, idx) => (
+                      <li key={idx} className="flex items-start gap-1.5">
+                        <span className="mt-0.5 inline-flex h-4 min-w-4 px-1 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium tabular-nums shrink-0">
+                          {idx + 1}
+                        </span>
+                        <span className="break-words whitespace-pre-wrap">{item}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              ) : null}
             </div>
           </div>
         )
@@ -714,6 +742,7 @@ export function AskPane({
   const togglePinSession = useAskSessionStore((s) => s.togglePinSession);
   const deleteSession = useAskSessionStore((s) => s.deleteSession);
   const storeSubmitQuestion = useAskSessionStore((s) => s.submitQuestion);
+  const storeAmendQuestion = useAskSessionStore((s) => s.amendQuestion);
   const storeCancelQuestion = useAskSessionStore((s) => s.cancelQuestion);
   const pushToast = useUiStore((s) => s.pushToast);
 
@@ -880,7 +909,12 @@ export function AskPane({
     return sessionList.filter((s) => {
       if (sessionDisplayTitle(s).toLowerCase().includes(q)) return true;
       if (cleanDisplayTitle(s.scope.label, s.scope.label).toLowerCase().includes(q)) return true;
-      return s.turns.some((turn) => (turn.text ?? "").toLowerCase().includes(q));
+      return s.turns.some(
+        (turn) =>
+          (turn.text ?? "").toLowerCase().includes(q) ||
+          (Array.isArray(turn.amendments) &&
+            turn.amendments.some((item) => item.toLowerCase().includes(q))),
+      );
     });
   }, [sessionList, historyQuery]);
 
@@ -1017,26 +1051,65 @@ export function AskPane({
       applyScopeChoice(buildAllScope());
       return;
     }
-    if (draftScopeIds.length === 1) {
-      const only = sources.find((s) => s.id === draftScopeIds[0]);
-      if (only) {
-        applyScopeChoice(buildSourceScope(only));
-        return;
-      }
-    }
-    const chosen = sources.filter((s) => draftScopeIds.includes(s.id) && s.latest_version_id);
-    if (chosen.length === 0) {
-      applyScopeChoice(buildAllScope());
+    const existingVersionBySourceId = new Map<string, string>();
+    session.scope.sourceIds.forEach((sid, idx) => {
+      const vid = session.scope.sourceVersionIds[idx];
+      if (sid && vid) existingVersionBySourceId.set(sid, vid);
+    });
+    const sameSourceSelection =
+      session.scope.kind !== "all" &&
+      draftScopeIds.length === session.scope.sourceIds.length &&
+      draftScopeIds.every((id) => session.scope.sourceIds.includes(id));
+    if (sameSourceSelection) {
+      setScopeOpen(false);
+      setScopeSearch("");
       return;
     }
+    if (draftScopeIds.length === 1) {
+      const sid = draftScopeIds[0];
+      const only = sources.find((s) => s.id === sid);
+      if (only) {
+        applyScopeChoice(buildSourceScope(only, existingVersionBySourceId.get(sid)));
+        return;
+      }
+      const pinnedVid = existingVersionBySourceId.get(sid);
+      applyScopeChoice({
+        kind: "source",
+        label: "已选 1 份资料",
+        sourceIds: [sid],
+        sourceVersionIds: pinnedVid ? [pinnedVid] : [],
+        sourceScopeId: null,
+      });
+      return;
+    }
+    const chosenSources = sources.filter((s) => draftScopeIds.includes(s.id));
+    const orderedIds =
+      chosenSources.length > 0 ? chosenSources.map((s) => s.id) : [...draftScopeIds];
+    const versionIds = orderedIds
+      .map((sid) => {
+        const existing = existingVersionBySourceId.get(sid);
+        if (existing) return existing;
+        return sources.find((s) => s.id === sid)?.latest_version_id || "";
+      })
+      .filter((vid) => vid.length > 0);
     applyScopeChoice({
       kind: "selected",
-      label: `已选 ${chosen.length} 份资料`,
-      sourceIds: chosen.map((s) => s.id),
-      sourceVersionIds: chosen.map((s) => s.latest_version_id!),
+      label: `已选 ${orderedIds.length} 份资料`,
+      sourceIds: orderedIds,
+      sourceVersionIds: versionIds,
       sourceScopeId: null,
     });
   };
+
+  const activeAmendments = runtime.lastAmendments ?? [];
+  const trimmedDraft = localDraft.trim();
+  const amendmentCountReached = activeAmendments.length >= MAX_ASK_AMENDMENTS;
+  const amendmentTooLong = trimmedDraft.length > MAX_ASK_AMENDMENT_LENGTH;
+  const canAmend =
+    runStatus === "running" &&
+    trimmedDraft.length > 0 &&
+    !amendmentCountReached &&
+    !amendmentTooLong;
 
   const submitQuestion = useCallback(
     async (rawQuestion: string, isRetry = false, replaceFromIndex?: number) => {
@@ -1068,6 +1141,7 @@ export function AskPane({
         replaceFromIndex,
         focus,
         focusLabel,
+        ...(isRetry ? { amendments: runtime.lastAmendments } : {}),
       });
     },
     [
@@ -1078,6 +1152,47 @@ export function AskPane({
       focusTarget,
       runtime.lastFocus,
       runtime.lastFocusLabel,
+      runtime.lastAmendments,
+    ],
+  );
+
+  const handleAmendQuestion = useCallback(
+    async (rawAmendment: string) => {
+      const trimmed = (rawAmendment ?? "").trim();
+      if (!trimmed || runStatus !== "running") return;
+      if (activeAmendments.length >= MAX_ASK_AMENDMENTS) {
+        pushToast({
+          kind: "info",
+          title: `本轮调整已达上限（最多 ${MAX_ASK_AMENDMENTS} 条）`,
+          description: "可等待当前回答完成，或先停止后重新提问。",
+        });
+        return;
+      }
+      if (trimmed.length > MAX_ASK_AMENDMENT_LENGTH) {
+        pushToast({
+          kind: "info",
+          title: `单条调整不超过 ${MAX_ASK_AMENDMENT_LENGTH} 字`,
+          description: `当前已输入 ${trimmed.length} 字，请精简后再调整。`,
+        });
+        return;
+      }
+      if (draftSyncTimerRef.current !== null) {
+        window.clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      draftStateRef.current = { threadId: session.threadId, draft: "", dirty: false };
+      setLocalDraft("");
+      shouldAutoScrollRef.current = true;
+      setEditingTurnId(null);
+      setEditingTurnDraft("");
+      await storeAmendQuestion(session.threadId, trimmed);
+    },
+    [
+      runStatus,
+      activeAmendments.length,
+      pushToast,
+      session.threadId,
+      storeAmendQuestion,
     ],
   );
 
@@ -1295,6 +1410,12 @@ export function AskPane({
       if (turn.role === "user") {
         qIndex += 1;
         lines.push(`## 问 ${qIndex}：${(turn.text ?? "").trim().replace(/\s+/g, " ")}`, "");
+        if (turn.amendments && turn.amendments.length > 0) {
+          turn.amendments.forEach((item, idx) => {
+            lines.push(`- 调整 ${idx + 1}：${item.trim().replace(/\s+/g, " ")}`);
+          });
+          lines.push("");
+        }
       } else {
         lines.push((turn.text ?? "").trim(), "");
         if (turn.citations && turn.citations.length > 0) {
@@ -1322,7 +1443,11 @@ export function AskPane({
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      if (localDraft.trim() && runStatus !== "running" && runStatus !== "cancelling") {
+      if (runStatus === "running") {
+        if (localDraft.trim()) {
+          void handleAmendQuestion(localDraft);
+        }
+      } else if (runStatus !== "cancelling" && localDraft.trim()) {
         void submitQuestion(localDraft);
       }
     }
@@ -1521,6 +1646,35 @@ export function AskPane({
     session.scope.kind === "all"
       ? "全部资料"
       : cleanDisplayTitle(session.scope.label, session.scope.label);
+  const starterPrompts = useMemo(
+    () =>
+      session.scope.kind === "all"
+        ? [
+            "查阅资料、笔记与专题，梳理核心观点与关键结论",
+            "对照已有笔记与专题，查找相关记录与异同",
+            "有哪些容易忽略的前提假设或边界反例？",
+          ]
+        : [
+            "提炼当前范围内资料的核心论点、方法与关键结论",
+            "梳理其中最重要的 3 个概念及其论证结构",
+            "有哪些容易忽略的前提假设或边界反例？",
+          ],
+    [session.scope.kind],
+  );
+  const liveStatusText =
+    runStatus === "cancelling"
+      ? stageText || "正在停止…"
+      : stageText || (liveAnswer ? "正在输出回答…" : "正在处理请求…");
+  const composerPlaceholder =
+    runStatus === "cancelling"
+      ? "正在停止当前回答…"
+      : runStatus === "running"
+        ? amendmentCountReached
+          ? `本轮调整已达上限（${MAX_ASK_AMENDMENTS} 条），可先停止或待完成后继续提问`
+          : "补充要求或调整方向…（Enter 立即调整，Shift+Enter 换行）"
+        : session.scope.kind === "all"
+          ? "向全部资料提问，支持查资料、笔记与专题（只读）…（Enter 发送，Shift+Enter 换行）"
+          : `向「${cleanScopeLabel}」提问（只读，切至全部资料可查笔记与专题）…（Enter 发送，Shift+Enter 换行）`;
   const hasCustomOptions = session.webEnabled || session.reasoningEffort !== "medium";
   const compactOptionsLabel = useMemo(() => {
     const parts: string[] = [];
@@ -1763,23 +1917,23 @@ export function AskPane({
                   <div className="rounded-2xl bg-[var(--bg-app)] p-5 text-center space-y-2 v2-spotlight-enter">
                     <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent)]">
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span>伴读</span>
+                      <span>伴读 · 只读查阅</span>
                     </div>
                     <h3 className="text-base font-semibold text-[var(--ink-primary)]">
-                      基于「{cleanScopeLabel}」展开伴读问答
+                      {session.scope.kind === "all"
+                        ? "统一伴读，支持查阅资料、笔记与专题"
+                        : `基于「${cleanScopeLabel}」展开伴读`}
                     </h3>
                     <p className="text-xs text-[var(--ink-secondary)] max-w-md mx-auto leading-relaxed">
-                      实时展示检索与推理轨迹；回答中的 [1] 引用支持悬停展开原文上下文，点击直达原文位置。
+                      {session.scope.kind === "all"
+                        ? "可按需查阅资料原文、个人笔记与专题内容，当前仅执行只读查询、不自动修改你的内容；回答中的 [1] 引用支持悬停展开上下文并直达原文。"
+                        : "当前聚焦所选资料范围执行只读查阅，不自动修改你的内容；切至「全部资料」可同时查资料、笔记与专题。回答中的 [1] 引用支持悬停展开上下文并直达原文。"}
                     </p>
                   </div>
                 )}
 
                 <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  {[
-                    "提炼核心论点、方法与关键结论",
-                    "梳理其中最重要的 3 个概念及其因果关系",
-                    "有哪些容易忽略的前提假设或边界反例？",
-                  ].map((prompt) => (
+                  {starterPrompts.map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
@@ -1829,11 +1983,16 @@ export function AskPane({
             {isRunning ? (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[var(--bg-subtle)]">
-                  <div className="flex items-center gap-2.5 text-xs text-[var(--ink-secondary)]">
+                  <div className="flex items-center gap-2.5 text-xs text-[var(--ink-secondary)] min-w-0">
                     <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)] shrink-0" />
-                    <span>{stageText || "正在生成回答…"}</span>
+                    <span className="truncate">{liveStatusText}</span>
+                    {activeAmendments.length > 0 ? (
+                      <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium tabular-nums shrink-0">
+                        已调整 {activeAmendments.length}/{MAX_ASK_AMENDMENTS}
+                      </span>
+                    ) : null}
                     {elapsedSec > 0 ? (
-                      <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">{elapsedSec}s</span>
+                      <span className="text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">{elapsedSec}s</span>
                     ) : null}
                   </div>
                   <Button
@@ -1907,14 +2066,35 @@ export function AskPane({
             className="w-full mx-auto v2-ask-composer-glass overflow-hidden"
             style={compactIsland ? undefined : { maxWidth: "var(--kn-content-width, 680px)" }}
           >
+            {runStatus === "running" ? (
+              <div className="px-4 pt-2 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                <span className="truncate">
+                  {amendmentCountReached
+                    ? `本轮已调整 ${MAX_ASK_AMENDMENTS}/${MAX_ASK_AMENDMENTS} 次，达到上限`
+                    : "回答进行中：输入补充后按 Enter 或点「调整」可立即改意重答"}
+                </span>
+                <span className="inline-flex items-center gap-2 shrink-0 tabular-nums">
+                  {activeAmendments.length > 0 ? (
+                    <span className="text-[var(--accent)] font-medium">
+                      调整 {activeAmendments.length}/{MAX_ASK_AMENDMENTS}
+                    </span>
+                  ) : null}
+                  {amendmentTooLong ? (
+                    <span className="text-[var(--danger)] font-medium">
+                      {trimmedDraft.length}/{MAX_ASK_AMENDMENT_LENGTH} 字
+                    </span>
+                  ) : null}
+                </span>
+              </div>
+            ) : null}
             <textarea
               ref={textareaRef}
               rows={1}
               value={localDraft}
               onChange={(e) => handleDraftChange(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={`向「${cleanScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`}
-              aria-label="输入提问内容"
+              placeholder={composerPlaceholder}
+              aria-label={runStatus === "running" ? "输入补充调整内容" : "输入提问内容"}
               className="block w-full px-4 pt-3 pb-1.5 bg-transparent text-sm leading-6 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none resize-none"
             />
             <div className="px-3 pt-1 pb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -2103,7 +2283,7 @@ export function AskPane({
                     <div className="space-y-1 pt-1 border-t border-[var(--border-default)]">
                       <div className="px-2 py-0.5 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink-muted)]">
                         <Brain className="h-3 w-3 shrink-0" />
-                        <span>思考强度与检索深度</span>
+                        <span>思考强度</span>
                       </div>
                       {REASONING_EFFORT_OPTIONS.map((opt) => {
                         const active = session.reasoningEffort === opt.value;
@@ -2268,15 +2448,40 @@ export function AskPane({
                 </Popover>
 
                 {isRunning ? (
-                  <Button size="sm" variant="danger" onClick={handleCancel} className="h-8 px-3.5 rounded-full">
-                    <Square className="h-3 w-3" />
-                    停止
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={!canAmend}
+                      title={
+                        amendmentCountReached
+                          ? `本轮调整已达 ${MAX_ASK_AMENDMENTS} 条上限`
+                          : amendmentTooLong
+                            ? `单条调整不超过 ${MAX_ASK_AMENDMENT_LENGTH} 字`
+                            : "立即中止旧轮并按补充要求重新回答（Enter）"
+                      }
+                      onClick={() => void handleAmendQuestion(localDraft)}
+                      className="h-8 px-3 rounded-full shadow-xs"
+                    >
+                      <SendHorizontal className="h-3.5 w-3.5" />
+                      调整
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={runStatus === "cancelling"}
+                      onClick={handleCancel}
+                      className="h-8 px-3 rounded-full"
+                    >
+                      <Square className="h-3 w-3" />
+                      停止
+                    </Button>
+                  </div>
                 ) : (
                   <Button
                     size="sm"
                     variant="primary"
-                    disabled={!localDraft.trim()}
+                    disabled={!trimmedDraft}
                     onClick={() => void submitQuestion(localDraft)}
                     className="h-8 px-3.5 rounded-full shadow-xs"
                   >

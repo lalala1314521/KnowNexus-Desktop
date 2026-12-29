@@ -5,11 +5,13 @@ import json
 import threading
 import time
 import uuid
+from functools import partial
 
 from fastapi import APIRouter, Query
 
-from app.services.jobs import cancel_job, ensure_job_active, get_job, start_job, update_job_fields
-from app.services.knowledge import answer_question, clear_ask_thread
+from app.services.jobs import JobCancelled, cancel_job, ensure_job_active, get_job, start_job as submit_job, update_job_fields
+from app.services.knowledge import clear_ask_thread
+from app.services.agent_runtime import answer_question, LAZY_LIBRARY
 from app.memory.repos.source_scope_repo import (
     ScopeError,
     ask_scope_fingerprint,
@@ -26,6 +28,7 @@ from app.web.routers.common import ApiError, ok
 from app.web.schemas import AskRequest, AskScopeCreateRequest
 
 router = APIRouter()
+start_job = partial(submit_job, interactive=True)
 
 # `/ask/async` 与 request-key cancel 在本机单进程服务中共享同一登记表。
 # 这和 jobs.py 的进程内任务表采用相同部署边界；多 worker 部署前应迁到共享存储。
@@ -61,6 +64,8 @@ def _raw_ask_request_fingerprint(payload: AskRequest) -> str:
     """Fingerprint the client payload before resolving mutable library state."""
     identity = {
         "question": payload.question,
+        "agent_mode": payload.agent_mode,
+        "amendments": payload.amendments,
         "use_database": payload.use_database,
         "web_search_enabled": payload.web_search_enabled,
         "reasoning_effort": payload.reasoning_effort,
@@ -105,6 +110,30 @@ def _mark_ask_request_failed(request_id: str) -> None:
             entry["status"] = "failed"
             entry["updated_at"] = time.monotonic()
             entry["ready"].set()
+
+
+def _claim_agent_revision(payload: AskRequest, entry: dict) -> None:
+    """Under _ask_request_lock, fence a superseded worker even if client cancel was lost."""
+    if not payload.agent_mode or not payload.thread_id:
+        return
+    for previous in _ask_requests.values():
+        if (previous is entry or previous.get("agent_thread") != payload.thread_id
+                or previous["status"] not in ("starting", "started") or previous["cancelled"]):
+            continue
+        if previous["job_id"]:
+            job = get_job(previous["job_id"])
+            if not job or job["status"] not in ("pending", "running") or job.get("cancel_requested"):
+                continue
+        revision = previous["revision"]
+        if revision >= len(payload.amendments) or previous["raw_fingerprint"] != _raw_ask_request_fingerprint(
+            payload.model_copy(update={"amendments": payload.amendments[:revision]})
+        ):
+            raise ApiError("此会话已有执行中的任务，请先停止或调整该任务。", status=409)
+        previous.update(cancelled=True, status="cancelled", updated_at=time.monotonic())
+        previous["ready"].set()
+        if previous["job_id"]:
+            cancel_job(previous["job_id"])
+    entry.update(agent_thread=payload.thread_id, revision=len(payload.amendments))
 
 
 def _publish_ask_job(request_id: str, job_id: str) -> bool:
@@ -195,6 +224,8 @@ def _resolve_request_scope(payload: AskRequest) -> tuple[list[str] | None, str |
         scope_id = payload.source_scope_id
         base_fingerprint = metadata["fingerprint"]
     elif source_version_ids is None and payload.use_database:
+        if payload.agent_mode:
+            return None, None, LAZY_LIBRARY, None
         try:
             metadata = create_all_latest_scope()
         except Exception as exc:
@@ -266,6 +297,7 @@ def ask_knowledge(payload: AskRequest):
     try:
         result = answer_question(
             payload.question,
+            agent_mode=payload.agent_mode, amendments=payload.amendments,
             use_database=payload.use_database,
             web_fallback=payload.web_search_enabled,
             force_web_search=payload.web_search_enabled,
@@ -326,6 +358,7 @@ def ask_knowledge_async(payload: AskRequest):
         with _ask_request_lock:
             if entry["cancelled"]:
                 raise ApiError("该问答请求已取消", status=409)
+            _claim_agent_revision(payload, entry)
             entry["execution_fingerprint"] = execution_fingerprint
     except Exception:
         _mark_ask_request_failed(request_id)
@@ -338,6 +371,8 @@ def ask_knowledge_async(payload: AskRequest):
         partial_reasoning_chunks: list[str] = []
 
         def check_active() -> None:
+            if entry["cancelled"]:
+                raise JobCancelled()
             ensure_job_active(job)
 
         def on_event(event: dict) -> None:
@@ -383,11 +418,20 @@ def ask_knowledge_async(payload: AskRequest):
                 )
 
         def on_context(usage: dict) -> None:
+            check_active()
             if job is not None:
                 update_job_fields(job, context_usage=usage)
 
+        def on_reset() -> None:
+            check_active()
+            partial_chunks.clear()
+            partial_reasoning_chunks.clear()
+            if job is not None:
+                update_job_fields(job, partial_answer="", partial_reasoning="")
+
         result = answer_question(
             payload.question,
+            agent_mode=payload.agent_mode, amendments=payload.amendments, on_reset=on_reset,
             use_database=payload.use_database,
             web_fallback=payload.web_search_enabled,
             force_web_search=payload.web_search_enabled,

@@ -1,5 +1,21 @@
 import type { AskContextUsage, AskReasoningEffort, AskTraceStep } from "../../types";
 
+export const MAX_ASK_AMENDMENTS = 8;
+export const MAX_ASK_AMENDMENT_LENGTH = 2000;
+
+export function normalizeAskAmendments(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    out.push(trimmed.slice(0, MAX_ASK_AMENDMENT_LENGTH));
+    if (out.length >= MAX_ASK_AMENDMENTS) break;
+  }
+  return out;
+}
+
 export type ReasoningEffortMeta = {
   value: AskReasoningEffort;
   label: string;
@@ -12,25 +28,25 @@ export const REASONING_EFFORT_OPTIONS: ReadonlyArray<ReasoningEffortMeta> = [
     value: "off",
     label: "关闭思考",
     shortLabel: "直答",
-    description: "跳过推理链并收紧检索预算，响应最快",
+    description: "尽量直接作答，响应最快",
   },
   {
     value: "low",
     label: "轻度思考",
     shortLabel: "轻度",
-    description: "简要梳理关键步骤，适合事实查阅与释义",
+    description: "简要分析后作答，适合事实查阅与释义",
   },
   {
     value: "medium",
     label: "标准思考",
     shortLabel: "标准",
-    description: "平衡多子句检索与推理深度（推荐）",
+    description: "平衡工具查阅与分析深度（推荐）",
   },
   {
     value: "high",
     label: "深度思考",
     shortLabel: "深度",
-    description: "扩大检索上下文预算并启用深度思考链",
+    description: "允许更深入的分析与多步查阅",
   },
 ];
 
@@ -117,7 +133,7 @@ export function computeSessionContextSummary(input: {
   const draftTokens = estimateClientTokens(typeof draft === "string" ? draft : "");
   if (latestUsage) {
     const contextWindow = Math.max(1024, latestUsage.context_window || 128_000);
-    const usedTokens = Math.max(0, latestUsage.total_tokens + draftTokens);
+    const usedTokens = Math.max(0, (latestUsage.context_tokens ?? latestUsage.total_tokens) + draftTokens);
     const usagePct = Math.min(100, (usedTokens / contextWindow) * 100);
     return {
       modelLabel: latestUsage.model || activeModel?.model || activeModel?.label || "默认模型",
@@ -200,13 +216,19 @@ export function sanitizeAskTurnRecord<T extends Record<string, unknown>>(
           snippet: typeof c.snippet === "string" ? c.snippet : "",
         }))
     : undefined;
+  const normalizedAmendments = normalizeAskAmendments(rec.amendments);
+  const rest = { ...(rec as T) };
+  delete (rest as Record<string, unknown>).amendments;
   return {
-    ...(rec as T),
+    ...rest,
     id,
     role,
     text: textCandidate,
     at,
     ...(rawCitations ? { citations: rawCitations } : {}),
+    ...(role === "user" && normalizedAmendments.length > 0
+      ? { amendments: normalizedAmendments }
+      : {}),
   };
 }
 
@@ -237,16 +259,47 @@ export function describeTraceStep(step: AskTraceStep): {
   badge: string;
   kind: "plan" | "tool" | "web" | "reasoning" | "thought" | "done";
 } {
-  const tool = (step.tool_name || "").trim().toLowerCase();
+  const tool = (step.tool_name || step.tool || "").trim().toLowerCase();
   const type = (step.type || "").trim().toLowerCase();
   if (tool === "plan_retrieval" || type === "plan") return { badge: "规划", kind: "plan" };
   if (tool === "search_source_chunks") return { badge: "原文检索", kind: "tool" };
-  if (tool === "search_annotations") return { badge: "批注检索", kind: "tool" };
-  if (tool === "search_knowledge_graph") return { badge: "脉络检索", kind: "tool" };
-  if (tool === "web_search") return { badge: "联网检索", kind: "web" };
+  if (tool === "search_passages") return { badge: "片段检索", kind: "tool" };
+  if (tool === "find_sources") return { badge: "查找资料", kind: "tool" };
+  if (tool === "source_versions") return { badge: "资料版本", kind: "tool" };
+  if (tool === "read_source") return { badge: "读取原文", kind: "tool" };
+  if (tool === "find_notes") return { badge: "查找笔记", kind: "tool" };
+  if (tool === "read_note") return { badge: "读取笔记", kind: "tool" };
+  if (tool === "find_spaces") return { badge: "查找专题", kind: "tool" };
+  if (tool === "search_annotations" || tool.includes("annotation")) {
+    return { badge: "批注检索", kind: "tool" };
+  }
+  if (
+    tool === "search_knowledge_graph" ||
+    tool.includes("graph") ||
+    tool.includes("concept") ||
+    tool.includes("galaxy")
+  ) {
+    return { badge: "脉络检索", kind: "tool" };
+  }
+  if (tool === "web_search" || tool === "search_web") return { badge: "联网检索", kind: "web" };
+  if (tool.includes("note")) return { badge: "笔记查阅", kind: "tool" };
+  if (tool.includes("space") || tool.includes("topic")) return { badge: "专题查阅", kind: "tool" };
+  if (tool.includes("source") || tool.includes("chunk") || tool.includes("document")) {
+    return { badge: "资料查阅", kind: "tool" };
+  }
   if (tool === "model_reasoning" || type === "reasoning") return { badge: "思考链", kind: "reasoning" };
+  if (type === "llm") return { badge: "模型响应", kind: "thought" };
+  if (type === "info") return { badge: "提示", kind: "thought" };
   if (tool === "synthesize_answer" || type === "thought") return { badge: "综合推理", kind: "thought" };
   if (type === "done") return { badge: "完成", kind: "done" };
-  if (type === "tool" || type === "action") return { badge: "工具调用", kind: "tool" };
+  if (
+    type === "tool" ||
+    type === "tool_call" ||
+    type === "tool_result" ||
+    type === "action" ||
+    Boolean(tool)
+  ) {
+    return { badge: "工具调用", kind: "tool" };
+  }
   return { badge: "步骤", kind: "thought" };
 }

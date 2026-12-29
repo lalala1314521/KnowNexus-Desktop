@@ -1,15 +1,131 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
 import {
   computeSessionContextSummary,
   describeTraceStep,
   formatCompactTokens,
   getReasoningEffortMeta,
   inferContextWindowTokens,
+  MAX_ASK_AMENDMENT_LENGTH,
+  MAX_ASK_AMENDMENTS,
+  normalizeAskAmendments,
   resolveAskSessionTitle,
   sanitizeAskTurnRecord,
 } from "../src/v2/lib/askTelemetry.ts";
 import { groupSourcesByFolder, matchesFuzzySourceQuery } from "../src/v2/lib/format.ts";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const frontendRoot = path.resolve(here, "..");
+const repoRoot = path.resolve(frontendRoot, "..");
+
+async function loadTsModule(relPath, extraStubs = {}) {
+  const entryPath = path.join(repoRoot, relPath);
+  const result = await esbuild.build({
+    entryPoints: [entryPath],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    target: "es2022",
+    jsx: "automatic",
+    plugins: [
+      {
+        name: "ask-test-stubs",
+        setup(build) {
+          build.onResolve({ filter: /\.css$/ }, (args) => ({
+            path: args.path,
+            namespace: "empty-css",
+          }));
+          build.onLoad({ filter: /.*/, namespace: "empty-css" }, () => ({
+            contents: "",
+            loader: "js",
+          }));
+          for (const [spec, code] of Object.entries(extraStubs)) {
+            const re = new RegExp(`^${spec.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+            build.onResolve({ filter: re }, () => ({ path: spec, namespace: "inline-stub" }));
+          }
+          build.onLoad({ filter: /.*/, namespace: "inline-stub" }, (args) => ({
+            contents: extraStubs[args.path],
+            loader: "js",
+          }));
+        },
+      },
+    ],
+  });
+  const code = result.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+  return import(dataUrl);
+}
+
+function createMemoryStorage() {
+  const store = new Map();
+  return {
+    getItem(key) {
+      return store.has(key) ? store.get(key) : null;
+    },
+    setItem(key, value) {
+      store.set(String(key), String(value));
+    },
+    removeItem(key) {
+      store.delete(String(key));
+    },
+    clear() {
+      store.clear();
+    },
+  };
+}
+
+function withMockBrowserGlobals(fn, options = {}) {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const storage = createMemoryStorage();
+  const fastPoll = options.fastPoll === true;
+  const mockWin = {
+    localStorage: storage,
+    setTimeout(callback, ms, ...args) {
+      const effectiveMs = fastPoll && typeof ms === "number" && ms <= 500 ? 1 : ms;
+      return globalThis.setTimeout(callback, effectiveMs, ...args);
+    },
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  };
+  globalThis.window = mockWin;
+  globalThis.document = {
+    documentElement: {
+      dataset: {},
+      setAttribute() {},
+      removeAttribute() {},
+    },
+    querySelector: () => null,
+  };
+  return Promise.resolve()
+    .then(() => fn({ storage, mockWin }))
+    .finally(() => {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+      globalThis.fetch = prevFetch;
+    });
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 test("inferContextWindowTokens and formatCompactTokens produce readable desktop telemetry", () => {
   assert.equal(inferContextWindowTokens("anthropic_compatible", "claude-sonnet-4"), 200_000);
@@ -69,6 +185,16 @@ test("computeSessionContextSummary prefers live/turn telemetry and classifies pr
   assert.equal(describeTraceStep({ tool_name: "model_reasoning" }).kind, "reasoning");
 });
 
+test("agent context indicator excludes prior tool round costs", () => {
+  const summary = computeSessionContextSummary({
+    turns: [],
+    draft: "",
+    liveContextUsage: { context_window: 64000, context_tokens: 3200, total_tokens: 80000 },
+  });
+  assert.equal(summary.usedTokens, 3200);
+  assert.equal(summary.usagePct, 5);
+});
+
 test("groupSourcesByFolder and matchesFuzzySourceQuery handle full library pickers without truncation", () => {
   const sources = Array.from({ length: 55 }, (_, i) => ({
     id: `s-${i}`,
@@ -109,4 +235,712 @@ test("sanitizeAskTurnRecord, resolveAskSessionTitle and context summary tolerate
     draft: undefined,
   });
   assert.equal(safeSummary.historyTokens, 0);
+});
+
+test("normalizeAskAmendments, sanitizeAskTurnRecord, and describeTraceStep cover A1 read-only Agent tools", () => {
+  assert.equal(MAX_ASK_AMENDMENTS, 8);
+  assert.equal(MAX_ASK_AMENDMENT_LENGTH, 2000);
+
+  const oversized = "测".repeat(2150);
+  const rawList = [
+    "  ",
+    123,
+    " 补充1 ",
+    oversized,
+    "补充3",
+    "补充4",
+    "补充5",
+    "补充6",
+    "补充7",
+    "补充8",
+    "补充9-超出上限",
+  ];
+  const normalized = normalizeAskAmendments(rawList);
+  assert.equal(normalized.length, 8);
+  assert.equal(normalized[0], "补充1");
+  assert.equal(normalized[1].length, 2000);
+  assert.equal(normalized[7], "补充8");
+
+  const userWithAmendments = sanitizeAskTurnRecord(
+    { id: "u1", role: "user", text: "原问题", at: "10:00", amendments: ["  改意A ", ""] },
+    0,
+  );
+  assert.deepEqual(userWithAmendments?.amendments, ["改意A"]);
+
+  const assistantWithJunk = sanitizeAskTurnRecord(
+    { id: "a1", role: "assistant", text: "回答", at: "10:01", amendments: ["不应保留"] },
+    1,
+  );
+  assert.equal(assistantWithJunk?.amendments, undefined);
+
+  assert.deepEqual(describeTraceStep({ type: "tool", tool: "find_sources" }), {
+    badge: "查找资料",
+    kind: "tool",
+  });
+  assert.deepEqual(describeTraceStep({ type: "tool", tool: "source_versions" }), {
+    badge: "资料版本",
+    kind: "tool",
+  });
+  assert.deepEqual(describeTraceStep({ type: "tool", tool: "read_source" }), {
+    badge: "读取原文",
+    kind: "tool",
+  });
+  assert.deepEqual(describeTraceStep({ type: "tool", tool: "search_passages" }), {
+    badge: "片段检索",
+    kind: "tool",
+  });
+  assert.deepEqual(describeTraceStep({ type: "tool", tool: "find_notes" }), {
+    badge: "查找笔记",
+    kind: "tool",
+  });
+  assert.deepEqual(describeTraceStep({ type: "tool", tool: "read_note" }), {
+    badge: "读取笔记",
+    kind: "tool",
+  });
+  assert.deepEqual(describeTraceStep({ type: "tool", tool: "find_spaces" }), {
+    badge: "查找专题",
+    kind: "tool",
+  });
+  assert.deepEqual(describeTraceStep({ type: "tool", tool: "search_web" }), {
+    badge: "联网检索",
+    kind: "web",
+  });
+  assert.deepEqual(describeTraceStep({ type: "llm", text: "请求模型 · 第 1 轮" }), {
+    badge: "模型响应",
+    kind: "thought",
+  });
+  assert.deepEqual(describeTraceStep({ type: "tool_call", tool_name: "custom_readonly_probe" }), {
+    badge: "工具调用",
+    kind: "tool",
+  });
+});
+
+test("api.askAsync keeps legacy positional compatibility and serializes optional agent_mode & amendments", async () => {
+  await withMockBrowserGlobals(async () => {
+    const sent = [];
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(String(init.body)) });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, data: { id: "job-1", request_id: sent[sent.length - 1].body.request_id } }),
+      };
+    };
+
+    const { api } = await loadTsModule("frontend/src/api.ts");
+
+    // 1. Backward-compatible legacy call omits agent_mode and amendments.
+    await api.askAsync("旧调用问题", true, undefined, "t-legacy", false, ["v-1"], "req-legacy");
+    assert.equal(sent[0].url, "/api/v1/ask/async");
+    assert.equal(sent[0].body.question, "旧调用问题");
+    assert.deepEqual(sent[0].body.source_version_ids, ["v-1"]);
+    assert.equal("agent_mode" in sent[0].body, false);
+    assert.equal("amendments" in sent[0].body, false);
+
+    // 2. Formal Agent initial call sends agent_mode: true and empty amendments: [].
+    const focus = { source_version_id: "v-1", char_start: 12, quote: "原文选段" };
+    await api.askAsync(
+      "最初问题",
+      true,
+      undefined,
+      "t-agent",
+      false,
+      undefined,
+      "req-agent-1",
+      undefined,
+      "medium",
+      focus,
+      { agentMode: true, amendments: [] },
+    );
+    assert.equal(sent[1].body.agent_mode, true);
+    assert.deepEqual(sent[1].body.amendments, []);
+    assert.deepEqual(sent[1].body.focus, focus);
+    assert.equal("source_scope_id" in sent[1].body, false);
+    assert.equal("source_version_ids" in sent[1].body, false);
+
+    // 3. Amendments are trimmed, bounded to 8 entries and 2000 chars each; empty source_version_ids [] is preserved.
+    await api.askAsync(
+      "最初问题",
+      true,
+      undefined,
+      "t-agent",
+      false,
+      [],
+      "req-agent-2",
+      undefined,
+      "medium",
+      undefined,
+      {
+        agentMode: true,
+        amendments: [
+          "  ",
+          "a".repeat(2100),
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9-dropped",
+        ],
+      },
+    );
+    assert.equal(sent[2].body.agent_mode, true);
+    assert.equal(sent[2].body.amendments.length, 8);
+    assert.equal(sent[2].body.amendments[0].length, 2000);
+    assert.equal(sent[2].body.amendments[7], "8");
+    assert.deepEqual(sent[2].body.source_version_ids, []);
+    assert.equal("source_scope_id" in sent[2].body, false);
+  });
+});
+
+test("askSessionStore lazy-freezes all scope on finalResult.source_scope_id, clears empty partial_answer, and never pre-creates scope", async () => {
+  await withMockBrowserGlobals(
+    async () => {
+      let reqSeq = 0;
+      let createScopeCalls = 0;
+      const askCalls = [];
+      const pollSnapshots = [
+        {
+          id: "job-1",
+          status: "running",
+          stage: "查阅笔记",
+          trace: [{ type: "tool_call", tool_name: "search_notes", text: "搜索个人随记" }],
+          partial_answer: "旧的中间回答文本",
+          partial_reasoning: "中间思考",
+        },
+        {
+          id: "job-1",
+          status: "running",
+          stage: "查阅资料",
+          trace: [
+            { type: "tool_call", tool_name: "search_notes", text: "搜索个人随记" },
+            { type: "tool_call", tool_name: "search_source_chunks", text: "检索资料原文" },
+          ],
+          partial_answer: "",
+          partial_reasoning: "",
+        },
+        {
+          id: "job-1",
+          status: "done",
+          stage: "完成",
+          trace: [
+            { type: "tool_call", tool_name: "search_notes", text: "搜索个人随记" },
+            { type: "tool_call", tool_name: "search_source_chunks", text: "检索资料原文" },
+          ],
+          result: {
+            question: "总结最近关于内存模型的资料和笔记",
+            answer: "最终整合回答",
+            sources: [],
+            has_sources: false,
+            source_scope_id: "scope-frozen-99",
+            trace: [
+              { type: "tool_call", tool_name: "search_notes", text: "搜索个人随记" },
+              { type: "tool_call", tool_name: "search_source_chunks", text: "检索资料原文" },
+            ],
+          },
+        },
+      ];
+      let pollIdx = 0;
+      const observedLive = [];
+
+      globalThis.__askStoreTestApi = {
+        createAskScope: async () => {
+          createScopeCalls += 1;
+          return { id: "should-never-be-called" };
+        },
+        askAsync: async (...args) => {
+          askCalls.push(args);
+          return { id: "job-1", request_id: args[6] };
+        },
+        job: async () => {
+          const snap = pollSnapshots[Math.min(pollIdx, pollSnapshots.length - 1)];
+          pollIdx += 1;
+          return snap;
+        },
+        cancelAskRequest: async () => ({ cancelled: true }),
+        workspaceUpsertAskSession: async () => ({}),
+        workspaceDeleteAskSession: async () => ({ deleted: true }),
+      };
+      globalThis.__askStoreNextReqId = () => `req-${++reqSeq}`;
+
+      try {
+        const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+          "../../api":
+            "export const api = globalThis.__askStoreTestApi; export const createAskRequestId = () => globalThis.__askStoreNextReqId();",
+          "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+          "../lib/flushRegistry": "export function registerPendingFlush() {}",
+          "./uiStore": "export function reportWriteFailure() {}",
+        });
+
+        const store = mod.useAskSessionStore;
+        const session = store.getState().createSession(mod.buildAllScope());
+        const unsub = store.subscribe((state) => {
+          const rt = state.runtimeByThread[session.threadId];
+          if (rt) {
+            observedLive.push({
+              status: rt.status,
+              stageText: rt.stageText,
+              liveAnswer: rt.liveAnswer,
+              liveReasoning: rt.liveReasoning,
+              traceLen: rt.liveTrace.length,
+            });
+          }
+        });
+
+        await store.getState().submitQuestion(session.threadId, "总结最近关于内存模型的资料和笔记");
+        unsub();
+
+        assert.equal(createScopeCalls, 0, "all scope must NOT pre-create a full-library snapshot");
+        assert.equal(askCalls.length, 1);
+        assert.equal(askCalls[0][5], undefined, "unfrozen all scope omits sourceVersionIds");
+        assert.equal(askCalls[0][7], undefined, "unfrozen all scope omits sourceScopeId");
+        assert.deepEqual(askCalls[0][10], { agentMode: true, amendments: [] });
+
+        // First live runtime snapshot must not inject fake preset retrieval stage text.
+        assert.equal(observedLive[0].stageText, "");
+        // Poll 1 populated liveAnswer, Poll 2 cleared liveAnswer back to "" when snap.partial_answer === "".
+        assert.ok(observedLive.some((s) => s.liveAnswer === "旧的中间回答文本"));
+        const clearedIdx = observedLive.findIndex(
+          (s, i) => i > 0 && observedLive[i - 1].liveAnswer === "旧的中间回答文本" && s.liveAnswer === "",
+        );
+        assert.ok(clearedIdx >= 0, "empty string snap.partial_answer must clear previous liveAnswer");
+        assert.equal(observedLive[clearedIdx].liveReasoning, "");
+
+        const updatedSession = store.getState().sessions[session.threadId];
+        assert.equal(updatedSession.scope.sourceScopeId, "scope-frozen-99");
+        assert.equal(updatedSession.turns.length, 2);
+        assert.equal(updatedSession.turns[1].text, "最终整合回答");
+        assert.equal(updatedSession.turns[1].reasoning, undefined);
+
+        // Second turn in the same thread reuses the backend-frozen source_scope_id.
+        pollIdx = 2;
+        await store.getState().submitQuestion(session.threadId, "继续追问");
+        assert.equal(askCalls[1][7], "scope-frozen-99");
+        assert.equal(askCalls[1][5], undefined);
+      } finally {
+        delete globalThis.__askStoreTestApi;
+        delete globalThis.__askStoreNextReqId;
+      }
+    },
+    { fastPoll: true },
+  );
+});
+
+test("askSessionStore keeps empty selected/source scopes empty and preserves explicit versions & fixed scope", async () => {
+  await withMockBrowserGlobals(
+    async () => {
+      let reqSeq = 0;
+      const askCalls = [];
+      globalThis.__askScopeApi = {
+        createAskScope: async () => {
+          throw new Error("createAskScope must never be called");
+        },
+        askAsync: async (...args) => {
+          askCalls.push(args);
+          return { id: `job-${askCalls.length}`, request_id: args[6] };
+        },
+        job: async () => ({
+          id: "job-done",
+          status: "done",
+          result: { question: "q", answer: "ok", sources: [], has_sources: false },
+        }),
+        cancelAskRequest: async () => ({ cancelled: true }),
+        workspaceUpsertAskSession: async () => ({}),
+        workspaceDeleteAskSession: async () => ({ deleted: true }),
+      };
+      globalThis.__askScopeReq = () => `req-${++reqSeq}`;
+
+      try {
+        const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+          "../../api":
+            "export const api = globalThis.__askScopeApi; export const createAskRequestId = () => globalThis.__askScopeReq();",
+          "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+          "../lib/flushRegistry": "export function registerPendingFlush() {}",
+          "./uiStore": "export function reportWriteFailure() {}",
+        });
+
+        assert.deepEqual(
+          mod.resolveAskRequestScope({
+            kind: "selected",
+            label: "已选 1 份",
+            sourceIds: ["s-1"],
+            sourceVersionIds: [],
+            sourceScopeId: null,
+          }),
+          { sourceVersionIds: [] },
+        );
+        assert.deepEqual(
+          mod.resolveAskRequestScope({
+            kind: "source",
+            label: "单篇空版本",
+            sourceIds: ["s-1"],
+            sourceVersionIds: [],
+            sourceScopeId: null,
+          }),
+          { sourceVersionIds: [] },
+        );
+        assert.deepEqual(
+          mod.resolveAskRequestScope({
+            kind: "source",
+            label: "显式版本",
+            sourceIds: ["s-1"],
+            sourceVersionIds: ["v-explicit-2"],
+            sourceScopeId: null,
+          }),
+          { sourceVersionIds: ["v-explicit-2"] },
+        );
+        assert.deepEqual(
+          mod.resolveAskRequestScope({
+            kind: "all",
+            label: "全部资料",
+            sourceIds: [],
+            sourceVersionIds: [],
+            sourceScopeId: "scope-fixed-1",
+          }),
+          { sourceScopeId: "scope-fixed-1" },
+        );
+        assert.deepEqual(
+          mod.resolveAskRequestScope({
+            kind: "selected",
+            label: "固定范围",
+            sourceIds: ["s-1"],
+            sourceVersionIds: [],
+            sourceScopeId: "scope-fixed-sel",
+          }),
+          { sourceScopeId: "scope-fixed-sel" },
+        );
+
+        const store = mod.useAskSessionStore;
+        const emptySelected = store.getState().createSession({
+          kind: "selected",
+          label: "已选 2 份资料",
+          sourceIds: ["s1", "s2"],
+          sourceVersionIds: [],
+          sourceScopeId: null,
+        });
+        await store.getState().submitQuestion(emptySelected.threadId, "检查空范围");
+        assert.deepEqual(askCalls[0][5], [], "empty selected scope must send [] and never fall back to all");
+        assert.equal(askCalls[0][7], undefined);
+
+        const emptySource = store.getState().createSession({
+          kind: "source",
+          label: "待解析资料",
+          sourceIds: ["s3"],
+          sourceVersionIds: [],
+          sourceScopeId: null,
+        });
+        await store.getState().submitQuestion(emptySource.threadId, "检查单篇空范围");
+        assert.deepEqual(askCalls[1][5], [], "empty source scope must send [] and never fall back to all");
+        assert.equal(askCalls[1][7], undefined);
+      } finally {
+        delete globalThis.__askScopeApi;
+        delete globalThis.__askScopeReq;
+      }
+    },
+    { fastPoll: true },
+  );
+});
+
+test("askSessionStore in-flight amend aborts/cancels old request, fences stale write-backs/cleanup, retains amendments, and enforces 8-item cap", async () => {
+  await withMockBrowserGlobals(
+    async () => {
+      let reqSeq = 0;
+      const askCalls = [];
+      const cancelledIds = [];
+      const signals = [];
+      const jobGates = new Map();
+
+      globalThis.__askAmendApi = {
+        askAsync: async (...args) => {
+          const callIndex = askCalls.length;
+          askCalls.push(args);
+          signals.push(args[2]);
+          const jobId = `job-${callIndex + 1}`;
+          jobGates.set(jobId, deferred());
+          return { id: jobId, request_id: args[6] };
+        },
+        job: async (jobId) => {
+          return jobGates.get(jobId).promise;
+        },
+        cancelAskRequest: async (requestId) => {
+          cancelledIds.push(requestId);
+          return { request_id: requestId, cancelled: true };
+        },
+        workspaceUpsertAskSession: async () => ({}),
+        workspaceDeleteAskSession: async () => ({ deleted: true }),
+      };
+      globalThis.__askAmendReq = () => `req-${++reqSeq}`;
+
+      try {
+        const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+          "../../api":
+            "export const api = globalThis.__askAmendApi; export const createAskRequestId = () => globalThis.__askAmendReq();",
+          "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+          "../lib/flushRegistry": "export function registerPendingFlush() {}",
+          "./uiStore": "export function reportWriteFailure() {}",
+        });
+
+        const store = mod.useAskSessionStore;
+        const focus = { source_version_id: "v-1", char_start: 42, quote: "关键原文" };
+        const session = store.getState().createSession({
+          kind: "source",
+          label: "论文A",
+          sourceIds: ["s-1"],
+          sourceVersionIds: ["v-1"],
+          sourceScopeId: null,
+        });
+
+        // Start Run 1
+        const run1Promise = store.getState().submitQuestion(session.threadId, "解释核心机制", {
+          focus,
+          focusLabel: "当前划词",
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(askCalls.length, 1);
+        assert.equal(askCalls[0][6], "req-1");
+        assert.deepEqual(askCalls[0][10], { agentMode: true, amendments: [] });
+
+        // Amend #1 while Run 1 is running
+        const run2Promise = store.getState().amendQuestion(session.threadId, "只列 3 点结论");
+        assert.equal(signals[0].aborted, true, "old AbortController must abort immediately on amend");
+        assert.deepEqual(cancelledIds, ["req-1"], "old request_id must be cancelled immediately");
+        assert.equal(store.getState().runtimeByThread[session.threadId].activeRequestId, "req-2");
+        assert.deepEqual(store.getState().sessions[session.threadId].turns[0].amendments, ["只列 3 点结论"]);
+        assert.equal(store.getState().sessions[session.threadId].turns[0].text, "解释核心机制");
+
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(askCalls.length, 2);
+        assert.equal(askCalls[1][0], "解释核心机制", "original question must stay intact");
+        assert.equal(askCalls[1][3], session.threadId, "must stay on the same thread");
+        assert.deepEqual(askCalls[1][5], ["v-1"], "original scope must be preserved");
+        assert.equal(askCalls[1][6], "req-2", "amended run must use a new request_id");
+        assert.deepEqual(askCalls[1][9], focus, "original focus must be preserved");
+        assert.deepEqual(askCalls[1][10], { agentMode: true, amendments: ["只列 3 点结论"] });
+
+        // Amend #2 while Run 2 is running
+        const run3Promise = store.getState().amendQuestion(session.threadId, "附上反例");
+        assert.equal(signals[1].aborted, true);
+        assert.deepEqual(cancelledIds, ["req-1", "req-2"]);
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(askCalls.length, 3);
+        assert.equal(askCalls[2][6], "req-3");
+        assert.deepEqual(askCalls[2][10], {
+          agentMode: true,
+          amendments: ["只列 3 点结论", "附上反例"],
+        });
+
+        // Stale Run 1 resolves late with a completed answer; stale Run 2 rejects with an error.
+        // Neither may write back turns, clobber runtime, or clear activeRunControllers for Run 3.
+        jobGates.get("job-1").resolve({
+          id: "job-1",
+          status: "done",
+          result: { question: "解释核心机制", answer: "过期的旧回答", sources: [], has_sources: false },
+        });
+        jobGates.get("job-2").reject(new Error("过期的旧任务错误"));
+        await Promise.all([run1Promise, run2Promise]);
+
+        const midSession = store.getState().sessions[session.threadId];
+        const midRuntime = store.getState().runtimeByThread[session.threadId];
+        assert.equal(midSession.turns.length, 1, "stale completed run must NOT append assistant turn");
+        assert.equal(midRuntime.status, "running", "stale rejected run must NOT clobber running status");
+        assert.equal(midRuntime.activeRequestId, "req-3");
+        assert.equal(midRuntime.error, "");
+
+        // Finish Run 3 cleanly
+        jobGates.get("job-3").resolve({
+          id: "job-3",
+          status: "done",
+          result: { question: "解释核心机制", answer: "最新调整后的回答", sources: [], has_sources: false },
+        });
+        const accepted3 = await run3Promise;
+        assert.equal(accepted3, true);
+
+        const finalSession = store.getState().sessions[session.threadId];
+        assert.equal(finalSession.turns.length, 2);
+        assert.equal(finalSession.turns[0].text, "解释核心机制");
+        assert.deepEqual(finalSession.turns[0].amendments, ["只列 3 点结论", "附上反例"]);
+        assert.equal(finalSession.turns[1].text, "最新调整后的回答");
+        assert.equal(store.getState().runtimeByThread[session.threadId].status, "idle");
+
+        // Verify 8-amendment upper limit blocks the 9th amendment without aborting the 8th run.
+        const capSession = store.getState().createSession(mod.buildAllScope());
+        const baseRun = store.getState().submitQuestion(capSession.threadId, "上限测试");
+        await new Promise((r) => setTimeout(r, 15));
+        const amendPromises = [];
+        for (let i = 1; i <= 8; i += 1) {
+          amendPromises.push(store.getState().amendQuestion(capSession.threadId, `调整${i}`));
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        const latestSignalBeforeLimit = signals[signals.length - 1];
+        const rejected9th = await store.getState().amendQuestion(capSession.threadId, "调整9-应拒绝");
+        assert.equal(rejected9th, false);
+        assert.equal(latestSignalBeforeLimit.aborted, false, "9th rejected amendment must not abort active run");
+
+        const lastJobId = `job-${askCalls.length}`;
+        jobGates.get(lastJobId).resolve({
+          id: lastJobId,
+          status: "done",
+          result: { question: "上限测试", answer: "第8次调整完成", sources: [], has_sources: false },
+        });
+        for (const [id, gate] of jobGates.entries()) {
+          if (id !== lastJobId) gate.resolve({ id, status: "cancelled" });
+        }
+        await Promise.all([baseRun, ...amendPromises]);
+        assert.equal(store.getState().sessions[capSession.threadId].turns[0].amendments.length, 8);
+      } finally {
+        delete globalThis.__askAmendApi;
+        delete globalThis.__askAmendReq;
+      }
+    },
+    { fastPoll: true },
+  );
+});
+
+test("askSessionStore preserves standalone stop, failure retry with accumulated amendments, and exits immediately on timeout", async () => {
+  await withMockBrowserGlobals(
+    async () => {
+      let reqSeq = 0;
+      const askCalls = [];
+      const cancelledIds = [];
+      const jobPollCounts = new Map();
+      let mode = "block";
+      let blockGate = deferred();
+
+      globalThis.__askControlApi = {
+        askAsync: async (...args) => {
+          askCalls.push(args);
+          return { id: `job-${askCalls.length}`, request_id: args[6] };
+        },
+        job: async (jobId, signal) => {
+          jobPollCounts.set(jobId, (jobPollCounts.get(jobId) ?? 0) + 1);
+          if (mode === "timeout") {
+            return { id: jobId, status: "timeout", error: "服务端问答超时" };
+          }
+          if (mode === "done") {
+            return {
+              id: jobId,
+              status: "done",
+              result: { question: "重试问题", answer: "重试成功回答", sources: [], has_sources: false },
+            };
+          }
+          return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new DOMException("已取消", "AbortError"));
+              return;
+            }
+            signal?.addEventListener("abort", () => reject(new DOMException("已取消", "AbortError")), { once: true });
+            blockGate.promise.then(resolve, reject);
+          });
+        },
+        cancelAskRequest: async (requestId) => {
+          cancelledIds.push(requestId);
+          return { request_id: requestId, cancelled: true };
+        },
+        workspaceUpsertAskSession: async () => ({}),
+        workspaceDeleteAskSession: async () => ({ deleted: true }),
+      };
+      globalThis.__askControlReq = () => `req-${++reqSeq}`;
+
+      try {
+        const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+          "../../api":
+            "export const api = globalThis.__askControlApi; export const createAskRequestId = () => globalThis.__askControlReq();",
+          "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+          "../lib/flushRegistry": "export function registerPendingFlush() {}",
+          "./uiStore": "export function reportWriteFailure() {}",
+        });
+
+        const store = mod.useAskSessionStore;
+        const focus = { source_version_id: "v-9", char_start: 0, quote: "节选" };
+        const session = store.getState().createSession({
+          kind: "source",
+          label: "资料9",
+          sourceIds: ["s-9"],
+          sourceVersionIds: ["v-9"],
+          sourceScopeId: null,
+        });
+
+        // 1. Start + amend + standalone stop
+        const p1 = store.getState().submitQuestion(session.threadId, "重试问题", {
+          focus,
+          focusLabel: "当前划词",
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        const p2 = store.getState().amendQuestion(session.threadId, "限定在第一章");
+        await new Promise((r) => setTimeout(r, 15));
+
+        store.getState().cancelQuestion(session.threadId);
+        await Promise.all([p1, p2]);
+        assert.deepEqual(cancelledIds, ["req-1", "req-2"]);
+        const cancelledRt = store.getState().runtimeByThread[session.threadId];
+        assert.equal(cancelledRt.status, "cancelled");
+        assert.equal(cancelledRt.lastQuestion, "重试问题");
+        assert.deepEqual(cancelledRt.lastAmendments, ["限定在第一章"]);
+        assert.deepEqual(cancelledRt.lastFocus, focus);
+
+        // 2. Retry hits backend timeout -> must exit immediately on first poll!
+        mode = "timeout";
+        await store.getState().submitQuestion(session.threadId, cancelledRt.lastQuestion, {
+          isRetry: true,
+        });
+        assert.equal(jobPollCounts.get("job-3"), 1, "timeout status must exit polling loop immediately");
+        assert.equal(askCalls[2][6], "req-3");
+        assert.deepEqual(askCalls[2][10], { agentMode: true, amendments: ["限定在第一章"] });
+        const timeoutRt = store.getState().runtimeByThread[session.threadId];
+        assert.equal(timeoutRt.status, "error");
+        assert.equal(timeoutRt.error, "服务端问答超时");
+        assert.equal(store.getState().sessions[session.threadId].turns.length, 1, "retry must not duplicate user turn");
+
+        // 3. Retry after timeout succeeds without duplicating user turn and preserves amendments.
+        mode = "done";
+        await store.getState().submitQuestion(session.threadId, timeoutRt.lastQuestion, {
+          isRetry: true,
+        });
+        assert.equal(askCalls[3][6], "req-4");
+        assert.deepEqual(askCalls[3][9], focus);
+        assert.deepEqual(askCalls[3][10], { agentMode: true, amendments: ["限定在第一章"] });
+        const doneSession = store.getState().sessions[session.threadId];
+        assert.equal(doneSession.turns.length, 2);
+        assert.deepEqual(doneSession.turns[0].amendments, ["限定在第一章"]);
+        assert.equal(doneSession.turns[1].text, "重试成功回答");
+        assert.equal(store.getState().runtimeByThread[session.threadId].status, "idle");
+      } finally {
+        delete globalThis.__askControlApi;
+        delete globalThis.__askControlReq;
+      }
+    },
+    { fastPoll: true },
+  );
+});
+
+test("AskPane exposes read-only companion reading copy, in-flight amend controls, and avoids fake progress or un-emitted reasoning notices", () => {
+  const askSrc = fs.readFileSync(
+    path.resolve(frontendRoot, "src/v2/features/workspace/AskPane.tsx"),
+    "utf8",
+  );
+  const storeSrc = fs.readFileSync(
+    path.resolve(frontendRoot, "src/v2/stores/askSessionStore.ts"),
+    "utf8",
+  );
+
+  // Unified read-only discoverability copy: sources, notes, topics; no write claims.
+  assert.match(askSrc, /资料.*笔记.*专题/);
+  assert.match(askSrc, /只读/);
+  assert.match(askSrc, /不自动修改/);
+
+  // In-flight amend UI + Enter wiring + user-panel amendment retention + standalone stop & retry.
+  assert.match(askSrc, /handleAmendQuestion/);
+  assert.match(askSrc, /storeAmendQuestion/);
+  assert.match(askSrc, /turn\.amendments/);
+  assert.match(askSrc, />\s*调整\s*</);
+  assert.match(askSrc, />\s*停止\s*</);
+  assert.match(askSrc, />\s*重试\s*</);
+
+  // Must not display preset retrieval stages or un-emitted chain-of-thought placeholder text.
+  assert.doesNotMatch(askSrc, /当前模型未输出原生思维链文本/);
+  assert.doesNotMatch(storeSrc, /正在准备检索范围/);
+  assert.doesNotMatch(storeSrc, /正在检索资料并推理回答/);
+  assert.doesNotMatch(storeSrc, /createAskScope/);
 });

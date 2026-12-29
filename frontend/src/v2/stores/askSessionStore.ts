@@ -11,7 +11,13 @@ import type {
 } from "../../types";
 import { desktopBridge } from "../lib/desktopBridge";
 import { registerPendingFlush } from "../lib/flushRegistry";
-import { resolveAskSessionTitle, sanitizeAskTurnRecord } from "../lib/askTelemetry";
+import {
+  MAX_ASK_AMENDMENTS,
+  MAX_ASK_AMENDMENT_LENGTH,
+  normalizeAskAmendments,
+  resolveAskSessionTitle,
+  sanitizeAskTurnRecord,
+} from "../lib/askTelemetry";
 import { selectDefaultAskSession } from "../lib/citationPreview";
 import { errorMessage } from "../lib/format";
 import { reportWriteFailure } from "./uiStore";
@@ -54,6 +60,7 @@ export type V2AskTurn = {
   text: string;
   at: string;
   focusLabel?: string;
+  amendments?: string[];
   citations?: V2Citation[];
   webUsed?: boolean;
   hasSources?: boolean;
@@ -82,6 +89,7 @@ export type V2AskRunStatus = "idle" | "running" | "cancelling" | "error" | "canc
 
 export type V2AskRuntime = {
   status: V2AskRunStatus;
+  activeRequestId: string | null;
   stageText: string;
   liveTrace: V2AskTraceStep[];
   liveReasoning: string;
@@ -89,13 +97,17 @@ export type V2AskRuntime = {
   liveContextUsage: AskContextUsage | null;
   error: string;
   lastQuestion: string;
+  lastAmendments: string[];
   lastFocus?: AskFocus;
   lastFocusLabel?: string;
+  lastUserTurnId?: string;
+  lastScopeSnapshot?: V2AskScope;
   startedAt: number | null;
 };
 
 export const IDLE_ASK_RUNTIME: V2AskRuntime = {
   status: "idle",
+  activeRequestId: null,
   stageText: "",
   liveTrace: [],
   liveReasoning: "",
@@ -103,6 +115,7 @@ export const IDLE_ASK_RUNTIME: V2AskRuntime = {
   liveContextUsage: null,
   error: "",
   lastQuestion: "",
+  lastAmendments: [],
   startedAt: null,
 };
 
@@ -234,14 +247,25 @@ function persistSessions(sessions: Record<string, V2AskSession>): void {
   }
 }
 
+type ActiveAskRun = {
+  controller: AbortController;
+  requestId: string;
+  question: string;
+  amendments: string[];
+  focus?: AskFocus;
+  focusLabel?: string;
+  userTurnId?: string;
+  scopeSnapshot: V2AskScope;
+  userCancelled: boolean;
+  superseded: boolean;
+  timedOut: boolean;
+};
+
 const sessionSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightSyncThreads = new Set<string>();
 const inFlightSyncPromises = new Map<string, Promise<void>>();
 const failedSyncThreads = new Set<string>();
-const activeRunControllers = new Map<
-  string,
-  { controller: AbortController; requestId: string; userCancelled: boolean }
->();
+const activeRunControllers = new Map<string, ActiveAskRun>();
 
 async function syncAskSessionNow(threadId: string, options?: { rethrow?: boolean }): Promise<void> {
   const rethrow = options?.rethrow === true;
@@ -391,6 +415,43 @@ export function buildAllScope(sourceScopeId: string | null = null): V2AskScope {
   };
 }
 
+function cloneAskScope(scope: V2AskScope): V2AskScope {
+  return {
+    kind: scope.kind,
+    label: scope.label,
+    sourceIds: [...scope.sourceIds],
+    sourceVersionIds: [...scope.sourceVersionIds],
+    sourceScopeId: scope.sourceScopeId,
+  };
+}
+
+export function resolveAskRequestScope(scope: V2AskScope): {
+  sourceScopeId?: string;
+  sourceVersionIds?: string[];
+} {
+  const fixedScopeId =
+    typeof scope.sourceScopeId === "string" && scope.sourceScopeId.trim().length > 0
+      ? scope.sourceScopeId.trim()
+      : undefined;
+  const explicitVersionIds = Array.isArray(scope.sourceVersionIds)
+    ? scope.sourceVersionIds
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter((id) => id.length > 0)
+    : [];
+
+  if (scope.kind === "all") {
+    return fixedScopeId ? { sourceScopeId: fixedScopeId } : {};
+  }
+
+  if (explicitVersionIds.length > 0) {
+    return { sourceVersionIds: explicitVersionIds };
+  }
+  if (fixedScopeId) {
+    return { sourceScopeId: fixedScopeId };
+  }
+  return { sourceVersionIds: [] };
+}
+
 function formatLocatorLabel(source: AskResult["sources"][number]): string {
   const loc = source.locator;
   if (loc?.kind === "web") return "联网来源";
@@ -429,14 +490,20 @@ export function citationsFromAskResult(result: AskResult, threadId: string): V2C
   });
 }
 
-export function makeUserTurn(text: string, focusLabel?: string): V2AskTurn {
+export function makeUserTurn(
+  text: string,
+  focusLabel?: string,
+  amendments?: ReadonlyArray<string>,
+): V2AskTurn {
   const cleanFocus = typeof focusLabel === "string" ? focusLabel.trim() : "";
+  const cleanAmendments = normalizeAskAmendments(amendments);
   return {
     id: makeId("u"),
     role: "user",
     text,
     at: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
     ...(cleanFocus ? { focusLabel: cleanFocus } : {}),
+    ...(cleanAmendments.length > 0 ? { amendments: cleanAmendments } : {}),
   };
 }
 
@@ -452,10 +519,10 @@ export function makeAssistantTurn(
   },
 ): V2AskTurn {
   const trace =
-    extras?.trace && extras.trace.length > 0
-      ? extras.trace
-      : Array.isArray(result.trace) && result.trace.length > 0
-        ? result.trace
+    Array.isArray(result.trace) && result.trace.length > 0
+      ? result.trace
+      : extras?.trace && extras.trace.length > 0
+        ? extras.trace
         : undefined;
   const reasoning = (result.reasoning || extras?.reasoning || "").trim() || undefined;
   const contextUsage = result.context_usage ?? extras?.contextUsage ?? undefined;
@@ -497,8 +564,10 @@ type AskStoreState = {
       replaceFromIndex?: number;
       focus?: AskFocus;
       focusLabel?: string;
+      amendments?: ReadonlyArray<string>;
     },
   ) => Promise<void>;
+  amendQuestion: (threadId: string, rawAmendment: string) => Promise<boolean>;
   cancelQuestion: (threadId: string) => void;
   clearRuntimeError: (threadId: string) => void;
 };
@@ -518,6 +587,226 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         },
       };
     });
+  };
+
+  const isCurrentRun = (threadId: string, runRecord: ActiveAskRun): boolean => {
+    const current = activeRunControllers.get(threadId);
+    if (!current || current !== runRecord || current.requestId !== runRecord.requestId) {
+      return false;
+    }
+    const rt = get().runtimeByThread[threadId];
+    if (!rt || rt.activeRequestId !== runRecord.requestId) {
+      return false;
+    }
+    return Boolean(get().sessions[threadId]);
+  };
+
+  const setCurrentRunRuntime = (
+    threadId: string,
+    runRecord: ActiveAskRun,
+    updater: (cur: V2AskRuntime) => V2AskRuntime,
+  ): void => {
+    if (!isCurrentRun(threadId, runRecord)) return;
+    set((state) => {
+      if (!state.sessions[threadId]) return state;
+      const cur = state.runtimeByThread[threadId];
+      if (!cur || cur.activeRequestId !== runRecord.requestId) return state;
+      if (activeRunControllers.get(threadId) !== runRecord) return state;
+      return {
+        runtimeByThread: {
+          ...state.runtimeByThread,
+          [threadId]: updater(cur),
+        },
+      };
+    });
+  };
+
+  const buildTerminalRuntime = (
+    status: "cancelled" | "error",
+    runRecord: ActiveAskRun,
+    error = "",
+  ): V2AskRuntime => ({
+    ...IDLE_ASK_RUNTIME,
+    status,
+    error,
+    lastQuestion: runRecord.question,
+    lastAmendments: [...runRecord.amendments],
+    lastFocus: runRecord.focus,
+    lastFocusLabel: runRecord.focusLabel,
+    lastUserTurnId: runRecord.userTurnId,
+    lastScopeSnapshot: cloneAskScope(runRecord.scopeSnapshot),
+  });
+
+  const handleAbortedRun = (threadId: string, runRecord: ActiveAskRun): void => {
+    if (!isCurrentRun(threadId, runRecord) || runRecord.superseded) return;
+    if (runRecord.userCancelled) {
+      setCurrentRunRuntime(threadId, runRecord, () => buildTerminalRuntime("cancelled", runRecord));
+    } else if (runRecord.timedOut) {
+      setCurrentRunRuntime(threadId, runRecord, () =>
+        buildTerminalRuntime("error", runRecord, "问答请求超时，请重试。"),
+      );
+    } else {
+      setCurrentRunRuntime(threadId, runRecord, () =>
+        buildTerminalRuntime("error", runRecord, "请求超时或已中止，请重试。"),
+      );
+    }
+  };
+
+  const executeAskRun = async (threadId: string, runRecord: ActiveAskRun): Promise<void> => {
+    const { controller, requestId, question, amendments, focus, scopeSnapshot } = runRecord;
+    const deadline = window.setTimeout(() => {
+      if (activeRunControllers.get(threadId) !== runRecord) return;
+      runRecord.timedOut = true;
+      controller.abort();
+      void api.cancelAskRequest(requestId).catch((err) => {
+        console.debug("[KnowNexus][ask] timeout cancelAskRequest best-effort failed", err);
+      });
+    }, ASK_TIMEOUT_MS);
+
+    try {
+      if (!isCurrentRun(threadId, runRecord)) return;
+      const latestSession = get().sessions[threadId];
+      if (!latestSession) return;
+
+      const { sourceScopeId, sourceVersionIds } = resolveAskRequestScope(scopeSnapshot);
+      const reasoningEffort = latestSession.reasoningEffort;
+
+      const started = await api.askAsync(
+        question,
+        true,
+        controller.signal,
+        threadId,
+        latestSession.webEnabled,
+        sourceVersionIds,
+        requestId,
+        sourceScopeId,
+        reasoningEffort,
+        focus,
+        {
+          agentMode: true,
+          amendments,
+        },
+      );
+
+      if (!isCurrentRun(threadId, runRecord)) return;
+      if (controller.signal.aborted) {
+        handleAbortedRun(threadId, runRecord);
+        return;
+      }
+
+      let finalResult: AskResult | null = null;
+      let latestTrace: V2AskTraceStep[] = [];
+      let latestReasoning = "";
+      let latestContextUsage: AskContextUsage | null = null;
+      let latestElapsedMs: number | undefined;
+
+      while (!controller.signal.aborted && isCurrentRun(threadId, runRecord)) {
+        await sleep(ASK_POLL_MS, controller.signal);
+        if (!isCurrentRun(threadId, runRecord)) return;
+        if (controller.signal.aborted) break;
+
+        const snap: JobSnapshot = await api.job(started.id, controller.signal);
+        if (!isCurrentRun(threadId, runRecord)) return;
+        if (controller.signal.aborted) break;
+
+        let traceUpdated = false;
+        if (Array.isArray(snap.trace)) {
+          latestTrace = snap.trace;
+          traceUpdated = true;
+        }
+        const hasPartialReasoning = typeof snap.partial_reasoning === "string";
+        if (hasPartialReasoning) {
+          latestReasoning = snap.partial_reasoning ?? "";
+        }
+        const hasPartialAnswer = typeof snap.partial_answer === "string";
+        if (snap.context_usage) {
+          latestContextUsage = snap.context_usage;
+        }
+        if (typeof snap.elapsed_ms === "number" && snap.elapsed_ms > 0) {
+          latestElapsedMs = snap.elapsed_ms;
+        }
+
+        const st = (snap.status || "").toLowerCase();
+        if (st === "completed" || st === "done" || st === "succeeded") {
+          finalResult = (snap.result as AskResult | null) ?? null;
+          break;
+        }
+        if (st === "cancelled" || st === "canceled") {
+          setCurrentRunRuntime(threadId, runRecord, () =>
+            buildTerminalRuntime("cancelled", runRecord),
+          );
+          return;
+        }
+        if (st === "timeout" || st === "timed_out") {
+          throw new Error(snap.error || "问答任务执行超时，请重试。");
+        }
+        if (st === "failed" || st === "error" || st === "interrupted") {
+          throw new Error(
+            snap.error || (st === "interrupted" ? "问答任务已中断，请重试。" : "问答任务执行失败"),
+          );
+        }
+
+        setCurrentRunRuntime(threadId, runRecord, (cur) => ({
+          ...cur,
+          stageText: typeof snap.stage === "string" ? snap.stage : cur.stageText,
+          liveTrace: traceUpdated ? latestTrace : cur.liveTrace,
+          liveReasoning: hasPartialReasoning ? latestReasoning : cur.liveReasoning,
+          liveAnswer: hasPartialAnswer ? (snap.partial_answer ?? "") : cur.liveAnswer,
+          liveContextUsage: latestContextUsage ?? cur.liveContextUsage,
+        }));
+      }
+
+      if (!isCurrentRun(threadId, runRecord)) return;
+      if (controller.signal.aborted) {
+        handleAbortedRun(threadId, runRecord);
+        return;
+      }
+      if (!finalResult) throw new Error("未收到有效回答结果");
+
+      const assistantTurn = makeAssistantTurn(finalResult, threadId, {
+        trace: latestTrace,
+        reasoning: latestReasoning,
+        reasoningEffort,
+        contextUsage: latestContextUsage,
+        elapsedMs: latestElapsedMs,
+      });
+
+      if (!isCurrentRun(threadId, runRecord)) return;
+      const returnedScopeId =
+        typeof finalResult.source_scope_id === "string" &&
+        finalResult.source_scope_id.trim().length > 0
+          ? finalResult.source_scope_id.trim()
+          : null;
+
+      get().updateSession(threadId, (cur) => ({
+        ...cur,
+        scope:
+          cur.scope.kind === "all" && returnedScopeId
+            ? { ...cur.scope, sourceScopeId: returnedScopeId }
+            : cur.scope,
+        turns: [...cur.turns, assistantTurn],
+        updatedAt: new Date().toISOString(),
+      }));
+      setCurrentRunRuntime(threadId, runRecord, () => IDLE_ASK_RUNTIME);
+    } catch (err) {
+      if (!isCurrentRun(threadId, runRecord)) return;
+      if (controller.signal.aborted) {
+        handleAbortedRun(threadId, runRecord);
+      } else {
+        setCurrentRunRuntime(threadId, runRecord, () =>
+          buildTerminalRuntime(
+            "error",
+            runRecord,
+            errorMessage(err, "问答请求失败，请检查模型配置或后端连接"),
+          ),
+        );
+      }
+    } finally {
+      window.clearTimeout(deadline);
+      if (activeRunControllers.get(threadId) === runRecord) {
+        activeRunControllers.delete(threadId);
+      }
+    }
   };
 
   return {
@@ -607,8 +896,9 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       const active = activeRunControllers.get(threadId);
       if (active) {
         active.userCancelled = true;
-        active.controller.abort();
+        active.superseded = true;
         activeRunControllers.delete(threadId);
+        active.controller.abort();
         void api.cancelAskRequest(active.requestId).catch((err) => {
           console.debug("[KnowNexus][ask] cancelAskRequest best-effort failed", err);
         });
@@ -711,9 +1001,9 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
 
     cancelQuestion: (threadId) => {
       const active = activeRunControllers.get(threadId);
-      if (!active) return;
+      if (!active || active.userCancelled) return;
       active.userCancelled = true;
-      setThreadRuntime(threadId, (cur) => ({
+      setCurrentRunRuntime(threadId, active, (cur) => ({
         ...cur,
         status: "cancelling",
         stageText: "正在取消…",
@@ -724,6 +1014,101 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
           console.debug("[KnowNexus][ask] cancelAskRequest best-effort failed", err);
         });
       }
+    },
+
+    amendQuestion: (threadId, rawAmendment) => {
+      const cleanAmendment = (rawAmendment ?? "").trim().slice(0, MAX_ASK_AMENDMENT_LENGTH);
+      const session = get().sessions[threadId];
+      const existingRuntime = get().runtimeByThread[threadId];
+      const active = activeRunControllers.get(threadId);
+      if (
+        !cleanAmendment ||
+        !session ||
+        !active ||
+        active.userCancelled ||
+        active.superseded ||
+        existingRuntime?.status !== "running"
+      ) {
+        return Promise.resolve(false);
+      }
+      if (active.amendments.length >= MAX_ASK_AMENDMENTS) {
+        return Promise.resolve(false);
+      }
+
+      get().setLastActiveThreadId(threadId);
+      const nextAmendments = [...active.amendments, cleanAmendment];
+      const nextRequestId = createAskRequestId();
+      const nextController = new AbortController();
+      const nextRun: ActiveAskRun = {
+        controller: nextController,
+        requestId: nextRequestId,
+        question: active.question,
+        amendments: nextAmendments,
+        focus: active.focus,
+        focusLabel: active.focusLabel,
+        userTurnId: active.userTurnId,
+        scopeSnapshot: cloneAskScope(active.scopeSnapshot),
+        userCancelled: false,
+        superseded: false,
+        timedOut: false,
+      };
+
+      // Switch active request identity BEFORE aborting the previous controller so
+      // any synchronous or microtask abort handler on the old run is fenced out.
+      active.superseded = true;
+      activeRunControllers.set(threadId, nextRun);
+
+      setThreadRuntime(threadId, () => ({
+        status: "running",
+        activeRequestId: nextRequestId,
+        stageText: "",
+        liveTrace: [],
+        liveReasoning: "",
+        liveAnswer: "",
+        liveContextUsage: null,
+        error: "",
+        lastQuestion: nextRun.question,
+        lastAmendments: [...nextAmendments],
+        lastFocus: nextRun.focus,
+        lastFocusLabel: nextRun.focusLabel,
+        lastUserTurnId: nextRun.userTurnId,
+        lastScopeSnapshot: cloneAskScope(nextRun.scopeSnapshot),
+        startedAt: Date.now(),
+      }));
+
+      get().updateSession(threadId, (cur) => {
+        let updatedTurn = false;
+        const nextTurns = cur.turns.map((turn) => {
+          if (turn.role === "user" && nextRun.userTurnId && turn.id === nextRun.userTurnId) {
+            updatedTurn = true;
+            return { ...turn, amendments: [...nextAmendments] };
+          }
+          return turn;
+        });
+        if (!updatedTurn) {
+          for (let i = nextTurns.length - 1; i >= 0; i -= 1) {
+            if (nextTurns[i].role === "user") {
+              nextTurns[i] = { ...nextTurns[i], amendments: [...nextAmendments] };
+              break;
+            }
+          }
+        }
+        return {
+          ...cur,
+          turns: nextTurns,
+          draft: "",
+          updatedAt: new Date().toISOString(),
+        };
+      });
+
+      active.controller.abort();
+      if (active.requestId) {
+        void api.cancelAskRequest(active.requestId).catch((err) => {
+          console.debug("[KnowNexus][ask] amend cancelAskRequest best-effort failed", err);
+        });
+      }
+
+      return executeAskRun(threadId, nextRun).then(() => true);
     },
 
     submitQuestion: async (threadId, rawQuestion, options) => {
@@ -738,193 +1123,77 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
 
       const isRetry = options?.isRetry === true;
       const replaceFromIndex = options?.replaceFromIndex;
-      const focusLabel = options?.focusLabel?.trim() || undefined;
+      const focus = isRetry ? (options?.focus ?? existingRuntime?.lastFocus) : options?.focus;
+      const focusLabel = isRetry
+        ? (options?.focusLabel?.trim() || existingRuntime?.lastFocusLabel)
+        : options?.focusLabel?.trim() || undefined;
+      const amendments = isRetry
+        ? normalizeAskAmendments(options?.amendments ?? existingRuntime?.lastAmendments ?? [])
+        : normalizeAskAmendments(options?.amendments ?? []);
+      const scopeSnapshot =
+        isRetry && existingRuntime?.lastScopeSnapshot
+          ? cloneAskScope(existingRuntime.lastScopeSnapshot)
+          : cloneAskScope(session.scope);
+
+      let userTurnId: string | undefined = isRetry ? existingRuntime?.lastUserTurnId : undefined;
+      if (typeof replaceFromIndex === "number" && replaceFromIndex >= 0) {
+        const userTurn = makeUserTurn(question, focusLabel, amendments);
+        userTurnId = userTurn.id;
+        get().updateSession(threadId, (cur) => ({
+          ...cur,
+          turns: [...cur.turns.slice(0, replaceFromIndex), userTurn],
+          updatedAt: new Date().toISOString(),
+        }));
+      } else if (!isRetry) {
+        const userTurn = makeUserTurn(question, focusLabel, amendments);
+        userTurnId = userTurn.id;
+        get().updateSession(threadId, (cur) => ({
+          ...cur,
+          turns: [...cur.turns, userTurn],
+          draft: "",
+          updatedAt: new Date().toISOString(),
+        }));
+      } else if (!userTurnId) {
+        const lastUser = [...session.turns].reverse().find((t) => t.role === "user");
+        userTurnId = lastUser?.id;
+      }
+
+      const controller = new AbortController();
+      const requestId = createAskRequestId();
+      const runRecord: ActiveAskRun = {
+        controller,
+        requestId,
+        question,
+        amendments,
+        focus,
+        focusLabel,
+        userTurnId,
+        scopeSnapshot,
+        userCancelled: false,
+        superseded: false,
+        timedOut: false,
+      };
+      activeRunControllers.set(threadId, runRecord);
 
       setThreadRuntime(threadId, () => ({
         status: "running",
-        stageText: "正在准备检索范围…",
+        activeRequestId: requestId,
+        stageText: "",
         liveTrace: [],
         liveReasoning: "",
         liveAnswer: "",
         liveContextUsage: null,
         error: "",
         lastQuestion: question,
-        lastFocus: options?.focus,
+        lastAmendments: [...amendments],
+        lastFocus: focus,
         lastFocusLabel: focusLabel,
+        lastUserTurnId: userTurnId,
+        lastScopeSnapshot: cloneAskScope(scopeSnapshot),
         startedAt: Date.now(),
       }));
 
-      if (typeof replaceFromIndex === "number" && replaceFromIndex >= 0) {
-        get().updateSession(threadId, (cur) => ({
-          ...cur,
-          turns: [...cur.turns.slice(0, replaceFromIndex), makeUserTurn(question, focusLabel)],
-          updatedAt: new Date().toISOString(),
-        }));
-      } else if (!isRetry) {
-        get().updateSession(threadId, (cur) => ({
-          ...cur,
-          turns: [...cur.turns, makeUserTurn(question, focusLabel)],
-          draft: "",
-          updatedAt: new Date().toISOString(),
-        }));
-      }
-
-      const controller = new AbortController();
-      const requestId = createAskRequestId();
-      const runRecord = { controller, requestId, userCancelled: false };
-      activeRunControllers.set(threadId, runRecord);
-      const deadline = window.setTimeout(() => controller.abort(), ASK_TIMEOUT_MS);
-
-      try {
-        const latestSession = get().sessions[threadId] ?? session;
-        let sourceScopeId = latestSession.scope.sourceScopeId ?? undefined;
-        const sourceVersionIds =
-          latestSession.scope.sourceVersionIds.length > 0
-            ? latestSession.scope.sourceVersionIds
-            : undefined;
-
-        if (latestSession.scope.kind === "all" && !sourceScopeId) {
-          try {
-            const createdScope = await api.createAskScope("all_latest");
-            sourceScopeId = createdScope.id;
-            get().updateSession(threadId, (cur) => ({
-              ...cur,
-              scope: { ...cur.scope, sourceScopeId: createdScope.id },
-            }));
-          } catch {
-            // Fallback to default all-database query if scope creation fails.
-          }
-        }
-
-        const reasoningEffort = latestSession.reasoningEffort;
-        setThreadRuntime(threadId, (cur) => ({
-          ...cur,
-          stageText: "正在检索资料并推理回答…",
-        }));
-
-        const started = await api.askAsync(
-          question,
-          true,
-          controller.signal,
-          threadId,
-          latestSession.webEnabled,
-          sourceScopeId ? undefined : sourceVersionIds,
-          requestId,
-          sourceScopeId,
-          reasoningEffort,
-          options?.focus,
-        );
-
-        let finalResult: AskResult | null = null;
-        let latestTrace: V2AskTraceStep[] = [];
-        let latestReasoning = "";
-        let latestContextUsage: AskContextUsage | null = null;
-        let latestElapsedMs: number | undefined;
-
-        while (!controller.signal.aborted) {
-          await sleep(ASK_POLL_MS, controller.signal);
-          const snap: JobSnapshot = await api.job(started.id, controller.signal);
-          let traceUpdated = false;
-          if (Array.isArray(snap.trace) && snap.trace.length > 0) {
-            latestTrace = snap.trace;
-            traceUpdated = true;
-          }
-          if (typeof snap.partial_reasoning === "string" && snap.partial_reasoning.length > 0) {
-            latestReasoning = snap.partial_reasoning;
-          }
-          if (snap.context_usage) {
-            latestContextUsage = snap.context_usage;
-          }
-          if (typeof snap.elapsed_ms === "number" && snap.elapsed_ms > 0) {
-            latestElapsedMs = snap.elapsed_ms;
-          }
-
-          const st = (snap.status || "").toLowerCase();
-          if (st === "completed" || st === "done" || st === "succeeded") {
-            finalResult = (snap.result as AskResult | null) ?? null;
-            break;
-          }
-          if (st === "cancelled" || st === "canceled") {
-            setThreadRuntime(threadId, (cur) => ({
-              ...IDLE_ASK_RUNTIME,
-              status: "cancelled",
-              lastQuestion: cur.lastQuestion,
-              lastFocus: cur.lastFocus,
-              lastFocusLabel: cur.lastFocusLabel,
-            }));
-            return;
-          }
-          if (st === "failed" || st === "error") {
-            throw new Error(snap.error || "问答任务执行失败");
-          }
-
-          setThreadRuntime(threadId, (cur) => ({
-            ...cur,
-            stageText: snap.stage || cur.stageText,
-            liveTrace: traceUpdated ? latestTrace : cur.liveTrace,
-            liveReasoning: latestReasoning || cur.liveReasoning,
-            liveAnswer:
-              typeof snap.partial_answer === "string" && snap.partial_answer.length > 0
-                ? snap.partial_answer
-                : cur.liveAnswer,
-            liveContextUsage: latestContextUsage ?? cur.liveContextUsage,
-          }));
-        }
-
-        if (controller.signal.aborted || !get().sessions[threadId]) return;
-        if (!finalResult) throw new Error("未收到有效回答结果");
-
-        const assistantTurn = makeAssistantTurn(finalResult, threadId, {
-          trace: latestTrace,
-          reasoning: latestReasoning,
-          reasoningEffort,
-          contextUsage: latestContextUsage,
-          elapsedMs: latestElapsedMs,
-        });
-        if (!get().sessions[threadId]) return;
-        get().updateSession(threadId, (cur) => ({
-          ...cur,
-          turns: [...cur.turns, assistantTurn],
-          updatedAt: new Date().toISOString(),
-        }));
-        setThreadRuntime(threadId, () => IDLE_ASK_RUNTIME);
-      } catch (err) {
-        if (!get().sessions[threadId]) return;
-        if (controller.signal.aborted) {
-          if (runRecord.userCancelled) {
-            setThreadRuntime(threadId, (cur) => ({
-              ...IDLE_ASK_RUNTIME,
-              status: "cancelled",
-              lastQuestion: cur.lastQuestion,
-              lastFocus: cur.lastFocus,
-              lastFocusLabel: cur.lastFocusLabel,
-            }));
-          } else {
-            setThreadRuntime(threadId, (cur) => ({
-              ...IDLE_ASK_RUNTIME,
-              status: "error",
-              error: "请求超时或已中止，请重试。",
-              lastQuestion: cur.lastQuestion,
-              lastFocus: cur.lastFocus,
-              lastFocusLabel: cur.lastFocusLabel,
-            }));
-          }
-        } else {
-          setThreadRuntime(threadId, (cur) => ({
-            ...IDLE_ASK_RUNTIME,
-            status: "error",
-            error: errorMessage(err, "问答请求失败，请检查模型配置或后端连接"),
-            lastQuestion: cur.lastQuestion,
-            lastFocus: cur.lastFocus,
-            lastFocusLabel: cur.lastFocusLabel,
-          }));
-        }
-      } finally {
-        window.clearTimeout(deadline);
-        if (activeRunControllers.get(threadId) === runRecord) {
-          activeRunControllers.delete(threadId);
-        }
-      }
+      await executeAskRun(threadId, runRecord);
     },
   };
 });

@@ -729,6 +729,7 @@ export type AskReasoningEffort = "off" | "low" | "medium" | "high";
 
 export type AskTraceStep = {
   type?: string;
+  tool?: string;
   tool_name?: string;
   text?: string;
   detail?: string;
@@ -745,6 +746,8 @@ export type AskContextUsage = {
   provider: string;
   reasoning_effort?: AskReasoningEffort | string;
   context_window: number;
+  /** Latest model turn. total_tokens includes all calls made by this task. */
+  context_tokens?: number;
   prompt_tokens: number;
   completion_tokens: number;
   reasoning_tokens?: number;

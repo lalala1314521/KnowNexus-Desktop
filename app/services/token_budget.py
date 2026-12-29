@@ -174,6 +174,9 @@ def check_messages(llm, messages) -> int:
         calls = getattr(item, "tool_calls", None)
         if isinstance(calls, list) and calls:
             texts.append(json.dumps(calls, ensure_ascii=False))
+            extra = getattr(item, "additional_kwargs", None)
+            if isinstance(extra, dict) and isinstance(extra.get("reasoning_content"), str):
+                texts.append(extra["reasoning_content"])
         tool_id = getattr(item, "tool_call_id", None)
         if isinstance(tool_id, str):
             texts.append(tool_id)
