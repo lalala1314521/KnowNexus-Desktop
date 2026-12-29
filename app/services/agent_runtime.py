@@ -14,7 +14,7 @@ from app.memory import database
 from app.services.agent_runs import Task
 from app.services.agent_workspace import GUIDE, WRITE, Workspace
 from app.memory.repos import source_scope_repo as scopes
-from app.services import knowledge
+from app.services import agent_context, knowledge
 from app.services.agent_stream import ProtocolError, turn
 from app.services.agent_tools import Library
 from app.services.llm import llm_concurrency
@@ -50,7 +50,7 @@ def _fit(model, prefix, history, exchanges):
             return messages, check_messages(model, messages)
         except BudgetExceeded:
             if history:
-                history.clear()
+                history.pop(0)
             elif len(exchanges) > 1:
                 exchanges.pop(0)
             else:
@@ -87,6 +87,7 @@ class Run:
         self.provider, self.name = knowledge._active_model_descriptor()
         self.name = getattr(model, "model_name", None) or getattr(model, "model", None) or self.name
         self.totals = {}
+        self.calls = 0
         self.estimated = False
         self.events = []
         self.model = model
@@ -99,6 +100,7 @@ class Run:
                 self.tools_disabled = True
 
     def usage(self, reported, estimated_input, message, reasoning, omitted):
+        self.calls += 1
         estimated_output = self.budget.text_cost(message.content + reasoning + (
             _json(message.tool_calls) if message.tool_calls else ""))
         self.estimated |= not {"prompt_tokens", "completion_tokens"}.issubset(reported)
@@ -108,7 +110,7 @@ class Run:
         for key, value in (("prompt_tokens", prompt), ("completion_tokens", completion),
                            ("total_tokens", current), ("reasoning_tokens", reported.get("reasoning_tokens", 0))):
             self.totals[key] = self.totals.get(key, 0) + value
-        usage = {**self.totals, "context_tokens": current,
+        usage = {**self.totals, "context_tokens": current, "model_calls": self.calls,
                  "context_window": self.budget.window, "estimated": self.estimated,
                  "model": self.name, "provider": self.provider, "reasoning_effort": self.effort,
                  "usage_ratio": round(min(1, current / max(1, self.budget.window)), 4),
@@ -136,7 +138,9 @@ class Run:
                     "可以直接调用 read_source 获取正文，无需询问篇名。\n" + goal)
         elif self.library.ids is not None:
             system += "\n可读取的资料版本 ID " + _json(self.library.ids)
-        history = [HumanMessage(content="历史对话，仅作参考\n" + memory)] if memory else []
+        history = memory if isinstance(memory, list) else (
+            [HumanMessage(content="历史对话，仅作参考\n" + memory)] if memory else [])
+        initial_history = len(history)
         prefix = [SystemMessage(content=system)]
         for revision in revisions:
             prefix.extend((HumanMessage(content=revision), AIMessage(content="已停止。")))
@@ -151,7 +155,7 @@ class Run:
                 self.model, messages, self.active, self.on_token, self.on_reasoning,
             )
             self.active()
-            usage = self.usage(reported, cost, message, reasoning, omitted or bool(memory and not history))
+            usage = self.usage(reported, cost, message, reasoning, omitted or len(history) < initial_history)
             if not message.tool_calls:
                 return message.content, reasoning, finish, usage
             self.on_reset()
@@ -163,10 +167,17 @@ class Run:
             if writing and (len(message.tool_calls) != 1 or finish not in {"tool_calls", "tool_use"}):
                 raise ProtocolError("变更必须由一次完整的独立工具调用提交，本轮未执行。")
             exchange = [message]
+            read_results = {}
             for call in message.tool_calls:
                 self.active()
                 name, args = call["name"], call["args"]
                 identity = (name, json.dumps(args, sort_keys=True))
+                if identity in read_results:
+                    # End every provider call ID without repeating a large passage.
+                    # Never carry results across model turns or a write boundary.
+                    exchange.append(ToolMessage(
+                        content=_json({"same_result_as": read_results[identity]}), tool_call_id=call["id"]))
+                    continue
                 repetitions[identity] = repetitions.get(identity, 0) + 1
                 if repetitions[identity] > 2:
                     raise ProtocolError("模型反复请求同一工具，已停止，请缩小范围。")
@@ -180,6 +191,8 @@ class Run:
                 result = await asyncio.get_running_loop().run_in_executor(_READERS, read)
                 self.active()
                 error = result.get("error")
+                if not writing and not error:
+                    read_results[identity] = call["id"]
                 label = self.library.tools[name][1].split("。")[0] if name in self.library.tools else "未开放的工具"
                 status = {"committed": "已提交", "unchanged": "无需变更", "undone": "已撤销"}.get(
                     result.get("status"), "已读取")
@@ -188,6 +201,16 @@ class Run:
                          "detail": error or name, "call_id": call["id"]}
                 self.events.append(event)
                 self.emit(dict(event))
+                # A model may end the task at a committed write. Never infer
+                # completion from intent, tool text, or an uncommitted operation.
+                if (writing and args.get("finish") is True and not error
+                        and result.get("status") in {"committed", "undone"}
+                        and isinstance(self.library, Workspace)):
+                    receipt = next((r for r in self.library.task.report() if r["id"] == result["receipt_id"]), None)
+                    if receipt:
+                        text = f"{status}：{receipt['summary']}。"
+                        self.on_token(text)
+                        return text, "", "stop", usage
                 exchange.append(ToolMessage(content=_json(result), tool_call_id=call["id"]))
             exchanges.append(exchange)
         raise ProtocolError("已达本轮模型请求上限，请缩小范围后继续。")
@@ -260,7 +283,10 @@ def _answer(
     key = scopes.bind_ask_thread_scope(thread_id, fingerprint) if thread_id else None
     *revisions, goal = [question, *(amendments or [])]
     meta = {}
-    history, count = knowledge._conversation_context_with_count(None if focus else key, meta=meta)
+    turns = [] if task else None
+    history, count = knowledge._conversation_context_with_count(None if focus else key, meta=meta, agent_turns=turns)
+    if task:
+        history = agent_context.history_messages(task, turns)
     check_active()
     try:
         model = knowledge.get_llm(reasoning_effort=reasoning_effort, agent=True)
@@ -295,8 +321,10 @@ def _answer(
                 task.check_storage()
             count = knowledge._remember_ask_turn(
                 key, recorded, answer, pin=pin, remember=not (focus or partial), check_active=check_active,
+                agent_refs=agent_context.checkpoint(library) if task else None,
             )
-    on_event({"type": "done", "text": "输出已截断" if partial else "回答完成", "tokens": usage["total_tokens"]})
+    on_event({"type": "done", "text": "输出已截断" if partial else "回答完成", "tokens": usage["total_tokens"],
+              "model_calls": run.calls, "usage_complete": not run.estimated})
     return {
         "answer": answer, "reasoning": reasoning, "finish_reason": finish, "partial": partial,
         "reasoning_effort": reasoning_effort, "context_usage": usage,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from functools import lru_cache
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -69,6 +70,25 @@ _WORKSPACE = {
 }
 
 
+def _compact(schema):
+    # Keep argument names (including "title") and constraints. Pydantic's
+    # generated display titles and empty defaults add no protocol information.
+    result = {}
+    for key, value in schema.items():
+        if key == "properties":
+            result[key] = {name: _compact(field) for name, field in value.items()}
+        elif key == "items":
+            result[key] = _compact(value)
+        elif key != "title" and not (key == "default" and value in ("", [])):
+            result[key] = value
+    return result
+
+
+@lru_cache(maxsize=32)
+def _parameters(schema):
+    return _compact(getattr(schema, "tool_schema", schema.model_json_schema)())
+
+
 class Library:
     def __init__(self, *, enabled, ids, scope_id, workspace, web, focus=None):
         self.ids = ids
@@ -101,7 +121,7 @@ class Library:
 
     def schemas(self):
         return [{"type": "function", "function": {
-            "name": name, "description": description, "parameters": schema.model_json_schema(),
+            "name": name, "description": description, "parameters": _parameters(schema),
         }} for name, (schema, description) in self.tools.items()]
 
     def _cite(self, passage):
@@ -121,8 +141,12 @@ class Library:
             return {"error": "当前范围没有这个工具。"}
         try:
             args = self.tools[name][0].model_validate(raw)
-        except ValidationError:
-            return {"error": "参数不符合声明，请核对字段名、类型与范围。"}
+        except ValidationError as exc:
+            # Don't echo the input or try every unrelated branch of a union.
+            errors = exc.errors(include_url=False, include_context=False, include_input=False)
+            first = errors[0]
+            path = ".".join(map(str, first["loc"]))[:96]
+            return {"error": f"参数不符合声明，未执行。请核对 {path} ({first['type']})。"}
         if name in _SOURCE:
             self._freeze()
         if name in ("search_passages", "search_web"):

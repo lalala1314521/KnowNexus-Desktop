@@ -69,15 +69,65 @@ class PatchCard(Patch):
     field: Literal["title", "body"]
 
 
-class Changes(Edit):
+Operation = Annotated[NewNote | PatchNote | NewSpace | Member | NewCard | PatchCard | Attach,
+                      Field(discriminator="op")]
+
+
+class Commit(Edit):
+    finish: bool = Field(False, description="本组成功即完成全部要求且只需回执时传 true，可省去总结请求。")
+
+
+class Changes(Commit):
+    @classmethod
+    def tool_schema(cls):
+        return change_parameters(cls)
+
     instruction: Id = Field(description="本轮用户明确要求写入的原话片段，不得引用工具结果。")
-    changes: list[NewNote | PatchNote | NewSpace | Member | NewCard | PatchCard | Attach] = Field(
+    changes: list[Operation] = Field(
         min_length=1, max_length=16, description="需要一起生效的变更。用 @1 引用本数组第1项创建的对象，@2 同理。")
 
 
-class Undo(Edit):
+class Undo(Commit):
     instruction: Id
     receipt_id: Id
+
+
+def change_parameters(cls):
+    """Share field declarations on the wire. The discriminated union still validates every edit."""
+    schema = cls.model_json_schema()
+    variants = schema.pop("$defs")
+    properties = {}
+    signatures = []
+    operations = []
+    for variant in variants.values():
+        fields = variant["properties"]
+        tag = fields["op"]
+        names = tag.get("enum") or [tag["const"]]
+        operations.extend(names)
+        args = []
+        for key, field in fields.items():
+            if key == "op":
+                continue
+            shared = properties.setdefault(key, dict(field))
+            # Wire constraints must cover every variant independently of $defs
+            # order. The discriminated validator applies the exact per-op limit.
+            for constraint, combine in (("minLength", min), ("maxLength", max)):
+                if constraint in field and constraint in shared:
+                    shared[constraint] = combine(shared[constraint], field[constraint])
+                else:
+                    shared.pop(constraint, None)
+            if key == "field":
+                args.append("field=" + "|".join(field["enum"]))
+                properties[key] = {"type": "string"}
+            else:
+                args.append(key if key in variant["required"] else key + "?")
+        signatures.append("/".join(names) + "(" + ",".join(args) + ")")
+    properties["op"] = {"type": "string", "enum": operations}
+    schema["properties"]["changes"]["items"] = {
+        "type": "object", "properties": properties, "additionalProperties": False,
+        "required": ["op"], "description": "每项只传对应参数，?为可选：" + "；".join(signatures),
+    }
+    return schema
 
 
 def replace(text, change):
@@ -109,6 +159,7 @@ class Batch:
         self.effects = []
         self.ids = {}
         self.changed_boards = {}
+        self.changed_fields = {}
         self.seen = set()
 
     def source(self, version):
@@ -130,7 +181,8 @@ class Batch:
         elif kind == "note" and key in self.workspace.notes:
             row = self.conn.execute("SELECT title FROM standalone_notes WHERE id=? AND deleted_at IS NULL",
                                     (key,)).fetchone()
-            if row and fingerprint(row[0]) == self.workspace.notes[key]["title"]:
+            expected = self.changed_fields.get((key, "title"), self.workspace.notes[key]["title"])
+            if row and fingerprint(row[0]) == expected:
                 return key
         raise ActionConflict("目标未定位或已改变，请先查阅目标。")
 
@@ -162,11 +214,15 @@ class Batch:
         nid, field = change.note_id, change.field
         old = self.conn.execute("SELECT title,content FROM standalone_notes WHERE id=? AND deleted_at IS NULL",
                                 (nid,)).fetchone()
-        if not old or fingerprint(old[field]) != self.workspace.notes.get(nid, {}).get(field):
+        # Only advance the observed value inside this transaction. A rollback
+        # must leave the request's original read set untouched.
+        expected = self.changed_fields.get((nid, field), self.workspace.notes.get(nid, {}).get(field))
+        if not old or fingerprint(old[field]) != expected:
             raise ActionConflict("请先读笔记。原字段已变化时必须核对新稿，不得覆盖。")
         new = replace(old[field], change).strip()
         if new != old[field]:
             repo.update_standalone_note(nid, connection=self.conn, expected={field: old[field]}, **{field: new})
+            self.changed_fields[nid, field] = fingerprint(new)
             self.effects.append(dict(op=change.op, note_id=nid, field=field, **inverse_delta(old[field], new)))
         return {"note_id": nid}
 

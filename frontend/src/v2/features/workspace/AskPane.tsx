@@ -7,11 +7,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  Compass,
   Copy,
-  Cpu,
   Crosshair,
-  Database,
   GitBranch,
   Globe,
   History,
@@ -34,7 +31,7 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
-import type { AskFocus, AskReasoningEffort, SourceSummary } from "../../../types";
+import type { AskFocus, SourceSummary } from "../../../types";
 import { useGraphDetailQuery, useGraphsQuery, useModelsQuery } from "../../api/queries";
 import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
@@ -52,13 +49,13 @@ import {
 } from "../../lib/askBoardExport";
 import {
   computeSessionContextSummary,
-  describeTraceStep,
   formatCompactTokens,
   getReasoningEffortMeta,
   MAX_ASK_AMENDMENTS,
   MAX_ASK_AMENDMENT_LENGTH,
   REASONING_EFFORT_OPTIONS,
 } from "../../lib/askTelemetry";
+import { AgentTraceAccordion } from "./AgentTraceAccordion";
 import { cn } from "../../lib/cn";
 import {
   CitationChipWithPreview,
@@ -92,185 +89,10 @@ import {
   useAskSessionStore,
   type V2AskScope,
   type V2AskSession,
-  type V2AskTraceStep,
   type V2AskTurn,
   type V2Citation,
 } from "../../stores/askSessionStore";
 import { useUiStore } from "../../stores/uiStore";
-
-/** Structured Tool-Call Chain & Model Reasoning Chain Accordion */
-function AgentTraceAccordion({
-  trace,
-  reasoning,
-  reasoningEffort,
-  elapsedMs,
-  live = false,
-}: {
-  trace: V2AskTraceStep[];
-  reasoning?: string;
-  reasoningEffort?: AskReasoningEffort;
-  elapsedMs?: number;
-  live?: boolean;
-}) {
-  const cleanReasoning = (reasoning || "").trim();
-  if (trace.length === 0 && !cleanReasoning) return null;
-
-  const secLabel =
-    typeof elapsedMs === "number" && elapsedMs > 0
-      ? ` · ${(elapsedMs / 1000).toFixed(1)}s`
-      : "";
-  const effortMeta = reasoningEffort ? getReasoningEffortMeta(reasoningEffort) : null;
-  const toolStepsCount = trace.filter((s) => s.type === "tool" || s.type === "tool_result").length;
-
-  const renderStepIcon = (kind: ReturnType<typeof describeTraceStep>["kind"]) => {
-    switch (kind) {
-      case "plan":
-        return <Compass className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
-      case "tool":
-        return <Database className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
-      case "web":
-        return <Globe className="h-3 w-3 text-[var(--warm)] shrink-0 mt-0.5" />;
-      case "reasoning":
-        return <Brain className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
-      case "done":
-        return <CheckCircle2 className="h-3 w-3 text-[var(--ok)] shrink-0 mt-0.5" />;
-      case "thought":
-      default:
-        return <Sparkles className="h-3 w-3 text-[var(--ink-muted)] shrink-0 mt-0.5" />;
-    }
-  };
-
-  return (
-    <div className="space-y-2">
-      {trace.length > 0 ? (
-        <details
-          open={live}
-          className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-default)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
-        >
-          <summary className="cursor-pointer select-none flex items-center justify-between gap-2 font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]">
-            <span className="inline-flex items-center gap-1.5 min-w-0">
-              <Cpu className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-              <span className="truncate">
-                {live ? "执行中" : "执行记录"}（工具调用 {toolStepsCount} 次{secLabel}）
-              </span>
-            </span>
-          </summary>
-
-          <ol className="mt-2.5 space-y-2 pl-2.5 border-l border-[var(--border-default)]">
-            {trace.map((step, idx) => {
-              const meta = describeTraceStep(step);
-              const items = Array.isArray(step.items) ? step.items.filter(Boolean) : [];
-              const rawToolId = (step.tool_name || step.tool || "").trim();
-              const visibleDetail =
-                typeof step.detail === "string" &&
-                step.detail.trim() &&
-                step.detail.trim() !== rawToolId
-                  ? step.detail.trim()
-                  : "";
-              const queries = Array.isArray(step.tool_args?.queries)
-                ? (step.tool_args.queries as unknown[]).filter((q): q is string => typeof q === "string" && q.trim().length > 0)
-                : typeof step.tool_args?.query === "string" && step.tool_args.query.trim()
-                  ? [step.tool_args.query.trim()]
-                  : typeof step.tool_args?.q === "string" && step.tool_args.q.trim()
-                    ? [step.tool_args.q.trim()]
-                    : [];
-              const timingMs = typeof step.duration_ms === "number" && step.duration_ms > 0
-                ? step.duration_ms
-                : typeof step.ms === "number" && step.ms > 0
-                  ? step.ms
-                  : null;
-
-              return (
-                <li key={idx} className="space-y-1">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-1.5 min-w-0">
-                      {renderStepIcon(meta.kind)}
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[10px] font-medium text-[var(--ink-muted)] shrink-0">
-                            {meta.badge}
-                          </span>
-                          <span className="font-medium text-[var(--ink-primary)] break-words">
-                            {step.text || step.type || `步骤 ${idx + 1}`}
-                          </span>
-                        </div>
-                        {visibleDetail && items.length === 0 ? (
-                          <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] break-words">
-                            {visibleDetail}
-                          </p>
-                        ) : null}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-[10px] text-[var(--ink-muted)]">
-                      {typeof step.tokens === "number" && step.tokens > 0 ? (
-                        <span>{formatCompactTokens(step.tokens)} tok</span>
-                      ) : null}
-                      {timingMs !== null ? <span>{(timingMs / 1000).toFixed(1)}s</span> : null}
-                    </div>
-                  </div>
-
-                  {queries.length > 0 && meta.kind !== "plan" ? (
-                    <div className="pl-4 flex flex-wrap items-center gap-1">
-                      <span className="text-[10px] text-[var(--ink-muted)]">查询词：</span>
-                      {queries.slice(0, 3).map((q, qIdx) => (
-                        <span
-                          key={qIdx}
-                          className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[10px] text-[var(--ink-secondary)] max-w-44 truncate"
-                          title={q}
-                        >
-                          {q}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  {items.length > 0 ? (
-                    <div className="pl-4 flex flex-wrap gap-1">
-                      {items.slice(0, 6).map((item, iIdx) => (
-                        <span
-                          key={iIdx}
-                          className="px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-default)] text-[10px] text-[var(--ink-secondary)] max-w-44 truncate"
-                          title={item}
-                        >
-                          {item}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ol>
-        </details>
-      ) : null}
-
-      {cleanReasoning ? (
-        <details
-          open={live}
-          className="rounded-xl bg-[var(--accent-soft)] border border-[var(--border-default)] px-3 py-2 text-xs"
-        >
-          <summary className="cursor-pointer select-none flex items-center justify-between gap-2 font-medium text-[var(--ink-primary)]">
-            <span className="inline-flex items-center gap-1.5 min-w-0">
-              <Brain className={cn("h-3.5 w-3.5 text-[var(--accent)] shrink-0", live && "animate-pulse")} />
-              <span>{live ? "模型思考中…" : "模型思考链"}</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
-              {effortMeta ? (
-                <span className="px-1.5 py-0.5 rounded-full bg-[var(--bg-surface)] text-[10px]">
-                  {effortMeta.label}
-                </span>
-              ) : null}
-              <span>{cleanReasoning.length} 字</span>
-            </span>
-          </summary>
-          <div className="mt-2 pl-2.5 border-l-2 border-[var(--accent)] text-xs leading-relaxed text-[var(--ink-secondary)] whitespace-pre-wrap max-h-64 overflow-y-auto">
-            {cleanReasoning}
-          </div>
-        </details>
-      ) : null}
-    </div>
-  );
-}
 
 function renderHighlightedMatch(text: string, rawQuery: string) {
   const q = rawQuery.trim();
@@ -603,6 +425,7 @@ const AskTurnRow = memo(function AskTurnRow({
               trace={turn.trace ?? []}
               reasoning={turn.reasoning}
               reasoningEffort={turn.reasoningEffort}
+              contextUsage={turn.contextUsage}
               elapsedMs={turn.elapsedMs}
             />
           ) : null}
@@ -1262,9 +1085,10 @@ export function AskPane({
         turns: session.turns,
         draft: session.draft,
         liveContextUsage: runtime.liveContextUsage,
+        liveTrace: runtime.liveTrace,
         activeModel,
       }),
-    [session.turns, session.draft, runtime.liveContextUsage, activeModel],
+    [session.turns, session.draft, runtime.liveContextUsage, runtime.liveTrace, activeModel],
   );
   const currentEffortMeta = getReasoningEffortMeta(session.reasoningEffort);
 
@@ -2099,6 +1923,7 @@ export function AskPane({
                     trace={liveTrace}
                     reasoning={liveReasoning}
                     reasoningEffort={session.reasoningEffort}
+                    contextUsage={runtime.liveContextUsage}
                     live
                   />
                 ) : null}
@@ -2418,8 +2243,8 @@ export function AskPane({
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      title={`上下文使用：${formatCompactTokens(contextSummary.usedTokens)} / ${formatCompactTokens(contextSummary.contextWindow)} tok（点击查看明细）`}
-                      aria-label="查看上下文窗口使用情况"
+                      title={`上下文窗口占用：${formatCompactTokens(contextSummary.usedTokens)} / ${formatCompactTokens(contextSummary.contextWindow)} tok（点击查看明细）`}
+                      aria-label="查看上下文窗口占用与模型用量"
                       className={cn(
                         "v2-pressable inline-flex items-center gap-1.5 h-7 px-2 rounded-full text-[11px] tabular-nums transition-colors",
                         contextSummary.level === "high"
@@ -2458,9 +2283,9 @@ export function AskPane({
                       ) : null}
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent align="end" side="top" sideOffset={8} className="w-72 rounded-2xl p-3 space-y-2.5 text-xs">
+                  <PopoverContent align="end" side="top" sideOffset={8} className="w-76 rounded-2xl p-3 space-y-2.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[var(--ink-primary)]">上下文窗口使用</span>
+                      <span className="font-semibold text-[var(--ink-primary)]">上下文窗口占用</span>
                       <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-muted)] truncate max-w-32" title={contextSummary.modelLabel}>
                         {contextSummary.modelLabel}
                       </span>
@@ -2472,7 +2297,16 @@ export function AskPane({
                           {formatCompactTokens(contextSummary.usedTokens)} / {formatCompactTokens(contextSummary.contextWindow)} tok
                         </span>
                         <span className="text-[11px] text-[var(--ink-muted)]">
-                          {contextSummary.usagePct.toFixed(1)}% · {contextSummary.estimated ? "估算" : "实测"}
+                          {contextSummary.usagePct.toFixed(1)}%
+                          {contextSummary.usedTokens > 0 || contextSummary.sessionTurnCount > 0
+                            ? ` · ${
+                                contextSummary.contextUsageStatus === "actual"
+                                  ? "实际"
+                                  : contextSummary.contextUsageStatus === "estimated"
+                                    ? "估算"
+                                    : "缺失"
+                              }`
+                            : ""}
                         </span>
                       </div>
                       <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
@@ -2490,6 +2324,46 @@ export function AskPane({
                         />
                       </div>
                     </div>
+
+                    {contextSummary.sessionTurnCount > 0 ? (
+                      <div className="pt-1.5 border-t border-[var(--border-default)] space-y-1 text-[11px] tabular-nums">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[var(--ink-muted)]">本轮累计用量</span>
+                          <span className="text-[var(--ink-primary)] text-right">
+                            {contextSummary.latestTurnUsageStatus === "actual" &&
+                            contextSummary.latestTurnTotalTokens !== null
+                              ? `${formatCompactTokens(contextSummary.latestTurnTotalTokens)} tok · 实际`
+                              : contextSummary.latestTurnUsageStatus === "estimated" &&
+                                  contextSummary.latestTurnTotalTokens !== null
+                                ? `约 ${formatCompactTokens(contextSummary.latestTurnTotalTokens)} tok · 估算`
+                                : "缺失"}
+                            {contextSummary.latestTurnModelCalls !== null
+                              ? ` · ${contextSummary.latestTurnModelCalls} 次`
+                              : ""}
+                          </span>
+                        </div>
+                        {contextSummary.sessionTurnCount > 1 ? (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[var(--ink-muted)]">
+                              会话累计（{contextSummary.sessionTurnCount} 轮）
+                            </span>
+                            <span className="text-[var(--ink-primary)] text-right">
+                              {contextSummary.sessionUsageStatus === "actual" &&
+                              contextSummary.sessionTotalTokens !== null
+                                ? `${formatCompactTokens(contextSummary.sessionTotalTokens)} tok · 实际`
+                                : contextSummary.sessionUsageStatus === "estimated" &&
+                                    contextSummary.sessionTotalTokens !== null
+                                  ? `约 ${formatCompactTokens(contextSummary.sessionTotalTokens)} tok · 估算${
+                                      contextSummary.sessionMissingUsageTurns > 0
+                                        ? `（含 ${contextSummary.sessionMissingUsageTurns} 轮缺失）`
+                                        : ""
+                                    }`
+                                  : "缺失"}
+                            </span>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
 
                     <dl className="grid grid-cols-2 gap-2 pt-1 border-t border-[var(--border-default)] text-[11px]">
                       <div className="flex items-center justify-between">
@@ -2511,7 +2385,10 @@ export function AskPane({
                       <div className="flex items-center justify-between">
                         <dt className="text-[var(--ink-muted)]">思考 / 输出</dt>
                         <dd className="tabular-nums text-[var(--ink-primary)]">
-                          {formatCompactTokens(contextSummary.reasoningTokens)} / {formatCompactTokens(contextSummary.completionTokens)}
+                          {contextSummary.latestTurnUsageStatus === "missing" &&
+                          contextSummary.sessionTurnCount > 0
+                            ? "缺失"
+                            : `${formatCompactTokens(contextSummary.reasoningTokens)} / ${formatCompactTokens(contextSummary.completionTokens)}`}
                         </dd>
                       </div>
                     </dl>

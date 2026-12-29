@@ -737,6 +737,8 @@ export type AskTraceStep = {
   hits?: number;
   duration_ms?: number;
   tokens?: number;
+  model_calls?: number;
+  usage_complete?: boolean;
   ms?: number;
   tool_args?: Record<string, unknown>;
 };
@@ -748,6 +750,7 @@ export type AskContextUsage = {
   context_window: number;
   /** Latest model turn. total_tokens includes all calls made by this task. */
   context_tokens?: number;
+  model_calls?: number;
   prompt_tokens: number;
   completion_tokens: number;
   reasoning_tokens?: number;

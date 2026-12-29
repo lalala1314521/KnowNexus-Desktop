@@ -89,6 +89,174 @@ export function formatCompactTokens(tokens: number): string {
   return String(n);
 }
 
+export type AskUsageStatus = "actual" | "estimated" | "missing";
+
+export type AskModelCallsSource = "done" | "context_usage" | "trace_llm" | "missing";
+
+export type AskTurnUsageSummary = {
+  modelCalls: number | null;
+  modelCallsSource: AskModelCallsSource;
+  totalTokens: number | null;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  reasoningTokens: number | null;
+  contextTokens: number | null;
+  contextWindow: number | null;
+  usageStatus: AskUsageStatus;
+  usageIncomplete: boolean;
+  live: boolean;
+};
+
+function finiteNonNegative(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function finitePositive(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function finiteNonNegativeInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return Math.floor(value);
+}
+
+function findDoneTraceStep(trace?: ReadonlyArray<AskTraceStep> | null): AskTraceStep | null {
+  if (!Array.isArray(trace)) return null;
+  let found: AskTraceStep | null = null;
+  for (const step of trace) {
+    if (!step || typeof step !== "object") continue;
+    if (typeof step.type === "string" && step.type.trim().toLowerCase() === "done") {
+      found = step;
+    }
+  }
+  return found;
+}
+
+export function summarizeAskTurnUsage(input: {
+  trace?: ReadonlyArray<AskTraceStep> | null;
+  contextUsage?: AskContextUsage | null;
+  live?: boolean;
+}): AskTurnUsageSummary {
+  const safeTrace = Array.isArray(input.trace) ? input.trace : [];
+  const usage = input.contextUsage ?? null;
+  const live = Boolean(input.live);
+
+  let doneStep: AskTraceStep | null = null;
+  let llmStepCount = 0;
+  for (const step of safeTrace) {
+    if (!step || typeof step !== "object") continue;
+    const stepType = typeof step.type === "string" ? step.type.trim().toLowerCase() : "";
+    if (stepType === "llm") llmStepCount += 1;
+    if (stepType === "done") doneStep = step;
+  }
+
+  const doneModelCalls = finiteNonNegativeInt(doneStep?.model_calls);
+  const usageModelCalls = finiteNonNegativeInt(usage?.model_calls);
+  let modelCalls: number | null = null;
+  let modelCallsSource: AskModelCallsSource = "missing";
+  if (doneModelCalls !== null) {
+    modelCalls = doneModelCalls;
+    modelCallsSource = "done";
+  } else if (usageModelCalls !== null) {
+    modelCalls = usageModelCalls;
+    modelCallsSource = "context_usage";
+  } else if (llmStepCount > 0) {
+    modelCalls = llmStepCount;
+    modelCallsSource = "trace_llm";
+  }
+
+  const doneUsageComplete =
+    typeof doneStep?.usage_complete === "boolean" ? doneStep.usage_complete : undefined;
+  const doneTokens = finiteNonNegative(doneStep?.tokens);
+  const usageTotalTokens = finiteNonNegative(usage?.total_tokens);
+  const usagePromptTokens = finiteNonNegative(usage?.prompt_tokens);
+  const usageCompletionTokens = finiteNonNegative(usage?.completion_tokens);
+  const usageReasoningTokens = finiteNonNegative(usage?.reasoning_tokens);
+  const usageContextTokens = finiteNonNegative(usage?.context_tokens);
+  const usageContextWindow = finitePositive(usage?.context_window);
+  const usageEstimated = typeof usage?.estimated === "boolean" ? usage.estimated : undefined;
+  const summedUsageTokens =
+    usagePromptTokens !== null && usageCompletionTokens !== null
+      ? usagePromptTokens + usageCompletionTokens
+      : null;
+
+  let totalTokens: number | null = null;
+  let usageStatus: AskUsageStatus = "missing";
+  let usageIncomplete = false;
+
+  if (doneUsageComplete === false) {
+    usageIncomplete = true;
+    const candidate =
+      doneTokens !== null && doneTokens > 0
+        ? doneTokens
+        : usageTotalTokens !== null && usageTotalTokens > 0
+          ? usageTotalTokens
+          : summedUsageTokens !== null && summedUsageTokens > 0
+            ? summedUsageTokens
+            : null;
+    if (candidate !== null) {
+      totalTokens = candidate;
+      usageStatus = "estimated";
+    } else {
+      totalTokens = null;
+      usageStatus = "missing";
+    }
+  } else if (doneUsageComplete === true) {
+    const candidate = doneTokens ?? usageTotalTokens ?? summedUsageTokens;
+    if (candidate === null) {
+      totalTokens = null;
+      usageStatus = "missing";
+    } else if (usageEstimated === true) {
+      totalTokens = candidate;
+      usageStatus = candidate > 0 ? "estimated" : "missing";
+    } else {
+      totalTokens = candidate;
+      usageStatus = "actual";
+    }
+  } else {
+    // Legacy message or live turn without done.usage_complete.
+    const positiveDone = doneTokens !== null && doneTokens > 0 ? doneTokens : null;
+    const positiveUsage = usageTotalTokens !== null && usageTotalTokens > 0 ? usageTotalTokens : null;
+    const positiveSum = summedUsageTokens !== null && summedUsageTokens > 0 ? summedUsageTokens : null;
+    if (usageEstimated === false) {
+      const zeroConfirmed =
+        (doneTokens === 0 || usageTotalTokens === 0 || summedUsageTokens === 0) &&
+        (modelCalls === null || modelCalls === 0);
+      const candidate = positiveDone ?? positiveUsage ?? positiveSum ?? (zeroConfirmed ? 0 : null);
+      if (candidate !== null) {
+        totalTokens = candidate;
+        usageStatus = "actual";
+      }
+    } else {
+      const candidate = positiveDone ?? positiveUsage ?? positiveSum;
+      if (candidate !== null) {
+        totalTokens = candidate;
+        usageStatus = "estimated";
+      }
+    }
+  }
+
+  const hasValidUsageNumbers = usageStatus !== "missing";
+  const contextTokens =
+    hasValidUsageNumbers && usageContextTokens !== null && (usageContextTokens > 0 || totalTokens === 0)
+      ? usageContextTokens
+      : null;
+
+  return {
+    modelCalls,
+    modelCallsSource,
+    totalTokens,
+    promptTokens: hasValidUsageNumbers ? usagePromptTokens : null,
+    completionTokens: hasValidUsageNumbers ? usageCompletionTokens : null,
+    reasoningTokens: hasValidUsageNumbers ? usageReasoningTokens : null,
+    contextTokens,
+    contextWindow: usageContextWindow,
+    usageStatus,
+    usageIncomplete,
+    live,
+  };
+}
+
 export type SessionContextSummary = {
   modelLabel: string;
   provider: string;
@@ -100,6 +268,16 @@ export type SessionContextSummary = {
   usagePct: number;
   level: "ok" | "warn" | "high";
   estimated: boolean;
+  contextUsageStatus: AskUsageStatus;
+  latestTurnTotalTokens: number | null;
+  latestTurnModelCalls: number | null;
+  latestTurnUsageStatus: AskUsageStatus;
+  latestTurnUsageIncomplete: boolean;
+  sessionTotalTokens: number | null;
+  sessionModelCalls: number | null;
+  sessionUsageStatus: AskUsageStatus;
+  sessionTurnCount: number;
+  sessionMissingUsageTurns: number;
   historyTurns: number;
   retrievedSources: number;
   systemTokens: number;
@@ -113,18 +291,118 @@ export function computeSessionContextSummary(input: {
     role: "user" | "assistant";
     text?: string | null;
     contextUsage?: AskContextUsage | null;
+    trace?: ReadonlyArray<AskTraceStep> | null;
   }>;
   draft?: string | null;
   liveContextUsage?: AskContextUsage | null;
+  liveTrace?: ReadonlyArray<AskTraceStep> | null;
   activeModel?: { label?: string; model?: string; provider?: string } | null;
 }): SessionContextSummary {
-  const { turns, draft, liveContextUsage, activeModel } = input;
+  const { turns, draft, liveContextUsage, liveTrace, activeModel } = input;
   const safeTurns = Array.isArray(turns) ? turns : [];
-  let latestUsage: AskContextUsage | null = liveContextUsage ?? null;
-  if (!latestUsage) {
+  const hasLiveTurn =
+    Boolean(liveContextUsage) || (Array.isArray(liveTrace) && liveTrace.length > 0);
+
+  // Aggregate per-turn cumulative model usage across the continuous session.
+  const assistantSummaries: AskTurnUsageSummary[] = [];
+  for (const turn of safeTurns) {
+    if (turn?.role === "assistant") {
+      assistantSummaries.push(
+        summarizeAskTurnUsage({
+          trace: turn.trace,
+          contextUsage: turn.contextUsage,
+          live: false,
+        }),
+      );
+    }
+  }
+  const liveTurnSummary = hasLiveTurn
+    ? summarizeAskTurnUsage({
+        trace: liveTrace,
+        contextUsage: liveContextUsage,
+        live: true,
+      })
+    : null;
+  if (liveTurnSummary) {
+    assistantSummaries.push(liveTurnSummary);
+  }
+
+  const latestTurnSummary =
+    assistantSummaries.length > 0 ? assistantSummaries[assistantSummaries.length - 1] : null;
+  const sessionTurnCount = assistantSummaries.length;
+
+  let sessionTokenSum = 0;
+  let sessionMeasuredTurns = 0;
+  let sessionMissingUsageTurns = 0;
+  let sessionHasEstimated = false;
+  let sessionCallSum = 0;
+  let allTurnsHaveModelCalls = sessionTurnCount > 0;
+
+  for (const item of assistantSummaries) {
+    if (item.usageStatus === "missing" || item.totalTokens === null) {
+      sessionMissingUsageTurns += 1;
+    } else {
+      sessionTokenSum += item.totalTokens;
+      sessionMeasuredTurns += 1;
+      if (item.usageStatus === "estimated") {
+        sessionHasEstimated = true;
+      }
+    }
+    if (item.modelCalls !== null) {
+      sessionCallSum += item.modelCalls;
+    } else {
+      allTurnsHaveModelCalls = false;
+    }
+  }
+
+  const sessionTotalTokens = sessionMeasuredTurns > 0 ? sessionTokenSum : null;
+  const sessionUsageStatus: AskUsageStatus =
+    sessionMeasuredTurns === 0
+      ? "missing"
+      : !sessionHasEstimated && sessionMissingUsageTurns === 0
+        ? "actual"
+        : "estimated";
+  const sessionModelCalls = allTurnsHaveModelCalls ? sessionCallSum : null;
+
+  const turnAggregates = {
+    latestTurnTotalTokens: latestTurnSummary?.totalTokens ?? null,
+    latestTurnModelCalls: latestTurnSummary?.modelCalls ?? null,
+    latestTurnUsageStatus: latestTurnSummary?.usageStatus ?? ("missing" as AskUsageStatus),
+    latestTurnUsageIncomplete: latestTurnSummary?.usageIncomplete ?? false,
+    sessionTotalTokens,
+    sessionModelCalls,
+    sessionUsageStatus,
+    sessionTurnCount,
+    sessionMissingUsageTurns,
+  };
+
+  let latestUsage: AskContextUsage | null = null;
+  let latestUsageTrace: ReadonlyArray<AskTraceStep> | null | undefined = undefined;
+  let latestUsageTurnIndex = -1;
+
+  const hasUsableContextTokens = (
+    u: AskContextUsage | null | undefined,
+    trace?: ReadonlyArray<AskTraceStep> | null,
+  ): boolean => {
+    if (!u) return false;
+    const base = finiteNonNegative(u.context_tokens) ?? finiteNonNegative(u.total_tokens);
+    if (base === null) return false;
+    const doneStep = findDoneTraceStep(trace);
+    if (doneStep?.usage_complete === false && base === 0) return false;
+    return true;
+  };
+
+  if (hasUsableContextTokens(liveContextUsage, liveTrace)) {
+    latestUsage = liveContextUsage ?? null;
+    latestUsageTrace = liveTrace;
+    latestUsageTurnIndex = safeTurns.length;
+  } else {
     for (let i = safeTurns.length - 1; i >= 0; i -= 1) {
-      if (safeTurns[i]?.contextUsage) {
-        latestUsage = safeTurns[i].contextUsage ?? null;
+      const turn = safeTurns[i];
+      if (hasUsableContextTokens(turn?.contextUsage, turn?.trace)) {
+        latestUsage = turn.contextUsage ?? null;
+        latestUsageTrace = turn.trace;
+        latestUsageTurnIndex = i;
         break;
       }
     }
@@ -132,21 +410,58 @@ export function computeSessionContextSummary(input: {
 
   const draftTokens = estimateClientTokens(typeof draft === "string" ? draft : "");
   if (latestUsage) {
-    const contextWindow = Math.max(1024, latestUsage.context_window || 128_000);
-    const usedTokens = Math.max(0, (latestUsage.context_tokens ?? latestUsage.total_tokens) + draftTokens);
+    const contextWindow = Math.max(
+      1024,
+      finitePositive(latestUsage.context_window) ??
+        inferContextWindowTokens(latestUsage.provider, latestUsage.model),
+    );
+    const baseContextTokens =
+      finiteNonNegative(latestUsage.context_tokens) ??
+      finiteNonNegative(latestUsage.total_tokens) ??
+      0;
+
+    let trailingTurnsTokens = 0;
+    let hasTrailingTurns = false;
+    if (latestUsageTurnIndex >= 0 && latestUsageTurnIndex < safeTurns.length - 1) {
+      hasTrailingTurns = true;
+      for (let i = latestUsageTurnIndex + 1; i < safeTurns.length; i += 1) {
+        trailingTurnsTokens += estimateClientTokens(
+          typeof safeTurns[i]?.text === "string" ? safeTurns[i].text ?? "" : "",
+        );
+      }
+    }
+
+    const usedTokens = Math.max(0, baseContextTokens + trailingTurnsTokens + draftTokens);
     const usagePct = Math.min(100, (usedTokens / contextWindow) * 100);
+    const doneStep = findDoneTraceStep(latestUsageTrace);
+    const doneUsageComplete =
+      typeof doneStep?.usage_complete === "boolean" ? doneStep.usage_complete : undefined;
+
+    let contextEstimated: boolean;
+    if (hasTrailingTurns || doneUsageComplete === false) {
+      contextEstimated = true;
+    } else if (typeof latestUsage.estimated === "boolean") {
+      contextEstimated = latestUsage.estimated;
+    } else if (doneUsageComplete === true) {
+      contextEstimated = false;
+    } else {
+      contextEstimated = true;
+    }
+
     return {
       modelLabel: latestUsage.model || activeModel?.model || activeModel?.label || "默认模型",
       provider: latestUsage.provider || activeModel?.provider || "unknown",
       contextWindow,
       usedTokens,
-      promptTokens: latestUsage.prompt_tokens,
-      completionTokens: latestUsage.completion_tokens,
-      reasoningTokens: latestUsage.reasoning_tokens ?? 0,
+      promptTokens: finiteNonNegative(latestUsage.prompt_tokens) ?? 0,
+      completionTokens: finiteNonNegative(latestUsage.completion_tokens) ?? 0,
+      reasoningTokens: finiteNonNegative(latestUsage.reasoning_tokens) ?? 0,
       usagePct,
       level: usagePct >= 80 ? "high" : usagePct >= 55 ? "warn" : "ok",
-      estimated: Boolean(latestUsage.estimated),
-      historyTurns: latestUsage.breakdown?.history_turns ?? Math.floor(turns.length / 2),
+      estimated: contextEstimated,
+      contextUsageStatus: contextEstimated ? "estimated" : "actual",
+      ...turnAggregates,
+      historyTurns: latestUsage.breakdown?.history_turns ?? Math.floor(safeTurns.length / 2),
       retrievedSources: latestUsage.breakdown?.retrieved_sources ?? 0,
       systemTokens: latestUsage.breakdown?.system_tokens ?? 0,
       historyTokens: latestUsage.breakdown?.history_tokens ?? 0,
@@ -176,6 +491,8 @@ export function computeSessionContextSummary(input: {
     usagePct,
     level: usagePct >= 80 ? "high" : usagePct >= 55 ? "warn" : "ok",
     estimated: true,
+    contextUsageStatus: usedTokens > 0 ? "estimated" : "missing",
+    ...turnAggregates,
     historyTurns: Math.floor(safeTurns.length / 2),
     retrievedSources: 0,
     systemTokens: usedTokens > 0 ? systemTokens : 0,

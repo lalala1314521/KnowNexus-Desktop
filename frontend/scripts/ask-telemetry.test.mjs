@@ -4,6 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
+import React from "react";
+import * as jsxRuntime from "react/jsx-runtime";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   computeSessionContextSummary,
   describeTraceStep,
@@ -15,6 +18,7 @@ import {
   normalizeAskAmendments,
   resolveAskSessionTitle,
   sanitizeAskTurnRecord,
+  summarizeAskTurnUsage,
 } from "../src/v2/lib/askTelemetry.ts";
 import { groupSourcesByFolder, matchesFuzzySourceQuery } from "../src/v2/lib/format.ts";
 
@@ -1255,4 +1259,608 @@ test("AskPane exposes A2 receipt UI, action history link, in-flight amend contro
   assert.doesNotMatch(storeSrc, /正在准备检索范围/);
   assert.doesNotMatch(storeSrc, /正在检索资料并推理回答/);
   assert.doesNotMatch(storeSrc, /createAskScope/);
+});
+
+test("A3: summarizeAskTurnUsage distinguishes actual, estimated, usage_complete=false, and missing usage without faking real spend", () => {
+  // 1. Complete actual turn with explicit done.model_calls & done.usage_complete=true.
+  const actual = summarizeAskTurnUsage({
+    trace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "tool", tool: "read_source", text: "读取原文 · 已读取" },
+      { type: "llm", text: "请求模型 · 第 2 轮" },
+      { type: "tool", tool: "find_notes", text: "查找笔记 · 已读取" },
+      { type: "llm", text: "请求模型 · 第 3 轮" },
+      { type: "done", text: "回答完成", tokens: 26308, model_calls: 3, usage_complete: true },
+    ],
+    contextUsage: {
+      model: "deepseek-chat",
+      provider: "deepseek",
+      context_window: 128_000,
+      context_tokens: 9_200,
+      prompt_tokens: 22_500,
+      completion_tokens: 3_808,
+      reasoning_tokens: 900,
+      total_tokens: 26_308,
+      usage_ratio: 0.0719,
+      estimated: false,
+    },
+  });
+  assert.equal(actual.modelCalls, 3);
+  assert.equal(actual.modelCallsSource, "done");
+  assert.equal(actual.totalTokens, 26_308);
+  assert.equal(actual.promptTokens, 22_500);
+  assert.equal(actual.completionTokens, 3_808);
+  assert.equal(actual.reasoningTokens, 900);
+  assert.equal(actual.contextTokens, 9_200);
+  assert.equal(actual.contextWindow, 128_000);
+  assert.equal(actual.usageStatus, "actual");
+  assert.equal(actual.usageIncomplete, false);
+
+  // 2. usage_complete=false MUST NEVER pass off cumulative tokens as actual, even if contextUsage.estimated=false.
+  const incompleteWithTokens = summarizeAskTurnUsage({
+    trace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "llm", text: "请求模型 · 第 2 轮" },
+      { type: "llm", text: "请求模型 · 第 3 轮" },
+      { type: "done", text: "回答完成", tokens: 18_400, model_calls: 3, usage_complete: false },
+    ],
+    contextUsage: {
+      model: "deepseek-chat",
+      provider: "deepseek",
+      context_window: 128_000,
+      context_tokens: 6_100,
+      prompt_tokens: 15_000,
+      completion_tokens: 3_400,
+      total_tokens: 18_400,
+      usage_ratio: 0.0477,
+      estimated: false,
+    },
+  });
+  assert.equal(incompleteWithTokens.modelCalls, 3);
+  assert.equal(incompleteWithTokens.totalTokens, 18_400);
+  assert.equal(incompleteWithTokens.contextTokens, 6_100);
+  assert.equal(incompleteWithTokens.usageStatus, "estimated");
+  assert.equal(incompleteWithTokens.usageIncomplete, true);
+
+  // 3. usage_complete=false with 0 or omitted tokens is missing, never 0 actual.
+  const incompleteZero = summarizeAskTurnUsage({
+    trace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "llm", text: "请求模型 · 第 2 轮" },
+      { type: "done", text: "回答完成", tokens: 0, model_calls: 2, usage_complete: false },
+    ],
+    contextUsage: null,
+  });
+  assert.equal(incompleteZero.modelCalls, 2);
+  assert.equal(incompleteZero.totalTokens, null);
+  assert.equal(incompleteZero.contextTokens, null);
+  assert.equal(incompleteZero.usageStatus, "missing");
+  assert.equal(incompleteZero.usageIncomplete, true);
+
+  const incompleteOmitted = summarizeAskTurnUsage({
+    trace: [{ type: "done", text: "回答完成", model_calls: 2, usage_complete: false }],
+    contextUsage: null,
+  });
+  assert.equal(incompleteOmitted.modelCalls, 2);
+  assert.equal(incompleteOmitted.totalTokens, null);
+  assert.equal(incompleteOmitted.usageStatus, "missing");
+  assert.equal(incompleteOmitted.usageIncomplete, true);
+
+  // 4. Zero model calls with usage_complete=true and tokens=0 is genuine 0 actual.
+  const zeroCallsActual = summarizeAskTurnUsage({
+    trace: [{ type: "done", text: "回答完成", tokens: 0, model_calls: 0, usage_complete: true }],
+  });
+  assert.equal(zeroCallsActual.modelCalls, 0);
+  assert.equal(zeroCallsActual.totalTokens, 0);
+  assert.equal(zeroCallsActual.usageStatus, "actual");
+  assert.equal(zeroCallsActual.usageIncomplete, false);
+
+  // 4b. Falls back to contextUsage.model_calls when done.model_calls is absent (e.g. live polling snapshot).
+  const fromContextUsageCalls = summarizeAskTurnUsage({
+    trace: [{ type: "tool", tool: "read_source", text: "读取原文 · 已读取" }],
+    contextUsage: {
+      model: "deepseek-chat",
+      provider: "deepseek",
+      context_window: 128_000,
+      context_tokens: 5_100,
+      model_calls: 2,
+      prompt_tokens: 8_000,
+      completion_tokens: 1_200,
+      total_tokens: 9_200,
+      usage_ratio: 0.0398,
+      estimated: false,
+    },
+    live: true,
+  });
+  assert.equal(fromContextUsageCalls.modelCalls, 2);
+  assert.equal(fromContextUsageCalls.modelCallsSource, "context_usage");
+  assert.equal(fromContextUsageCalls.totalTokens, 9_200);
+  assert.equal(fromContextUsageCalls.contextTokens, 5_100);
+  assert.equal(fromContextUsageCalls.usageStatus, "actual");
+
+  // 5. Contradictory usage_complete=true + contextUsage.estimated=true conservatively stays estimated.
+  const contradictory = summarizeAskTurnUsage({
+    trace: [{ type: "done", text: "回答完成", tokens: 4_200, model_calls: 1, usage_complete: true }],
+    contextUsage: {
+      model: "test",
+      provider: "openai_compatible",
+      context_window: 128_000,
+      prompt_tokens: 3_000,
+      completion_tokens: 1_200,
+      total_tokens: 4_200,
+      usage_ratio: 0.0328,
+      estimated: true,
+    },
+  });
+  assert.equal(contradictory.usageStatus, "estimated");
+  assert.equal(contradictory.totalTokens, 4_200);
+
+  // 6. Malformed negative / NaN / Infinity inputs never leak NaN.
+  const malformed = summarizeAskTurnUsage({
+    trace: [
+      {
+        type: "done",
+        text: "回答完成",
+        tokens: Number.NaN,
+        model_calls: -2,
+        usage_complete: true,
+      },
+    ],
+    contextUsage: {
+      model: "x",
+      provider: "y",
+      context_window: Number.NaN,
+      context_tokens: Number.POSITIVE_INFINITY,
+      prompt_tokens: -10,
+      completion_tokens: Number.NaN,
+      total_tokens: -1,
+      usage_ratio: 0,
+    },
+  });
+  assert.equal(malformed.modelCalls, null);
+  assert.equal(malformed.totalTokens, null);
+  assert.equal(malformed.contextTokens, null);
+  assert.equal(malformed.contextWindow, null);
+  assert.equal(malformed.usageStatus, "missing");
+});
+
+test("A3: summarizeAskTurnUsage and computeSessionContextSummary tolerate legacy messages and missing usage", () => {
+  // 1. Legacy A1/A2 turn: llm steps + done.tokens WITHOUT model_calls or usage_complete, WITH contextUsage.
+  const legacyAgent = summarizeAskTurnUsage({
+    trace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "tool", tool: "read_source", text: "读取原文 · 已读取" },
+      { type: "llm", text: "请求模型 · 第 2 轮" },
+      { type: "done", text: "回答完成", tokens: 19_155 },
+    ],
+    contextUsage: {
+      model: "deepseek-chat",
+      provider: "deepseek",
+      context_window: 128_000,
+      context_tokens: 9_800,
+      prompt_tokens: 17_000,
+      completion_tokens: 2_155,
+      total_tokens: 19_155,
+      usage_ratio: 0.0766,
+      estimated: false,
+    },
+  });
+  assert.equal(legacyAgent.modelCalls, 2);
+  assert.equal(legacyAgent.modelCallsSource, "trace_llm");
+  assert.equal(legacyAgent.totalTokens, 19_155);
+  assert.equal(legacyAgent.contextTokens, 9_800);
+  assert.equal(legacyAgent.usageStatus, "actual");
+
+  // 2. Legacy turn with done.tokens ONLY (no usage_complete, no contextUsage) stays estimated.
+  const legacyDoneOnly = summarizeAskTurnUsage({
+    trace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "done", text: "回答完成", tokens: 8_500 },
+    ],
+    contextUsage: undefined,
+  });
+  assert.equal(legacyDoneOnly.modelCalls, 1);
+  assert.equal(legacyDoneOnly.totalTokens, 8_500);
+  assert.equal(legacyDoneOnly.usageStatus, "estimated");
+
+  // 3. Pre-A1 knowledge.answer_question turn (no done, no llm, has contextUsage without context_tokens).
+  const preA1 = summarizeAskTurnUsage({
+    trace: [
+      { type: "plan", tool_name: "plan_retrieval", text: "规划检索" },
+      { type: "tool", tool_name: "search_source_chunks", text: "检索原文" },
+      { type: "thought", tool_name: "synthesize_answer", text: "调用模型综合推理", tokens: 4_200 },
+    ],
+    contextUsage: {
+      model: "deepseek-reasoner",
+      provider: "deepseek",
+      context_window: 64_000,
+      prompt_tokens: 4_200,
+      completion_tokens: 1_400,
+      reasoning_tokens: 600,
+      total_tokens: 5_600,
+      usage_ratio: 0.0875,
+      estimated: false,
+    },
+  });
+  assert.equal(preA1.modelCalls, null, "must not fabricate model call count for pre-A1 trace");
+  assert.equal(preA1.modelCallsSource, "missing");
+  assert.equal(preA1.totalTokens, 5_600);
+  assert.equal(preA1.contextTokens, null);
+  assert.equal(preA1.usageStatus, "actual");
+
+  // 4. Legacy fallback done{tokens: 0} without contextUsage or usage_complete -> missing.
+  const legacyZeroFallback = summarizeAskTurnUsage({
+    trace: [{ type: "done", text: "生成完成", tokens: 0 }],
+    contextUsage: null,
+  });
+  assert.equal(legacyZeroFallback.totalTokens, null);
+  assert.equal(legacyZeroFallback.usageStatus, "missing");
+
+  // 5. Legacy trace with tool steps only (no done, no contextUsage) -> missing.
+  const legacyToolOnly = summarizeAskTurnUsage({
+    trace: [{ type: "tool", tool_name: "search_source_chunks", text: "检索原文" }],
+    contextUsage: null,
+  });
+  assert.equal(legacyToolOnly.modelCalls, null);
+  assert.equal(legacyToolOnly.totalTokens, null);
+  assert.equal(legacyToolOnly.usageStatus, "missing");
+
+  // 6. Live turn before first context_usage arrives.
+  const livePending = summarizeAskTurnUsage({
+    trace: [{ type: "llm", text: "请求模型 · 第 1 轮" }],
+    contextUsage: null,
+    live: true,
+  });
+  assert.equal(livePending.modelCalls, 1);
+  assert.equal(livePending.totalTokens, null);
+  assert.equal(livePending.usageStatus, "missing");
+  assert.equal(livePending.live, true);
+
+  // 7. Malformed contextUsage in computeSessionContextSummary falls back safely without NaN.
+  const malformedSummary = computeSessionContextSummary({
+    turns: [
+      { role: "user", text: "测试问题" },
+      {
+        role: "assistant",
+        text: "测试回答",
+        trace: [{ type: "done", text: "回答完成", tokens: 0, model_calls: 1, usage_complete: false }],
+        contextUsage: {
+          model: "deepseek-chat",
+          provider: "deepseek",
+          context_window: 128_000,
+          context_tokens: 0,
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          total_tokens: 0,
+          usage_ratio: 0,
+          estimated: false,
+        },
+      },
+    ],
+    draft: "",
+  });
+  assert.equal(Number.isFinite(malformedSummary.usedTokens), true);
+  assert.equal(malformedSummary.estimated, true);
+  assert.equal(malformedSummary.latestTurnUsageStatus, "missing");
+  assert.equal(malformedSummary.latestTurnTotalTokens, null);
+  assert.equal(malformedSummary.latestTurnModelCalls, 1);
+});
+
+test("A3: multi-turn continuous session separates context window occupancy from per-turn and session cumulative usage", () => {
+  const turn1 = {
+    role: "assistant",
+    text: "第一轮回答",
+    trace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "tool", tool: "read_source", text: "读取原文 · 已读取" },
+      { type: "llm", text: "请求模型 · 第 2 轮" },
+      { type: "done", text: "回答完成", tokens: 7_500, model_calls: 2, usage_complete: true },
+    ],
+    contextUsage: {
+      model: "deepseek-chat",
+      provider: "deepseek",
+      context_window: 128_000,
+      context_tokens: 4_000,
+      prompt_tokens: 6_500,
+      completion_tokens: 1_000,
+      total_tokens: 7_500,
+      usage_ratio: 0.0313,
+      estimated: false,
+    },
+  };
+  const turn2Incomplete = {
+    role: "assistant",
+    text: "第二轮回答",
+    trace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "llm", text: "请求模型 · 第 2 轮" },
+      { type: "llm", text: "请求模型 · 第 3 轮" },
+      { type: "llm", text: "请求模型 · 第 4 轮" },
+      { type: "done", text: "回答完成", tokens: 28_000, model_calls: 4, usage_complete: false },
+    ],
+    contextUsage: {
+      model: "deepseek-chat",
+      provider: "deepseek",
+      context_window: 128_000,
+      context_tokens: 9_600,
+      prompt_tokens: 24_000,
+      completion_tokens: 4_000,
+      total_tokens: 28_000,
+      usage_ratio: 0.075,
+      estimated: true,
+    },
+  };
+  const turn3Actual = {
+    role: "assistant",
+    text: "第三轮回答",
+    trace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "done", text: "回答完成", tokens: 11_200, model_calls: 1, usage_complete: true },
+    ],
+    contextUsage: {
+      model: "deepseek-chat",
+      provider: "deepseek",
+      context_window: 128_000,
+      context_tokens: 11_200,
+      prompt_tokens: 9_800,
+      completion_tokens: 1_400,
+      total_tokens: 11_200,
+      usage_ratio: 0.0875,
+      estimated: false,
+    },
+  };
+
+  // 1. Mixed 3-turn session: window occupancy = Turn 3's 11,200; session total = 46,700 (estimated due to Turn 2).
+  const mixed = computeSessionContextSummary({
+    turns: [
+      { role: "user", text: "问题1" },
+      turn1,
+      { role: "user", text: "问题2" },
+      turn2Incomplete,
+      { role: "user", text: "问题3" },
+      turn3Actual,
+    ],
+    draft: "",
+  });
+  assert.equal(mixed.usedTokens, 11_200, "window occupancy must use only latest turn context_tokens");
+  assert.equal(mixed.contextUsageStatus, "actual");
+  assert.equal(mixed.estimated, false);
+  assert.equal(mixed.latestTurnTotalTokens, 11_200);
+  assert.equal(mixed.latestTurnModelCalls, 1);
+  assert.equal(mixed.latestTurnUsageStatus, "actual");
+  assert.equal(mixed.sessionTurnCount, 3);
+  assert.equal(mixed.sessionTotalTokens, 46_700);
+  assert.equal(mixed.sessionModelCalls, 7);
+  assert.equal(mixed.sessionUsageStatus, "estimated", "incomplete turn2 must prevent claiming actual session total");
+  assert.equal(mixed.sessionMissingUsageTurns, 0);
+
+  // 2. All-actual 2-turn session -> sessionUsageStatus === "actual".
+  const allActual = computeSessionContextSummary({
+    turns: [
+      { role: "user", text: "问题1" },
+      turn1,
+      { role: "user", text: "问题3" },
+      turn3Actual,
+    ],
+    draft: "",
+  });
+  assert.equal(allActual.usedTokens, 11_200);
+  assert.equal(allActual.sessionTotalTokens, 18_700);
+  assert.equal(allActual.sessionModelCalls, 3);
+  assert.equal(allActual.sessionUsageStatus, "actual");
+  assert.equal(allActual.sessionMissingUsageTurns, 0);
+
+  // 3. Multi-turn session ending with missing-usage turn -> latestTurn is missing, window is estimated (stale), session tracks missing turn.
+  const trailingMissing = computeSessionContextSummary({
+    turns: [
+      { role: "user", text: "问题1" },
+      turn1,
+      { role: "user", text: "问题2" },
+      {
+        role: "assistant",
+        text: "第二轮无用量回传",
+        trace: [{ type: "done", text: "回答完成", tokens: 0, model_calls: 2, usage_complete: false }],
+        contextUsage: null,
+      },
+    ],
+    draft: "",
+  });
+  assert.equal(trailingMissing.latestTurnTotalTokens, null);
+  assert.equal(trailingMissing.latestTurnModelCalls, 2);
+  assert.equal(trailingMissing.latestTurnUsageStatus, "missing");
+  assert.equal(trailingMissing.latestTurnUsageIncomplete, true);
+  assert.equal(trailingMissing.estimated, true, "stale earlier contextUsage must not claim actual");
+  assert.equal(trailingMissing.contextUsageStatus, "estimated");
+  assert.ok(trailingMissing.usedTokens > 4_000, "trailing unmeasured turns add client estimate to window occupancy");
+  assert.equal(trailingMissing.sessionTotalTokens, 7_500);
+  assert.equal(trailingMissing.sessionUsageStatus, "estimated");
+  assert.equal(trailingMissing.sessionMissingUsageTurns, 1);
+
+  // 4. Multi-turn session with an active live turn -> live context_tokens drives window occupancy while aggregating cumulative session spend.
+  const withLive = computeSessionContextSummary({
+    turns: [{ role: "user", text: "问题1" }, turn1],
+    draft: "",
+    liveTrace: [
+      { type: "llm", text: "请求模型 · 第 1 轮" },
+      { type: "tool", tool: "read_source", text: "读取原文 · 已读取" },
+      { type: "llm", text: "请求模型 · 第 2 轮" },
+    ],
+    liveContextUsage: {
+      model: "deepseek-chat",
+      provider: "deepseek",
+      context_window: 128_000,
+      context_tokens: 6_400,
+      prompt_tokens: 16_000,
+      completion_tokens: 3_000,
+      total_tokens: 19_000,
+      usage_ratio: 0.05,
+      estimated: false,
+    },
+  });
+  assert.equal(withLive.usedTokens, 6_400);
+  assert.equal(withLive.latestTurnTotalTokens, 19_000);
+  assert.equal(withLive.latestTurnModelCalls, 2);
+  assert.equal(withLive.latestTurnUsageStatus, "actual");
+  assert.equal(withLive.sessionTurnCount, 2);
+  assert.equal(withLive.sessionTotalTokens, 26_500);
+  assert.equal(withLive.sessionModelCalls, 4);
+  assert.equal(withLive.sessionUsageStatus, "actual");
+});
+
+test("A3: AgentTraceAccordion renders lightweight turn usage across actual, incomplete, missing, legacy, and live states without guessing fees", async () => {
+  globalThis.__a3React = React;
+  globalThis.__a3JsxRuntime = jsxRuntime;
+
+  try {
+    const iconNames = ["Brain", "CheckCircle2", "Compass", "Cpu", "Database", "Globe", "Sparkles"];
+    const lucideStub = iconNames
+      .map((name) => `export function ${name}() { return null; }`)
+      .join("\n");
+    const mod = await loadTsModule(
+      "frontend/src/v2/features/workspace/AgentTraceAccordion.tsx",
+      {
+        react: "export default globalThis.__a3React; export const createElement = globalThis.__a3React.createElement;",
+        "react/jsx-runtime":
+          "export const jsx = globalThis.__a3JsxRuntime.jsx; export const jsxs = globalThis.__a3JsxRuntime.jsxs; export const Fragment = globalThis.__a3JsxRuntime.Fragment;",
+        "lucide-react": lucideStub,
+      },
+    );
+    const { AgentTraceAccordion } = mod;
+    const renderHtml = (props) => renderToStaticMarkup(React.createElement(AgentTraceAccordion, props));
+    const forbiddenFeePattern = /[¥$￥]|美元|人民币|费用|成本|预估花费/;
+
+    // 1. Actual multi-call turn: shows model calls, cumulative actual usage, breakdown, and separate window occupancy.
+    const actualHtml = renderHtml({
+      trace: [
+        { type: "llm", text: "请求模型 · 第 1 轮" },
+        { type: "tool", tool: "read_source", text: "读取原文 · 已读取" },
+        { type: "llm", text: "请求模型 · 第 2 轮" },
+        { type: "tool", tool: "find_notes", text: "查找笔记 · 已读取" },
+        { type: "llm", text: "请求模型 · 第 3 轮" },
+        { type: "done", text: "回答完成", tokens: 26_308, model_calls: 3, usage_complete: true },
+      ],
+      contextUsage: {
+        model: "deepseek-chat",
+        provider: "deepseek",
+        context_window: 128_000,
+        context_tokens: 9_200,
+        prompt_tokens: 22_500,
+        completion_tokens: 3_808,
+        reasoning_tokens: 900,
+        total_tokens: 26_308,
+        usage_ratio: 0.0719,
+        estimated: false,
+      },
+      elapsedMs: 12_400,
+    });
+    assert.match(actualHtml, /data-testid="agent-turn-usage"/);
+    assert.match(actualHtml, /模型请求.*3 次/);
+    assert.match(actualHtml, /本轮累计.*26k tok.*实际/);
+    assert.match(actualHtml, /输入 23k \/ 输出 3\.8k（含思考 900）/);
+    assert.match(actualHtml, /窗口占用.*9\.2k \/ 128k tok/);
+    assert.match(actualHtml, /累计 26k tok（实际）/);
+    assert.doesNotMatch(actualHtml, forbiddenFeePattern);
+
+    // 2. usage_complete=false with positive tokens: NEVER fakes actual, marks estimated & incomplete.
+    const incompleteHtml = renderHtml({
+      trace: [
+        { type: "llm", text: "请求模型 · 第 1 轮" },
+        { type: "llm", text: "请求模型 · 第 2 轮" },
+        { type: "llm", text: "请求模型 · 第 3 轮" },
+        { type: "done", text: "回答完成", tokens: 18_400, model_calls: 3, usage_complete: false },
+      ],
+      contextUsage: {
+        model: "deepseek-chat",
+        provider: "deepseek",
+        context_window: 128_000,
+        context_tokens: 6_100,
+        prompt_tokens: 15_000,
+        completion_tokens: 3_400,
+        total_tokens: 18_400,
+        usage_ratio: 0.0477,
+        estimated: false,
+      },
+    });
+    assert.match(incompleteHtml, /模型请求.*3 次/);
+    assert.match(incompleteHtml, /约 18k tok/);
+    assert.match(incompleteHtml, /估算 · 未完整回传/);
+    assert.match(incompleteHtml, /累计约 18k tok（估算）/);
+    assert.doesNotMatch(incompleteHtml, /实际|实测|实耗/);
+    assert.doesNotMatch(incompleteHtml, forbiddenFeePattern);
+
+    // 3. usage_complete=false with 0 tokens and no contextUsage: renders missing, never 0 tok actual.
+    const missingIncompleteHtml = renderHtml({
+      trace: [
+        { type: "llm", text: "请求模型 · 第 1 轮" },
+        { type: "llm", text: "请求模型 · 第 2 轮" },
+        { type: "done", text: "回答完成", tokens: 0, model_calls: 2, usage_complete: false },
+      ],
+      contextUsage: null,
+    });
+    assert.match(missingIncompleteHtml, /模型请求.*2 次/);
+    assert.match(missingIncompleteHtml, /缺失 · 未回传/);
+    assert.match(missingIncompleteHtml, /用量缺失/);
+    assert.doesNotMatch(missingIncompleteHtml, /实际|实测|实耗|0 tok/);
+
+    // 4. Legacy message with llm + done.tokens only (no usage_complete, no contextUsage).
+    const legacyHtml = renderHtml({
+      trace: [
+        { type: "llm", text: "请求模型 · 第 1 轮" },
+        { type: "llm", text: "请求模型 · 第 2 轮" },
+        { type: "done", text: "回答完成", tokens: 8_500 },
+      ],
+    });
+    assert.match(legacyHtml, /模型请求.*2 次/);
+    assert.match(legacyHtml, /约 8\.5k tok/);
+    assert.match(legacyHtml, /估算/);
+    assert.doesNotMatch(legacyHtml, /实际|实测|实耗/);
+
+    // 5. Legacy message with tool step only (no done, no llm, no contextUsage).
+    const legacyMissingHtml = renderHtml({
+      trace: [{ type: "tool", tool_name: "search_source_chunks", text: "检索资料原文" }],
+    });
+    assert.match(legacyMissingHtml, /模型请求.*未记录/);
+    assert.match(legacyMissingHtml, /本轮累计.*缺失/);
+    assert.doesNotMatch(legacyMissingHtml, /实际|NaN/);
+
+    // 6. Live running turn before usage returns.
+    const liveHtml = renderHtml({
+      trace: [{ type: "llm", text: "请求模型 · 第 1 轮" }],
+      contextUsage: null,
+      live: true,
+    });
+    assert.match(liveHtml, /执行中/);
+    assert.match(liveHtml, /模型请求.*1 次/);
+    assert.match(liveHtml, /当前累计.*待回传/);
+    assert.doesNotMatch(liveHtml, /实际|NaN/);
+
+    // 7. Zero-call actual short-circuit renders 0 次 & 0 tok (actual) cleanly.
+    const zeroActualHtml = renderHtml({
+      trace: [{ type: "done", text: "回答完成", tokens: 0, model_calls: 0, usage_complete: true }],
+    });
+    assert.match(zeroActualHtml, /模型请求.*0 次/);
+    assert.match(zeroActualHtml, /本轮累计.*0 tok.*实际/);
+    assert.match(zeroActualHtml, /累计 0 tok（实际）/);
+    assert.doesNotMatch(zeroActualHtml, forbiddenFeePattern);
+
+    // 8. AskPane wires AgentTraceAccordion with contextUsage & distinguishes window occupancy vs cumulative usage without fee guesses.
+    const askSrc = fs.readFileSync(
+      path.resolve(frontendRoot, "src/v2/features/workspace/AskPane.tsx"),
+      "utf8",
+    );
+    const traceSrc = fs.readFileSync(
+      path.resolve(frontendRoot, "src/v2/features/workspace/AgentTraceAccordion.tsx"),
+      "utf8",
+    );
+    assert.match(askSrc, /contextUsage=\{turn\.contextUsage\}/);
+    assert.match(askSrc, /contextUsage=\{runtime\.liveContextUsage\}/);
+    assert.match(askSrc, /liveTrace:\s*runtime\.liveTrace/);
+    assert.match(askSrc, /上下文窗口占用/);
+    assert.match(askSrc, /本轮累计用量/);
+    assert.match(askSrc, /会话累计/);
+    assert.doesNotMatch(traceSrc, /[¥￥]|美元|人民币|费用|成本|预估花费|\$\s*\d/);
+  } finally {
+    delete globalThis.__a3React;
+    delete globalThis.__a3JsxRuntime;
+  }
 });

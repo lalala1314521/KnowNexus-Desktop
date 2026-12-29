@@ -79,6 +79,7 @@ def _normalize_thread_id(thread_id: str | None) -> str | None:
 def _conversation_context_with_count(
     thread_id: str | None, *, max_bytes: int | None = None, meta: dict | None = None,
     fits: Callable[[str], bool] | None = None,
+    agent_turns: list | None = None,
 ) -> tuple[str, int]:
     key = _normalize_thread_id(thread_id)
     if not key:
@@ -130,6 +131,8 @@ def _conversation_context_with_count(
         count += 1
     if meta is not None:
         meta.update(omitted=count < len(turns), last_question=turns[-1]["question"] if count else "")
+    if agent_turns is not None and count:
+        agent_turns.extend(turns[-count:])
     return history, count
 
 
@@ -140,6 +143,7 @@ def _conversation_context(thread_id: str | None) -> str:
 
 def _remember_ask_turn(thread_id: str | None, question: str, answer: str, *,
                        pin: tuple[str, str, str] | None = None,
+                       agent_refs: dict | None = None,
                        remember: bool = True,
                        check_active: Callable[[], None] | None = None) -> int:
     key = _normalize_thread_id(thread_id)
@@ -173,6 +177,8 @@ def _remember_ask_turn(thread_id: str | None, question: str, answer: str, *,
                 turns.append({"question": "", "answer": "", "omitted": True})
             else:
                 turns.append({"question": question, "answer": answer})
+                if agent_refs:
+                    turns[-1]["agent"] = agent_refs
             turns = turns[-_ASK_TURN_LIMIT:]
             conn.execute(
                 """INSERT INTO ask_threads(thread_id, turns, updated_at)
