@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.memory.database import get_connection
 from app.memory.repos import source_repo, source_scope_repo as scopes
 from app.services import knowledge
+from app.services.action_history import fingerprint
 
 Id = Annotated[str, Field(min_length=1, max_length=128)]
 Term = Annotated[str, Field(max_length=200)]
@@ -119,10 +120,25 @@ class Library:
         if self.ids is None and self.scope_id is None:
             self.scope_id = scopes.create_all_latest_scope()["id"]
 
+    def needs_snapshot(self, name):
+        return self.ids is None and self.scope_id is None and (name in _SOURCE or name == "read_board")
+
     def schemas(self):
         return [{"type": "function", "function": {
             "name": name, "description": description, "parameters": _parameters(schema),
         }} for name, (schema, description) in self.tools.items()]
+
+    def read_key(self, name, raw):
+        """Validate before normalizing defaults. Invalid input must never hit a valid read."""
+        if name not in self.tools:
+            return None
+        try:
+            args = self.tools[name][0].model_validate(raw)
+        except ValidationError:
+            return None
+        if isinstance(args, CurrentSource) and not args.source_version_id and self.ids and len(self.ids) == 1:
+            args.source_version_id = self.ids[0]
+        return name, args.model_dump_json()
 
     def _cite(self, passage):
         source = {key: passage[key] for key in ("source_id", "source_version_id", "title", "version_number")}
@@ -235,13 +251,21 @@ class Library:
                 FROM standalone_notes n WHERE n.deleted_at IS NULL AND instr(lower(n.title),lower(?))>0
                 AND {self._membership("note", "n.id")}""", (args.query, args.space_id, args.space_id), "n.id")
         row = conn.execute("""
-            SELECT id note_id, substr(title,1,160) title, substr(content,?,?) text, length(content) total,
-                   updated_at FROM standalone_notes WHERE deleted_at IS NULL AND id=?""",
-            (args.start + 1, args.length, args.note_id)).fetchone()
+            SELECT id, title, content, updated_at, source_id FROM standalone_notes
+            WHERE deleted_at IS NULL AND id=?""", (args.note_id,)).fetchone()
         if not row:
             return {"error": "未找到该笔记。"}
-        version = (row["updated_at"], row["total"])
-        if self.note_versions.setdefault(args.note_id, version) != version:
-            return {"error": "笔记已修改，请重新发起阅读。"}
-        end = args.start + len(row["text"])
-        return {**dict(row), "start": args.start, "next_start": end if end < row["total"] else None}
+        # Timestamps only have second precision. A fresh first page starts a
+        # new observation, but a continuation must still match the prior text.
+        version = {key: fingerprint(row[key]) for key in ("title", "content")}
+        if args.start and self.note_versions.get(args.note_id, version) != version:
+            return {"error": "笔记已修改，请从 start=0 重新读取。"}
+        self.note_versions[args.note_id] = version
+        text = row["content"][args.start:args.start + args.length]
+        total, end = len(row["content"]), args.start + len(text)
+        return {"note_id": row["id"], "title": row["title"][:160], "text": text, "total": total,
+                "updated_at": row["updated_at"], "start": args.start, "next_start": end if end < total else None,
+                **self._note_details(conn, row, args)}
+
+    def _note_details(self, conn, row, args):
+        return {}

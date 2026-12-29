@@ -5,7 +5,7 @@ import asyncio
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import closing, nullcontext, suppress
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
@@ -17,6 +17,7 @@ from app.memory.repos import source_scope_repo as scopes
 from app.services import agent_context, knowledge
 from app.services.agent_stream import ProtocolError, turn
 from app.services.agent_tools import Library
+from app.services.agent_reads import ReadWindow
 from app.services.llm import llm_concurrency
 from app.services.model_profiles import model_available
 from app.services.token_budget import BudgetExceeded, check_messages, is_truncated, model_budget
@@ -120,6 +121,10 @@ class Run:
         return usage
 
     async def execute(self, goal, memory, omitted, revisions):
+        with closing(ReadWindow(self.library)) as reads:
+            return await self._execute(goal, memory, omitted, revisions, reads)
+
+    async def _execute(self, goal, memory, omitted, revisions, reads):
         system = _SYSTEM
         if isinstance(self.library, Workspace) and not self.tools_disabled:
             system += "\n" + GUIDE
@@ -135,7 +140,7 @@ class Run:
             goal = "当前选区数据 " + _json({**self.library.focus, "citation": 1}) + "\n" + goal
         elif self.library.ids and len(self.library.ids) == 1 and "read_source" in self.library.tools:
             goal = (f"用户正在阅读唯一选中的这篇资料（版本 {self.library.ids[0]}）。"
-                    "可以直接调用 read_source 获取正文，无需询问篇名。\n" + goal)
+                    "需要原文时可直接 read_source，无需先查篇名。\n" + goal)
         elif self.library.ids is not None:
             system += "\n可读取的资料版本 ID " + _json(self.library.ids)
         history = memory if isinstance(memory, list) else (
@@ -171,10 +176,10 @@ class Run:
             for call in message.tool_calls:
                 self.active()
                 name, args = call["name"], call["args"]
-                identity = (name, json.dumps(args, sort_keys=True))
+                read_key = None if writing else self.library.read_key(name, args)
+                identity = read_key or (name, json.dumps(args, sort_keys=True))
                 if identity in read_results:
                     # End every provider call ID without repeating a large passage.
-                    # Never carry results across model turns or a write boundary.
                     exchange.append(ToolMessage(
                         content=_json({"same_result_as": read_results[identity]}), tool_call_id=call["id"]))
                     continue
@@ -183,6 +188,13 @@ class Run:
                     raise ProtocolError("模型反复请求同一工具，已停止，请缩小范围。")
                 if len(self.events) >= 24:
                     raise ProtocolError("本轮工具次数已达上限，请缩小范围。")
+                if read_key and isinstance(self.library, Workspace) and self.library.needs_snapshot(name):
+                    await asyncio.get_running_loop().run_in_executor(_READERS, self.library.prepare_snapshot)
+                    self.active()
+                if read_key and reads.reuse(read_key, exchange, call["id"]):
+                    read_results[identity] = call["id"]
+                    self.emit({"type": "info", "text": "复用本轮未变化的读取结果", "detail": name})
+                    continue
 
                 def read():
                     self.active()
@@ -193,6 +205,11 @@ class Run:
                 error = result.get("error")
                 if not writing and not error:
                     read_results[identity] = call["id"]
+                    if read_key:
+                        reads.remember(read_key, exchange)
+                elif writing and not error and result.get("status") in {"committed", "undone"}:
+                    reads.invalidate()
+                    repetitions.clear()
                 label = self.library.tools[name][1].split("。")[0] if name in self.library.tools else "未开放的工具"
                 status = {"committed": "已提交", "unchanged": "无需变更", "undone": "已撤销"}.get(
                     result.get("status"), "已读取")
@@ -302,9 +319,16 @@ def _answer(
     check_active()
     if task:
         task.check_storage()
-        if any(e["tool"] in WRITE and not e["ok"] for e in run.events) and not task.receipts:
-            answer = "未提交任何变更。" + next(e["detail"] for e in reversed(run.events)
-                                               if e["tool"] in WRITE and not e["ok"])
+        last_write = next((e for e in reversed(run.events) if e["tool"] in WRITE), None)
+        if last_write and not last_write["ok"]:
+            # Never let a model's final prose mask a later failed transaction.
+            answer = "未提交任何变更。" + last_write["detail"]
+            if task.receipts:
+                saved = "、".join(r["summary"] for r in task.report() if not r["undone"])
+                answer = ("已提交：" + saved + "。" if saved else "") + "最后一组未提交。" + last_write["detail"]
+            on_reset()
+            on_token(answer)
+            reasoning = ""
     pin = None
     if library.scope_id:
         snapshot = scopes.validate_source_scope(library.scope_id)

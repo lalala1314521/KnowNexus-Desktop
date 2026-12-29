@@ -69,7 +69,11 @@ def space_hash(conn, key):
     row = conn.execute("SELECT * FROM spaces WHERE id=? AND deleted_at IS NULL", (key,)).fetchone()
     if not row:
         raise ActionConflict("专题已移除。")
-    return fingerprint({k: row[k] for k in row.keys() if k != "updated_at"})
+    return space_fingerprint(row)
+
+
+def space_fingerprint(row):
+    return fingerprint({k: row[k] for k in row.keys() if k not in ("updated_at", "added_at")})
 
 
 def membership(conn, space, kind, key):

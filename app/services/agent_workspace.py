@@ -1,9 +1,11 @@
 """Observe actual workspace objects, then bind edits to the observed identities."""
 from __future__ import annotations
 
+import json
 from contextlib import closing
+from typing import Annotated
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from app.memory import database
 from app.memory.repos import source_scope_repo as scopes
@@ -15,6 +17,13 @@ from app.services.agent_tools import Arguments, CurrentSource, Library, Term, _W
 class Board(CurrentSource):
     graph_id: Term = ""
     start: int = Field(0, ge=0, le=100000)
+    titles: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(default_factory=list, max_length=10)
+
+    @field_validator("titles")
+    @classmethod
+    def unique_titles(cls, values):
+        # Filtering preserves canvas order, so permutations have the same result.
+        return sorted(set(values))
 
 
 class Operations(Arguments):
@@ -23,8 +32,8 @@ class Operations(Arguments):
 
 WRITE = {"change_workspace", "undo_changes"}
 
-GUIDE = """仅按本轮明确指令写，instruction 照抄用户原话。提问、建议、草稿、先看、禁止修改时只读。重名或指代不清先问。
-仅查必要对象，独立读取可同轮发起。历史定位可省查找，编辑仍先读最新对象；白板用 read_board。引用先读原文。移出专题前按 space_id 查成员。
+GUIDE = """只执行本轮明确授权的部分，instruction 摘录本轮原话。先看、草稿、禁止修改时只读。先核实前提，条件不符即停止。用专题和已知定位消歧，仍不唯一再问。
+只查缺失信息，独立读取同轮发起。沿用已知 ID，编辑前读当前对象。本次已读且未变的内容直接用。不涉及资料事实时不必读原文。笔记和原文首页附所属专题 spaces，移出前须已看到归属或按 space_id 查过成员。
 每轮只提交一个写工具，依赖项及同类新建合并到一次 change_workspace。@1 指第1项创建的对象。已有专题复用。追加 old 为空，其他修改 old 必须唯一，不重复追加。
 只需执行时传 finish=true，仍需解释或继续工作则等回执。未提交不得宣称成功，冲突停止。撤销先查 list_operations，仅撤销明确指定组。"""
 
@@ -38,11 +47,19 @@ class Workspace(Library):
         self.reads = []
         self.tools.update(_WORKSPACE)
         self.tools.update({
-            "read_board": (Board, "读取指定资料版本的白板卡片。单篇可省略版本。多张画布先选 graph_id。"),
+            "read_board": (Board, "读白板。单篇可省版本。titles 精确筛选多个标题，保留重名；next_start 续页。多画布选 graph_id。"),
             "change_workspace": (agent_changes.Changes, "按用户要求原子提交工作区变更。先定位已有对象，禁止猜 ID。"),
             "list_operations": (Operations, "查看本会话最近的操作组、对象和撤销状态。"),
             "undo_changes": (agent_changes.Undo, "撤销已查到的一组操作。instruction 必须引用用户本次撤销指令。"),
         })
+
+    def prepare_snapshot(self):
+        # Creating a lazy scope can itself commit. Observe data_version only
+        # afterwards, so the first real read is reusable like subsequent pages.
+        with database.storage_lock:
+            self.task.check_storage()
+            self.task.active()
+            self._freeze()
 
     def call(self, name, raw):
         try:
@@ -52,7 +69,7 @@ class Workspace(Library):
                 self.task.check_storage()
                 result = super().call(name, raw)
                 if name in ("read_source", "find_sources", "search_passages", "find_spaces",
-                            "find_notes", "read_note") and not result.get("error"):
+                            "find_notes") and not result.get("error"):
                     self._remember(name, result)
                 if not result.get("error") and name in ("read_source", "read_board", "read_note"):
                     ref = {k: result[k] for k in ("source_version_id", "graph_id", "note_id") if result.get(k)}
@@ -64,6 +81,47 @@ class Workspace(Library):
         except (ValueError, TypeError, OverflowError):
             return {"error": "目标数据或工具参数无效，未执行操作。", "status": "not_applied"}
 
+    def after_write(self, effects):
+        # Only committed effects invalidate the corresponding observations.
+        # Keep independent read dependencies for subsequent, conditional work.
+        self.operations.clear()
+        for effect in effects:
+            if effect["op"] in ("create_note", "patch_note"):
+                nid = effect["note_id"]
+                self.note_versions.pop(nid, None)
+                self.notes.pop(nid, None)
+            elif effect["op"] == "create_space":
+                self.spaces.pop(effect["space_id"], None)
+            elif effect["op"] in ("remove_member", "add_member"):
+                kind = effect["kind"]
+                self.members.pop((effect["space_id"], kind, effect[kind + "_id"]), None)
+            elif "graph_id" in effect:
+                self.boards.pop(effect["graph_id"], None)
+
+    def _observe_spaces(self, conn, kind, key, item):
+        rows = conn.execute("""SELECT s.*, i.added_at FROM spaces s
+            JOIN space_items i ON i.space_id=s.id
+            WHERE i.item_type=? AND i.item_id=? AND s.deleted_at IS NULL
+            ORDER BY s.id LIMIT 13""", (kind, key)).fetchall()
+        item["spaces"] = []
+        for row in rows[:12]:
+            sid = row["id"]
+            self.spaces[sid] = agent_history.space_fingerprint(row)
+            self.members[sid, kind, key] = row["added_at"]
+            item["spaces"].append({"space_id": sid, "name": row["name"][:160]})
+        if len(rows) > 12:
+            item["spaces_incomplete"] = True
+
+    def _note_details(self, conn, row, args):
+        key = row["id"]
+        details = {"source_id": row["source_id"], "source_version_ids": [r[0] for r in conn.execute(
+            "SELECT version_id FROM note_source_refs WHERE note_id=? LIMIT 12", (key,))]}
+        if args.start == 0:
+            self._observe_spaces(conn, "note", key, details)
+        # Bind the edit to the very same row used to produce this page.
+        self.notes[key] = dict(self.note_versions[key])
+        return details
+
     def _remember(self, name, result):
         space = result.get("filters", {}).get("space_id")
         with closing(database.get_connection()) as conn:
@@ -72,21 +130,14 @@ class Workspace(Library):
                     key = item["space_id"]
                     self.spaces[key] = agent_history.space_hash(conn, key)
                     continue
-                if name in ("find_notes", "read_note"):
+                if name == "find_notes":
                     kind, key = "note", item["note_id"]
-                    row = conn.execute("SELECT title,content,source_id FROM standalone_notes WHERE id=? AND deleted_at IS NULL",
+                    row = conn.execute("SELECT title,source_id FROM standalone_notes WHERE id=? AND deleted_at IS NULL",
                                        (key,)).fetchone()
                     if not row or row["title"][:160] != item["title"]:
                         raise ActionConflict("笔记已变化。")
                     seen = self.notes.setdefault(key, {})
                     seen["title"] = fingerprint(row["title"])
-                    if name == "read_note":
-                        start = item["start"]
-                        if row["content"][start:start+len(item["text"])] != item["text"]:
-                            raise ActionConflict("笔记已变化。")
-                        seen["content"] = fingerprint(row["content"])
-                        item["source_version_ids"] = [r[0] for r in conn.execute(
-                            "SELECT version_id FROM note_source_refs WHERE note_id=? LIMIT 12", (key,))]
                     item["source_id"] = row["source_id"]
                 else:
                     version = item["source_version_id"]
@@ -98,6 +149,8 @@ class Workspace(Library):
                 if space:
                     args = (space, kind, key)
                     self.members[args] = agent_history.membership(conn, *args)
+                if name == "read_source" and item["char_start"] == 0:
+                    self._observe_spaces(conn, kind, key, item)
 
     def _workspace(self, conn, name, args):
         if name == "read_board":
@@ -125,6 +178,7 @@ class Workspace(Library):
             result = agent_history.undo(tx, row, request=self.task.request)
         item = result["operation"]
         self.task.receipts = [r for r in self.task.receipts if r["id"] != item["id"]] + [item]
+        self.after_write(json.loads(row["effects_json"]))
         return {"status": "undone", "receipt_id": item["id"]}
 
     def _board(self, conn, args):
@@ -150,10 +204,16 @@ class Workspace(Library):
             raise ActionConflict("当前版本没有此白板。")
         payload, rev = legacy.read_board(conn, key)
         cards = agent_history.board_notes(payload)
+        if args.titles:
+            cards = [c for c in cards if c.get("title") in args.titles]
         end = args.start + 10
         page = [{"card_id": c.get("id"), "title": str(c.get("title", ""))[:200],
                  "body": str(c.get("body", ""))[:480]} for c in cards[args.start:end]]
         self.versions[version] = (source, info["content_hash"])
-        self.boards[key] = (source, version, rev, {c["card_id"] for c in page})
+        visible = {c["card_id"] for c in page}
+        previous = self.boards.get(key)
+        if previous and previous[:3] == (source, version, rev):
+            visible.update(previous[3])
+        self.boards[key] = (source, version, rev, visible)
         return {"graph_id": key, "source_version_id": version, "version": rev, "cards": page,
                 "next_start": end if end < len(cards) else None}
