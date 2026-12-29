@@ -195,14 +195,14 @@ def create_space(
     description: str = "",
     sort_order: int = 0,
     space_id: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     clean_name = (name or "").strip()
     if not clean_name:
         raise ValueError("空间名称不能为空")
     sid = (space_id or "").strip() or f"spc_{uuid.uuid4().hex[:12]}"
     now = _now()
-    conn = get_connection()
-    try:
+    with write_transaction(connection) as conn:
         try:
             conn.execute(
                 """INSERT INTO spaces (id, name, icon, color, description, sort_order, created_at, updated_at)
@@ -224,14 +224,11 @@ def create_space(
                 raise SpaceAlreadyExistsError(msg, space_id=sid, in_trash=in_trash) from None
             raise
         upsert_workspace_fts(conn, "space", sid, clean_name, "")
-        conn.commit()
         row = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
             (sid,),
         ).fetchone()
         return _space_row_to_dict(row, [])
-    finally:
-        conn.close()
 
 
 def update_space(
@@ -621,8 +618,9 @@ def update_standalone_note(
     tags: list[str] | None = None,
     pinned: bool | None = None,
     expected: dict[str, Any] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any] | None:
-    with write_transaction() as conn:
+    with write_transaction(connection) as conn:
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ? AND deleted_at IS NULL""",

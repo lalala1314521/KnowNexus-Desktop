@@ -81,6 +81,7 @@ class Config:
     DEEPSEEK_REASONER_MODEL: str = os.getenv("DEEPSEEK_REASONER_MODEL", "deepseek-flash")
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
     AGENT_ENABLED: bool = os.getenv("KNOWNEXUS_AGENT_ENABLED", "1").strip().lower() not in {"0", "off", "false"}
+    AGENT_WRITES: bool = os.getenv("KNOWNEXUS_AGENT_WRITES", "1").strip().lower() not in {"0", "off", "false"}
     # 0 uses model defaults. Explicit limits also apply to compatible endpoints.
     LLM_CONTEXT_WINDOW: int = int(os.getenv("LLM_CONTEXT_WINDOW", "0"))
     LLM_OUTPUT_TOKENS: int = int(os.getenv("LLM_OUTPUT_TOKENS", "0"))

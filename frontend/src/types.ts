@@ -879,6 +879,12 @@ export type AskFocus = {
   quote: string;
 };
 
+export type AgentReceipt = {
+  id: string;
+  summary: string;
+  undone: boolean;
+};
+
 export type AskResult = {
   finish_reason?: string | null;
   partial?: boolean;
@@ -897,6 +903,7 @@ export type AskResult = {
   source_version_ids?: string[] | null;
   source_scope_id?: string | null;
   retrieval_diagnostics?: AskRetrievalDiagnostics;
+  agent_receipts?: AgentReceipt[];
 };
 
 export type ModelProvider = "moonshot" | "deepseek" | "openai_compatible" | "anthropic_compatible";

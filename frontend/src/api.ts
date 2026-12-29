@@ -352,6 +352,12 @@ async function requestModel<T>(path: string, init?: RequestInit): Promise<T> {
   });
 }
 
+const ASCII_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isAsciiUuid(value: unknown): value is string {
+  return typeof value === "string" && ASCII_UUID_RE.test(value.trim());
+}
+
 export function createAskRequestId(): string {
   return globalThis.crypto?.randomUUID?.()
     ?? `ask_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
@@ -360,7 +366,13 @@ export function createAskRequestId(): string {
 export type AskAsyncOptions = {
   agentMode?: boolean;
   amendments?: ReadonlyArray<string>;
+  agentTaskId?: string;
 };
+
+function sanitizeAgentTaskId(agentTaskId?: string): string | undefined {
+  if (!isAsciiUuid(agentTaskId)) return undefined;
+  return agentTaskId.trim();
+}
 
 function sanitizeAskAsyncAmendments(amendments?: ReadonlyArray<string>): string[] | undefined {
   if (amendments === undefined) return undefined;
@@ -391,7 +403,7 @@ export type ActionPreview = {
 export type ActionSpace = { id: string; source_ids: string[] };
 export type ActionOperation = {
   id: string; title: string; destination: string; summary: string; turn_id: string;
-  action: ActionIntent["action"]; created_at: number; undone_at: number | null;
+  action: ActionIntent["action"] | "agent_changes"; created_at: number; undone_at: number | null;
   graph_id: string | null; note_id: string | null; annotation_id: string | null;
   source_id: string | null; source_version_id: string | null; space_id: string | null;
 };
@@ -774,6 +786,8 @@ export const api = {
     options?: AskAsyncOptions,
   ) => {
     const cleanAmendments = sanitizeAskAsyncAmendments(options?.amendments);
+    const cleanAgentTaskId =
+      options?.agentMode === true ? sanitizeAgentTaskId(options?.agentTaskId) : undefined;
     return request<{ id: string; request_id: string }>("/ask/async", {
       method: "POST",
       body: JSON.stringify({
@@ -790,6 +804,7 @@ export const api = {
             ? { source_version_ids: sourceVersionIds }
             : {}),
         ...(typeof options?.agentMode === "boolean" ? { agent_mode: options.agentMode } : {}),
+        ...(cleanAgentTaskId ? { agent_task_id: cleanAgentTaskId } : {}),
         ...(cleanAmendments !== undefined ? { amendments: cleanAmendments } : {}),
       }),
       signal,

@@ -373,6 +373,7 @@ type AskTurnRowProps = {
   onExportToBoard: (turn: V2AskTurn, turnIdx: number) => void;
   onOrganize: (turn: V2AskTurn) => void;
   onCopy: (turn: V2AskTurn) => void;
+  onOpenActionHistory: () => void;
   onObjectClick: (embed: NoteObjectEmbed) => void;
   onOpenCitation: (citation: V2Citation) => void;
   onCompareCitations: (left: V2Citation, right: V2Citation) => void;
@@ -401,6 +402,7 @@ const AskTurnRow = memo(function AskTurnRow({
   onExportToBoard,
   onOrganize,
   onCopy,
+  onOpenActionHistory,
   onObjectClick,
   onOpenCitation,
   onCompareCitations,
@@ -613,6 +615,57 @@ const AskTurnRow = memo(function AskTurnRow({
             resolveCitationContext={resolveSanitizedCitationContext}
           />
 
+          {turn.agentReceipts && turn.agentReceipts.length > 0 ? (
+            <div
+              data-testid="agent-receipts"
+              className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2.5 text-xs space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)] min-w-0">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok)] shrink-0" />
+                  <span className="truncate tabular-nums">
+                    {turn.agentReceipts.every((r) => r.undone)
+                      ? `写入回执（${turn.agentReceipts.length} 条已撤销）`
+                      : `已执行写入回执（${turn.agentReceipts.length}）`}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={onOpenActionHistory}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-50 transition-colors shrink-0"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  查看操作记录
+                </button>
+              </div>
+              <ul className="space-y-1.5">
+                {turn.agentReceipts.map((receipt) => (
+                  <li
+                    key={receipt.id}
+                    className="flex items-start justify-between gap-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2.5 py-1.5"
+                  >
+                    <span
+                      className={cn(
+                        "whitespace-pre-wrap break-words leading-relaxed",
+                        receipt.undone
+                          ? "text-[var(--ink-muted)] line-through"
+                          : "text-[var(--ink-primary)]",
+                      )}
+                    >
+                      {receipt.summary || "已记录伴读写入"}
+                    </span>
+                    {receipt.undone ? (
+                      <Badge variant="neutral" className="shrink-0">
+                        已撤销
+                      </Badge>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
           {sanitizedCitations.length > 0 ? (
             <div className="pt-2.5 border-t space-y-2" style={{ borderColor: "var(--border-default)" }}>
               <button
@@ -734,6 +787,9 @@ export function AskPane({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const sessions = useAskSessionStore((s) => s.sessions);
+  const pendingReceiptSyncs = useAskSessionStore((s) => s.pendingReceiptSyncs);
+  const consumePendingReceiptSync = useAskSessionStore((s) => s.consumePendingReceiptSync);
+  const syncTurnReceiptsFromHistory = useAskSessionStore((s) => s.syncTurnReceiptsFromHistory);
   const runtime = useAskSessionStore(
     (s) => s.runtimeByThread[session.threadId] ?? IDLE_ASK_RUNTIME,
   );
@@ -1243,23 +1299,55 @@ export function AskPane({
     setSelectBoardFor(null);
     setOrganize(null);
   }, [actionContext]);
-  const refreshMembership = () => {
-    for (const key of ["sources", "libraryOverview", "askScopePreview"]) {
+  const refreshMembership = useCallback(() => {
+    for (const key of ["sources", "libraryOverview", "askScopePreview", "graphs"]) {
       void queryClient.invalidateQueries({ queryKey: [key] });
     }
-  };
+  }, [queryClient]);
   const history = useActionHistory(session.threadId, (item) => {
-    if (item.space_id) refreshMembership();
+    syncTurnReceiptsFromHistory(session.threadId, [item]);
+    refreshMembership();
     if (item.action === "save_note") setSavedThreadTurn((id) => id === item.turn_id ? "" : id);
     if (item.action === "save_annotation") setSavedNoteIds((prev) => ({ ...prev, [item.turn_id]: false }));
     if (item.action === "create_cards") setExportedBoardIds((prev) => ({ ...prev, [item.turn_id]: false }));
   }, (items) => {
-    if (items.some((op) => op.space_id)) refreshMembership();
+    syncTurnReceiptsFromHistory(session.threadId, items);
+    if (items.some((op) => op.space_id || op.action === "agent_changes")) refreshMembership();
     const active = items.filter((op) => op.undone_at === null);
     setSavedThreadTurn(active.find((op) => op.action === "save_note")?.turn_id ?? "");
     setSavedNoteIds(Object.fromEntries(active.filter((op) => op.action === "save_annotation").map((op) => [op.turn_id, true])));
     setExportedBoardIds(Object.fromEntries(active.filter((op) => op.action === "create_cards").map((op) => [op.turn_id, true])));
   });
+
+  const historyRef = useRef(history);
+  historyRef.current = history;
+
+  const handleOpenActionHistory = useCallback(() => {
+    void historyRef.current.show();
+  }, []);
+
+  const syncedReceiptTurnsRef = useRef(new Set<string>());
+  useEffect(() => {
+    const entries = Object.values(pendingReceiptSyncs);
+    if (entries.length === 0) return;
+    for (const entry of entries) {
+      if (syncedReceiptTurnsRef.current.has(entry.turnId)) continue;
+      syncedReceiptTurnsRef.current.add(entry.turnId);
+      consumePendingReceiptSync(entry.turnId);
+      void historyRef.current
+        .syncAgentReceipts(entry.threadId, entry.receipts, refreshMembership)
+        .then((res) => {
+          if (res.history) {
+            syncTurnReceiptsFromHistory(entry.threadId, res.history);
+          }
+        });
+    }
+  }, [
+    pendingReceiptSyncs,
+    consumePendingReceiptSync,
+    refreshMembership,
+    syncTurnReceiptsFromHistory,
+  ]);
   const historyButton = (
     <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" title="操作记录"
       disabled={isRunning} onClick={() => void history.show()}>
@@ -1673,8 +1761,8 @@ export function AskPane({
           ? `本轮调整已达上限（${MAX_ASK_AMENDMENTS} 条），可先停止或待完成后继续提问`
           : "补充要求或调整方向…（Enter 立即调整，Shift+Enter 换行）"
         : session.scope.kind === "all"
-          ? "向全部资料提问，支持查资料、笔记与专题（只读）…（Enter 发送，Shift+Enter 换行）"
-          : `向「${cleanScopeLabel}」提问（只读，切至全部资料可查笔记与专题）…（Enter 发送，Shift+Enter 换行）`;
+          ? "向全部资料提问，可查阅资料、笔记与专题或整理记录…（Enter 发送，Shift+Enter 换行）"
+          : `向「${cleanScopeLabel}」提问或整理记录（切至全部资料可查笔记与专题）…（Enter 发送，Shift+Enter 换行）`;
   const hasCustomOptions = session.webEnabled || session.reasoningEffort !== "medium";
   const compactOptionsLabel = useMemo(() => {
     const parts: string[] = [];
@@ -1917,7 +2005,7 @@ export function AskPane({
                   <div className="rounded-2xl bg-[var(--bg-app)] p-5 text-center space-y-2 v2-spotlight-enter">
                     <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent)]">
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span>伴读 · 只读查阅</span>
+                      <span>伴读工作台</span>
                     </div>
                     <h3 className="text-base font-semibold text-[var(--ink-primary)]">
                       {session.scope.kind === "all"
@@ -1926,8 +2014,8 @@ export function AskPane({
                     </h3>
                     <p className="text-xs text-[var(--ink-secondary)] max-w-md mx-auto leading-relaxed">
                       {session.scope.kind === "all"
-                        ? "可按需查阅资料原文、个人笔记与专题内容，当前仅执行只读查询、不自动修改你的内容；回答中的 [1] 引用支持悬停展开上下文并直达原文。"
-                        : "当前聚焦所选资料范围执行只读查阅，不自动修改你的内容；切至「全部资料」可同时查资料、笔记与专题。回答中的 [1] 引用支持悬停展开上下文并直达原文。"}
+                        ? "可按需查阅资料原文、个人笔记与专题内容，也可按你的指令整理随记或白板卡片；写入结果会展示回执并可在操作记录中撤销。回答中的 [1] 引用支持悬停展开上下文并直达原文。"
+                        : "当前聚焦所选资料范围展开伴读，也可按你的指令整理随记或白板卡片；切至「全部资料」可同时查资料、笔记与专题。写入结果会展示回执并可在操作记录中撤销。"}
                     </p>
                   </div>
                 )}
@@ -1970,6 +2058,7 @@ export function AskPane({
                     setOrganize(item);
                   }}
                   onCopy={handleCopy}
+                  onOpenActionHistory={handleOpenActionHistory}
                   onObjectClick={handleObjectClick}
                   onOpenCitation={onOpenCitation}
                   onCompareCitations={onCompareCitations}

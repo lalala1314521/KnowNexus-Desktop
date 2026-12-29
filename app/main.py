@@ -130,9 +130,12 @@ def run_cli():
         elif not _manual_command(user_input):
             try:
                 reply = answer_question(user_input, agent_mode=True, thread_id=thread_id,
+                                        agent_task_id=uuid.uuid4().hex,
                                         source_scope_id=scope_id, web_fallback=web_search_enabled)
                 scope_id = reply["source_scope_id"]
                 print(reply["answer"])
+                for receipt in reply.get("agent_receipts", []):
+                    print("已撤销" if receipt["undone"] else "已提交", receipt["summary"])
             except KeyboardInterrupt:
                 print("已停止。")
             except Exception as exc:

@@ -756,6 +756,61 @@ DDL_STATEMENTS = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_standalone_notes_updated ON standalone_notes(pinned DESC, updated_at DESC)",
     """
+    CREATE TABLE IF NOT EXISTS agent_runs (
+        request_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        db_epoch TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        goal_hash TEXT NOT NULL,
+        state TEXT NOT NULL,
+        started_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_active ON agent_runs(thread_id) WHERE state='active'",
+    "CREATE INDEX IF NOT EXISTS idx_agent_task ON agent_runs(task_id, revision DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS agent_action_receipts (
+        id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL REFERENCES agent_runs(request_id),
+        task_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        slot TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        format_version INTEGER NOT NULL DEFAULT 1,
+        summary TEXT NOT NULL,
+        effects_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        undone_at INTEGER,
+        undo_request TEXT,
+        UNIQUE(task_id, slot)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_agent_history ON agent_action_receipts(thread_id,created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS note_source_refs (
+        note_id TEXT NOT NULL REFERENCES standalone_notes(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES source_documents(id) ON DELETE CASCADE,
+        version_id TEXT NOT NULL REFERENCES source_versions(id) ON DELETE CASCADE,
+        PRIMARY KEY(note_id,source_id,version_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_note_source_ref ON note_source_refs(source_id,version_id)",
+    """
+    CREATE TRIGGER IF NOT EXISTS note_source_version_owner BEFORE INSERT ON note_source_refs
+    WHEN NOT EXISTS (SELECT 1 FROM source_versions WHERE id=NEW.version_id AND source_id=NEW.source_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'note source version mismatch');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS note_source_ref_immutable BEFORE UPDATE ON note_source_refs
+    BEGIN
+        SELECT RAISE(ABORT, 'replace a note reference by removing and inserting it');
+    END
+    """,
+    """
     CREATE TABLE IF NOT EXISTS annotation_extensions (
         annotation_id TEXT PRIMARY KEY REFERENCES source_annotations(id) ON DELETE CASCADE,
         style         TEXT NOT NULL DEFAULT 'highlight'
@@ -838,3 +893,22 @@ DDL_STATEMENTS = [
     )
     """,
 ]
+
+# Purges include single-version deletion, automatic expiry and clearing the trash.
+# A partially recoverable group cannot be undone. Discard its inverse payload too.
+for _table, _field in (
+    ("standalone_notes", "note_id"), ("spaces", "space_id"),
+    ("source_documents", "source_id"), ("source_versions", "source_version_id"),
+    ("knowledge_graphs", "graph_id"),
+):
+    DDL_STATEMENTS.append(f"""
+        CREATE TRIGGER IF NOT EXISTS agent_forget_{_table} AFTER DELETE ON {_table}
+        BEGIN
+            UPDATE agent_action_receipts SET format_version=0, effects_json='[]',
+                summary='关联对象已永久清理，无法撤销'
+            WHERE instr(effects_json, OLD.id)>0 AND EXISTS (
+                SELECT 1 FROM json_each(effects_json)
+                WHERE json_extract(value, '$.{_field}')=OLD.id
+            );
+        END
+    """)

@@ -337,7 +337,7 @@ test("api.askAsync keeps legacy positional compatibility and serializes optional
     assert.equal("agent_mode" in sent[0].body, false);
     assert.equal("amendments" in sent[0].body, false);
 
-    // 2. Formal Agent initial call sends agent_mode: true and empty amendments: [].
+    // 2. Formal Agent initial call without agentTaskId sends agent_mode: true and omits agent_task_id.
     const focus = { source_version_id: "v-1", char_start: 12, quote: "原文选段" };
     await api.askAsync(
       "最初问题",
@@ -353,12 +353,14 @@ test("api.askAsync keeps legacy positional compatibility and serializes optional
       { agentMode: true, amendments: [] },
     );
     assert.equal(sent[1].body.agent_mode, true);
+    assert.equal("agent_task_id" in sent[1].body, false);
     assert.deepEqual(sent[1].body.amendments, []);
     assert.deepEqual(sent[1].body.focus, focus);
     assert.equal("source_scope_id" in sent[1].body, false);
     assert.equal("source_version_ids" in sent[1].body, false);
 
     // 3. Amendments are trimmed, bounded to 8 entries and 2000 chars each; empty source_version_ids [] is preserved.
+    const validTaskUuid = "550e8400-e29b-41d4-a716-446655440000";
     await api.askAsync(
       "最初问题",
       true,
@@ -372,6 +374,7 @@ test("api.askAsync keeps legacy positional compatibility and serializes optional
       undefined,
       {
         agentMode: true,
+        agentTaskId: validTaskUuid,
         amendments: [
           "  ",
           "a".repeat(2100),
@@ -387,11 +390,45 @@ test("api.askAsync keeps legacy positional compatibility and serializes optional
       },
     );
     assert.equal(sent[2].body.agent_mode, true);
+    assert.equal(sent[2].body.agent_task_id, validTaskUuid);
     assert.equal(sent[2].body.amendments.length, 8);
     assert.equal(sent[2].body.amendments[0].length, 2000);
     assert.equal(sent[2].body.amendments[7], "8");
     assert.deepEqual(sent[2].body.source_version_ids, []);
     assert.equal("source_scope_id" in sent[2].body, false);
+
+    // 4. agent_task_id is omitted when agentMode is false or when value is not an ASCII UUID.
+    await api.askAsync(
+      "非代理模式",
+      true,
+      undefined,
+      "t-no-agent",
+      false,
+      undefined,
+      "req-agent-3",
+      undefined,
+      "medium",
+      undefined,
+      { agentMode: false, agentTaskId: validTaskUuid },
+    );
+    assert.equal(sent[3].body.agent_mode, false);
+    assert.equal("agent_task_id" in sent[3].body, false);
+
+    await api.askAsync(
+      "非法任务编号",
+      true,
+      undefined,
+      "t-bad-task",
+      false,
+      undefined,
+      "req-agent-4",
+      undefined,
+      "medium",
+      undefined,
+      { agentMode: true, agentTaskId: "not-a-uuid" },
+    );
+    assert.equal(sent[4].body.agent_mode, true);
+    assert.equal("agent_task_id" in sent[4].body, false);
   });
 });
 
@@ -470,7 +507,7 @@ test("askSessionStore lazy-freezes all scope on finalResult.source_scope_id, cle
           "../../api":
             "export const api = globalThis.__askStoreTestApi; export const createAskRequestId = () => globalThis.__askStoreNextReqId();",
           "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
-          "../lib/flushRegistry": "export function registerPendingFlush() {}",
+          "../lib/flushRegistry": "export function registerPendingFlush() {} export async function flushAllPendingWrites() { return { ok: true, failed: [] }; }",
           "./uiStore": "export function reportWriteFailure() {}",
         });
 
@@ -496,7 +533,9 @@ test("askSessionStore lazy-freezes all scope on finalResult.source_scope_id, cle
         assert.equal(askCalls.length, 1);
         assert.equal(askCalls[0][5], undefined, "unfrozen all scope omits sourceVersionIds");
         assert.equal(askCalls[0][7], undefined, "unfrozen all scope omits sourceScopeId");
-        assert.deepEqual(askCalls[0][10], { agentMode: true, amendments: [] });
+        assert.equal(askCalls[0][10].agentMode, true);
+        assert.deepEqual(askCalls[0][10].amendments, []);
+        assert.equal(mod.isAsciiUuid(askCalls[0][10].agentTaskId), true);
 
         // First live runtime snapshot must not inject fake preset retrieval stage text.
         assert.equal(observedLive[0].stageText, "");
@@ -514,11 +553,17 @@ test("askSessionStore lazy-freezes all scope on finalResult.source_scope_id, cle
         assert.equal(updatedSession.turns[1].text, "最终整合回答");
         assert.equal(updatedSession.turns[1].reasoning, undefined);
 
-        // Second turn in the same thread reuses the backend-frozen source_scope_id.
+        // Second turn in the same thread reuses the backend-frozen source_scope_id and creates a NEW agent_task_id.
         pollIdx = 2;
         await store.getState().submitQuestion(session.threadId, "继续追问");
         assert.equal(askCalls[1][7], "scope-frozen-99");
         assert.equal(askCalls[1][5], undefined);
+        assert.equal(mod.isAsciiUuid(askCalls[1][10].agentTaskId), true);
+        assert.notEqual(
+          askCalls[1][10].agentTaskId,
+          askCalls[0][10].agentTaskId,
+          "new task in same thread must use a new agent_task_id",
+        );
       } finally {
         delete globalThis.__askStoreTestApi;
         delete globalThis.__askStoreNextReqId;
@@ -557,7 +602,7 @@ test("askSessionStore keeps empty selected/source scopes empty and preserves exp
           "../../api":
             "export const api = globalThis.__askScopeApi; export const createAskRequestId = () => globalThis.__askScopeReq();",
           "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
-          "../lib/flushRegistry": "export function registerPendingFlush() {}",
+          "../lib/flushRegistry": "export function registerPendingFlush() {} export async function flushAllPendingWrites() { return { ok: true, failed: [] }; }",
           "./uiStore": "export function reportWriteFailure() {}",
         });
 
@@ -678,7 +723,7 @@ test("askSessionStore in-flight amend aborts/cancels old request, fences stale w
           "../../api":
             "export const api = globalThis.__askAmendApi; export const createAskRequestId = () => globalThis.__askAmendReq();",
           "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
-          "../lib/flushRegistry": "export function registerPendingFlush() {}",
+          "../lib/flushRegistry": "export function registerPendingFlush() {} export async function flushAllPendingWrites() { return { ok: true, failed: [] }; }",
           "./uiStore": "export function reportWriteFailure() {}",
         });
 
@@ -700,13 +745,16 @@ test("askSessionStore in-flight amend aborts/cancels old request, fences stale w
         await new Promise((r) => setTimeout(r, 15));
         assert.equal(askCalls.length, 1);
         assert.equal(askCalls[0][6], "req-1");
-        assert.deepEqual(askCalls[0][10], { agentMode: true, amendments: [] });
+        const stableTaskId = askCalls[0][10].agentTaskId;
+        assert.equal(mod.isAsciiUuid(stableTaskId), true);
+        assert.deepEqual(askCalls[0][10], { agentMode: true, agentTaskId: stableTaskId, amendments: [] });
 
         // Amend #1 while Run 1 is running
         const run2Promise = store.getState().amendQuestion(session.threadId, "只列 3 点结论");
         assert.equal(signals[0].aborted, true, "old AbortController must abort immediately on amend");
         assert.deepEqual(cancelledIds, ["req-1"], "old request_id must be cancelled immediately");
         assert.equal(store.getState().runtimeByThread[session.threadId].activeRequestId, "req-2");
+        assert.equal(store.getState().runtimeByThread[session.threadId].activeAgentTaskId, stableTaskId);
         assert.deepEqual(store.getState().sessions[session.threadId].turns[0].amendments, ["只列 3 点结论"]);
         assert.equal(store.getState().sessions[session.threadId].turns[0].text, "解释核心机制");
 
@@ -717,7 +765,11 @@ test("askSessionStore in-flight amend aborts/cancels old request, fences stale w
         assert.deepEqual(askCalls[1][5], ["v-1"], "original scope must be preserved");
         assert.equal(askCalls[1][6], "req-2", "amended run must use a new request_id");
         assert.deepEqual(askCalls[1][9], focus, "original focus must be preserved");
-        assert.deepEqual(askCalls[1][10], { agentMode: true, amendments: ["只列 3 点结论"] });
+        assert.deepEqual(askCalls[1][10], {
+          agentMode: true,
+          agentTaskId: stableTaskId,
+          amendments: ["只列 3 点结论"],
+        });
 
         // Amend #2 while Run 2 is running
         const run3Promise = store.getState().amendQuestion(session.threadId, "附上反例");
@@ -728,6 +780,7 @@ test("askSessionStore in-flight amend aborts/cancels old request, fences stale w
         assert.equal(askCalls[2][6], "req-3");
         assert.deepEqual(askCalls[2][10], {
           agentMode: true,
+          agentTaskId: stableTaskId,
           amendments: ["只列 3 点结论", "附上反例"],
         });
 
@@ -848,7 +901,7 @@ test("askSessionStore preserves standalone stop, failure retry with accumulated 
           "../../api":
             "export const api = globalThis.__askControlApi; export const createAskRequestId = () => globalThis.__askControlReq();",
           "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
-          "../lib/flushRegistry": "export function registerPendingFlush() {}",
+          "../lib/flushRegistry": "export function registerPendingFlush() {} export async function flushAllPendingWrites() { return { ok: true, failed: [] }; }",
           "./uiStore": "export function reportWriteFailure() {}",
         });
 
@@ -880,27 +933,40 @@ test("askSessionStore preserves standalone stop, failure retry with accumulated 
         assert.deepEqual(cancelledRt.lastAmendments, ["限定在第一章"]);
         assert.deepEqual(cancelledRt.lastFocus, focus);
 
-        // 2. Retry hits backend timeout -> must exit immediately on first poll!
+        // 2. Retry hits backend timeout -> must exit immediately on first poll and reuse stable agentTaskId!
+        const stableTaskId = askCalls[0][10].agentTaskId;
+        assert.equal(askCalls[1][10].agentTaskId, stableTaskId);
+        assert.equal(cancelledRt.lastAgentTaskId, stableTaskId);
+
         mode = "timeout";
         await store.getState().submitQuestion(session.threadId, cancelledRt.lastQuestion, {
           isRetry: true,
         });
         assert.equal(jobPollCounts.get("job-3"), 1, "timeout status must exit polling loop immediately");
         assert.equal(askCalls[2][6], "req-3");
-        assert.deepEqual(askCalls[2][10], { agentMode: true, amendments: ["限定在第一章"] });
+        assert.deepEqual(askCalls[2][10], {
+          agentMode: true,
+          agentTaskId: stableTaskId,
+          amendments: ["限定在第一章"],
+        });
         const timeoutRt = store.getState().runtimeByThread[session.threadId];
         assert.equal(timeoutRt.status, "error");
         assert.equal(timeoutRt.error, "服务端问答超时");
+        assert.equal(timeoutRt.lastAgentTaskId, stableTaskId);
         assert.equal(store.getState().sessions[session.threadId].turns.length, 1, "retry must not duplicate user turn");
 
-        // 3. Retry after timeout succeeds without duplicating user turn and preserves amendments.
+        // 3. Retry after timeout succeeds without duplicating user turn and preserves amendments & task ID.
         mode = "done";
         await store.getState().submitQuestion(session.threadId, timeoutRt.lastQuestion, {
           isRetry: true,
         });
         assert.equal(askCalls[3][6], "req-4");
         assert.deepEqual(askCalls[3][9], focus);
-        assert.deepEqual(askCalls[3][10], { agentMode: true, amendments: ["限定在第一章"] });
+        assert.deepEqual(askCalls[3][10], {
+          agentMode: true,
+          agentTaskId: stableTaskId,
+          amendments: ["限定在第一章"],
+        });
         const doneSession = store.getState().sessions[session.threadId];
         assert.equal(doneSession.turns.length, 2);
         assert.deepEqual(doneSession.turns[0].amendments, ["限定在第一章"]);
@@ -915,7 +981,239 @@ test("askSessionStore preserves standalone stop, failure retry with accumulated 
   );
 });
 
-test("AskPane exposes read-only companion reading copy, in-flight amend controls, and avoids fake progress or un-emitted reasoning notices", () => {
+test("A2: askSessionStore uses UUID request_id as first agent_task_id, blocks send on flush failure, and syncs real agent_receipts", async () => {
+  await withMockBrowserGlobals(
+    async () => {
+      const uuids = [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+        "44444444-4444-4444-8444-444444444444",
+      ];
+      let uuidIdx = 0;
+      const askCalls = [];
+      const flushResults = [
+        { ok: false, failed: ["notes-extension-store", "boards"] },
+        { ok: true, failed: [] },
+        { ok: true, failed: [] },
+      ];
+      let flushCalls = 0;
+
+      globalThis.__a2StoreApi = {
+        askAsync: async (...args) => {
+          askCalls.push(args);
+          return { id: `job-a2-${askCalls.length}`, request_id: args[6] };
+        },
+        job: async (jobId) => ({
+          id: jobId,
+          status: "done",
+          result: {
+            question: "把要点整理成随记",
+            answer: "已按要求整理并记录。",
+            sources: [],
+            has_sources: false,
+            agent_receipts: [
+              { id: "ag_note_1", summary: "新建随记《内存模型要点》", undone: false },
+              { id: "ag_board_1", summary: "在白板新增 2 张卡片", undone: false },
+              { id: "", summary: "无效空 ID 应过滤", undone: false },
+            ],
+          },
+        }),
+        cancelAskRequest: async () => ({ cancelled: true }),
+        workspaceUpsertAskSession: async () => ({}),
+        workspaceDeleteAskSession: async () => ({ deleted: true }),
+      };
+      globalThis.__a2ReqId = () => uuids[uuidIdx++];
+      globalThis.__a2Flush = async () => {
+        const res = flushResults[Math.min(flushCalls, flushResults.length - 1)];
+        flushCalls += 1;
+        return res;
+      };
+
+      try {
+        const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+          "../../api":
+            "export const api = globalThis.__a2StoreApi; export const createAskRequestId = () => globalThis.__a2ReqId();",
+          "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+          "../lib/flushRegistry":
+            "export function registerPendingFlush() {} export const flushAllPendingWrites = () => globalThis.__a2Flush();",
+          "./uiStore": "export function reportWriteFailure() {}",
+        });
+
+        const store = mod.useAskSessionStore;
+        const session = store.getState().createSession(mod.buildAllScope());
+
+        // 1. Flush fails -> blocks sending, does NOT call api.askAsync, preserves task ID (= first UUID request_id) for retry.
+        await store.getState().submitQuestion(session.threadId, "把要点整理成随记");
+        assert.equal(flushCalls, 1);
+        assert.equal(askCalls.length, 0, "failed flushAllPendingWrites must block api.askAsync");
+        const blockedRt = store.getState().runtimeByThread[session.threadId];
+        assert.equal(blockedRt.status, "error");
+        assert.match(blockedRt.error, /笔记草稿.*白板草稿/);
+        assert.equal(blockedRt.lastAgentTaskId, uuids[0], "first task id directly reuses UUID request_id");
+
+        // 2. Retry after saving drafts -> new request_id (uuids[1]), reuses stable task id (uuids[0]).
+        await store.getState().submitQuestion(session.threadId, blockedRt.lastQuestion, { isRetry: true });
+        assert.equal(flushCalls, 2);
+        assert.equal(askCalls.length, 1);
+        assert.equal(askCalls[0][6], uuids[1], "retry must allocate a new request_id");
+        assert.equal(askCalls[0][10].agentTaskId, uuids[0], "retry must reuse stable agent_task_id");
+
+        const afterTurn1 = store.getState().sessions[session.threadId];
+        assert.equal(afterTurn1.turns.length, 2);
+        const assistantTurn = afterTurn1.turns[1];
+        assert.deepEqual(assistantTurn.agentReceipts, [
+          { id: "ag_note_1", summary: "新建随记《内存模型要点》", undone: false },
+          { id: "ag_board_1", summary: "在白板新增 2 张卡片", undone: false },
+        ]);
+        const pendingSync = store.getState().pendingReceiptSyncs[assistantTurn.id];
+        assert.ok(pendingSync, "completed turn with real receipts must enqueue receipt sync");
+        assert.equal(pendingSync.threadId, session.threadId);
+        assert.equal(pendingSync.receipts.length, 2);
+        store.getState().consumePendingReceiptSync(assistantTurn.id);
+        assert.equal(store.getState().pendingReceiptSyncs[assistantTurn.id], undefined);
+
+        // 3. Undoing an operation in history updates the turn's receipt state to undone: true.
+        store.getState().syncTurnReceiptsFromHistory(session.threadId, [
+          { id: "ag_note_1", undone_at: 1735400000000 },
+          { id: "ag_board_1", undone_at: null },
+        ]);
+        assert.deepEqual(store.getState().sessions[session.threadId].turns[1].agentReceipts, [
+          { id: "ag_note_1", summary: "新建随记《内存模型要点》", undone: true },
+          { id: "ag_board_1", summary: "在白板新增 2 张卡片", undone: false },
+        ]);
+
+        // 4. Editing and resending an earlier turn creates a NEW agent_task_id (= uuids[2]).
+        await store.getState().submitQuestion(session.threadId, "改写成对照表", { replaceFromIndex: 0 });
+        assert.equal(askCalls.length, 2);
+        assert.equal(askCalls[1][6], uuids[2]);
+        assert.equal(askCalls[1][10].agentTaskId, uuids[2]);
+        assert.notEqual(askCalls[1][10].agentTaskId, uuids[0]);
+      } finally {
+        delete globalThis.__a2StoreApi;
+        delete globalThis.__a2ReqId;
+        delete globalThis.__a2Flush;
+      }
+    },
+    { fastPoll: true },
+  );
+});
+
+test("A2: reconcileAgentReceipts refreshes affected domains, protects active drafts, and agent_changes undo avoids removeConfirmedNote and announceActionUndo", async () => {
+  const refreshedDomains = [];
+  const broadcasts = [];
+  const toasts = [];
+  const removedNotes = [];
+  const announcedUndos = [];
+  let membershipInvalidations = 0;
+  let hydratedAnnotations = 0;
+  const agentTaskUuid = "550e8400-e29b-41d4-a716-446655440000";
+
+  globalThis.__a2HistoryStub = {
+    pendingNoteId: "note-dirty-1",
+    items: [
+      {
+        id: "ag_01",
+        action: "agent_changes",
+        title: "伴读整理",
+        destination: "随记库",
+        summary: "追加要点到随记",
+        turn_id: agentTaskUuid,
+        created_at: 1000,
+        undone_at: null,
+        note_id: "note-dirty-1",
+        annotation_id: null,
+        graph_id: null,
+        source_id: "src-1",
+        source_version_id: "ver-1",
+        space_id: null,
+      },
+    ],
+    api: {
+      actionHistory: async () => globalThis.__a2HistoryStub.items,
+      undoAction: async () => ({
+        operation: { ...globalThis.__a2HistoryStub.items[0], undone_at: 2000 },
+        board: null,
+        space: null,
+      }),
+    },
+    refresh: async (domain) => {
+      refreshedDomains.push(domain);
+    },
+    broadcast: (domain, entity) => broadcasts.push([domain, entity]),
+    announceUndo: (id) => announcedUndos.push(id),
+    hydrateAnnotations: async () => {
+      hydratedAnnotations += 1;
+    },
+    pushToast: (toast) => toasts.push(toast),
+    removeConfirmedNote: (id) => removedNotes.push(id),
+  };
+
+  try {
+    const mod = await loadTsModule("frontend/src/v2/features/workspace/useActionHistory.ts", {
+      react:
+        "export const useLayoutEffect = () => {}, useRef = current => ({ current }), useState = x => [Array.isArray(x) ? globalThis.__a2HistoryStub.items : x, () => {}];",
+      "../../../api":
+        "export const api = { actionHistory: (...a) => globalThis.__a2HistoryStub.api.actionHistory(...a), undoAction: (...a) => globalThis.__a2HistoryStub.api.undoAction(...a) }; export class ApiHttpError extends Error {}",
+      "../../lib/desktopBridge":
+        "export const desktopBridge = { window: { emitStateSync: (...a) => globalThis.__a2HistoryStub.broadcast(...a) } };",
+      "../../lib/workspaceHydrator":
+        "export const invalidateWorkspaceRefresh = () => {}, announceActionUndo = (id) => globalThis.__a2HistoryStub.announceUndo(id), refreshWorkspaceFromBackend = (d) => globalThis.__a2HistoryStub.refresh(d);",
+      "../../stores/annotationStore":
+        "export const hasPendingAnnotationEdit = () => false, useAnnotationStore = { getState: () => ({ hydrateAllFromServer: () => globalThis.__a2HistoryStub.hydrateAnnotations(), removeConfirmedAnnotation() {} }) };",
+      "../../stores/boardStore":
+        "export const hasPendingBoardSync = () => false, useBoardStore = { getState: () => ({ acceptConfirmedBoard: () => true }) };",
+      "../../stores/notesExtensionStore":
+        "export const hasPendingNoteEdit = (id) => id === globalThis.__a2HistoryStub.pendingNoteId, useNotesExtensionStore = { getState: () => ({ removeConfirmedNote: (id) => globalThis.__a2HistoryStub.removeConfirmedNote(id), removeAnnotationMetadata() {} }) };",
+      "../../stores/uiStore":
+        "export const useUiStore = { getState: () => ({ pushToast: (t) => globalThis.__a2HistoryStub.pushToast(t), collections: [], hydrateCollectionsFromWorkspace() {} }) };",
+    });
+
+    const synced = await mod.reconcileAgentReceipts(
+      "thread-a2",
+      [{ id: "ag_01", summary: "追加要点到随记", undone: false }],
+      { onMembershipChange: () => { membershipInvalidations += 1; } },
+    );
+
+    assert.deepEqual(synced.domains, { boards: true, spaces: true, notes: true, annotations: true });
+    assert.equal(synced.protectedDrafts, true, "overlapping local note draft must be detected & protected");
+    assert.deepEqual(refreshedDomains, ["boards", "spaces", "notes"]);
+    assert.equal(hydratedAnnotations, 1);
+    assert.equal(membershipInvalidations, 1);
+    assert.ok(toasts.some((t) => /草稿/.test(t.title)), "user must be informed that active draft was preserved");
+    assert.ok(broadcasts.some(([d, e]) => d === "actions" && e === "thread-a2"));
+
+    // Undo on agent_changes (board=null, space=null, turn_id=agent_task_id, id=ag_01) must NEVER call
+    // removeConfirmedNote or announceActionUndo, and must refresh notes/spaces/boards from server truth.
+    globalThis.__a2HistoryStub.pendingNoteId = "";
+    refreshedDomains.length = 0;
+    const undoneCallbacks = [];
+    const hook = mod.useActionHistory("thread-a2", (op) => undoneCallbacks.push(op), () => {});
+    await hook.dialog.onUndo("ag_01");
+    assert.deepEqual(removedNotes, [], "agent_changes undo must NEVER call removeConfirmedNote");
+    assert.deepEqual(announcedUndos, [], "agent_changes undo must NEVER call announceActionUndo");
+    assert.deepEqual(refreshedDomains, ["notes", "spaces", "boards"]);
+    assert.equal(undoneCallbacks.length, 1);
+    assert.equal(undoneCallbacks[0].id, "ag_01");
+    assert.equal(undoneCallbacks[0].turn_id, agentTaskUuid);
+
+    // Lost undo response recovery for agent_changes via GET /ai/actions/history must also never call announceActionUndo.
+    refreshedDomains.length = 0;
+    globalThis.__a2HistoryStub.api.undoAction = async () => { throw new TypeError("disconnected"); };
+    globalThis.__a2HistoryStub.api.actionHistory = async () => [
+      { ...globalThis.__a2HistoryStub.items[0], undone_at: 2001 },
+    ];
+    const hook2 = mod.useActionHistory("thread-a2", (op) => undoneCallbacks.push(op), () => {});
+    await hook2.dialog.onUndo("ag_01");
+    assert.deepEqual(removedNotes, []);
+    assert.deepEqual(announcedUndos, []);
+    assert.deepEqual(refreshedDomains, ["notes", "spaces", "boards"]);
+  } finally {
+    delete globalThis.__a2HistoryStub;
+  }
+});
+
+test("AskPane exposes A2 receipt UI, action history link, in-flight amend controls, and avoids permission-level UI or fake presets", () => {
   const askSrc = fs.readFileSync(
     path.resolve(frontendRoot, "src/v2/features/workspace/AskPane.tsx"),
     "utf8",
@@ -924,11 +1222,25 @@ test("AskPane exposes read-only companion reading copy, in-flight amend controls
     path.resolve(frontendRoot, "src/v2/stores/askSessionStore.ts"),
     "utf8",
   );
+  const historyDialogSrc = fs.readFileSync(
+    path.resolve(frontendRoot, "src/v2/features/workspace/ActionHistoryDialog.tsx"),
+    "utf8",
+  );
 
-  // Unified read-only discoverability copy: sources, notes, topics; no write claims.
+  // Unified companion reading discoverability copy + real receipt display + action history trigger.
   assert.match(askSrc, /资料.*笔记.*专题/);
-  assert.match(askSrc, /只读/);
-  assert.match(askSrc, /不自动修改/);
+  assert.match(askSrc, /turn\.agentReceipts/);
+  assert.match(askSrc, /查看操作记录/);
+  assert.match(askSrc, /syncAgentReceipts/);
+  assert.match(askSrc, /syncTurnReceiptsFromHistory/);
+  assert.match(historyDialogSrc, /打开随记/);
+
+  // Pre-send flushAllPendingWrites coordination & stable agentTaskId wiring.
+  assert.match(storeSrc, /flushAllPendingWrites/);
+  assert.match(storeSrc, /agentTaskId/);
+
+  // Must not add permission level controls or confirmation modals for A2 autonomous writes.
+  assert.doesNotMatch(askSrc, /权限等级|确认执行写入|是否允许写入/);
 
   // In-flight amend UI + Enter wiring + user-panel amendment retention + standalone stop & retry.
   assert.match(askSrc, /handleAmendQuestion/);

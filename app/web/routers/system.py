@@ -309,6 +309,11 @@ def _persist_web_storage_overrides(
 
 @router.put("/system/storage-paths")
 def update_storage_paths(payload: StoragePathsUpdateRequest):
+    with database.storage_lock:
+        return _update_storage_paths(payload)
+
+
+def _update_storage_paths(payload: StoragePathsUpdateRequest):
     """自定义数据目录、日志目录与备份目录（Web 模式直接生效并持久化；桌面端优先经由 Tauri 命令编排重启）。"""
     new_data_dir = _validate_custom_directory(payload.data_dir, label="数据目录")
     new_backup_dir = _validate_custom_directory(payload.backup_dir, label="备份目录")

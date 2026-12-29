@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api, createAskRequestId } from "../../api";
 import type {
+  AgentReceipt,
   AskContextUsage,
   AskFocus,
   AskReasoningEffort,
@@ -10,7 +11,7 @@ import type {
   SourceSummary,
 } from "../../types";
 import { desktopBridge } from "../lib/desktopBridge";
-import { registerPendingFlush } from "../lib/flushRegistry";
+import { flushAllPendingWrites, registerPendingFlush } from "../lib/flushRegistry";
 import {
   MAX_ASK_AMENDMENTS,
   MAX_ASK_AMENDMENT_LENGTH,
@@ -54,6 +55,8 @@ export type V2Citation = {
 
 export type V2AskTraceStep = AskTraceStep;
 
+export type V2AgentReceipt = AgentReceipt;
+
 export type V2AskTurn = {
   id: string;
   role: "user" | "assistant";
@@ -69,6 +72,13 @@ export type V2AskTurn = {
   reasoningEffort?: AskReasoningEffort;
   contextUsage?: AskContextUsage | null;
   elapsedMs?: number;
+  agentReceipts?: V2AgentReceipt[];
+};
+
+export type PendingReceiptSync = {
+  threadId: string;
+  turnId: string;
+  receipts: V2AgentReceipt[];
 };
 
 export type V2AskSession = {
@@ -90,6 +100,7 @@ export type V2AskRunStatus = "idle" | "running" | "cancelling" | "error" | "canc
 export type V2AskRuntime = {
   status: V2AskRunStatus;
   activeRequestId: string | null;
+  activeAgentTaskId: string | null;
   stageText: string;
   liveTrace: V2AskTraceStep[];
   liveReasoning: string;
@@ -98,6 +109,7 @@ export type V2AskRuntime = {
   error: string;
   lastQuestion: string;
   lastAmendments: string[];
+  lastAgentTaskId?: string;
   lastFocus?: AskFocus;
   lastFocusLabel?: string;
   lastUserTurnId?: string;
@@ -108,6 +120,7 @@ export type V2AskRuntime = {
 export const IDLE_ASK_RUNTIME: V2AskRuntime = {
   status: "idle",
   activeRequestId: null,
+  activeAgentTaskId: null,
   stageText: "",
   liveTrace: [],
   liveReasoning: "",
@@ -124,6 +137,65 @@ const LEGACY_KEY = "nexus-ask-sessions-v1";
 const LAST_ACTIVE_THREAD_KEY = "nexus-v2-ask-active-thread";
 const ASK_TIMEOUT_MS = 125_000;
 const ASK_POLL_MS = 180;
+const PRE_SEND_FLUSH_TIMEOUT_MS = 2500;
+const ASCII_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isAsciiUuid(value: unknown): value is string {
+  return typeof value === "string" && ASCII_UUID_RE.test(value.trim());
+}
+
+export function createAgentTaskId(preferred?: string): string {
+  if (isAsciiUuid(preferred)) return preferred.trim().toLowerCase();
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function sanitizeAgentReceipts(raw: unknown): V2AgentReceipt[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, V2AgentReceipt>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (!id) continue;
+    const summary = typeof rec.summary === "string" ? rec.summary.trim() : "";
+    byId.set(id, {
+      id,
+      summary,
+      undone: Boolean(rec.undone),
+    });
+  }
+  return Array.from(byId.values());
+}
+
+function describePendingFlushFailure(failed: ReadonlyArray<string>): string {
+  const labels: string[] = [];
+  for (const id of failed) {
+    const lower = id.toLowerCase();
+    if (lower.includes("note")) {
+      if (!labels.includes("笔记草稿")) labels.push("笔记草稿");
+    } else if (lower.includes("board")) {
+      if (!labels.includes("白板草稿")) labels.push("白板草稿");
+    } else if (lower.includes("annotation") || lower.includes("doc") || lower.includes("pdf")) {
+      if (!labels.includes("批注草稿")) labels.push("批注草稿");
+    } else if (lower.includes("ask")) {
+      if (!labels.includes("会话记录")) labels.push("会话记录");
+    }
+  }
+  const target = labels.length > 0 ? labels.join("、") : "当前窗口未保存草稿";
+  return `发送前同步${target}失败，已阻止发送以避免覆盖编辑中的内容，请先保存后再重试。`;
+}
 
 function readLastActiveThreadId(): string | null {
   try {
@@ -182,7 +254,15 @@ export function sanitizeAskTurns(rawTurns: unknown): V2AskTurn[] {
   const out: V2AskTurn[] = [];
   for (let i = 0; i < rawTurns.length; i += 1) {
     const clean = sanitizeAskTurnRecord<V2AskTurn>(rawTurns[i], i);
-    if (clean) out.push(clean);
+    if (!clean) continue;
+    const receipts =
+      clean.role === "assistant" ? sanitizeAgentReceipts(clean.agentReceipts) : [];
+    const normalized: V2AskTurn = { ...clean };
+    delete normalized.agentReceipts;
+    if (receipts.length > 0) {
+      normalized.agentReceipts = receipts;
+    }
+    out.push(normalized);
   }
   return out;
 }
@@ -250,6 +330,7 @@ function persistSessions(sessions: Record<string, V2AskSession>): void {
 type ActiveAskRun = {
   controller: AbortController;
   requestId: string;
+  agentTaskId: string;
   question: string;
   amendments: string[];
   focus?: AskFocus;
@@ -527,6 +608,7 @@ export function makeAssistantTurn(
   const reasoning = (result.reasoning || extras?.reasoning || "").trim() || undefined;
   const contextUsage = result.context_usage ?? extras?.contextUsage ?? undefined;
   const reasoningEffort = result.reasoning_effort ?? extras?.reasoningEffort;
+  const agentReceipts = sanitizeAgentReceipts(result.agent_receipts);
   return {
     id: makeId("a"),
     role: "assistant",
@@ -540,12 +622,14 @@ export function makeAssistantTurn(
     reasoningEffort,
     contextUsage,
     elapsedMs: extras?.elapsedMs,
+    ...(agentReceipts.length > 0 ? { agentReceipts } : {}),
   };
 }
 
 type AskStoreState = {
   sessions: Record<string, V2AskSession>;
   runtimeByThread: Record<string, V2AskRuntime>;
+  pendingReceiptSyncs: Record<string, PendingReceiptSync>;
   lastActiveThreadId: string | null;
   setLastActiveThreadId: (threadId: string | null) => void;
   createSession: (scope: V2AskScope, initialDraft?: string) => V2AskSession;
@@ -556,6 +640,11 @@ type AskStoreState = {
   deleteSession: (threadId: string) => void;
   flushPendingSync: () => Promise<void>;
   hydrateFromWorkspace: (sessions: Record<string, V2AskSession>) => void;
+  consumePendingReceiptSync: (turnId: string) => void;
+  syncTurnReceiptsFromHistory: (
+    threadId: string,
+    operations: ReadonlyArray<{ id: string; undone_at: number | null }>,
+  ) => void;
   submitQuestion: (
     threadId: string,
     rawQuestion: string,
@@ -631,6 +720,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
     error,
     lastQuestion: runRecord.question,
     lastAmendments: [...runRecord.amendments],
+    lastAgentTaskId: runRecord.agentTaskId,
     lastFocus: runRecord.focus,
     lastFocusLabel: runRecord.focusLabel,
     lastUserTurnId: runRecord.userTurnId,
@@ -653,7 +743,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
   };
 
   const executeAskRun = async (threadId: string, runRecord: ActiveAskRun): Promise<void> => {
-    const { controller, requestId, question, amendments, focus, scopeSnapshot } = runRecord;
+    const { controller, requestId, agentTaskId, question, amendments, focus, scopeSnapshot } = runRecord;
     const deadline = window.setTimeout(() => {
       if (activeRunControllers.get(threadId) !== runRecord) return;
       runRecord.timedOut = true;
@@ -665,6 +755,27 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
 
     try {
       if (!isCurrentRun(threadId, runRecord)) return;
+      if (!get().sessions[threadId]) return;
+
+      // Coordinate window-wide pending writes (notes/boards/annotations) before
+      // launching a write-capable A2 agent turn so unsaved drafts are never overwritten.
+      let flushResult: { ok: boolean; failed: string[] };
+      try {
+        flushResult = await flushAllPendingWrites(PRE_SEND_FLUSH_TIMEOUT_MS);
+      } catch (flushErr) {
+        console.warn("[KnowNexus][ask] pre-send flushAllPendingWrites threw", flushErr);
+        flushResult = { ok: false, failed: ["pending-writes"] };
+      }
+
+      if (!isCurrentRun(threadId, runRecord)) return;
+      if (controller.signal.aborted) {
+        handleAbortedRun(threadId, runRecord);
+        return;
+      }
+      if (!flushResult || flushResult.ok !== true) {
+        throw new Error(describePendingFlushFailure(flushResult?.failed ?? []));
+      }
+
       const latestSession = get().sessions[threadId];
       if (!latestSession) return;
 
@@ -684,6 +795,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         focus,
         {
           agentMode: true,
+          agentTaskId,
           amendments,
         },
       );
@@ -787,6 +899,19 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         turns: [...cur.turns, assistantTurn],
         updatedAt: new Date().toISOString(),
       }));
+      if (assistantTurn.agentReceipts && assistantTurn.agentReceipts.length > 0) {
+        const receipts = assistantTurn.agentReceipts;
+        set((state) => ({
+          pendingReceiptSyncs: {
+            ...state.pendingReceiptSyncs,
+            [assistantTurn.id]: {
+              threadId,
+              turnId: assistantTurn.id,
+              receipts,
+            },
+          },
+        }));
+      }
       setCurrentRunRuntime(threadId, runRecord, () => IDLE_ASK_RUNTIME);
     } catch (err) {
       if (!isCurrentRun(threadId, runRecord)) return;
@@ -812,6 +937,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
   return {
     sessions: readStoredSessions(),
     runtimeByThread: {},
+    pendingReceiptSyncs: {},
     lastActiveThreadId: readLastActiveThreadId(),
 
     setLastActiveThreadId: (threadId) => {
@@ -907,12 +1033,21 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       delete next[threadId];
       const nextRuntime = { ...get().runtimeByThread };
       delete nextRuntime[threadId];
+      const nextPendingReceiptSyncs: Record<string, PendingReceiptSync> = {};
+      for (const [turnId, entry] of Object.entries(get().pendingReceiptSyncs)) {
+        if (entry.threadId !== threadId) nextPendingReceiptSyncs[turnId] = entry;
+      }
       const nextLastActive = get().lastActiveThreadId === threadId ? null : get().lastActiveThreadId;
       if (nextLastActive !== get().lastActiveThreadId) {
         persistLastActiveThreadId(nextLastActive);
       }
       persistSessions(next);
-      set({ sessions: next, runtimeByThread: nextRuntime, lastActiveThreadId: nextLastActive });
+      set({
+        sessions: next,
+        runtimeByThread: nextRuntime,
+        pendingReceiptSyncs: nextPendingReceiptSyncs,
+        lastActiveThreadId: nextLastActive,
+      });
       const pending = sessionSyncTimers.get(threadId);
       if (pending) {
         clearTimeout(pending);
@@ -999,6 +1134,49 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       );
     },
 
+    consumePendingReceiptSync: (turnId) => {
+      if (!turnId || !get().pendingReceiptSyncs[turnId]) return;
+      set((state) => {
+        if (!state.pendingReceiptSyncs[turnId]) return state;
+        const next = { ...state.pendingReceiptSyncs };
+        delete next[turnId];
+        return { pendingReceiptSyncs: next };
+      });
+    },
+
+    syncTurnReceiptsFromHistory: (threadId, operations) => {
+      const current = get().sessions[threadId];
+      if (!current || !Array.isArray(operations) || operations.length === 0) return;
+      const undoneById = new Map<string, boolean>();
+      for (const op of operations) {
+        if (typeof op?.id === "string" && op.id.trim()) {
+          undoneById.set(op.id.trim(), op.undone_at !== null && Number.isFinite(op.undone_at));
+        }
+      }
+      if (undoneById.size === 0) return;
+      let changed = false;
+      const nextTurns = current.turns.map((turn) => {
+        if (turn.role !== "assistant" || !turn.agentReceipts || turn.agentReceipts.length === 0) {
+          return turn;
+        }
+        let turnChanged = false;
+        const nextReceipts = turn.agentReceipts.map((receipt) => {
+          const nextUndone = undoneById.get(receipt.id);
+          if (nextUndone === undefined || nextUndone === receipt.undone) return receipt;
+          turnChanged = true;
+          return { ...receipt, undone: nextUndone };
+        });
+        if (!turnChanged) return turn;
+        changed = true;
+        return { ...turn, agentReceipts: nextReceipts };
+      });
+      if (!changed) return;
+      get().updateSession(threadId, (cur) => ({
+        ...cur,
+        turns: nextTurns,
+      }));
+    },
+
     cancelQuestion: (threadId) => {
       const active = activeRunControllers.get(threadId);
       if (!active || active.userCancelled) return;
@@ -1042,6 +1220,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       const nextRun: ActiveAskRun = {
         controller: nextController,
         requestId: nextRequestId,
+        agentTaskId: active.agentTaskId,
         question: active.question,
         amendments: nextAmendments,
         focus: active.focus,
@@ -1061,6 +1240,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       setThreadRuntime(threadId, () => ({
         status: "running",
         activeRequestId: nextRequestId,
+        activeAgentTaskId: nextRun.agentTaskId,
         stageText: "",
         liveTrace: [],
         liveReasoning: "",
@@ -1069,6 +1249,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         error: "",
         lastQuestion: nextRun.question,
         lastAmendments: [...nextAmendments],
+        lastAgentTaskId: nextRun.agentTaskId,
         lastFocus: nextRun.focus,
         lastFocusLabel: nextRun.focusLabel,
         lastUserTurnId: nextRun.userTurnId,
@@ -1160,9 +1341,14 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
 
       const controller = new AbortController();
       const requestId = createAskRequestId();
+      const agentTaskId =
+        isRetry && isAsciiUuid(existingRuntime?.lastAgentTaskId)
+          ? existingRuntime.lastAgentTaskId
+          : createAgentTaskId(requestId);
       const runRecord: ActiveAskRun = {
         controller,
         requestId,
+        agentTaskId,
         question,
         amendments,
         focus,
@@ -1178,6 +1364,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       setThreadRuntime(threadId, () => ({
         status: "running",
         activeRequestId: requestId,
+        activeAgentTaskId: agentTaskId,
         stageText: "",
         liveTrace: [],
         liveReasoning: "",
@@ -1186,6 +1373,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         error: "",
         lastQuestion: question,
         lastAmendments: [...amendments],
+        lastAgentTaskId: agentTaskId,
         lastFocus: focus,
         lastFocusLabel: focusLabel,
         lastUserTurnId: userTurnId,

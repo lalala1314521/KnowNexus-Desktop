@@ -11,6 +11,7 @@ from fastapi import APIRouter, Query
 
 from app.services.jobs import JobCancelled, cancel_job, ensure_job_active, get_job, start_job as submit_job, update_job_fields
 from app.services.knowledge import clear_ask_thread
+from app.memory import database
 from app.services.agent_runtime import answer_question, LAZY_LIBRARY
 from app.memory.repos.source_scope_repo import (
     ScopeError,
@@ -65,6 +66,7 @@ def _raw_ask_request_fingerprint(payload: AskRequest) -> str:
     identity = {
         "question": payload.question,
         "agent_mode": payload.agent_mode,
+        "agent_task_id": payload.agent_task_id,
         "amendments": payload.amendments,
         "use_database": payload.use_database,
         "web_search_enabled": payload.web_search_enabled,
@@ -336,8 +338,12 @@ def ask_knowledge(payload: AskRequest):
 def ask_knowledge_async(payload: AskRequest):
     """异步知识问答：实时返回 Agent 思考链/检索/联网/回答轨迹（复用生成轨迹面板）。"""
     ensure_database()
+    storage = database.storage_identity()
     request_id = payload.request_id or uuid.uuid4().hex
     entry, owns_start = _reserve_ask_request(request_id, _raw_ask_request_fingerprint(payload))
+    with _ask_request_lock:
+        if entry.setdefault("storage", storage) != storage:
+            raise ApiError("此请求属于切换前的资料库，请发起新任务。", status=409)
     if not owns_start:
         return ok({"id": _existing_ask_job(request_id, entry), "request_id": request_id})
     with _ask_request_lock:
@@ -432,6 +438,8 @@ def ask_knowledge_async(payload: AskRequest):
         result = answer_question(
             payload.question,
             agent_mode=payload.agent_mode, amendments=payload.amendments, on_reset=on_reset,
+            **({"agent_task_id": payload.agent_task_id, "request_id": request_id, "storage": storage}
+               if payload.agent_task_id and payload.agent_mode else {}),
             use_database=payload.use_database,
             web_fallback=payload.web_search_enabled,
             force_web_search=payload.web_search_enabled,

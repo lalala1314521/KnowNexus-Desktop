@@ -113,6 +113,7 @@ class AskFocus(BaseModel):
 
 class AskRequest(BaseModel):
     agent_mode: bool = False
+    agent_task_id: str | None = Field(None, min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
     amendments: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]] = Field(
         default_factory=list, max_length=8,
     )
