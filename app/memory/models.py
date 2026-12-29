@@ -764,11 +764,13 @@ DDL_STATEMENTS = [
         db_epoch TEXT NOT NULL,
         revision INTEGER NOT NULL,
         goal_hash TEXT NOT NULL,
+        checkpoint_json TEXT,
         state TEXT NOT NULL,
         started_at INTEGER NOT NULL
     )
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_active ON agent_runs(thread_id) WHERE state='active'",
+    "CREATE INDEX IF NOT EXISTS idx_agent_thread ON agent_runs(thread_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_task ON agent_runs(task_id, revision DESC)",
     """
     CREATE TABLE IF NOT EXISTS agent_action_receipts (

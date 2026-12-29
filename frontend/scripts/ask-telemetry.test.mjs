@@ -1868,3 +1868,835 @@ test("A3: AgentTraceAccordion renders lightweight turn usage across actual, inco
     delete globalThis.__a3JsxRuntime;
   }
 });
+
+test("A6: api.askThreadResume and api.askAsync serialize resume_request_id strictly for explicit agent resume", async () => {
+  await withMockBrowserGlobals(async () => {
+    const calls = [];
+    const candidate = {
+      request_id: "req-interrupted-1",
+      agent_task_id: "550e8400-e29b-41d4-a716-446655440000",
+      thread_id: "ask/thread:1",
+      question: "整理两篇资料到笔记和白板",
+      amendments: ["先整理笔记"],
+      source_version_ids: null,
+      source_scope_id: "scope-fixed-1",
+      web_search_enabled: true,
+      reasoning_effort: "high",
+      steps: [{ title: "读取资料", status: "completed" }],
+      receipts: [{ id: "rcpt-1", summary: "新建笔记《要点》", undone: false }],
+    };
+
+    globalThis.fetch = async (url, init) => {
+      calls.push({
+        url: String(url),
+        method: init?.method ?? "GET",
+        cache: init?.cache,
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (String(url).includes("/resume")) {
+        const data = calls.length === 1 ? candidate : null;
+        return { ok: true, status: 200, json: async () => ({ ok: true, data }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, data: { id: "job-resume-1", request_id: calls[calls.length - 1].body.request_id } }),
+      };
+    };
+
+    const { api } = await loadTsModule("frontend/src/api.ts");
+
+    const found = await api.askThreadResume("ask/thread:1");
+    assert.equal(calls[0].url, "/api/v1/ask/threads/ask%2Fthread%3A1/resume");
+    assert.equal(calls[0].method, "GET");
+    assert.equal(calls[0].cache, "no-store");
+    assert.deepEqual(found, candidate);
+
+    const empty = await api.askThreadResume("ask/thread:2");
+    assert.equal(empty, null);
+
+    // Explicit resume call sends resume_request_id alongside new request_id and original options.
+    await api.askAsync(
+      candidate.question,
+      true,
+      undefined,
+      candidate.thread_id,
+      true,
+      undefined,
+      "req-new-1",
+      "scope-fixed-1",
+      "high",
+      undefined,
+      {
+        agentMode: true,
+        agentTaskId: candidate.agent_task_id,
+        amendments: candidate.amendments,
+        resumeRequestId: candidate.request_id,
+      },
+    );
+    assert.equal(calls[2].body.request_id, "req-new-1");
+    assert.equal(calls[2].body.resume_request_id, "req-interrupted-1");
+    assert.equal(calls[2].body.agent_task_id, candidate.agent_task_id);
+    assert.equal(calls[2].body.source_scope_id, "scope-fixed-1");
+    assert.equal("source_version_ids" in calls[2].body, false);
+    assert.equal(calls[2].body.web_search_enabled, true);
+    assert.equal(calls[2].body.reasoning_effort, "high");
+
+    // Non-resume, agentMode=false, and blank resumeRequestId MUST omit resume_request_id.
+    await api.askAsync("普通问题", true, undefined, "t-1", false, undefined, "req-new-2", undefined, undefined, undefined, {
+      agentMode: true,
+      agentTaskId: candidate.agent_task_id,
+      amendments: [],
+    });
+    assert.equal("resume_request_id" in calls[3].body, false);
+    assert.equal("reasoning_effort" in calls[3].body, false);
+
+    await api.askAsync("关闭代理", true, undefined, "t-1", false, undefined, "req-new-3", undefined, "low", undefined, {
+      agentMode: false,
+      resumeRequestId: "req-interrupted-1",
+    });
+    assert.equal("resume_request_id" in calls[4].body, false);
+
+    await api.askAsync("空白编号", true, undefined, "t-1", false, [], "req-new-4", undefined, undefined, undefined, {
+      agentMode: true,
+      agentTaskId: candidate.agent_task_id,
+      resumeRequestId: "   ",
+    });
+    assert.equal("resume_request_id" in calls[5].body, false);
+    assert.deepEqual(calls[5].body.source_version_ids, []);
+  });
+});
+
+test("A6: askSessionStore requires manual resume, preserves original task options without duplicating user turns, and omits resume_request_id on amend/retry", async () => {
+  await withMockBrowserGlobals(
+    async () => {
+      let reqSeq = 0;
+      const askCalls = [];
+      const syncEvents = [];
+      let flushShouldFail = true;
+      let jobMode = "block";
+      const jobGates = new Map();
+
+      const candidate = {
+        request_id: "req-interrupted-99",
+        agent_task_id: "550e8400-e29b-41d4-a716-446655440000",
+        thread_id: "",
+        question: "跨重启继续整理资料与白板",
+        amendments: ["先整理笔记", "白板只放核心结论"],
+        source_version_ids: ["v-orig-1", "v-orig-2"],
+        source_scope_id: null,
+        web_search_enabled: true,
+        reasoning_effort: "high",
+        steps: [
+          { title: "阅读资料", status: "completed" },
+          { title: "更新白板", status: "in_progress" },
+        ],
+        receipts: [{ id: "rcpt-a6-1", summary: "已创建笔记《架构整理》", undone: false }],
+      };
+
+      globalThis.__a6ResumeApi = {
+        askThreadResume: async (threadId) => ({ ...candidate, thread_id: threadId }),
+        askAsync: async (...args) => {
+          askCalls.push(args);
+          const jobId = `job-a6-${askCalls.length}`;
+          jobGates.set(jobId, deferred());
+          return { id: jobId, request_id: args[6] };
+        },
+        job: async (jobId) => {
+          if (jobMode === "done") {
+            return {
+              id: jobId,
+              status: "done",
+              result: {
+                question: candidate.question,
+                answer: "已续接完成剩余白板整理。",
+                sources: [],
+                has_sources: false,
+                agent_receipts: [
+                  { id: "rcpt-a6-1", summary: "已创建笔记《架构整理》", undone: false },
+                  { id: "rcpt-a6-2", summary: "白板新增 2 张结论卡", undone: false },
+                ],
+              },
+            };
+          }
+          if (jobMode === "fail") {
+            return { id: jobId, status: "failed", error: "网络中断" };
+          }
+          return jobGates.get(jobId).promise;
+        },
+        cancelAskRequest: async () => ({ cancelled: true }),
+        workspaceUpsertAskSession: async () => ({}),
+        workspaceDeleteAskSession: async () => ({ deleted: true }),
+      };
+      globalThis.__a6ResumeReq = () => `req-a6-${++reqSeq}`;
+      globalThis.__a6ResumeFlush = async () =>
+        flushShouldFail ? { ok: false, failed: ["notes"] } : { ok: true, failed: [] };
+      globalThis.__a6Sync = (domain, entityId) => syncEvents.push({ domain, entityId });
+
+      try {
+        const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+          "../../api":
+            "export const api = globalThis.__a6ResumeApi; export const createAskRequestId = () => globalThis.__a6ResumeReq();",
+          "../lib/desktopBridge":
+            "export const desktopBridge = { window: { emitStateSync(d, id) { globalThis.__a6Sync(d, id); } } };",
+          "../lib/flushRegistry":
+            "export function registerPendingFlush() {} export const flushAllPendingWrites = () => globalThis.__a6ResumeFlush();",
+          "./uiStore": "export function reportWriteFailure() {}",
+        });
+
+        const store = mod.useAskSessionStore;
+        // Session has different current UI toggles (webEnabled=false, reasoningEffort=low, all scope)
+        // and already contains the original user turn before restart (missing the 2nd amendment).
+        const session = store.getState().createSession(mod.buildAllScope());
+        store.getState().updateSession(session.threadId, (cur) => ({
+          ...cur,
+          webEnabled: false,
+          reasoningEffort: "low",
+          turns: [mod.makeUserTurn(candidate.question, undefined, ["先整理笔记"])],
+        }));
+
+        // 1. Entering thread checks resume candidate, NEVER auto-resumes.
+        const loaded = await store.getState().checkThreadResume(session.threadId);
+        assert.equal(loaded?.request_id, "req-interrupted-99");
+        assert.equal(askCalls.length, 0, "checking resume must NEVER auto-run askAsync");
+
+        // 2. Dismissing hides banner without running or cancelling.
+        store.getState().dismissResumeCandidate(session.threadId);
+        assert.equal(
+          store.getState().resumeByThread[session.threadId].dismissedRequestId,
+          "req-interrupted-99",
+        );
+        assert.equal(askCalls.length, 0);
+
+        // Re-entering thread clears dismissed flag and re-checks candidate.
+        await store.getState().checkThreadResume(session.threadId, { clearDismissed: true });
+        assert.equal(store.getState().resumeByThread[session.threadId].dismissedRequestId, null);
+
+        // 3. Pre-send flush failure blocks resume before askAsync, leaves session untouched, and restores candidate.
+        await store.getState().resumeInterruptedTask(session.threadId);
+        assert.equal(askCalls.length, 0, "pre-send flush failure must block resume");
+        assert.equal(store.getState().runtimeByThread[session.threadId].status, "error");
+        assert.match(store.getState().runtimeByThread[session.threadId].error, /笔记草稿/);
+        assert.deepEqual(
+          store.getState().sessions[session.threadId].turns[0].amendments,
+          ["先整理笔记"],
+          "pre-send flush failure must not mutate session turns before askAsync succeeds",
+        );
+        assert.equal(
+          store.getState().resumeByThread[session.threadId].candidate?.request_id,
+          "req-interrupted-99",
+          "candidate must stay available after pre-send flush block",
+        );
+
+        // 4. Manual resume with flush succeeding sends exact original options & new request_id without duplicating user turn.
+        flushShouldFail = false;
+        jobMode = "done";
+        const resumed = await store.getState().resumeInterruptedTask(session.threadId);
+        assert.equal(resumed, true);
+        assert.equal(askCalls.length, 1);
+        assert.equal(askCalls[0][0], candidate.question);
+        assert.equal(askCalls[0][3], session.threadId);
+        assert.equal(askCalls[0][4], true, "must preserve candidate.web_search_enabled=true");
+        assert.deepEqual(askCalls[0][5], ["v-orig-1", "v-orig-2"], "must preserve original source_version_ids");
+        assert.equal(askCalls[0][6], "req-a6-2", "must use fresh request_id");
+        assert.equal(askCalls[0][7], undefined);
+        assert.equal(askCalls[0][8], "high", "must preserve candidate.reasoning_effort=high");
+        assert.deepEqual(askCalls[0][10], {
+          agentMode: true,
+          agentTaskId: candidate.agent_task_id,
+          amendments: ["先整理笔记", "白板只放核心结论"],
+          resumeRequestId: "req-interrupted-99",
+        });
+        assert.ok(
+          syncEvents.some((ev) => ev.domain === "ask" && ev.entityId === session.threadId),
+          "resuming should broadcast ask sync to other windows",
+        );
+
+        const afterResume = store.getState().sessions[session.threadId];
+        assert.equal(afterResume.turns.length, 2, "must not duplicate existing user turn");
+        assert.deepEqual(afterResume.turns[0].amendments, ["先整理笔记", "白板只放核心结论"]);
+        assert.equal(afterResume.turns[1].text, "已续接完成剩余白板整理。");
+        assert.equal(afterResume.turns[1].agentReceipts?.length, 2);
+
+        // 5. Mid-flight amend on a resumed run and subsequent ordinary retry NEVER pass resumeRequestId.
+        const session2 = store.getState().createSession(mod.buildAllScope());
+        await store.getState().checkThreadResume(session2.threadId);
+        jobMode = "block";
+        const resumeRun = store.getState().resumeInterruptedTask(session2.threadId);
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(askCalls[1][10].resumeRequestId, "req-interrupted-99");
+        // session2 had no persisted user turn before crash -> appended once.
+        assert.equal(store.getState().sessions[session2.threadId].turns.length, 1);
+
+        jobMode = "fail";
+        const amendRun = store.getState().amendQuestion(session2.threadId, "改用表格输出");
+        jobGates.get("job-a6-2").resolve({ id: "job-a6-2", status: "cancelled" });
+        await Promise.all([resumeRun, amendRun]);
+        assert.equal("resumeRequestId" in askCalls[2][10], false, "amend must NOT carry resumeRequestId");
+        assert.equal(askCalls[2][10].agentTaskId, candidate.agent_task_id);
+
+        jobMode = "done";
+        const errRt = store.getState().runtimeByThread[session2.threadId];
+        await store.getState().submitQuestion(session2.threadId, errRt.lastQuestion, { isRetry: true });
+        assert.equal("resumeRequestId" in askCalls[3][10], false, "ordinary retry must NOT carry resumeRequestId");
+      } finally {
+        delete globalThis.__a6ResumeApi;
+        delete globalThis.__a6ResumeReq;
+        delete globalThis.__a6ResumeFlush;
+        delete globalThis.__a6Sync;
+      }
+    },
+    { fastPoll: true },
+  );
+});
+
+test("A6: askSessionStore fences stale resume checks across rapid switches/active runs and handles 409/expired by notifying and refreshing", async () => {
+  await withMockBrowserGlobals(
+    async () => {
+      let reqSeq = 0;
+      const resumeChecks = [];
+      const checkGates = [];
+      let askError = null;
+      let jobResult = {
+        id: "job-race-1",
+        status: "done",
+        result: { question: "q", answer: "ok", sources: [], has_sources: false },
+      };
+
+      const makeCandidate = (threadId, reqId, question) => ({
+        request_id: reqId,
+        agent_task_id: "550e8400-e29b-41d4-a716-446655440000",
+        thread_id: threadId,
+        question,
+        amendments: [],
+        source_version_ids: null,
+        source_scope_id: null,
+        web_search_enabled: false,
+        reasoning_effort: null,
+        steps: [],
+        receipts: [],
+      });
+
+      globalThis.__a6RaceApi = {
+        askThreadResume: async (threadId, signal) => {
+          const idx = resumeChecks.length;
+          const gate = deferred();
+          resumeChecks.push({ threadId, signal, idx });
+          checkGates.push(gate);
+          return gate.promise;
+        },
+        askAsync: async () => {
+          if (askError) throw askError;
+          return { id: "job-race-1", request_id: "req-ok" };
+        },
+        job: async () => jobResult,
+        cancelAskRequest: async () => ({ cancelled: true }),
+        workspaceUpsertAskSession: async () => ({}),
+        workspaceDeleteAskSession: async () => ({ deleted: true }),
+      };
+      globalThis.__a6RaceReq = () => `req-race-${++reqSeq}`;
+
+      try {
+        const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+          "../../api":
+            "export const api = globalThis.__a6RaceApi; export const createAskRequestId = () => globalThis.__a6RaceReq();",
+          "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+          "../lib/flushRegistry":
+            "export function registerPendingFlush() {} export async function flushAllPendingWrites() { return { ok: true, failed: [] }; }",
+          "./uiStore": "export function reportWriteFailure() {}",
+        });
+
+        const store = mod.useAskSessionStore;
+        const sA = store.getState().createSession(mod.buildAllScope());
+        const sB = store.getState().createSession(mod.buildAllScope());
+
+        // 1. Out-of-order check on same thread: stale check #0 resolves AFTER check #1 -> must be ignored!
+        const check0 = store.getState().checkThreadResume(sA.threadId);
+        const check1 = store.getState().checkThreadResume(sA.threadId);
+        assert.equal(resumeChecks[0].signal.aborted, true, "superseded check must abort old request");
+
+        checkGates[1].resolve(makeCandidate(sA.threadId, "req-newer", "最新中断任务"));
+        await check1;
+        // Even if stale transport ignores AbortSignal and resolves late with old payload, sequence fence blocks it.
+        checkGates[0].resolve(makeCandidate(sA.threadId, "req-stale", "过期的旧中断任务"));
+        await check0;
+        assert.equal(store.getState().resumeByThread[sA.threadId].candidate?.request_id, "req-newer");
+
+        // 2. Cross-thread mismatched payload (e.g. proxy/stale misroute) is rejected.
+        const checkMismatch = store.getState().checkThreadResume(sB.threadId);
+        checkGates[2].resolve(makeCandidate(sA.threadId, "req-wrong-thread", "串线任务"));
+        await checkMismatch;
+        assert.equal(store.getState().resumeByThread[sB.threadId].candidate, null);
+
+        // 3. 409 Conflict during manual resume clears runtime to idle, shows concise Chinese notice, and immediately refreshes!
+        askError = Object.assign(new Error("该任务已由其他窗口继续"), { status: 409 });
+        const resume409 = store.getState().resumeInterruptedTask(sA.threadId);
+        await new Promise((r) => setTimeout(r, 15));
+        // Refresh check (#3) should have been kicked off automatically.
+        assert.equal(resumeChecks.length, 4);
+        assert.equal(resumeChecks[3].threadId, sA.threadId);
+        checkGates[3].resolve(null);
+        await resume409;
+
+        assert.equal(store.getState().runtimeByThread[sA.threadId].status, "idle");
+        assert.equal(store.getState().resumeByThread[sA.threadId].candidate, null);
+        assert.match(store.getState().resumeByThread[sA.threadId].notice, /已刷新|其他窗口/);
+
+        // 4. 410 Expired refreshes and shows notice without leaking IDs.
+        const check4 = store.getState().checkThreadResume(sA.threadId);
+        checkGates[4].resolve(makeCandidate(sA.threadId, "req-expired-id-77", "将过期任务"));
+        await check4;
+        askError = Object.assign(new Error("resume expired"), { status: 410 });
+        const resume410 = store.getState().resumeInterruptedTask(sA.threadId);
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(resumeChecks.length, 6);
+        checkGates[5].resolve(null);
+        await resume410;
+        assert.equal(store.getState().resumeByThread[sA.threadId].candidate, null);
+        assert.match(store.getState().resumeByThread[sA.threadId].notice, /过期|失效/);
+        assert.doesNotMatch(store.getState().resumeByThread[sA.threadId].notice, /req-expired-id-77/);
+
+        // 5. Async worker-thread resume conflict during polling (another window won lock in Task.start) also notifies & refreshes!
+        askError = null;
+        const check5 = store.getState().checkThreadResume(sA.threadId);
+        checkGates[6].resolve(makeCandidate(sA.threadId, "req-async-race-88", "并发续接冲突"));
+        await check5;
+        jobResult = {
+          id: "job-race-1",
+          status: "failed",
+          error: "该任务已变化或已被接续，请刷新会话。",
+        };
+        const resumeAsyncConflict = store.getState().resumeInterruptedTask(sA.threadId);
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(resumeChecks.length, 8);
+        checkGates[7].resolve(null);
+        await resumeAsyncConflict;
+        assert.equal(store.getState().runtimeByThread[sA.threadId].status, "idle");
+        assert.equal(store.getState().resumeByThread[sA.threadId].candidate, null);
+        assert.match(store.getState().resumeByThread[sA.threadId].notice, /已被接续|刷新/);
+
+        // 6. Late GET /resume arriving AFTER user starts a new question is ignored!
+        jobResult = {
+          id: "job-race-1",
+          status: "done",
+          result: { question: "q", answer: "ok", sources: [], has_sources: false },
+        };
+        const slowCheck = store.getState().checkThreadResume(sB.threadId);
+        const submitRun = store.getState().submitQuestion(sB.threadId, "发起全新问题");
+        checkGates[8].resolve(makeCandidate(sB.threadId, "req-late-after-submit", "迟到旧候选"));
+        await Promise.all([slowCheck, submitRun]);
+        assert.equal(store.getState().resumeByThread[sB.threadId].candidate, null);
+      } finally {
+        delete globalThis.__a6RaceApi;
+        delete globalThis.__a6RaceReq;
+      }
+    },
+    { fastPoll: true },
+  );
+});
+
+test("A6: AskResumeBanner renders manual resume CTA, original goal & committed summaries without leaking any IDs, and AskPane wires thread-entry & cross-window checks", async () => {
+  globalThis.__a6UiReact = React;
+  globalThis.__a6UiJsxRuntime = jsxRuntime;
+
+  try {
+    const mod = await loadTsModule(
+      "frontend/src/v2/features/workspace/AskResumeBanner.tsx",
+      {
+        react: "export default globalThis.__a6UiReact; export const createElement = globalThis.__a6UiReact.createElement;",
+        "react/jsx-runtime":
+          "export const jsx = globalThis.__a6UiJsxRuntime.jsx; export const jsxs = globalThis.__a6UiJsxRuntime.jsxs; export const Fragment = globalThis.__a6UiJsxRuntime.Fragment;",
+      },
+    );
+    const { AskResumeBanner } = mod;
+    const renderHtml = (props) => renderToStaticMarkup(React.createElement(AskResumeBanner, props));
+
+    const candidate = {
+      request_id: "req_secret_987654",
+      agent_task_id: "550e8400-e29b-41d4-a716-446655440000",
+      thread_id: "ask-thread-secret-42",
+      question: "把这两篇论文整理成随记并同步到线索白板",
+      amendments: ["优先提炼反例"],
+      source_version_ids: ["ver_secret_101"],
+      source_scope_id: "scope_secret_202",
+      web_search_enabled: false,
+      reasoning_effort: "medium",
+      steps: [
+        { title: "读取核心章节", status: "completed" },
+        { title: "写入线索白板卡片", status: "in_progress" },
+      ],
+      receipts: [
+        { id: "rcpt_secret_303", summary: "已新建随记《反例汇总》", undone: false },
+        { id: "rcpt_secret_304", summary: "曾新建草稿专题", undone: true },
+      ],
+    };
+
+    const html = renderHtml({
+      candidate,
+      notice: "",
+      disabled: false,
+      onResume: () => {},
+      onDismiss: () => {},
+      onDismissNotice: () => {},
+      onOpenActionHistory: () => {},
+    });
+
+    assert.match(html, /data-testid="ask-resume-banner"/);
+    assert.match(html, /继续未完成任务/);
+    assert.match(html, /把这两篇论文整理成随记并同步到线索白板/);
+    assert.match(html, /优先提炼反例/);
+    assert.match(html, /已新建随记《反例汇总》/);
+    assert.match(html, /曾新建草稿专题/);
+    assert.match(html, /已撤销/);
+    assert.match(html, /写入线索白板卡片/);
+
+    for (const secretId of [
+      "req_secret_987654",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "ask-thread-secret-42",
+      "ver_secret_101",
+      "scope_secret_202",
+      "rcpt_secret_303",
+      "rcpt_secret_304",
+    ]) {
+      assert.equal(html.includes(secretId), false, `Resume UI must never expose ID: ${secretId}`);
+    }
+
+    // Notice-only view after 409 / expired refresh.
+    const noticeHtml = renderHtml({
+      candidate: null,
+      notice: "该未完成任务已过期，已刷新最新状态。",
+      disabled: false,
+      onResume: () => {},
+      onDismiss: () => {},
+      onDismissNotice: () => {},
+    });
+    assert.match(noticeHtml, /data-testid="ask-resume-notice"/);
+    assert.match(noticeHtml, /该未完成任务已过期，已刷新最新状态/);
+    assert.doesNotMatch(noticeHtml, /继续未完成任务/);
+
+    // Empty state renders nothing.
+    assert.equal(
+      renderHtml({
+        candidate: null,
+        notice: "",
+        disabled: false,
+        onResume: () => {},
+        onDismiss: () => {},
+        onDismissNotice: () => {},
+      }),
+      "",
+    );
+
+    // AskPane wires thread-entry resume check, cross-window onStateSync refresh, and manual resume button (never auto-runs).
+    const askSrc = fs.readFileSync(
+      path.resolve(frontendRoot, "src/v2/features/workspace/AskPane.tsx"),
+      "utf8",
+    );
+    assert.match(askSrc, /checkThreadResume/);
+    assert.match(askSrc, /resumeInterruptedTask/);
+    assert.match(askSrc, /AskResumeBanner/);
+    assert.match(askSrc, /onStateSync/);
+    assert.match(askSrc, /disabled=\{isRunning \|\| resumeState\.status === "loading"\}/);
+    assert.match(askSrc, /runtime\.lastQuestion && !visibleResumeCandidate/);
+    // Ensure resumeInterruptedTask is never called inside any useEffect (manual user authorization only).
+    const effectBlocks = askSrc.match(/useEffect\([\s\S]*?\n\s*\}, \[[^\]]*\]\);/g) ?? [];
+    for (const block of effectBlocks) {
+      assert.equal(
+        block.includes("resumeInterruptedTask"),
+        false,
+        "AskPane must never auto-invoke resumeInterruptedTask inside useEffect",
+      );
+    }
+  } finally {
+    delete globalThis.__a6UiReact;
+    delete globalThis.__a6UiJsxRuntime;
+  }
+});
+
+test("A6-followup: resuming after [user, partial assistant] reuses original user turn, preserves partial receipt (3 messages total), and only matches interrupted tail", async () => {
+  await withMockBrowserGlobals(
+    async () => {
+      let reqSeq = 0;
+      const askCalls = [];
+      let resumeCandidatesByThread = {};
+      let askError = null;
+      let nextResult = null;
+
+      globalThis.__a6TailApi = {
+        askThreadResume: async (threadId) => resumeCandidatesByThread[threadId] ?? null,
+        askAsync: async (...args) => {
+          askCalls.push(args);
+          if (askError) throw askError;
+          return { id: `job-tail-${askCalls.length}`, request_id: args[6] };
+        },
+        job: async (jobId) => ({
+          id: jobId,
+          status: "done",
+          result: nextResult,
+        }),
+        cancelAskRequest: async () => ({ cancelled: true }),
+        workspaceUpsertAskSession: async () => ({}),
+        workspaceDeleteAskSession: async () => ({ deleted: true }),
+      };
+      globalThis.__a6TailReq = () => `req-tail-${++reqSeq}`;
+
+      try {
+        const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+          "../../api":
+            "export const api = globalThis.__a6TailApi; export const createAskRequestId = () => globalThis.__a6TailReq();",
+          "../lib/desktopBridge": "export const desktopBridge = { window: { emitStateSync() {} } };",
+          "../lib/flushRegistry":
+            "export function registerPendingFlush() {} export async function flushAllPendingWrites() { return { ok: true, failed: [] }; }",
+          "./uiStore": "export function reportWriteFailure() {}",
+        });
+
+        const store = mod.useAskSessionStore;
+        const question = "整理两篇文档到笔记并同步到白板";
+        const taskId = "550e8400-e29b-41d4-a716-446655440000";
+
+        // 1. Real desktop case: interrupted run already produced [user(Q), assistant(partial receipt)] before restart.
+        //    Clicking manual resume MUST reuse user(Q), preserve assistant(partial receipt), and result in 3 messages total (NOT 4).
+        const sPartial = store.getState().createSession(mod.buildAllScope());
+        const origUserTurn = mod.makeUserTurn(question, undefined, ["先整理笔记"]);
+        const partialTurn = mod.makeAssistantTurn(
+          {
+            question,
+            answer: "模型未能继续回答。以下是已落库的操作，请到操作记录核对，无需重复执行。",
+            partial: true,
+            sources: [],
+            has_sources: false,
+            agent_receipts: [{ id: "rcpt-part-1", summary: "已新建随记《要点》", undone: false }],
+          },
+          sPartial.threadId,
+        );
+        assert.equal(partialTurn.partial, true, "makeAssistantTurn must persist partial=true");
+        store.getState().updateSession(sPartial.threadId, (cur) => ({
+          ...cur,
+          turns: [origUserTurn, partialTurn],
+        }));
+
+        resumeCandidatesByThread[sPartial.threadId] = {
+          request_id: "req-interrupted-partial-1",
+          agent_task_id: taskId,
+          thread_id: sPartial.threadId,
+          question,
+          amendments: ["先整理笔记", "补充白板"],
+          source_version_ids: null,
+          source_scope_id: null,
+          web_search_enabled: false,
+          reasoning_effort: "medium",
+          steps: [
+            { title: "新建随记", status: "completed" },
+            { title: "同步白板", status: "in_progress" },
+          ],
+          receipts: [{ id: "rcpt-part-1", summary: "已新建随记《要点》", undone: false }],
+        };
+
+        // Checking & hydrating must NEVER auto-execute resume.
+        await store.getState().checkThreadResume(sPartial.threadId);
+        store.getState().hydrateFromWorkspace({ [sPartial.threadId]: store.getState().sessions[sPartial.threadId] });
+        assert.equal(askCalls.length, 0, "must never auto-resume without explicit user click");
+
+        nextResult = {
+          question,
+          answer: "已续接完成剩余白板卡片。",
+          partial: false,
+          sources: [],
+          has_sources: false,
+          agent_receipts: [
+            { id: "rcpt-part-1", summary: "已新建随记《要点》", undone: false },
+            { id: "rcpt-part-2", summary: "白板新增 2 张卡片", undone: false },
+          ],
+        };
+        await store.getState().resumeInterruptedTask(sPartial.threadId);
+
+        const turnsAfterPartialResume = store.getState().sessions[sPartial.threadId].turns;
+        assert.equal(turnsAfterPartialResume.length, 3, "must have 3 messages: original user + partial receipt + resumed answer");
+        assert.equal(turnsAfterPartialResume[0].id, origUserTurn.id, "must reuse original user turn ID");
+        assert.deepEqual(turnsAfterPartialResume[0].amendments, ["先整理笔记", "补充白板"]);
+        assert.equal(turnsAfterPartialResume[1].id, partialTurn.id, "must preserve original partial receipt turn");
+        assert.equal(turnsAfterPartialResume[1].agentReceipts?.[0]?.id, "rcpt-part-1");
+        assert.equal(turnsAfterPartialResume[2].role, "assistant");
+        assert.equal(turnsAfterPartialResume[2].text, "已续接完成剩余白板卡片。");
+
+        // 2. Legacy persisted session (before partial flag existed) with matching receipt ID on trailing assistant turn also reuses original user turn.
+        const sLegacyPartial = store.getState().createSession(mod.buildAllScope());
+        const legacyUser = mod.makeUserTurn(question);
+        const legacyAssistant = {
+          id: "a-legacy-partial",
+          role: "assistant",
+          text: "已落库部分结果，等待继续。",
+          at: "10:00",
+          agentReceipts: [{ id: "rcpt-legacy-1", summary: "新建笔记", undone: false }],
+        };
+        store.getState().updateSession(sLegacyPartial.threadId, (cur) => ({
+          ...cur,
+          turns: [legacyUser, legacyAssistant],
+        }));
+        resumeCandidatesByThread[sLegacyPartial.threadId] = {
+          request_id: "req-legacy-partial-1",
+          agent_task_id: taskId,
+          thread_id: sLegacyPartial.threadId,
+          question,
+          amendments: [],
+          source_version_ids: null,
+          source_scope_id: null,
+          web_search_enabled: false,
+          reasoning_effort: null,
+          steps: [],
+          receipts: [{ id: "rcpt-legacy-1", summary: "新建笔记", undone: false }],
+        };
+        await store.getState().checkThreadResume(sLegacyPartial.threadId);
+        await store.getState().resumeInterruptedTask(sLegacyPartial.threadId);
+        const legacyTurns = store.getState().sessions[sLegacyPartial.threadId].turns;
+        assert.equal(legacyTurns.length, 3);
+        assert.equal(legacyTurns[0].id, legacyUser.id);
+        assert.equal(legacyTurns[1].id, "a-legacy-partial");
+
+        // 3. Completed previous Q&A with same question (NOT interrupted/partial) must NOT be hijacked — appends new user turn cleanly.
+        const sCompletedPrev = store.getState().createSession(mod.buildAllScope());
+        const oldUser = mod.makeUserTurn(question);
+        const oldCompletedAssistant = mod.makeAssistantTurn(
+          {
+            question,
+            answer: "上一轮已完整回答完毕。",
+            partial: false,
+            sources: [],
+            has_sources: false,
+            trace: [{ type: "done", text: "回答完成", tokens: 1200, model_calls: 1, usage_complete: true }],
+          },
+          sCompletedPrev.threadId,
+        );
+        store.getState().updateSession(sCompletedPrev.threadId, (cur) => ({
+          ...cur,
+          turns: [oldUser, oldCompletedAssistant],
+        }));
+        resumeCandidatesByThread[sCompletedPrev.threadId] = {
+          request_id: "req-new-interrupted-2",
+          agent_task_id: taskId,
+          thread_id: sCompletedPrev.threadId,
+          question,
+          amendments: [],
+          source_version_ids: null,
+          source_scope_id: null,
+          web_search_enabled: false,
+          reasoning_effort: null,
+          steps: [],
+          receipts: [],
+        };
+        await store.getState().checkThreadResume(sCompletedPrev.threadId);
+        await store.getState().resumeInterruptedTask(sCompletedPrev.threadId);
+        const completedPrevTurns = store.getState().sessions[sCompletedPrev.threadId].turns;
+        assert.equal(completedPrevTurns.length, 4, "must NOT reuse an older completed turn that is not an interrupted partial tail");
+        assert.equal(completedPrevTurns[2].role, "user");
+        assert.notEqual(completedPrevTurns[2].id, oldUser.id);
+
+        // 4. Resume conflict (409) clears expired resume button even if stale refresh echoes rejected request_id,
+        //    and MUST NOT append orphan user turn or sync session before askAsync succeeds.
+        const sConflict = store.getState().createSession(mod.buildAllScope());
+        const staleCandidate = {
+          request_id: "req-stale-conflict-9",
+          agent_task_id: taskId,
+          thread_id: sConflict.threadId,
+          question,
+          amendments: ["补充冲突项"],
+          source_version_ids: null,
+          source_scope_id: null,
+          web_search_enabled: false,
+          reasoning_effort: null,
+          steps: [],
+          receipts: [],
+        };
+        resumeCandidatesByThread[sConflict.threadId] = staleCandidate;
+        await store.getState().checkThreadResume(sConflict.threadId);
+        askError = Object.assign(new Error("任务已变化或不可续接，请刷新会话。"), { status: 409 });
+        await store.getState().resumeInterruptedTask(sConflict.threadId);
+
+        assert.equal(store.getState().sessions[sConflict.threadId].turns.length, 0, "409 resume must not leave an orphan user turn");
+        assert.equal(
+          store.getState().resumeByThread[sConflict.threadId].candidate,
+          null,
+          "expired resume candidate & button must be cleared even if refresh echoes rejected request_id",
+        );
+        assert.match(store.getState().resumeByThread[sConflict.threadId].notice, /不可续接|刷新/);
+        assert.equal(store.getState().runtimeByThread[sConflict.threadId].status, "idle");
+        assert.equal(store.getState().runtimeByThread[sConflict.threadId].lastQuestion, "");
+
+        // 5. Same-thread post-run check: partial=true and non-cancelled failure check resume after active clears; user cancel does not.
+        askError = null;
+        let resumeCheckCalls = 0;
+        const origCheck = globalThis.__a6TailApi.askThreadResume;
+        globalThis.__a6TailApi.askThreadResume = async (tid) => {
+          resumeCheckCalls += 1;
+          return origCheck(tid);
+        };
+        const sSameThread = store.getState().createSession(mod.buildAllScope());
+        resumeCandidatesByThread[sSameThread.threadId] = {
+          request_id: "req-partial-in-place",
+          agent_task_id: taskId,
+          thread_id: sSameThread.threadId,
+          question: "长任务中途掉线",
+          amendments: [],
+          source_version_ids: null,
+          source_scope_id: null,
+          web_search_enabled: false,
+          reasoning_effort: null,
+          steps: [],
+          receipts: [{ id: "rcpt-inline-1", summary: "已提交第一项", undone: false }],
+        };
+        nextResult = {
+          question: "长任务中途掉线",
+          answer: "模型未能继续回答。以下是已落库的操作，请到操作记录核对，无需重复执行。",
+          partial: true,
+          sources: [],
+          has_sources: false,
+          agent_receipts: [{ id: "rcpt-inline-1", summary: "已提交第一项", undone: false }],
+        };
+        await store.getState().submitQuestion(sSameThread.threadId, "长任务中途掉线");
+        assert.equal(resumeCheckCalls, 1, "partial=true finish must auto-check resumable candidate in-place");
+        assert.equal(store.getState().resumeByThread[sSameThread.threadId].candidate?.request_id, "req-partial-in-place");
+
+        // Non-user-cancelled error also auto-checks resume so resume CTA replaces misleading retry.
+        const sErr = store.getState().createSession(mod.buildAllScope());
+        resumeCandidatesByThread[sErr.threadId] = {
+          request_id: "req-err-in-place",
+          agent_task_id: taskId,
+          thread_id: sErr.threadId,
+          question: "异常中断任务",
+          amendments: [],
+          source_version_ids: null,
+          source_scope_id: null,
+          web_search_enabled: false,
+          reasoning_effort: null,
+          steps: [],
+          receipts: [],
+        };
+        const origJob = globalThis.__a6TailApi.job;
+        globalThis.__a6TailApi.job = async (jobId) => ({ id: jobId, status: "failed", error: "连接断开" });
+        const checksBeforeErr = resumeCheckCalls;
+        await store.getState().submitQuestion(sErr.threadId, "异常中断任务");
+        assert.equal(resumeCheckCalls, checksBeforeErr + 1, "non-cancelled failure must check resume after active clears");
+        assert.equal(store.getState().resumeByThread[sErr.threadId].candidate?.request_id, "req-err-in-place");
+
+        // User-initiated cancel MUST NOT auto-check resume.
+        const sCancel = store.getState().createSession(mod.buildAllScope());
+        globalThis.__a6TailApi.job = (_jobId, signal) =>
+          new Promise((_, reject) => {
+            signal?.addEventListener("abort", () => reject(new DOMException("已取消", "AbortError")), { once: true });
+          });
+        const checksBeforeCancel = resumeCheckCalls;
+        const cancelRun = store.getState().submitQuestion(sCancel.threadId, "主动取消任务");
+        await new Promise((r) => setTimeout(r, 15));
+        store.getState().cancelQuestion(sCancel.threadId);
+        await cancelRun;
+        assert.equal(resumeCheckCalls, checksBeforeCancel, "user cancel must not check resume");
+        globalThis.__a6TailApi.job = origJob;
+      } finally {
+        delete globalThis.__a6TailApi;
+        delete globalThis.__a6TailReq;
+      }
+    },
+    { fastPoll: true },
+  );
+});

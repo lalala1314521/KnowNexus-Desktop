@@ -38,8 +38,8 @@ class Operations(Arguments):
 WRITE = {"change_workspace", "undo_changes"}
 
 GUIDE = """只执行本轮明确授权的部分，instruction 摘录本轮原话。先看、草稿、禁止修改时只读。先核实前提，条件不符按用户备选要求处理，无备选则停止。用专题和已知定位消歧，仍不唯一再问。
-简单任务直接做。长任务可用 update_plan 随核对结果或遇阻调整，与独立读取同轮发起。计划不授权操作，不必为标完成多调一轮。失败先看原因，勿原样重试或重复已提交操作。
-只查缺失信息，独立读取同轮发起。沿用已知 ID，编辑前读当前对象。本次已读且未变的内容直接用。不涉及资料事实时不必读原文。笔记和原文首页附所属专题 spaces，移出前须已看到归属或按 space_id 查过成员。
+复杂任务可随情况调整计划，与独立读取同轮发起。计划不授权写入，无需为标完成单独调用。回答用标题与所属专题区分对象，不展示内部编号。
+只查缺失信息，编辑前读当前对象。按标题查笔记即附所属专题，可一次消歧、核对归属，无需逐篇重查。已有专题全名时直接用 space_name。非资料事实无需读原文。
 每轮只提交一个写工具，依赖项及同类新建合并到一次 change_workspace。@1 指第1项创建的对象。已有专题复用。追加 old 为空，其他修改 old 必须唯一，不重复追加。
 只需执行时传 finish=true，仍需解释或继续工作则等回执。未提交不得宣称成功，冲突停止。撤销先查 list_operations，仅撤销明确指定组。"""
 
@@ -54,14 +54,15 @@ class Workspace(Library):
         self.last_areas = []
         self.tools.update(_WORKSPACE)
         self.tools.update({
-            "update_plan": (UpdatePlan, "展示或替换简短计划。只写公开目标与调整原因，不含原文、ID、参数或推理。最多一项进行中。"),
-            "read_board": (Board, "读白板。单篇可省版本。titles 精确筛选多个标题，保留重名；next_start 续页。多画布选 graph_id。"),
+            "update_plan": (UpdatePlan, "替换公开计划。简短标题或上版序号(从1起)，前缀 >进行中(限一项) +完成 ~跳过，无前缀待办。如[\">查阅\",\"整理\"]→[\"+1\",\">2\"]。勿含ID或推理。"),
+            "read_board": (Board, "读白板。核对指定卡片时用 titles 一次查齐多个已知标题，保留重名。单篇可省版本，多画布选 graph_id。"),
             "change_workspace": (agent_changes.Changes, "按用户要求原子提交工作区变更。先定位已有对象，禁止猜 ID。"),
             "list_operations": (Operations, "查看本会话最近的操作组、对象和撤销状态。"),
             "undo_changes": (agent_changes.Undo, "撤销已查到的一组操作。instruction 必须引用用户本次撤销指令。"),
         })
         for name in ("find_notes", "find_sources"):
             self.tools[name] = (ScopedMembers, self.tools[name][1])
+        self.tools["find_notes"] = (ScopedMembers, "按标题查笔记。指定 query 时附所属专题，指定专题时仅列其成员。")
 
     def prepare_snapshot(self):
         # Creating a lazy scope can itself commit. Observe data_version only
@@ -156,6 +157,8 @@ class Workspace(Library):
                     seen = self.notes.setdefault(key, {})
                     seen["title"] = fingerprint(row["title"])
                     item["source_id"] = row["source_id"]
+                    if filters.get("query") and not space:
+                        self._observe_spaces(conn, kind, key, item)
                 else:
                     version = item["source_version_id"]
                     row = conn.execute("SELECT source_id,content_hash FROM source_versions WHERE id=?", (version,)).fetchone()

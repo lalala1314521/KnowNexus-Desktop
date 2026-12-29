@@ -13,6 +13,7 @@ from app.services.jobs import JobCancelled, cancel_job, ensure_job_active, get_j
 from app.services.knowledge import clear_ask_thread
 from app.memory import database
 from app.services.agent_runtime import answer_question, LAZY_LIBRARY
+from app.services import agent_runs
 from app.memory.repos.source_scope_repo import (
     ScopeError,
     ask_scope_fingerprint,
@@ -67,6 +68,7 @@ def _raw_ask_request_fingerprint(payload: AskRequest) -> str:
         "question": payload.question,
         "agent_mode": payload.agent_mode,
         "agent_task_id": payload.agent_task_id,
+        "resume_request_id": payload.resume_request_id,
         "amendments": payload.amendments,
         "use_database": payload.use_database,
         "web_search_enabled": payload.web_search_enabled,
@@ -114,28 +116,38 @@ def _mark_ask_request_failed(request_id: str) -> None:
             entry["ready"].set()
 
 
-def _claim_agent_revision(payload: AskRequest, entry: dict) -> None:
-    """Under _ask_request_lock, fence a superseded worker even if client cancel was lost."""
-    if not payload.agent_mode or not payload.thread_id:
-        return
+def _active_agent_requests(thread_id):
+    """Caller holds _ask_request_lock. Include the gap before the job reaches Task.start."""
     for previous in _ask_requests.values():
-        if (previous is entry or previous.get("agent_thread") != payload.thread_id
-                or previous["status"] not in ("starting", "started") or previous["cancelled"]):
+        if (previous.get("agent_thread") != thread_id or previous["cancelled"]
+                or previous["status"] not in ("starting", "started")):
             continue
         if previous["job_id"]:
             job = get_job(previous["job_id"])
             if not job or job["status"] not in ("pending", "running") or job.get("cancel_requested"):
                 continue
+        yield previous
+
+
+def _claim_agent_revision(payload: AskRequest, entry: dict) -> None:
+    """Under _ask_request_lock, fence a superseded worker even if client cancel was lost."""
+    if not payload.agent_mode or not payload.thread_id:
+        return
+    for previous in _active_agent_requests(payload.thread_id):
+        if previous is entry:
+            continue
         revision = previous["revision"]
         if revision >= len(payload.amendments) or previous["raw_fingerprint"] != _raw_ask_request_fingerprint(
-            payload.model_copy(update={"amendments": payload.amendments[:revision]})
+            payload.model_copy(update={"amendments": payload.amendments[:revision],
+                                       "resume_request_id": previous.get("resume_request_id")})
         ):
             raise ApiError("此会话已有执行中的任务，请先停止或调整该任务。", status=409)
         previous.update(cancelled=True, status="cancelled", updated_at=time.monotonic())
         previous["ready"].set()
         if previous["job_id"]:
             cancel_job(previous["job_id"])
-    entry.update(agent_thread=payload.thread_id, revision=len(payload.amendments))
+    entry.update(agent_thread=payload.thread_id, revision=len(payload.amendments),
+                 resume_request_id=payload.resume_request_id)
 
 
 def _publish_ask_job(request_id: str, job_id: str) -> bool:
@@ -293,6 +305,8 @@ def get_ask_scope_members(source_scope_id: str, offset: int = Query(0, ge=0, le=
 
 @router.post("/ask")
 def ask_knowledge(payload: AskRequest):
+    if payload.resume_request_id:
+        raise ApiError("请通过助手异步续接。", status=409)
     ensure_database()
     source_version_ids, source_scope_id, _scope_fingerprint, _scope_metadata = _resolve_request_scope(payload)
     thread_id = payload.thread_id or f"ask-{uuid.uuid4().hex}"
@@ -350,6 +364,19 @@ def ask_knowledge_async(payload: AskRequest):
         if entry["cancelled"]:
             raise ApiError("该问答请求已取消", status=409)
     try:
+        if payload.agent_task_id and payload.thread_id and not payload.resume_request_id:
+            saved = agent_runs.resume_info(payload.thread_id)
+            if (saved and saved["agent_task_id"] == payload.agent_task_id
+                    and len(saved["amendments"]) == len(payload.amendments)):
+                raise ApiError("此任务已有进度，请选择「继续未完成任务」。", status=409)
+        if payload.resume_request_id:
+            saved = agent_runs.resume_info(payload.thread_id)
+            if (not payload.agent_mode or not payload.use_database or payload.focus or not saved
+                    or saved["request_id"] != payload.resume_request_id or request_id == payload.resume_request_id
+                    or any(saved[k] != getattr(payload, k) for k in (
+                        "agent_task_id", "question", "amendments", "source_version_ids", "source_scope_id",
+                        "web_search_enabled", "reasoning_effort"))):
+                raise ApiError("任务已变化或不可续接，请刷新会话。", status=409)
         source_version_ids, source_scope_id, scope_fingerprint, _scope_metadata = _resolve_request_scope(payload)
         execution_identity = {
             "raw_fingerprint": entry["raw_fingerprint"],
@@ -445,6 +472,7 @@ def ask_knowledge_async(payload: AskRequest):
         result = answer_question(
             payload.question,
             agent_mode=payload.agent_mode, amendments=payload.amendments, on_reset=on_reset,
+            **({"resume_request_id": payload.resume_request_id} if payload.resume_request_id else {}),
             **({"agent_task_id": payload.agent_task_id, "request_id": request_id, "storage": storage}
                if payload.agent_task_id and payload.agent_mode else {}),
             use_database=payload.use_database,
@@ -489,6 +517,17 @@ def ask_knowledge_async(payload: AskRequest):
 def cancel_ask_request(request_id: str):
     """按客户端稳定请求标识取消，也登记尚未到达的启动请求。"""
     return ok(_cancel_ask_request(request_id))
+
+
+@router.get("/ask/threads/{thread_id}/resume")
+def get_agent_resume(thread_id: str):
+    ensure_database()
+    saved = agent_runs.resume_info(thread_id)
+    if saved:
+        with _ask_request_lock:
+            if any(_active_agent_requests(thread_id)):
+                return ok(None)
+    return ok(saved)
 
 
 @router.delete("/ask/thread/{thread_id}")

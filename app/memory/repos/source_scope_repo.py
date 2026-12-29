@@ -455,6 +455,10 @@ def clear_ask_thread_scope(thread_id: str) -> bool:
             deleted += conn.execute("DELETE FROM ask_threads WHERE thread_id = ?", (storage_key,)).rowcount
         deleted += conn.execute("DELETE FROM ask_threads WHERE thread_id = ?", (thread_id,)).rowcount
         deleted += conn.execute("DELETE FROM ask_thread_scopes WHERE thread_id = ?", (thread_id,)).rowcount
+        # A cleared thread cannot retain a resumable goal or authorize a later commit.
+        deleted += conn.execute("""UPDATE agent_runs SET checkpoint_json=NULL,
+            state=CASE WHEN state='active' THEN 'cancelled' ELSE state END
+            WHERE thread_id=? AND (checkpoint_json IS NOT NULL OR state='active')""", (thread_id,)).rowcount
         conn.commit()
         return deleted > 0
     except Exception:

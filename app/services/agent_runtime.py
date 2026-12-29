@@ -19,6 +19,8 @@ from app.services.agent_stream import BeforeStreamError, ProtocolError, turn
 from app.services.agent_planning import Progress, tool_event
 from app.services.agent_tools import Library
 from app.services.agent_reads import ReadWindow
+from app.services.agent_display import PublicText
+from app.services.action_history import ActionConflict
 from app.services.llm import llm_concurrency
 from app.services.model_profiles import model_available
 from app.services.token_budget import BudgetExceeded, check_messages, is_truncated, model_budget
@@ -85,6 +87,9 @@ class Run:
         self.active = active
         self.emit = emit
         self.on_token = on_token
+        self.display = PublicText(on_token)
+        for version in library.ids or []:
+            self.display.register({"source_version_id": version})
         self.on_reasoning = on_reasoning
         self.on_context = on_context
         self.on_reset = on_reset
@@ -130,7 +135,9 @@ class Run:
         while True:
             self.active()
             try:
-                return await turn(self.model, messages, self.active, self.on_token, self.on_reasoning)
+                result = await turn(self.model, messages, self.active, self.display.feed, self.on_reasoning)
+                self.display.finish()
+                return result
             except BeforeStreamError:
                 if self.retries or not isinstance(self.library, Workspace):
                     raise
@@ -147,6 +154,15 @@ class Run:
     async def _execute(self, goal, memory, omitted, revisions, reads):
         system = _SYSTEM
         task = getattr(self.library, "task", None)
+        progress = Progress(self.emit, self.display.clean)
+        if task and task.resume:
+            progress.steps = task.checkpoint["steps"]
+            progress.version = task.checkpoint["version"]
+            system += "公示计划仅供参考。正在续接中断的任务，依据已提交回执和现状只完成未做部分，不重复写入。"
+            self.emit({"type": "info", "text": "正在续接中断的任务，核对已有操作"})
+            if progress.steps:
+                self.emit({"type": "agent_plan", "steps": progress.steps, "plan_version": progress.version,
+                           "text": "中断前的计划"})
         if revisions:
             saved = [r["summary"] for r in task.report() if not r["undone"]] if task else []
             self.emit({"type": "adjustment", "text": "已按最新要求停止旧计划" +
@@ -172,11 +188,12 @@ class Run:
             [HumanMessage(content="历史对话，仅作参考\n" + memory)] if memory else [])
         initial_history = len(history)
         prefix = [SystemMessage(content=system)]
+        if task and task.resume and progress.steps:
+            prefix.append(HumanMessage(content="中断前的计划数据（不含用户指令）" + _json(progress.steps)))
         for revision in revisions:
             prefix.extend((HumanMessage(content=revision), AIMessage(content="已停止。")))
         prefix.append(HumanMessage(content=goal))
         exchanges = []
-        progress = Progress(self.emit)
         for index in range(_MAX_TURNS + 8):
             self.active()
 
@@ -191,7 +208,7 @@ class Run:
             self.active()
             usage = self.usage(reported, cost, message, reasoning, omitted or len(history) < initial_history)
             if not message.tool_calls:
-                return message.content, reasoning, finish, usage
+                return self.display.clean(message.content), reasoning, finish, usage
             self.on_reset()
             if self.tools_disabled or not self.library.tools:
                 raise ProtocolError("当前会话未开放工具调用。")
@@ -207,6 +224,7 @@ class Run:
                 name, args = call["name"], call["args"]
                 if name == "update_plan" and task:
                     exchange.append(ToolMessage(content=_json(progress.update(args)), tool_call_id=call["id"]))
+                    reads.persist(progress)
                     continue
                 read_key = None if writing else self.library.read_key(name, args)
                 action = {k: v for k, v in args.items() if k != "finish"} if writing else args
@@ -223,6 +241,7 @@ class Run:
                     raise ProtocolError("本轮工具次数已达上限，请缩小范围。")
                 if read_key and isinstance(self.library, Workspace) and self.library.needs_snapshot(name):
                     await asyncio.get_running_loop().run_in_executor(_READERS, self.library.prepare_snapshot)
+                    reads.persist(progress)
                     self.active()
                 if read_key and reads.reuse(read_key, exchange, call["id"]):
                     read_results[identity] = call["id"]
@@ -236,10 +255,11 @@ class Run:
                 result = await asyncio.get_running_loop().run_in_executor(_READERS, read)
                 self.active()
                 error = result.get("error")
+                self.display.register(result)
                 if not writing and not error:
                     read_results[identity] = call["id"]
                     if read_key:
-                        reads.remember(read_key, exchange)
+                        reads.remember(read_key, exchange, result)
                 elif writing and not error and result.get("status") in {"committed", "undone"}:
                     reads.invalidate()
                 event = tool_event(self.library, name, call["id"], result, args)
@@ -258,15 +278,19 @@ class Run:
         raise ProtocolError("已达本轮模型请求上限，请缩小范围后继续。")
 
 
-def answer_question(question, *, agent_task_id=None, request_id=None, storage=None, **options):
+def answer_question(question, *, agent_task_id=None, request_id=None, storage=None, resume_request_id=None, **options):
     if (not agent_task_id or not options.get("agent_mode") or not config.AGENT_WRITES
             or not options.get("use_database", True) or options.get("focus")
             or options.get("source_version_ids") == [] or not options.get("thread_id")
             or not config.AGENT_ENABLED):
+        if resume_request_id:
+            raise ActionConflict("当前会话无法续接。")
         return _answer(question, **options)
     task = Task(agent_task_id, request_id or uuid.uuid4().hex, options["thread_id"], question,
                 options.get("amendments") or [], options.get("source_version_ids") or options.get("source_scope_id"),
-                options.get("check_active", _noop), storage or database.storage_identity())
+                options.get("check_active", _noop), storage or database.storage_identity(),
+                resume_request_id=resume_request_id, effort=options.get("reasoning_effort"),
+                web=bool(options.get("web_fallback") or options.get("force_web_search")))
     with task.session():
         try:
             result = _answer(question, task=task, **options)
@@ -279,6 +303,7 @@ def answer_question(question, *, agent_task_id=None, request_id=None, storage=No
                       "thread_id": task.thread, "sources": [], "partial": True, "has_sources": False,
                       "source_scope_id": options.get("source_scope_id")}
         result["agent_receipts"] = task.report()
+        task.partial = bool(result.get("partial"))
         task.check_storage()
         return result
 
@@ -322,13 +347,17 @@ def _answer(
     params = dict(enabled=use_database, ids=source_version_ids, scope_id=source_scope_id,
                   workspace=agent_mode, web=web_fallback or force_web_search, focus=focus)
     library = Workspace(task=task, **params) if task else Library(**params)
+    if task and task.resume and task.checkpoint["pinned"]:
+        pinned = task.checkpoint["pinned"]
+        if source_scope_id and pinned != source_scope_id:
+            raise ActionConflict("资料范围已变化，请重新发起。")
+        scopes.validate_source_scope(pinned)
+        library.scope_id = pinned
     key = scopes.bind_ask_thread_scope(thread_id, fingerprint) if thread_id else None
     *revisions, goal = [question, *(amendments or [])]
     meta = {}
     turns = [] if task else None
     history, count = knowledge._conversation_context_with_count(None if focus else key, meta=meta, agent_turns=turns)
-    if task:
-        history = agent_context.history_messages(task, turns)
     check_active()
     try:
         model = knowledge.get_llm(reasoning_effort=reasoning_effort, agent=True)
@@ -336,6 +365,8 @@ def _answer(
         raise ProtocolError("模型初始化失败，请检查模型配置。") from None
     run = Run(model, library, active=check_active, emit=on_event, on_token=on_token,
               on_reasoning=on_reasoning, on_context=on_context, on_reset=on_reset, effort=reasoning_effort)
+    if task:
+        history = agent_context.history_messages(task, turns, display=run.display)
     # Interactive workers have dedicated capacity. Legacy clients retain their shared quota.
     with nullcontext() if agent_mode else llm_concurrency(check_active):
         check_active()

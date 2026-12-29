@@ -898,6 +898,23 @@ export type AgentReceipt = {
   undone: boolean;
 };
 
+export type AskResumeCandidate = {
+  request_id: string;
+  agent_task_id: string;
+  thread_id: string;
+  question: string;
+  amendments: string[];
+  source_version_ids: string[] | null;
+  source_scope_id: string | null;
+  web_search_enabled: boolean;
+  reasoning_effort: AskReasoningEffort | string | null;
+  steps: Array<{
+    title: string;
+    status: "pending" | "in_progress" | "completed" | "skipped";
+  }>;
+  receipts: AgentReceipt[];
+};
+
 export type AskResult = {
   finish_reason?: string | null;
   partial?: boolean;

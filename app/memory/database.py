@@ -184,6 +184,7 @@ def init_db(database_path: str | Path | None = None) -> None:
             _ensure_column(conn, "source_documents", "deleted_at", "TIMESTAMP")
             _ensure_source_revisions(conn)
             _ensure_column(conn, "standalone_notes", "deleted_at", "TIMESTAMP")
+            _ensure_column(conn, "agent_runs", "checkpoint_json", "TEXT")
             _ensure_column(conn, "source_annotations", "deleted_at", "TIMESTAMP")
             _ensure_column(conn, "source_annotations", "page", "INTEGER")
             _ensure_column(conn, "source_annotations", "rects_json", "TEXT")

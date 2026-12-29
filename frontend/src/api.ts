@@ -1,4 +1,4 @@
-import type { Achievement, AppUpdateCheckResult, AskFocus, AskReasoningEffort, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelatedSourceItem, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
+import type { Achievement, AppUpdateCheckResult, AskFocus, AskReasoningEffort, AskResult, AskResumeCandidate, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelatedSourceItem, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
 
 import type {
   GalaxyMergePair, GalaxyMergePreview, GalaxyMergeRecord, GalaxyReviewLink, GalaxyReviewStatus,
@@ -367,11 +367,19 @@ export type AskAsyncOptions = {
   agentMode?: boolean;
   amendments?: ReadonlyArray<string>;
   agentTaskId?: string;
+  resumeRequestId?: string;
 };
 
 function sanitizeAgentTaskId(agentTaskId?: string): string | undefined {
   if (!isAsciiUuid(agentTaskId)) return undefined;
   return agentTaskId.trim();
+}
+
+function sanitizeResumeRequestId(resumeRequestId?: string): string | undefined {
+  if (typeof resumeRequestId !== "string") return undefined;
+  const trimmed = resumeRequestId.trim();
+  if (!trimmed || trimmed.length > 80 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) return undefined;
+  return trimmed;
 }
 
 function sanitizeAskAsyncAmendments(amendments?: ReadonlyArray<string>): string[] | undefined {
@@ -772,6 +780,11 @@ export const api = {
     ),
   ask: (question: string, useDatabase = true, webSearchEnabled = false, sourceVersionIds?: string[], sourceScopeId?: string, reasoningEffort?: AskReasoningEffort, focus?: AskFocus) =>
     request<AskResult>("/ask", { method: "POST", body: JSON.stringify({ question, focus, use_database: useDatabase, web_search_enabled: webSearchEnabled, ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}), ...(sourceScopeId ? { source_scope_id: sourceScopeId } : sourceVersionIds !== undefined ? { source_version_ids: sourceVersionIds } : {}) }) }),
+  askThreadResume: (threadId: string, signal?: AbortSignal) =>
+    request<AskResumeCandidate | null>(
+      `/ask/threads/${encodeURIComponent(threadId)}/resume`,
+      { cache: "no-store", signal },
+    ),
   askAsync: (
     question: string,
     useDatabase = true,
@@ -788,6 +801,8 @@ export const api = {
     const cleanAmendments = sanitizeAskAsyncAmendments(options?.amendments);
     const cleanAgentTaskId =
       options?.agentMode === true ? sanitizeAgentTaskId(options?.agentTaskId) : undefined;
+    const cleanResumeRequestId =
+      options?.agentMode === true ? sanitizeResumeRequestId(options?.resumeRequestId) : undefined;
     return request<{ id: string; request_id: string }>("/ask/async", {
       method: "POST",
       body: JSON.stringify({
@@ -805,6 +820,7 @@ export const api = {
             : {}),
         ...(typeof options?.agentMode === "boolean" ? { agent_mode: options.agentMode } : {}),
         ...(cleanAgentTaskId ? { agent_task_id: cleanAgentTaskId } : {}),
+        ...(cleanResumeRequestId ? { resume_request_id: cleanResumeRequestId } : {}),
         ...(cleanAmendments !== undefined ? { amendments: cleanAmendments } : {}),
       }),
       signal,

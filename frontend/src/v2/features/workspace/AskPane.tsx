@@ -56,6 +56,7 @@ import {
   REASONING_EFFORT_OPTIONS,
 } from "../../lib/askTelemetry";
 import { AgentTraceAccordion } from "./AgentTraceAccordion";
+import { AskResumeBanner } from "./AskResumeBanner";
 import { cn } from "../../lib/cn";
 import {
   CitationChipWithPreview,
@@ -67,7 +68,7 @@ import {
   computeAutoTextareaHeight,
   resolveComposerMaxHeight,
 } from "../../lib/contentWidthUtils";
-import { copyPlainText } from "../../lib/desktopBridge";
+import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
 import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cleanDisplayTitle, cleanPlainSummary, sourceTypeTint } from "../../lib/format";
 import { scrollIntoViewSafe } from "../../lib/motion";
@@ -83,6 +84,7 @@ import { CARD_COLOR_PALETTE, useBoardStore } from "../../stores/boardStore";
 import {
   buildAllScope,
   buildSourceScope,
+  IDLE_ASK_RESUME,
   IDLE_ASK_RUNTIME,
   sessionDisplayTitle,
   sortAskSessions,
@@ -616,6 +618,13 @@ export function AskPane({
   const runtime = useAskSessionStore(
     (s) => s.runtimeByThread[session.threadId] ?? IDLE_ASK_RUNTIME,
   );
+  const resumeState = useAskSessionStore(
+    (s) => s.resumeByThread[session.threadId] ?? IDLE_ASK_RESUME,
+  );
+  const checkThreadResume = useAskSessionStore((s) => s.checkThreadResume);
+  const resumeInterruptedTask = useAskSessionStore((s) => s.resumeInterruptedTask);
+  const dismissResumeCandidate = useAskSessionStore((s) => s.dismissResumeCandidate);
+  const clearResumeNotice = useAskSessionStore((s) => s.clearResumeNotice);
   const updateSession = useAskSessionStore((s) => s.updateSession);
   const renameSession = useAskSessionStore((s) => s.renameSession);
   const togglePinSession = useAskSessionStore((s) => s.togglePinSession);
@@ -1074,6 +1083,32 @@ export function AskPane({
       storeAmendQuestion,
     ],
   );
+
+  useEffect(() => {
+    const threadId = session.threadId;
+    void checkThreadResume(threadId, { clearDismissed: true });
+    if (typeof desktopBridge.window?.onStateSync !== "function") return;
+    return desktopBridge.window.onStateSync((ev) => {
+      if (ev.domain !== "ask" && ev.domain !== "all") return;
+      if (ev.entityId && ev.entityId !== threadId) return;
+      void checkThreadResume(threadId);
+    });
+  }, [session.threadId, checkThreadResume]);
+
+  const visibleResumeCandidate =
+    !isRunning &&
+    resumeState.candidate &&
+    resumeState.dismissedRequestId !== resumeState.candidate.request_id
+      ? resumeState.candidate
+      : null;
+
+  const handleResumeInterruptedTask = useCallback(() => {
+    if (isRunning || !visibleResumeCandidate) return;
+    shouldAutoScrollRef.current = true;
+    setEditingTurnId(null);
+    setEditingTurnDraft("");
+    void resumeInterruptedTask(session.threadId, visibleResumeCandidate);
+  }, [isRunning, visibleResumeCandidate, resumeInterruptedTask, session.threadId]);
 
   const handleCancel = () => {
     storeCancelQuestion(session.threadId);
@@ -1959,7 +1994,7 @@ export function AskPane({
                   <AlertCircle className="h-4 w-4 shrink-0" />
                   <span>{runStatus === "cancelled" ? "已取消本次提问。" : runError}</span>
                 </div>
-                {runtime.lastQuestion ? (
+                {runtime.lastQuestion && !visibleResumeCandidate ? (
                   <Button
                     size="sm"
                     variant="outline"
@@ -1970,6 +2005,18 @@ export function AskPane({
                   </Button>
                 ) : null}
               </div>
+            ) : null}
+
+            {!isRunning && (visibleResumeCandidate || resumeState.notice) ? (
+              <AskResumeBanner
+                candidate={visibleResumeCandidate}
+                notice={resumeState.notice}
+                disabled={isRunning || resumeState.status === "loading"}
+                onResume={handleResumeInterruptedTask}
+                onDismiss={() => dismissResumeCandidate(session.threadId)}
+                onDismissNotice={() => clearResumeNotice(session.threadId)}
+                onOpenActionHistory={handleOpenActionHistory}
+              />
             ) : null}
 
             <div ref={scrollEndRef} />

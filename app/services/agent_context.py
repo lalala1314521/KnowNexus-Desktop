@@ -133,7 +133,7 @@ def _receipts(task, records):
         return result
 
 
-def history_messages(task, turns):
+def history_messages(task, turns, *, display=None):
     """Attach recent handles to the turn they came from, never to the current instruction."""
     window_start = max(0, len(turns) - _HISTORY_TURN_LIMIT)
     recent_records = [turn.get("agent", {}) for turn in turns[window_start:]]
@@ -176,6 +176,8 @@ def history_messages(task, turns):
     for i, turn in enumerate(turns):
         content = f"历史对话，仅作参考\n问：{turn['question']}\n答：{turn['answer']}"
         if refs := turn_refs.get(i):
+            if display is not None:
+                display.register(refs)
             content += "\n历史定位（编辑前重读）" + json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
         messages.append(HumanMessage(content=content))
     return messages

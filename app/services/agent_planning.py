@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, model_validator
 
 from app.services.agent_stream import ProtocolError
 from app.services.agent_tools import Arguments
@@ -20,9 +20,10 @@ class UpdatePlan(Arguments):
 
     @classmethod
     def tool_schema(cls):
-        schema = cls.model_json_schema()
-        schema["properties"]["steps"]["items"] = schema.pop("$defs")["Step"]
-        return schema
+        return {"type": "object", "required": ["steps"], "additionalProperties": False,
+                "properties": {"steps": {"type": "array", "minItems": 1, "maxItems": 8,
+                                         "items": {"type": "string", "maxLength": 49}},
+                               "reason": {"type": "string", "maxLength": 96}}}
 
     @model_validator(mode="after")
     def check_steps(self):
@@ -76,14 +77,27 @@ def tool_event(library, name, call_id, result, args):
 
 class Progress:
     """Bound retries and extensions independently of model-declared completion."""
-    def __init__(self, emit):
+    def __init__(self, emit, public_text=str):
         self.emit = emit
+        self.public_text = public_text
         self.steps = []
         self.version = 0
         self.updates = 0
         self.observed = set()
         self.attempts = {}
         self.failed = set()
+
+    def expand(self, raw):
+        if not isinstance(raw, str):
+            return raw  # A5 structured clients
+        prefix = raw[:1]
+        status = {">": "in_progress", "+": "completed", "~": "skipped"}.get(prefix)
+        title = (raw[1:] if status else raw).strip()
+        if title.isdecimal():
+            if len(title) != 1 or title not in "12345678" or int(title) > len(self.steps):
+                raise ValueError("未知步骤")
+            title = self.steps[int(title) - 1]["title"]
+        return {"title": title, "status": status or "pending"}
 
     def update(self, args):
         self.updates += 1
@@ -92,8 +106,14 @@ class Progress:
         if self.updates > 8:
             return self.feedback("计划更新已达上限，请使用当前结果继续或说明阻碍。")
         try:
+            if isinstance(args.get("steps"), list):
+                args = dict(args, steps=[self.expand(s) for s in args["steps"]])
             plan = UpdatePlan.model_validate(args)
-        except ValidationError:
+            plan = UpdatePlan.model_validate({
+                "steps": [dict(title=self.public_text(s.title), status=s.status) for s in plan.steps],
+                "reason": self.public_text(plan.reason),
+            })
+        except ValueError:
             return self.feedback("计划未更新。请提供 1 至 8 个不重名的简短步骤，最多一项进行中。")
         steps = [s.model_dump() for s in plan.steps]
         if steps != self.steps:

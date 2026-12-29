@@ -6,6 +6,7 @@ import type {
   AskFocus,
   AskReasoningEffort,
   AskResult,
+  AskResumeCandidate,
   AskTraceStep,
   JobSnapshot,
   SourceSummary,
@@ -72,6 +73,7 @@ export type V2AskTurn = {
   reasoningEffort?: AskReasoningEffort;
   contextUsage?: AskContextUsage | null;
   elapsedMs?: number;
+  partial?: boolean;
   agentReceipts?: V2AgentReceipt[];
 };
 
@@ -133,6 +135,20 @@ export const IDLE_ASK_RUNTIME: V2AskRuntime = {
   startedAt: null,
 };
 
+export type V2AskResumeState = {
+  status: "idle" | "loading" | "ready" | "error";
+  candidate: AskResumeCandidate | null;
+  notice: string;
+  dismissedRequestId: string | null;
+};
+
+export const IDLE_ASK_RESUME: V2AskResumeState = {
+  status: "idle",
+  candidate: null,
+  notice: "",
+  dismissedRequestId: null,
+};
+
 const STORE_KEY = "nexus-v2-ask-sessions";
 const LEGACY_KEY = "nexus-ask-sessions-v1";
 const LAST_ACTIVE_THREAD_KEY = "nexus-v2-ask-active-thread";
@@ -178,6 +194,92 @@ export function sanitizeAgentReceipts(raw: unknown): V2AgentReceipt[] {
     });
   }
   return Array.from(byId.values());
+}
+
+const VALID_RESUME_STEP_STATUSES = new Set(["pending", "in_progress", "completed", "skipped"]);
+
+export function sanitizeAskResumeCandidate(
+  raw: unknown,
+  expectedThreadId?: string,
+): AskResumeCandidate | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const requestId = typeof rec.request_id === "string" ? rec.request_id.trim() : "";
+  const agentTaskId = typeof rec.agent_task_id === "string" ? rec.agent_task_id.trim() : "";
+  const threadId = typeof rec.thread_id === "string" ? rec.thread_id.trim() : "";
+  const question = typeof rec.question === "string" && rec.question.trim().length > 0 ? rec.question : "";
+  if (!requestId || !agentTaskId || !threadId || !question) return null;
+  if (expectedThreadId && threadId !== expectedThreadId) return null;
+
+  const sourceVersionIds = Array.isArray(rec.source_version_ids)
+    ? rec.source_version_ids
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter((v) => v.length > 0)
+    : null;
+  const sourceScopeId =
+    typeof rec.source_scope_id === "string" && rec.source_scope_id.trim().length > 0
+      ? rec.source_scope_id.trim()
+      : null;
+  const rawEffort = typeof rec.reasoning_effort === "string" ? rec.reasoning_effort.trim() : "";
+  const reasoningEffort: AskReasoningEffort | null =
+    rawEffort === "off" || rawEffort === "low" || rawEffort === "medium" || rawEffort === "high"
+      ? rawEffort
+      : null;
+  const steps: AskResumeCandidate["steps"] = [];
+  if (Array.isArray(rec.steps)) {
+    for (const item of rec.steps) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const s = item as Record<string, unknown>;
+      const title = typeof s.title === "string" ? s.title.trim() : "";
+      if (!title) continue;
+      const rawStatus = typeof s.status === "string" ? s.status.trim() : "";
+      const status = VALID_RESUME_STEP_STATUSES.has(rawStatus)
+        ? (rawStatus as AskResumeCandidate["steps"][number]["status"])
+        : "pending";
+      steps.push({ title, status });
+    }
+  }
+
+  return {
+    request_id: requestId,
+    agent_task_id: agentTaskId,
+    thread_id: threadId,
+    question,
+    amendments: normalizeAskAmendments(rec.amendments),
+    source_version_ids: sourceVersionIds,
+    source_scope_id: sourceScopeId,
+    web_search_enabled: Boolean(rec.web_search_enabled),
+    reasoning_effort: reasoningEffort,
+    steps,
+    receipts: sanitizeAgentReceipts(rec.receipts),
+  };
+}
+
+function readHttpStatus(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const status = (err as { status?: unknown }).status;
+  return typeof status === "number" && Number.isFinite(status) ? status : null;
+}
+
+function isResumeConflictMessage(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : "";
+  return /不可续接|已被接续|已过期|请刷新会话/.test(msg);
+}
+
+function formatResumeExpiredNotice(err: unknown, status: number): string {
+  const raw = err instanceof Error ? err.message.trim() : "";
+  const hasChinese = /[\u4e00-\u9fff]/.test(raw);
+  const hasIdLike =
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(raw) ||
+    /\b(?:req|request|task|thread|scope|rcpt|receipt|call)[_-][a-zA-Z0-9_-]{3,}\b/i.test(raw);
+  if (hasChinese && !hasIdLike && raw.length <= 120) {
+    const base = raw.replace(/[。！!]+$/, "");
+    return base.includes("刷新") ? `${base}。` : `${base}，已刷新最新状态。`;
+  }
+  if (status === 404 || status === 410) {
+    return "该未完成任务已过期或失效，无法续接，已刷新最新状态。";
+  }
+  return "该未完成任务已失效、已完成或正在其他窗口继续，已刷新最新状态。";
 }
 
 function describePendingFlushFailure(failed: ReadonlyArray<string>): string {
@@ -260,6 +362,9 @@ export function sanitizeAskTurns(rawTurns: unknown): V2AskTurn[] {
       clean.role === "assistant" ? sanitizeAgentReceipts(clean.agentReceipts) : [];
     const normalized: V2AskTurn = { ...clean };
     delete normalized.agentReceipts;
+    if (clean.role !== "assistant" || normalized.partial !== true) {
+      delete normalized.partial;
+    }
     if (receipts.length > 0) {
       normalized.agentReceipts = receipts;
     }
@@ -339,6 +444,11 @@ type ActiveAskRun = {
   focusLabel?: string;
   userTurnId?: string;
   scopeSnapshot: V2AskScope;
+  explicitRequestScope?: { sourceScopeId?: string; sourceVersionIds?: string[] };
+  webSearchEnabledOverride?: boolean;
+  reasoningEffortOverride?: AskReasoningEffort | null;
+  resumeRequestId?: string;
+  resumeCandidate?: AskResumeCandidate;
   userCancelled: boolean;
   superseded: boolean;
   timedOut: boolean;
@@ -349,6 +459,19 @@ const inFlightSyncThreads = new Set<string>();
 const inFlightSyncPromises = new Map<string, Promise<void>>();
 const failedSyncThreads = new Set<string>();
 const activeRunControllers = new Map<string, ActiveAskRun>();
+const resumeCheckControllers = new Map<string, AbortController>();
+const resumeCheckSeqByThread = new Map<string, number>();
+
+function invalidateResumeCheck(threadId: string): number {
+  const nextSeq = (resumeCheckSeqByThread.get(threadId) ?? 0) + 1;
+  resumeCheckSeqByThread.set(threadId, nextSeq);
+  const existing = resumeCheckControllers.get(threadId);
+  if (existing) {
+    resumeCheckControllers.delete(threadId);
+    existing.abort();
+  }
+  return nextSeq;
+}
 
 async function syncAskSessionNow(threadId: string, options?: { rethrow?: boolean }): Promise<void> {
   const rethrow = options?.rethrow === true;
@@ -624,13 +747,64 @@ export function makeAssistantTurn(
     reasoningEffort,
     contextUsage,
     elapsedMs: extras?.elapsedMs,
+    ...(result.partial ? { partial: true } : {}),
     ...(agentReceipts.length > 0 ? { agentReceipts } : {}),
   };
+}
+
+function isInterruptedPartialAssistantTurn(
+  turn: V2AskTurn | undefined,
+  candidateReceiptIds: ReadonlySet<string>,
+): boolean {
+  if (!turn || turn.role !== "assistant") return false;
+  if (turn.partial === true) return true;
+  if (
+    candidateReceiptIds.size > 0 &&
+    Array.isArray(turn.agentReceipts) &&
+    turn.agentReceipts.some((r) => candidateReceiptIds.has(r.id))
+  ) {
+    return true;
+  }
+  if (turn.text.startsWith("模型未能继续回答。")) return true;
+  if (
+    Array.isArray(turn.trace) &&
+    turn.trace.some(
+      (step) =>
+        typeof step?.type === "string" &&
+        step.type.trim().toLowerCase() === "done" &&
+        typeof step.text === "string" &&
+        step.text.includes("截断"),
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function findReusableInterruptedUserTurn(
+  turns: ReadonlyArray<V2AskTurn>,
+  candidate: AskResumeCandidate,
+): V2AskTurn | null {
+  const targetQuestion = candidate.question.trim();
+  if (!targetQuestion || turns.length === 0) return null;
+  const candidateReceiptIds = new Set(
+    candidate.receipts.map((r) => r.id).filter((id) => id.length > 0),
+  );
+  let idx = turns.length - 1;
+  while (idx >= 0 && isInterruptedPartialAssistantTurn(turns[idx], candidateReceiptIds)) {
+    idx -= 1;
+  }
+  const tailUser = idx >= 0 ? turns[idx] : undefined;
+  if (tailUser?.role === "user" && tailUser.text.trim() === targetQuestion) {
+    return tailUser;
+  }
+  return null;
 }
 
 type AskStoreState = {
   sessions: Record<string, V2AskSession>;
   runtimeByThread: Record<string, V2AskRuntime>;
+  resumeByThread: Record<string, V2AskResumeState>;
   pendingReceiptSyncs: Record<string, PendingReceiptSync>;
   lastActiveThreadId: string | null;
   setLastActiveThreadId: (threadId: string | null) => void;
@@ -647,6 +821,16 @@ type AskStoreState = {
     threadId: string,
     operations: ReadonlyArray<{ id: string; undone_at: number | null }>,
   ) => void;
+  checkThreadResume: (
+    threadId: string,
+    options?: { preserveNotice?: boolean; clearDismissed?: boolean; rejectedRequestId?: string },
+  ) => Promise<AskResumeCandidate | null>;
+  resumeInterruptedTask: (
+    threadId: string,
+    explicitCandidate?: AskResumeCandidate,
+  ) => Promise<boolean>;
+  dismissResumeCandidate: (threadId: string) => void;
+  clearResumeNotice: (threadId: string) => void;
   submitQuestion: (
     threadId: string,
     rawQuestion: string,
@@ -674,6 +858,22 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       return {
         runtimeByThread: {
           ...state.runtimeByThread,
+          [threadId]: updater(cur),
+        },
+      };
+    });
+  };
+
+  const setThreadResume = (
+    threadId: string,
+    updater: (cur: V2AskResumeState) => V2AskResumeState,
+  ) => {
+    set((state) => {
+      if (!state.sessions[threadId]) return state;
+      const cur = state.resumeByThread[threadId] ?? IDLE_ASK_RESUME;
+      return {
+        resumeByThread: {
+          ...state.resumeByThread,
           [threadId]: updater(cur),
         },
       };
@@ -758,6 +958,8 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
     };
     let deadline = window.setTimeout(expire, ASK_TIMEOUT_MS);
     let extended = false;
+    let askAsyncSubmitted = false;
+    let shouldCheckResume = false;
 
     try {
       if (!isCurrentRun(threadId, runRecord)) return;
@@ -785,15 +987,25 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       const latestSession = get().sessions[threadId];
       if (!latestSession) return;
 
-      const { sourceScopeId, sourceVersionIds } = resolveAskRequestScope(scopeSnapshot);
-      const reasoningEffort = latestSession.reasoningEffort;
+      const { sourceScopeId, sourceVersionIds } =
+        runRecord.explicitRequestScope !== undefined
+          ? runRecord.explicitRequestScope
+          : resolveAskRequestScope(scopeSnapshot);
+      const webSearchEnabled =
+        runRecord.webSearchEnabledOverride !== undefined
+          ? runRecord.webSearchEnabledOverride
+          : latestSession.webEnabled;
+      const reasoningEffort =
+        runRecord.reasoningEffortOverride !== undefined
+          ? (runRecord.reasoningEffortOverride ?? undefined)
+          : latestSession.reasoningEffort;
 
       const started = await api.askAsync(
         question,
         true,
         controller.signal,
         threadId,
-        latestSession.webEnabled,
+        webSearchEnabled,
         sourceVersionIds,
         requestId,
         sourceScopeId,
@@ -803,13 +1015,59 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
           agentMode: true,
           agentTaskId,
           amendments,
+          ...(runRecord.resumeRequestId ? { resumeRequestId: runRecord.resumeRequestId } : {}),
         },
       );
-
+      askAsyncSubmitted = true;
       if (!isCurrentRun(threadId, runRecord)) return;
       if (controller.signal.aborted) {
+        if (!runRecord.userCancelled && !runRecord.superseded) shouldCheckResume = true;
         handleAbortedRun(threadId, runRecord);
         return;
+      }
+      if (runRecord.resumeCandidate) {
+        const currentSession = get().sessions[threadId];
+        if (currentSession) {
+          const reusable = findReusableInterruptedUserTurn(
+            currentSession.turns,
+            runRecord.resumeCandidate,
+          );
+          if (reusable) {
+            runRecord.userTurnId = reusable.id;
+            const prevAmendments = reusable.amendments ?? [];
+            const amendmentsChanged =
+              amendments.length !== prevAmendments.length ||
+              amendments.some((item, idx) => item !== prevAmendments[idx]);
+            if (amendmentsChanged) {
+              get().updateSession(threadId, (cur) => ({
+                ...cur,
+                turns: cur.turns.map((turn) => {
+                  if (turn.id !== reusable.id) return turn;
+                  const nextTurn: V2AskTurn = { ...turn };
+                  delete nextTurn.amendments;
+                  if (amendments.length > 0) nextTurn.amendments = [...amendments];
+                  return nextTurn;
+                }),
+                updatedAt: new Date().toISOString(),
+              }));
+            }
+          } else {
+            const userTurn = makeUserTurn(runRecord.resumeCandidate.question, undefined, amendments);
+            runRecord.userTurnId = userTurn.id;
+            get().updateSession(threadId, (cur) => ({
+              ...cur,
+              turns: [...cur.turns, userTurn],
+              updatedAt: new Date().toISOString(),
+            }));
+          }
+          setCurrentRunRuntime(threadId, runRecord, (cur) => ({
+            ...cur,
+            lastUserTurnId: runRecord.userTurnId,
+          }));
+        }
+      }
+      if (runRecord.resumeRequestId) {
+        desktopBridge.window.emitStateSync("ask", threadId);
       }
 
       let finalResult: AskResult | null = null;
@@ -882,6 +1140,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
 
       if (!isCurrentRun(threadId, runRecord)) return;
       if (controller.signal.aborted) {
+        if (!runRecord.userCancelled && !runRecord.superseded) shouldCheckResume = true;
         handleAbortedRun(threadId, runRecord);
         return;
       }
@@ -924,12 +1183,59 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
           },
         }));
       }
+      if (finalResult.partial === true) {
+        shouldCheckResume = true;
+      }
       setCurrentRunRuntime(threadId, runRecord, () => IDLE_ASK_RUNTIME);
     } catch (err) {
       if (!isCurrentRun(threadId, runRecord)) return;
       if (controller.signal.aborted) {
+        if (!runRecord.userCancelled && !runRecord.superseded) shouldCheckResume = true;
         handleAbortedRun(threadId, runRecord);
       } else {
+        const httpStatus = readHttpStatus(err);
+        const isExpiredOrConflict =
+          Boolean(runRecord.resumeRequestId) &&
+          ((!askAsyncSubmitted && (httpStatus === 409 || httpStatus === 404 || httpStatus === 410)) ||
+            (askAsyncSubmitted && isResumeConflictMessage(err)));
+        if (isExpiredOrConflict) {
+          const notice = formatResumeExpiredNotice(err, httpStatus ?? 409);
+          setCurrentRunRuntime(threadId, runRecord, () => IDLE_ASK_RUNTIME);
+          if (activeRunControllers.get(threadId) === runRecord) {
+            activeRunControllers.delete(threadId);
+          }
+          setThreadResume(threadId, () => ({
+            status: "idle",
+            candidate: null,
+            notice,
+            dismissedRequestId: null,
+          }));
+          await get().checkThreadResume(threadId, {
+            preserveNotice: true,
+            clearDismissed: true,
+            rejectedRequestId: runRecord.resumeRequestId,
+          });
+          return;
+        }
+        if (runRecord.resumeCandidate && !askAsyncSubmitted) {
+          const restored = runRecord.resumeCandidate;
+          setThreadResume(threadId, () => ({
+            status: "ready",
+            candidate: restored,
+            notice: "",
+            dismissedRequestId: null,
+          }));
+          setCurrentRunRuntime(threadId, runRecord, () => ({
+            ...buildTerminalRuntime(
+              "error",
+              runRecord,
+              errorMessage(err, "问答请求失败，请检查模型配置或后端连接"),
+            ),
+            lastQuestion: "",
+          }));
+          return;
+        }
+        shouldCheckResume = true;
         setCurrentRunRuntime(threadId, runRecord, () =>
           buildTerminalRuntime(
             "error",
@@ -940,8 +1246,17 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       }
     } finally {
       window.clearTimeout(deadline);
-      if (activeRunControllers.get(threadId) === runRecord) {
+      const wasActive = activeRunControllers.get(threadId) === runRecord;
+      if (wasActive) {
         activeRunControllers.delete(threadId);
+      }
+      if (
+        wasActive &&
+        shouldCheckResume &&
+        !runRecord.superseded &&
+        !runRecord.userCancelled
+      ) {
+        await get().checkThreadResume(threadId, { clearDismissed: true });
       }
     }
   };
@@ -949,6 +1264,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
   return {
     sessions: readStoredSessions(),
     runtimeByThread: {},
+    resumeByThread: {},
     pendingReceiptSyncs: {},
     lastActiveThreadId: readLastActiveThreadId(),
 
@@ -1045,6 +1361,9 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       delete next[threadId];
       const nextRuntime = { ...get().runtimeByThread };
       delete nextRuntime[threadId];
+      invalidateResumeCheck(threadId);
+      const nextResume = { ...get().resumeByThread };
+      delete nextResume[threadId];
       const nextPendingReceiptSyncs: Record<string, PendingReceiptSync> = {};
       for (const [turnId, entry] of Object.entries(get().pendingReceiptSyncs)) {
         if (entry.threadId !== threadId) nextPendingReceiptSyncs[turnId] = entry;
@@ -1057,6 +1376,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       set({
         sessions: next,
         runtimeByThread: nextRuntime,
+        resumeByThread: nextResume,
         pendingReceiptSyncs: nextPendingReceiptSyncs,
         lastActiveThreadId: nextLastActive,
       });
@@ -1133,9 +1453,207 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       for (const [threadId, rt] of Object.entries(runtimeByThread)) {
         if (merged[threadId]) nextRuntime[threadId] = rt;
       }
+      const nextResume: Record<string, V2AskResumeState> = {};
+      for (const [threadId, rs] of Object.entries(get().resumeByThread)) {
+        if (merged[threadId]) nextResume[threadId] = rs;
+        else invalidateResumeCheck(threadId);
+      }
 
       persistSessions(merged);
-      set({ sessions: merged, runtimeByThread: nextRuntime });
+      set({ sessions: merged, runtimeByThread: nextRuntime, resumeByThread: nextResume });
+    },
+
+    checkThreadResume: async (threadId, options) => {
+      if (!threadId || !get().sessions[threadId]) return null;
+      if (typeof api.askThreadResume !== "function") return null;
+      const rt = get().runtimeByThread[threadId];
+      if (
+        activeRunControllers.has(threadId) ||
+        rt?.status === "running" ||
+        rt?.status === "cancelling"
+      ) {
+        invalidateResumeCheck(threadId);
+        setThreadResume(threadId, (cur) => ({
+          ...cur,
+          status: "idle",
+          candidate: null,
+        }));
+        return null;
+      }
+
+      const seq = invalidateResumeCheck(threadId);
+      const controller = new AbortController();
+      resumeCheckControllers.set(threadId, controller);
+      const preserveNotice = options?.preserveNotice === true;
+      const clearDismissed = options?.clearDismissed === true;
+
+      setThreadResume(threadId, (cur) => ({
+        status: "loading",
+        candidate: cur.candidate,
+        notice: preserveNotice ? cur.notice : "",
+        dismissedRequestId: clearDismissed ? null : cur.dismissedRequestId,
+      }));
+
+      try {
+        const raw = await api.askThreadResume(threadId, controller.signal);
+        const latestRt = get().runtimeByThread[threadId];
+        if (
+          controller.signal.aborted ||
+          resumeCheckSeqByThread.get(threadId) !== seq ||
+          !get().sessions[threadId] ||
+          activeRunControllers.has(threadId) ||
+          latestRt?.status === "running" ||
+          latestRt?.status === "cancelling"
+        ) {
+          return null;
+        }
+        const parsedCandidate = sanitizeAskResumeCandidate(raw, threadId);
+        const candidate =
+          parsedCandidate &&
+          options?.rejectedRequestId &&
+          parsedCandidate.request_id === options.rejectedRequestId
+            ? null
+            : parsedCandidate;
+        setThreadResume(threadId, (cur) => ({
+          status: "ready",
+          candidate,
+          notice: preserveNotice ? cur.notice : "",
+          dismissedRequestId:
+            !clearDismissed && candidate && cur.dismissedRequestId === candidate.request_id
+              ? cur.dismissedRequestId
+              : null,
+        }));
+        return candidate;
+      } catch {
+        if (
+          controller.signal.aborted ||
+          resumeCheckSeqByThread.get(threadId) !== seq ||
+          !get().sessions[threadId]
+        ) {
+          return null;
+        }
+        setThreadResume(threadId, (cur) => ({
+          status: "error",
+          candidate: null,
+          notice: preserveNotice ? cur.notice : "",
+          dismissedRequestId: cur.dismissedRequestId,
+        }));
+        return null;
+      } finally {
+        if (resumeCheckControllers.get(threadId) === controller) {
+          resumeCheckControllers.delete(threadId);
+        }
+      }
+    },
+
+    dismissResumeCandidate: (threadId) => {
+      const candidate = get().resumeByThread[threadId]?.candidate;
+      setThreadResume(threadId, (cur) => ({
+        ...cur,
+        notice: "",
+        dismissedRequestId: candidate ? candidate.request_id : cur.dismissedRequestId,
+      }));
+    },
+
+    clearResumeNotice: (threadId) => {
+      setThreadResume(threadId, (cur) => (cur.notice ? { ...cur, notice: "" } : cur));
+    },
+
+    resumeInterruptedTask: async (threadId, explicitCandidate) => {
+      const session = get().sessions[threadId];
+      if (!session) return false;
+      const existingRuntime = get().runtimeByThread[threadId];
+      if (
+        activeRunControllers.has(threadId) ||
+        existingRuntime?.status === "running" ||
+        existingRuntime?.status === "cancelling"
+      ) {
+        return false;
+      }
+      const candidate = sanitizeAskResumeCandidate(
+        explicitCandidate ?? get().resumeByThread[threadId]?.candidate,
+        threadId,
+      );
+      if (!candidate) return false;
+
+      invalidateResumeCheck(threadId);
+      setThreadResume(threadId, () => IDLE_ASK_RESUME);
+      get().setLastActiveThreadId(threadId);
+
+      const amendments = normalizeAskAmendments(candidate.amendments);
+      const userTurnId = findReusableInterruptedUserTurn(session.turns, candidate)?.id;
+
+      const explicitRequestScope: { sourceScopeId?: string; sourceVersionIds?: string[] } =
+        candidate.source_scope_id
+          ? { sourceScopeId: candidate.source_scope_id }
+          : candidate.source_version_ids !== null
+            ? { sourceVersionIds: [...candidate.source_version_ids] }
+            : {};
+
+      const scopeSnapshot: V2AskScope = candidate.source_scope_id
+        ? {
+            ...cloneAskScope(session.scope),
+            kind: "all",
+            sourceScopeId: candidate.source_scope_id,
+            sourceVersionIds: [],
+          }
+        : candidate.source_version_ids !== null
+          ? {
+              ...cloneAskScope(session.scope),
+              kind: candidate.source_version_ids.length === 1 ? "source" : "selected",
+              sourceVersionIds: [...candidate.source_version_ids],
+              sourceScopeId: null,
+            }
+          : cloneAskScope(session.scope);
+
+      const rawEffort = candidate.reasoning_effort;
+      const reasoningEffortOverride: AskReasoningEffort | null =
+        rawEffort === "off" || rawEffort === "low" || rawEffort === "medium" || rawEffort === "high"
+          ? rawEffort
+          : null;
+
+      const controller = new AbortController();
+      let requestId = createAskRequestId();
+      if (requestId === candidate.request_id) requestId = createAskRequestId();
+      const runRecord: ActiveAskRun = {
+        controller,
+        requestId,
+        agentTaskId: candidate.agent_task_id,
+        question: candidate.question,
+        amendments,
+        userTurnId,
+        scopeSnapshot,
+        explicitRequestScope,
+        webSearchEnabledOverride: candidate.web_search_enabled,
+        reasoningEffortOverride,
+        resumeRequestId: candidate.request_id,
+        resumeCandidate: candidate,
+        userCancelled: false,
+        superseded: false,
+        timedOut: false,
+      };
+      activeRunControllers.set(threadId, runRecord);
+
+      setThreadRuntime(threadId, () => ({
+        status: "running",
+        activeRequestId: requestId,
+        activeAgentTaskId: candidate.agent_task_id,
+        stageText: "",
+        liveTrace: [],
+        liveReasoning: "",
+        liveAnswer: "",
+        liveContextUsage: null,
+        error: "",
+        lastQuestion: candidate.question,
+        lastAmendments: [...amendments],
+        lastAgentTaskId: candidate.agent_task_id,
+        lastUserTurnId: userTurnId,
+        lastScopeSnapshot: cloneAskScope(scopeSnapshot),
+        startedAt: Date.now(),
+      }));
+
+      await executeAskRun(threadId, runRecord);
+      return true;
     },
 
     clearRuntimeError: (threadId) => {
@@ -1239,6 +1757,18 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         focusLabel: active.focusLabel,
         userTurnId: active.userTurnId,
         scopeSnapshot: cloneAskScope(active.scopeSnapshot),
+        explicitRequestScope: active.explicitRequestScope
+          ? {
+              ...(active.explicitRequestScope.sourceScopeId
+                ? { sourceScopeId: active.explicitRequestScope.sourceScopeId }
+                : {}),
+              ...(active.explicitRequestScope.sourceVersionIds !== undefined
+                ? { sourceVersionIds: [...active.explicitRequestScope.sourceVersionIds] }
+                : {}),
+            }
+          : undefined,
+        webSearchEnabledOverride: active.webSearchEnabledOverride,
+        reasoningEffortOverride: active.reasoningEffortOverride,
         userCancelled: false,
         superseded: false,
         timedOut: false,
@@ -1313,6 +1843,8 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
       if (existingRuntime?.status === "running" || existingRuntime?.status === "cancelling") {
         return;
       }
+      invalidateResumeCheck(threadId);
+      setThreadResume(threadId, () => IDLE_ASK_RESUME);
 
       const isRetry = options?.isRetry === true;
       const replaceFromIndex = options?.replaceFromIndex;

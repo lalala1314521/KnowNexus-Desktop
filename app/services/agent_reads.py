@@ -1,6 +1,8 @@
 """Reuse successful local observations within one user request, never between requests."""
 from __future__ import annotations
 
+import json
+
 from langchain_core.messages import ToolMessage
 
 from app.memory import database
@@ -12,6 +14,7 @@ class ReadWindow:
              "find_sources", "source_versions", "list_operations"}
 
     def __init__(self, library):
+        self.library = library
         self.task = getattr(library, "task", None)
         self.observer = None
         self.version = None
@@ -24,6 +27,56 @@ class ReadWindow:
 
     def invalidate(self):
         self.results.clear()
+
+    def persist(self, progress):
+        if self.observer is None:
+            with database.storage_lock:
+                self.task.check_storage()
+                self.observer = database.get_connection(load_vector=False)
+        self.task.save_progress(progress.steps, progress.version, self.library.scope_id, self.observer)
+
+    def _aliases(self, key, result):
+        yield key
+        name, raw = key
+        args = json.loads(raw)
+        if name in ("find_notes", "find_sources") and args.get("space_name"):
+            sid = result.get("filters", {}).get("space_id")
+            if sid:
+                # A next-page cursor is bound to the original name AND id.
+                if result.get("exhausted"):
+                    yield self.library.read_key(name, dict(args, space_name="", space_id=sid))
+                yield self.library.read_key(name, dict(args, space_id=""))
+                yield self.library.read_key(name, dict(args, space_id=sid))
+        elif name == "read_board" and result.get("graph_id"):
+            # Only infer default -> explicit, never the reverse on multi-board sources.
+            yield self.library.read_key(name, dict(args, graph_id=result["graph_id"],
+                                                    source_version_id=result["source_version_id"]))
+        elif name in ("read_source", "read_note") and result.get("next_start") is None:
+            # A terminal read is identical for every limit covering its whole tail.
+            yield (name, args.get("note_id") or args.get("source_version_id"), args["start"])
+
+    def _members(self, key, exchange, call_id):
+        """Project a complete title lookup onto one known space, with no SQL reread."""
+        if key[0] != "find_notes":
+            return False
+        args = json.loads(key[1])
+        sid = args["space_id"]
+        if not sid or args["space_name"] or args["cursor"] or not args["query"]:
+            return False
+        full = self.results.get(self.library.read_key("find_notes", {"query": args["query"]}))
+        if not full or sid not in self.library.spaces:
+            return False
+        page = json.loads(full[0][full[1]].content)
+        if not page["exhausted"] or any("spaces" not in item or item.get("spaces_incomplete")
+                                        for item in page["items"]):
+            return False
+        page["filters"]["space_id"] = sid
+        page["items"] = [{k: v for k, v in item.items() if k != "spaces"}
+                         for item in page["items"] if any(s["space_id"] == sid for s in item["spaces"])]
+        self.remember(key, exchange, page)
+        exchange.append(ToolMessage(content=json.dumps(page, ensure_ascii=False, separators=(",", ":")),
+                                    tool_call_id=call_id))
+        return True
 
     def reuse(self, key, exchange, call_id):
         if self.task is None or key[0] not in self.LOCAL:
@@ -38,17 +91,26 @@ class ReadWindow:
         if self.version != version:
             self.invalidate()
             self.version = version
-        if key not in self.results:
-            return False
-        previous, index = self.results[key]
+        hit = self.results.get(key)
+        if not hit and key[0] in ("read_note", "read_source"):
+            args = json.loads(key[1])
+            hit = self.results.get((key[0], args.get("note_id") or args.get("source_version_id"), args["start"]))
+            if hit and args["length"] < hit[2]:
+                return False
+        if not hit:
+            return self._members(key, exchange, call_id)
+        previous, index, _ = hit
         response = previous[index]
         # The oldest exchange can disappear on the next budget check. Keep
         # the complete observation with the *latest* call, including citations.
         previous[index] = ToolMessage(content='{"repeated_later":true}', tool_call_id=response.tool_call_id)
-        self.remember(key, exchange)
+        hit[:2] = exchange, len(exchange)
         exchange.append(ToolMessage(content=response.content, tool_call_id=call_id))
         return True
 
-    def remember(self, key, exchange):
+    def remember(self, key, exchange, result):
         if self.observer is not None and key[0] in self.LOCAL:
-            self.results[key] = exchange, len(exchange)
+            hit = [exchange, len(exchange), len(result.get("text", ""))]
+            for alias in self._aliases(key, result):
+                if alias:
+                    self.results[alias] = hit

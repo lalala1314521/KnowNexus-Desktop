@@ -320,6 +320,14 @@ _LABELS = {"create_note": "新建笔记", "patch_note": "编辑笔记", "add_car
            "remove_member": "移出专题", "attach_source": "关联原文"}
 
 
+def _written_field(effect):
+    if effect["op"] in ("patch_note", "patch_card"):
+        return tuple(effect.get(k) for k in ("op", "note_id", "graph_id", "card_id", "field"))
+    if effect["op"] in ("add_member", "remove_member", "attach_source"):
+        return tuple(effect.get(k) for k in ("op", "space_id", "note_id", "source_id"))
+    return None
+
+
 def apply(workspace, args):
     task = workspace.task
     with task.transaction() as conn:
@@ -331,10 +339,18 @@ def apply(workspace, args):
         creating = {c.op for c in args.changes if isinstance(c, (NewNote, NewSpace, NewCard))}
         for row in prior:
             if row["payload_hash"] == signature or creating.intersection(row["slot"].split("/")):
-                raise ActionConflict(f"本任务已提交对应操作 {row['id']}，请查回执，不能重复创建。")
+                raise ActionConflict("本任务已提交对应操作，请查回执，不能重复创建。")
         slot = "/".join([str(len(prior)), *sorted(creating)])
         batch = Batch(conn, workspace)
         batch.execute(args.changes)
+        if task.resume:
+            # Check resolved targets inside the same transaction, including aliases.
+            written = {_written_field(e) for row in conn.execute(
+                "SELECT effects_json FROM agent_action_receipts WHERE task_id=?", (task.id,))
+                for e in json.loads(row[0])}
+            written.discard(None)
+            if any(_written_field(e) in written for e in batch.effects):
+                raise ActionConflict("续接前已提交过该字段，请核对操作记录。整组未提交。")
         if not batch.effects:
             return {"status": "unchanged", "objects": batch.ids}
         key = "ag_" + secrets.token_hex(12)
