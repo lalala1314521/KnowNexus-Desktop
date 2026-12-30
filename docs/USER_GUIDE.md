@@ -1,6 +1,6 @@
 # 脉络 KnowNexus Desktop 用户使用指南
 
-> 适用版本：`v0.7.0` · [返回中文 README](../README.md) · [图文功能导览](FEATURE_SHOWCASE.md)
+> 适用版本：`v0.7.1` · [返回中文 README](../README.md) · [图文功能导览](FEATURE_SHOWCASE.md)
 
 本指南介绍 **脉络 KnowNexus Desktop** 各工作区的核心用途、操作方式、高频快捷键与数据安全说明。全站界面与术语均围绕「本地优先的个人资料库、笔记/随记库与深度阅读工作台」组织，所有资料、随记、批注、线索白板与检索索引默认仅保存于本机。
 

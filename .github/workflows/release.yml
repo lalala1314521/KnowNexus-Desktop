@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.7.0)"
+        description: "Release tag (e.g. v0.7.1)"
         required: false
-        default: "v0.7.0"
+        default: "v0.7.1"
 
 permissions:
   contents: write
@@ -168,18 +168,18 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **统一 AI 伴读入口**。从当前笔记、专题、白板或星图打开伴读，直接说明目标。助手会按需读取内容，支持中途调整和停止。
-          - **跨工作区整理**。可以在同一条指令中修改笔记、创建专题并加入成员。用操作回执核对结果，在操作记录里撤销。若其他窗口已修改同一字段，请先核对冲突。
-          - **长任务与多窗口**。支持继续中断的任务、查看执行进度，并同步跨窗口撤销结果。具体工具选择取决于模型能力。
+          - **长文提取**。响应触及输出上限时，缩小受影响的窗口并重试，保留已完成的内容。对遗漏的小节补取原文，区分主线要点和全文卡片。
+          - **正文卡片关系**。标准模型处理 M 级长文时，直接在正文卡片之间提取关系，独立核对方向、两端引文和比较对象。关系保留为待审核，证据不足的卡片可能保持孤立。
+          - **全文主问题**。跨小节核对问题前提，核验未通过时优先从原文提取多个具体主题。已有脉络保持不变，请重新生成以查看改进。
           - **升级**。请先备份，沿用原来的安装格式（MSI 或 NSIS）。下载后对照 SHA256SUMS.txt 校验 Windows x64 安装包。
 
           ---
 
           ### English Highlights
 
-          - **One AI companion**. Start from a note, space, board or concept. Describe your goal, adjust it mid-task or stop execution.
-          - **Cross-workspace edits**. Update a note, create a space and add the note in one request. Check the receipt or undo the changes in operation history. Review conflicts when another window has edited the same field.
-          - **Long tasks and multiple windows**. Resume interrupted tasks, follow progress and see undo results across windows. Tool selection depends on the model.
+          - **Long documents**. When a response hits its output limit, KnowNexus retries smaller parts of the affected window and keeps completed work. It adds source excerpts for missed sections and separates the main outline from the full set of reading cards.
+          - **Card relationships**. For M-tier documents with standard models, KnowNexus links reading cards directly and checks direction, quotes from both endpoints and the subjects of comparisons. Links await review. Cards may remain unconnected when evidence is insufficient.
+          - **Main question**. KnowNexus checks assumptions against evidence across sections. If verification fails, it looks for specific topics in the source. Existing graphs remain unchanged. Regenerate a graph to see the improvements.
           - **Upgrading**. Back up first and keep the same installer format (MSI or NSIS). Check your Windows x64 download against SHA256SUMS.txt.
           '@
           $notes = $notes.Replace("__TAG__", $tag)
