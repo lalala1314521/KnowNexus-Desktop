@@ -1,3 +1,5 @@
+import { noteEntry } from "../../lib/assistantEntry";
+import { flushAllPendingWrites } from "../../lib/flushRegistry";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -826,15 +828,17 @@ export function NotesWallView({
             </button>
             <button
               type="button"
-              onClick={() =>
-                navigate(
-                  `/ask?question=${encodeURIComponent(`请结合我的资料库延伸解读这段笔记：\n\n> ${cleanPlainSummary(current.primaryText, 260)}`)}`,
-                )
-              }
+              onClick={async () => {
+                const result = await flushAllPendingWrites(1800);
+                const state = result.ok && noteEntry(current, useAnnotationStore.getState().byDoc,
+                  useNotesExtensionStore.getState().standaloneNotes);
+                if (state) navigate("/ask", { state });
+                else pushToast({ kind: "error", title: "笔记或批注尚未保存，请稍后重试" });
+              }}
               className="inline-flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              伴读延伸
+              带到伴读
             </button>
           </div>
         </div>

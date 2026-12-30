@@ -30,11 +30,15 @@ def _public(row: sqlite3.Row) -> dict:
 
 
 def history(thread_id: str) -> list[dict]:
+    from app.services import agent_history
+
     with closing(get_connection()) as conn:
-        return [_public(row) for row in conn.execute(
+        previous = [_public(row) for row in conn.execute(
             "SELECT * FROM ai_action_receipts WHERE thread_id=? ORDER BY created_at DESC, rowid DESC",
             (thread_id,),
         )]
+        return sorted(agent_history.history(conn, thread_id) + previous,
+                      key=lambda item: item["created_at"], reverse=True)
 
 
 def record(conn, intent, intent_key: str, title: str, destination: str, summary: str, effects: dict) -> dict:
@@ -80,6 +84,12 @@ def _remove_item(conn, kind: str, effects: dict) -> None:
         """SELECT 1 FROM note_links WHERE (from_type=? AND from_id=?) OR (to_type=? AND to_id=?)""",
         (kind, key, kind, key),
     ).fetchone()
+    if kind == "note":
+        linked = linked or conn.execute(
+            "SELECT 1 FROM board_overlays WHERE instr(payload_json,?) OR instr(payload_json,?)",
+            ("[[note:" + key + "|", "[[note:" + key + "]]"),
+        ).fetchone()
+        linked = linked or conn.execute("SELECT 1 FROM note_source_refs WHERE note_id=?", (key,)).fetchone()
     if kind == "annotation":
         linked = linked or conn.execute("SELECT 1 FROM annotation_extensions WHERE annotation_id=?", (key,)).fetchone()
         linked = linked or conn.execute("SELECT 1 FROM board_overlays WHERE instr(payload_json, ?)>0", (key,)).fetchone()
@@ -182,6 +192,12 @@ def undo(key: str, thread_id: str, *, confirmed: bool) -> dict:
     if confirmed is not True:
         raise ActionConflict("需要明确确认撤销。")
     with write_transaction() as conn:
+        from app.services import agent_history
+
+        agent = conn.execute("SELECT * FROM agent_action_receipts WHERE id=? AND thread_id=?",
+                             (key, thread_id)).fetchone()
+        if agent:
+            return agent_history.undo(conn, agent)
         row = conn.execute("SELECT * FROM ai_action_receipts WHERE id=? AND thread_id=?", (key, thread_id)).fetchone()
         if row is None or row["undone_at"] is not None:
             raise ActionConflict("操作记录不存在或已撤销。")

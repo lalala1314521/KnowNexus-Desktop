@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { api, ApiHttpError, type ActionIntent, type ActionOperation, type ActionSpace, type UndoResult } from "../../../api";
+import type { AgentReceipt } from "../../../types";
 import { desktopBridge } from "../../lib/desktopBridge";
 import { announceActionUndo, invalidateWorkspaceRefresh, refreshWorkspaceFromBackend } from "../../lib/workspaceHydrator";
 import { hasPendingAnnotationEdit, useAnnotationStore } from "../../stores/annotationStore";
@@ -11,20 +12,175 @@ import { useUiStore } from "../../stores/uiStore";
 // Fresh application startup hydrates from SQLite. No answer text or tickets are kept.
 const unresolved = new Set<string>();
 
-function reconcileAction(action: ActionOperation["action"], undoneId?: string) {
+const AGENT_CHANGES_ACTION = "agent_changes" as const;
+
+type AffectedDomains = {
+  boards: boolean;
+  spaces: boolean;
+  notes: boolean;
+  annotations: boolean;
+};
+
+function isAgentChangesAction(action: ActionOperation["action"]): boolean {
+  return action === AGENT_CHANGES_ACTION;
+}
+
+function refreshAgentChangesDomains() {
+  invalidateWorkspaceRefresh();
+  void refreshWorkspaceFromBackend("notes");
+  void refreshWorkspaceFromBackend("spaces");
+  void refreshWorkspaceFromBackend("boards");
+  void useAnnotationStore.getState?.()?.hydrateAllFromServer?.();
+  desktopBridge.window.emitStateSync("notes", "annotation:refresh");
+  desktopBridge.window.emitStateSync("spaces");
+  desktopBridge.window.emitStateSync("boards");
+}
+
+function affectedDomainsForOperation(
+  op: Pick<ActionOperation, "action" | "graph_id" | "note_id" | "annotation_id" | "space_id">,
+): AffectedDomains {
+  if (isAgentChangesAction(op.action)) {
+    return { boards: true, spaces: true, notes: true, annotations: true };
+  }
+  return {
+    boards: op.action === "organize_answer" || op.action === "create_cards",
+    spaces: op.action === "organize_answer",
+    annotations: op.action === "save_annotation",
+    notes: op.action !== "create_cards",
+  };
+}
+
+function reconcileAction(
+  action: ActionOperation["action"],
+  undoneId?: string,
+  op?: Pick<ActionOperation, "action" | "graph_id" | "note_id" | "annotation_id" | "space_id">,
+) {
+  // agent_changes may edit existing notes/spaces/boards; never emit announceActionUndo
+  // which fences legacy confirmation flows or assumes a newly created item was deleted.
+  if (isAgentChangesAction(action)) {
+    refreshAgentChangesDomains();
+    return;
+  }
   // Refresh only affected projections. Pending local edits stay under store control.
   invalidateWorkspaceRefresh();
+  const domains = affectedDomainsForOperation(
+    op ?? { action, graph_id: null, note_id: null, annotation_id: null, space_id: null },
+  );
   function reload(domain: "boards" | "spaces" | "notes", entity?: string) {
     void refreshWorkspaceFromBackend(domain);
     if (domain !== "notes" || !undoneId) desktopBridge.window.emitStateSync(domain, entity);
   }
   if (undoneId) announceActionUndo(undoneId);
-  if (action === "organize_answer" || action === "create_cards") reload("boards");
-  if (action === "organize_answer") reload("spaces");
-  if (action === "save_annotation") {
-    void useAnnotationStore.getState().hydrateAllFromServer();
+  if (domains.boards) reload("boards");
+  if (domains.spaces) reload("spaces");
+  if (domains.annotations) {
+    void useAnnotationStore.getState?.()?.hydrateAllFromServer?.();
     reload("notes", "annotation:refresh");
-  } else if (action !== "create_cards") reload("notes");
+  } else if (domains.notes) {
+    reload("notes");
+  }
+}
+
+export async function reconcileAgentReceipts(
+  targetThreadId: string,
+  receipts: ReadonlyArray<AgentReceipt>,
+  options?: {
+    onHistory?: (items: ActionOperation[]) => void;
+    onMembershipChange?: () => void;
+  },
+): Promise<{
+  history: ActionOperation[] | null;
+  domains: AffectedDomains;
+  protectedDrafts: boolean;
+}> {
+  const ids = new Set(
+    receipts
+      .map((r) => (typeof r?.id === "string" ? r.id.trim() : ""))
+      .filter((id) => id.length > 0),
+  );
+  if (ids.size === 0) {
+    return {
+      history: null,
+      domains: { boards: false, spaces: false, notes: false, annotations: false },
+      protectedDrafts: false,
+    };
+  }
+
+  invalidateWorkspaceRefresh();
+  let history: ActionOperation[] | null = null;
+  try {
+    history = await api.actionHistory(targetThreadId);
+  } catch (err) {
+    console.warn("[KnowNexus][actions] failed to load history for agent receipts", err);
+  }
+
+  const domains: AffectedDomains = {
+    boards: false,
+    spaces: false,
+    notes: false,
+    annotations: false,
+  };
+  let protectedDrafts = false;
+
+  if (Array.isArray(history)) {
+    const matched = history.filter((op) => ids.has(op.id));
+    for (const op of matched) {
+      if (pending(op)) protectedDrafts = true;
+      const next = affectedDomainsForOperation(op);
+      domains.boards ||= next.boards;
+      domains.spaces ||= next.spaces;
+      domains.notes ||= next.notes;
+      domains.annotations ||= next.annotations;
+    }
+    if (matched.length < ids.size) {
+      domains.boards = true;
+      domains.spaces = true;
+      domains.notes = true;
+      domains.annotations = true;
+    }
+    options?.onHistory?.(history);
+  } else {
+    domains.boards = true;
+    domains.spaces = true;
+    domains.notes = true;
+    domains.annotations = true;
+  }
+
+  const refreshes: Promise<unknown>[] = [];
+  if (domains.boards) {
+    refreshes.push(refreshWorkspaceFromBackend("boards"));
+    desktopBridge.window.emitStateSync("boards");
+  }
+  if (domains.spaces) {
+    refreshes.push(refreshWorkspaceFromBackend("spaces"));
+    desktopBridge.window.emitStateSync("spaces");
+  }
+  if (domains.annotations) {
+    const hydrateAnnotations = useAnnotationStore.getState?.()?.hydrateAllFromServer;
+    if (typeof hydrateAnnotations === "function") {
+      refreshes.push(hydrateAnnotations());
+    }
+    refreshes.push(refreshWorkspaceFromBackend("notes"));
+    desktopBridge.window.emitStateSync("notes", "annotation:refresh");
+  } else if (domains.notes) {
+    refreshes.push(refreshWorkspaceFromBackend("notes"));
+    desktopBridge.window.emitStateSync("notes");
+  }
+  desktopBridge.window.emitStateSync("actions", targetThreadId);
+
+  if (domains.spaces || domains.notes || domains.annotations || domains.boards) {
+    options?.onMembershipChange?.();
+  }
+
+  if (protectedDrafts) {
+    useUiStore.getState?.()?.pushToast?.({
+      kind: "info",
+      title: "已按伴读回执刷新关联数据，当前编辑中的草稿已保留未覆盖。",
+    });
+  }
+
+  await Promise.allSettled(refreshes);
+  return { history, domains, protectedDrafts };
 }
 
 export function acceptActionSpace(space: ActionSpace | null) {
@@ -38,7 +194,9 @@ export function acceptActionSpace(space: ActionSpace | null) {
 }
 
 function pending(item: ActionOperation) {
-  return (item.graph_id && hasPendingBoardSync(item.graph_id))
+  return item.graph_ids?.some((id) => hasPendingBoardSync(id))
+    || item.note_ids?.some((id) => hasPendingNoteEdit(id))
+    || (item.graph_id && hasPendingBoardSync(item.graph_id))
     || (item.note_id && hasPendingNoteEdit(item.note_id))
     || (item.annotation_id && item.source_id && item.source_version_id &&
         hasPendingAnnotationEdit(item.source_id, item.source_version_id, item.annotation_id));
@@ -47,6 +205,22 @@ function pending(item: ActionOperation) {
 function applyUndo({ operation: op, board, space }: UndoResult) {
   invalidateWorkspaceRefresh();
   const dirty = pending(op);
+  if (isAgentChangesAction(op.action)) {
+    // agent_changes undo may revert edits to an existing note rather than deleting it,
+    // and board/space may be null. Never call removeConfirmedNote or announceActionUndo;
+    // refresh notes/spaces/boards (and annotations) from server truth while protecting drafts.
+    acceptActionSpace(space);
+    const applied = !board || (useBoardStore.getState?.()?.acceptConfirmedBoard?.(board, true) ?? true);
+    refreshAgentChangesDomains();
+    if (!applied || dirty) {
+      useUiStore.getState?.()?.pushToast?.({
+        kind: "info",
+        title: "已撤销，检测到并发的本地编辑，请备份改动后重新载入。",
+      });
+    }
+    return;
+  }
+
   const notes = useNotesExtensionStore.getState();
   if (op.note_id) notes.removeConfirmedNote(op.note_id);
   if (op.annotation_id && op.source_id && op.source_version_id &&
@@ -100,7 +274,7 @@ export function useActionHistory(
       const undone = Number.isFinite(op.undone_at);
       const key = undone ? JSON.stringify([threadId, op.id]) : receiptKey(op);
       if (atStart.has(key) && unresolved.delete(key)) {
-        reconcileAction(op.action, undone ? op.id : undefined);
+        reconcileAction(op.action, undone ? op.id : undefined, op);
         changed = true;
       }
     }
@@ -179,7 +353,7 @@ export function useActionHistory(
         // undo response, even when this dialog has since been closed.
         const latest = await readHistory().catch(() => null);
         const undone = latest?.find((op) => op.id === id && Number.isFinite(op.undone_at));
-        if (!undone) reconcileAction(item.action);
+        if (!undone) reconcileAction(item.action, undefined, item);
         if (seq !== revision.current) return;
         if (latest) setItems(latest);
         if (undone) {
@@ -204,5 +378,10 @@ export function useActionHistory(
     revision.current++;
     setOpen(false);
   };
-  return { show, checkAfterWrite, dialog: { open, items, loading, busyId, error, onClose, onUndo } };
+
+  return {
+    show,
+    checkAfterWrite,
+    dialog: { open, items, loading, busyId, error, onClose, onUndo },
+  };
 }

@@ -18,6 +18,16 @@ from app.memory.models import (
 logger = logging.getLogger(__name__)
 
 _init_lock = threading.RLock()
+storage_lock = threading.RLock()
+_storage_epoch = 0
+
+
+def storage_identity() -> tuple:
+    """A directory switch or replacement at the same path fences in-flight tools."""
+    with storage_lock:
+        _, path = _canonical_db_path(None)
+        sig = _db_file_signature(path)
+        return path, sig[:2] if sig else None, _storage_epoch
 # 缓存已初始化的数据库路径及其文件标识 + schema_version，避免高频 HTTP 请求反复获取 BEGIN IMMEDIATE 写锁。
 # key: os.path.normcase(os.path.realpath(db_path))
 # value: (st_dev, st_ino, st_ctime_ns, schema_version)
@@ -55,7 +65,9 @@ def _read_schema_version(path: str) -> int | None:
 
 def reset_init_cache(database_path: str | Path | None = None) -> None:
     """重置 init_db() 初始化缓存；在切换数据目录、恢复备份或重建数据库后调用。"""
-    with _init_lock:
+    global _storage_epoch
+    with storage_lock, _init_lock:
+        _storage_epoch += 1
         if database_path is None:
             _initialized_paths.clear()
         else:
@@ -172,6 +184,7 @@ def init_db(database_path: str | Path | None = None) -> None:
             _ensure_column(conn, "source_documents", "deleted_at", "TIMESTAMP")
             _ensure_source_revisions(conn)
             _ensure_column(conn, "standalone_notes", "deleted_at", "TIMESTAMP")
+            _ensure_column(conn, "agent_runs", "checkpoint_json", "TEXT")
             _ensure_column(conn, "source_annotations", "deleted_at", "TIMESTAMP")
             _ensure_column(conn, "source_annotations", "page", "INTEGER")
             _ensure_column(conn, "source_annotations", "rects_json", "TEXT")

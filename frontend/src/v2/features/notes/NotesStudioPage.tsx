@@ -1,3 +1,5 @@
+import { noteEntry } from "../../lib/assistantEntry";
+import { MessageSquare } from "lucide-react";
 import {
   lazy,
   Suspense,
@@ -53,7 +55,7 @@ import { SimpleTooltip, TooltipProvider } from "../../components/ui/Tooltip";
 import { cn } from "../../lib/cn";
 import { READER_FONT_OPTIONS, readerFontClass } from "../../lib/typography";
 import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
-import { registerPendingFlush } from "../../lib/flushRegistry";
+import { flushAllPendingWrites, registerPendingFlush } from "../../lib/flushRegistry";
 import { cleanDisplayTitle, cleanPlainSummary } from "../../lib/format";
 import { applyDomFindMarks, clearDomFindMarks, findTextRanges } from "../../lib/inPageFind";
 import {
@@ -3056,6 +3058,25 @@ export default function NotesStudioPage() {
                         </div>
                       </PopoverContent>
                     </Popover>
+
+                    <button
+                      type="button"
+                      className="v2-pressable inline-flex h-8 items-center gap-1 rounded-full px-2 text-xs text-[var(--accent)]"
+                      title="带着当前笔记或批注打开伴读"
+                      onClick={async () => {
+                        const result = await flushAllPendingWrites(1800);
+                        if (!result.ok) {
+                          pushToast({ kind: "error", title: "笔记尚未保存，请处理保存提示后重试" });
+                          return;
+                        }
+                        const state = noteEntry(activeItem, useAnnotationStore.getState().byDoc,
+                          useNotesExtensionStore.getState().standaloneNotes);
+                        if (state) navigate("/ask", { state });
+                        else pushToast({ kind: "error", title: "当前笔记或批注已变化，请核对后重试" });
+                      }}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />伴读
+                    </button>
 
                     <Popover open={presetsOpen} onOpenChange={setPresetsOpen}>
                       <PopoverAnchor asChild>

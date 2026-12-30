@@ -374,8 +374,11 @@ export function SidebarSpacesSection({
                   style={{ backgroundColor: col.color }}
                 />
                 <span className="flex-1 truncate text-left">{col.name}</span>
-                <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-                  {col.sourceIds.length}
+                <span
+                  className="text-xs text-[var(--ink-muted)] tabular-nums"
+                  title={`${col.sourceIds.length} 份资料，${col.noteIds?.length ?? 0} 篇笔记`}
+                >
+                  {col.sourceIds.length + (col.noteIds?.length ?? 0)}
                 </span>
               </button>
             );

@@ -84,7 +84,9 @@ export function ActionHistoryDialog({
                           <span className="font-medium text-[var(--ink-primary)] whitespace-pre-wrap break-words">{item.title}</span>
                           {isUndone ? <Badge variant="neutral">已撤销</Badge> : null}
                         </div>
-                        <p className="text-[var(--ink-secondary)] whitespace-pre-wrap break-words">目标：{item.destination}</p>
+                        {item.destination ? (
+                          <p className="text-[var(--ink-secondary)] whitespace-pre-wrap break-words">目标：{item.destination}</p>
+                        ) : null}
                         <p className="text-[var(--ink-muted)] tabular-nums">
                           时间：{formatTime(item.created_at)}
                           {isUndone && item.undone_at !== null ? ` · 撤销于 ${formatTime(item.undone_at)}` : ""}
@@ -100,16 +102,28 @@ export function ActionHistoryDialog({
                     <p className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2.5 py-2 text-[var(--ink-primary)] whitespace-pre-wrap break-words leading-relaxed">
                       {item.summary || "（无摘要）"}
                     </p>
-                    {boardHref && !isConfirming ? (
-                      <Button size="sm" variant="ghost" disabled={isBusy}
-                        onClick={() => { handleClose(); navigate(boardHref); }}>
-                        打开原白板
-                      </Button>
+                    {(boardHref || (!isUndone && item.note_id)) && !isConfirming ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {boardHref ? (
+                          <Button size="sm" variant="ghost" disabled={isBusy}
+                            onClick={() => { handleClose(); navigate(boardHref); }}>
+                            打开原白板
+                          </Button>
+                        ) : null}
+                        {!isUndone && item.note_id ? (
+                          <Button size="sm" variant="ghost" disabled={isBusy}
+                            onClick={() => { handleClose(); navigate(`/notes?id=${encodeURIComponent(item.note_id!)}`); }}>
+                            打开随记
+                          </Button>
+                        ) : null}
+                      </div>
                     ) : null}
                     {isConfirming ? (
                       <div className="rounded-lg border border-[var(--warn)] bg-[var(--warn-soft)] p-2.5 space-y-2">
                         <p className="text-[var(--warn)] leading-relaxed">
-                          只撤销本次新增的内容。若其中一项有改动，将保留整组内容。
+                          {item.action === "agent_changes"
+                            ? "将按本次操作记录撤销伴读写入；若其中一项有后续改动，将保留现状不执行撤销。"
+                            : "只撤销本次新增的内容。若其中一项有改动，将保留整组内容。"}
                         </p>
                         <div className="flex items-center justify-end gap-1.5">
                           <Button size="sm" variant="ghost" autoFocus disabled={isBusy} onClick={() => { if (!isBusy) setConfirmId(null); }}>
