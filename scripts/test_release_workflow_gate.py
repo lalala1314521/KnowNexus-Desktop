@@ -3,7 +3,7 @@
 Extracts the real `run:` PowerShell blocks directly from `.github/workflows/release.yml`
 and executes them against isolated local stub executables in a temporary directory
 (respecting TEMP/TMP/TMPDIR) so every native-command failure, MSI/NSIS bundle gate,
-`gh release view` exception, 29-module test list, bilingual release notes, and
+`gh release view` exception, 43-module test list, bilingual release notes, and
 `SHA256SUMS.txt` generation are verified without network access or real builds.
 """
 
@@ -25,6 +25,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
 EXPECTED_BACKEND_MODULES = (
+    "tests.test_agent_adaptive",
+    "tests.test_agent_anthropic_stream",
+    "tests.test_agent_context_refs",
+    "tests.test_agent_continuity",
+    "tests.test_agent_galaxy",
+    "tests.test_agent_graph_tool_output",
+    "tests.test_agent_interaction",
+    "tests.test_agent_note_lookup",
+    "tests.test_agent_planning",
+    "tests.test_agent_resume",
+    "tests.test_agent_runtime",
+    "tests.test_agent_verification",
+    "tests.test_agent_workbench",
+    "tests.test_agent_writes",
     "tests.test_galaxy_snapshot",
     "tests.test_galaxy_snapshot_api",
     "tests.test_galaxy_consistency_closure",
@@ -238,10 +252,10 @@ class ReleaseWorkflowGateTests(unittest.TestCase):
         )
         return proc, read_stub_log(log_path), work_dir, tmp
 
-    def test_workflow_preserves_29_modules_bilingual_notes_and_pwsh_shells(self) -> None:
+    def test_workflow_preserves_43_modules_bilingual_notes_and_pwsh_shells(self) -> None:
         backend_run = self.steps["Install Python dependencies & run backend tests"]["run"]
         found_modules = re.findall(r"tests\.test_[a-zA-Z0-9_]+", backend_run)
-        self.assertEqual(len(found_modules), 29)
+        self.assertEqual(len(found_modules), 43)
         self.assertEqual(set(found_modules), set(EXPECTED_BACKEND_MODULES))
 
         for step_name in (
@@ -267,7 +281,7 @@ class ReleaseWorkflowGateTests(unittest.TestCase):
         )
         try:
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertEqual(len(calls), 11)
+            self.assertEqual(len(calls), 12)
             self.assertEqual(calls[0]["cmd"], "uv sync --frozen")
             # Snapshot tests received isolated temp env vars; later tests did not.
             self.assertTrue(calls[1]["galaxy_snap_root"])

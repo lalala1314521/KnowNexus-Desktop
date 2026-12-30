@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.4)"
+        description: "Release tag (e.g. v0.7.0)"
         required: false
-        default: "v0.6.4"
+        default: "v0.7.0"
 
 permissions:
   contents: write
@@ -81,6 +81,7 @@ jobs:
           Invoke-Checked { uv run python -m unittest tests.test_organization_candidates tests.test_organization_workflow -v }
           Invoke-Checked { uv run python -m unittest tests.test_backup_api tests.test_source_backup tests.test_trash -v }
           Invoke-Checked { uv run python -m unittest tests.test_generation_guards tests.test_generation_model_tier tests.test_answer_verification -v }
+          Invoke-Checked { uv run python -m unittest tests.test_agent_adaptive tests.test_agent_anthropic_stream tests.test_agent_context_refs tests.test_agent_continuity tests.test_agent_galaxy tests.test_agent_graph_tool_output tests.test_agent_interaction tests.test_agent_note_lookup tests.test_agent_planning tests.test_agent_resume tests.test_agent_runtime tests.test_agent_verification tests.test_agent_workbench tests.test_agent_writes -v }
           Invoke-Checked { uv run python -m unittest tests.test_long_doc_rag_and_galaxy tests.test_generation_frozen_and_web_search tests.test_audit_backend_fixes tests.test_web_fetcher_and_images tests.test_ask_reasoning_telemetry tests.test_search tests.test_doc_parser_and_models tests.test_model_profiles tests.test_desktop_config tests.test_sidecar_auth tests.test_workspace_persistence -v }
 
       - name: Validate release gates with offline command stubs
@@ -167,33 +168,19 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **阅读器工具坞「伴读」弹层修复**：
-            - 修复无历史伴读会话的资料在点击阅读器右侧工具坞「伴读」图标时，液态弹层主体空白的问题（此前仅切换到分离浮窗或右侧分屏时才会初始化会话）；
-            - 统一外置伴读、工具坞内嵌弹层与划词提问的资料会话懒创建逻辑，会话瞬时初始化期间显示清晰占位提示，并补齐前端回归单测。
-          - **全套文档与界面展示图更新**：
-            - 基于合成演示数据重新截取并更新 README 与图文导览中的全部 9 张实景界面图，完整呈现内凹书页星环、底部「书桌展台」、书架「整理提案箱」、停靠式伴读、三栏笔记室、精简白板工具坞与新版概念星图。
-          - **测试套件与 Windows 兼容性维护**：
-            - 同步更新 `tests/test_web_api.py` 以对齐现行 Vite 前端入口与持久化异步生成核心校验；
-            - 修复 `tests/test_concept_review_creation_http.py` 在 Windows 下 `asyncio` 回环 `socketpair` 隔离夹具兼容问题，并妥善处理已下线旧复习模块的遗留测试跳过逻辑。
-          - **Windows 安装包与校验说明**：
-            - 本补丁继承 `v0.6.3` 的全部架构与数据安全能力（多窗口退出落盘握手、自愈离线恢复、万节点概念星图、AI 伴读跨版本联动与资料库整理提案箱）；
-            - 提供 Windows x64 `MSI` 与 `NSIS` 两种安装包及对应 `SHA256SUMS.txt` 校验清单；升级时请保持同格式覆盖（`MSI → MSI` 或 `NSIS → NSIS`），开源未签名安装包首次运行如遇 Windows SmartScreen 提示，可先核对 `SHA256SUMS.txt` 后继续安装。
+          - **统一 AI 伴读入口**。从当前笔记、专题、白板或星图打开伴读，直接说明目标。助手会按需读取内容，支持中途调整和停止。
+          - **跨工作区整理**。可以在同一条指令中修改笔记、创建专题并加入成员。用操作回执核对结果，在操作记录里撤销。若其他窗口已修改同一字段，请先核对冲突。
+          - **长任务与多窗口**。支持继续中断的任务、查看执行进度，并同步跨窗口撤销结果。具体工具选择取决于模型能力。
+          - **升级**。请先备份，沿用原来的安装格式（MSI 或 NSIS）。下载后对照 SHA256SUMS.txt 校验 Windows x64 安装包。
 
           ---
 
           ### English Highlights
 
-          - **Reader Dock AI Companion Popover Fix**:
-            - Fixed an issue where clicking the right-edge ReaderDock AI Companion button on a document without an existing thread opened a blank popover body (previously only materializing the session after switching to a floating window or right split pane);
-            - Unified lazy source-scoped session creation across docked/floating islands, dock-anchored liquid popovers, and selection-ask triggers, added a clean preparing placeholder during initial hydration, and covered the behavior with regression unit tests.
-          - **Refreshed Documentation & Showcase Screenshots**:
-            - Regenerated all 9 synthetic-data screenshots across the bilingual READMEs and Visual Feature Showcases to reflect the current Explore star ring, upward liquid shelf, Library Organization Proposal Inbox, docked AI Companion, Notes Studio, decluttered Whiteboard, and updated Concept Galaxy.
-          - **Test Suite & Windows Compatibility Maintenance**:
-            - Updated `tests/test_web_api.py` to match the current Vite production index and persisted async generation core-manifest verification;
-            - Fixed Windows `asyncio` loopback `socketpair` allowance (`bind`/`listen`) in `tests/test_concept_review_creation_http.py` and cleanly gated the retired `app.services.review` legacy test module.
-          - **Windows Installers & Verification**:
-            - Includes all `v0.6.3` architecture and data-safety improvements (all-window flush-on-exit, self-healing offline restore, 10k-node Concept Galaxy, version-pinned AI Companion navigation, and Library Organization Proposal Inbox);
-            - Ships Windows x64 `MSI` and `NSIS` installers alongside `SHA256SUMS.txt`. Upgrade using the same installer format (`MSI → MSI` or `NSIS → NSIS`); verify checksums if Windows SmartScreen prompts on unsigned open-source builds.
+          - **One AI companion**. Start from a note, space, board or concept. Describe your goal, adjust it mid-task or stop execution.
+          - **Cross-workspace edits**. Update a note, create a space and add the note in one request. Check the receipt or undo the changes in operation history. Review conflicts when another window has edited the same field.
+          - **Long tasks and multiple windows**. Resume interrupted tasks, follow progress and see undo results across windows. Tool selection depends on the model.
+          - **Upgrading**. Back up first and keep the same installer format (MSI or NSIS). Check your Windows x64 download against SHA256SUMS.txt.
           '@
           $notes = $notes.Replace("__TAG__", $tag)
           $notes | Set-Content -Path release_notes.md -Encoding utf8
