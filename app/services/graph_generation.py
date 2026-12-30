@@ -382,7 +382,7 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
         contract["nodes"] = nodes
 
     original_relations = contract.get("relations") if isinstance(contract.get("relations"), list) else []
-    from app.services.jobs import JobTimeout, current_job
+    from app.services.jobs import current_job
 
     active_job = current_job()
     if isinstance(active_job, dict) and active_job.get("deadline_at") is not None:
@@ -398,15 +398,19 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
             return
 
     try:
+        strict = model_tier(llm) == "standard"
         generated = generate_source_first_relations(
             content,
             nodes,
             llm=llm,
             include_source_endpoints=True,
-            require_explicit_type_cue=model_tier(llm) == "standard",
-            strict_direction=model_tier(llm) == "standard",
+            require_explicit_type_cue=strict,
+            strict_direction=strict,
+            bind_reading_cards=strict and result.get("long_text_tier") == "M",
         )
-    except (JobTimeout, Exception) as exc:
+    except JobCancelled:
+        raise
+    except Exception as exc:
         logger.warning("源文关系候选生成失败，保留原候选待审核: %s", exc)
         contract["relations"] = [
             {**relation, "review_status": "pending"}
@@ -447,7 +451,7 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
     contract["quality_issues"] = issues
     contract["relation_generation"] = {
         "status": "partial" if generated.get("partial") else "completed",
-        "strategy": "source_first_v1",
+        "strategy": generated.get("strategy", "source_first_v1"),
         "claims_extracted": int(generated.get("claims_extracted") or 0),
         "claims_mapped": int(generated.get("claims_mapped") or 0),
         "claims_skipped": int(generated.get("claims_skipped") or 0),
@@ -530,6 +534,7 @@ def _generation_pipeline_fingerprint() -> str | None:
     try:
         from app.graph import mermaid_parser
         from app.prompts import relation_claims
+        from app.services import card_relations, question_grounding
         from app.memory import source_structure
         from app.services import hierarchical_reduce, knowledge_contract, layered_extraction, native_extraction, token_budget
         from app.services import chunking as chunking_service
@@ -666,6 +671,18 @@ def _generation_pipeline_fingerprint() -> str | None:
             chunking_service.select_chapters,
             chunking_service.detect_chapters,
             chunking_service.classify_content,
+            card_relations.Card.row,
+            card_relations._cards,
+            card_relations._prompt,
+            card_relations._parse,
+            card_relations._key,
+            card_relations._batch_requests,
+            card_relations._verify,
+            card_relations._critic,
+            card_relations._comparison_conflicts,
+            card_relations.generate,
+            question_grounding.verify_overview,
+            question_grounding.outline_topics,
             relation_service._comparison_tables,
             relation_service._claim_prompt,
             relation_service._source_windows,
@@ -720,6 +737,10 @@ def _generation_pipeline_fingerprint() -> str | None:
                 "quantity_pattern": longtext_service._QUANTITY.pattern,
                 "longtext_reduce": longtext_service._REDUCE_PROMPT,
                 "relation_claim_extraction": relation_claims.RELATION_CLAIM_EXTRACTION_PROMPT,
+                "card_semantics": [
+                    card_relations.TYPES, card_relations.RULES, card_relations.DISCOVER,
+                    card_relations.REVIEW, card_relations.CRITIQUE, question_grounding.OVERVIEW_CHECK,
+                ],
                 "strict_relation_extraction": relation_claims.STRICT_RELATION_CLAIMS,
                 "relation_claim_alignment": relation_claims.RELATION_CLAIM_ALIGNMENT_PROMPT,
             },

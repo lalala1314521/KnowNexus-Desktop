@@ -557,6 +557,7 @@ def generate_source_first_relations(
     include_source_endpoints: bool = False,
     require_explicit_type_cue: bool = True,
     strict_direction: bool = False,
+    bind_reading_cards: bool = False,
 ) -> dict[str, Any]:
     """Extract source claims, map/type them, and return source-bound candidates.
 
@@ -585,6 +586,14 @@ def generate_source_first_relations(
             remaining = float(active_job["deadline_at"]) - time.time()
             if remaining < min_remaining:
                 raise JobTimeout(f"任务剩余时间不足 ({remaining:.1f}s)，提前结束二次关系抽取以保留已生成脉络")
+
+    if bind_reading_cards:
+        # Long outlines already contain addressable facts. A missing or ambiguous
+        # binding cannot justify creating a replacement endpoint.
+        from app.services import card_relations
+
+        _ensure_relation_budget()
+        return card_relations.generate(source, relation_nodes, current_llm)
 
     claims = _comparison_tables(source) if strict_direction else []
     quality_issues: list[dict[str, str]] = []

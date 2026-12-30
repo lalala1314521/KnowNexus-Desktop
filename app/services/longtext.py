@@ -546,7 +546,7 @@ def map_reduce(content: str, llm=None, directives: str = "") -> dict:
     if llm is not None and model_tier(llm) == "standard":
         result = sourced_outline.generate(
             content, chunks, directives, budget,
-            lambda prompt: invoke_structured(prompt, llm=llm, retries=0),
+            lambda prompt: invoke_structured(prompt, llm=llm, retries=0), llm=llm,
         )
         if result.get("error"):
             return {**result, "mermaid": "", "markdown": "", "chunks": chunks}
