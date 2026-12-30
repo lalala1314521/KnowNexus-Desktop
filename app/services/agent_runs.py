@@ -26,6 +26,14 @@ def _report(rows):
             for r in rows]
 
 
+def _goal_hash(question, scope, amendments, target):
+    # Preserve the exact identity of pre-A8 tasks without a window locator.
+    parts = [question, scope, amendments]
+    if target is not None:
+        parts.append(target)
+    return fingerprint(parts)
+
+
 def _interrupted(conn, thread, storage):
     # A later request, including a completed one, supersedes all older intentions.
     row = conn.execute("SELECT * FROM agent_runs WHERE thread_id=? ORDER BY rowid DESC LIMIT 1",
@@ -39,11 +47,12 @@ def _interrupted(conn, thread, storage):
         saved = json.loads(row["checkpoint_json"])
         goal = saved["goal"]
         if (saved["format"] != 1 or saved["database"] != fingerprint(storage[:2])
-                or not isinstance(goal, dict) or set(goal) != {
+                or not isinstance(goal, dict) or set(goal) - {"agent_target"} != {
                     "question", "amendments", "source_version_ids", "source_scope_id",
                     "web_search_enabled", "reasoning_effort"}
-                or row["goal_hash"] != fingerprint([goal["question"], goal["source_version_ids"]
-                                                   or goal["source_scope_id"], goal["amendments"]])
+                or row["goal_hash"] != _goal_hash(goal["question"], goal["source_version_ids"]
+                                                  or goal["source_scope_id"], goal["amendments"],
+                                                  goal.get("agent_target"))
                 or type(saved["version"]) is not int or saved["version"] < 0
                 or (saved["pinned"] is not None and not isinstance(saved["pinned"], str))
                 or not isinstance(saved["steps"], list)):
@@ -70,12 +79,12 @@ def resume_info(thread):
 
 class Task:
     def __init__(self, task_id, request_id, thread, question, amendments, scope, active, storage,
-                 *, resume_request_id=None, web=False, effort=None):
+                 *, resume_request_id=None, web=False, effort=None, target=None):
         self.id = task_id
         self.request = request_id
         self.thread = thread
         self.revision = len(amendments)
-        self.hashes = [fingerprint([question, scope, amendments[:i]]) for i in range(self.revision + 1)]
+        self.hashes = [_goal_hash(question, scope, amendments[:i], target) for i in range(self.revision + 1)]
         self.instruction = amendments[-1] if amendments else question
         self.active = active
         self.storage = storage
@@ -89,7 +98,8 @@ class Task:
             "goal": dict(question=question, amendments=amendments,
                          source_version_ids=scope if isinstance(scope, list) else None,
                          source_scope_id=scope if isinstance(scope, str) else None,
-                         web_search_enabled=web, reasoning_effort=effort),
+                         web_search_enabled=web, reasoning_effort=effort,
+                         **({"agent_target": target} if target is not None else {})),
         }
 
     def save_progress(self, steps, version, pinned, connection):

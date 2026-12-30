@@ -1277,7 +1277,7 @@ export function DocumentPane({
   onToggleZen?: () => void;
   onVersionChange?: (versionId: string) => void;
   onClearLocator?: () => void;
-  onAskSelection?: (selectedText: string, versionId?: string) => void;
+  onAskSelection?: (selectedText: string, versionId?: string, start?: number | null) => void;
   onSendExcerptToBoard?: (anchor: {
     sourceId: string;
     versionId?: string;
@@ -3842,7 +3842,7 @@ export function DocumentPane({
                       type="button"
                       onClick={() => {
                         setMarkPopover(null);
-                        onAskSelection(activeItem.quote);
+                        onAskSelection(activeItem.quote, activeVersionId, activeItem.charStart);
                       }}
                       className="flex-1 inline-flex items-center justify-center gap-1 h-7 rounded-xl bg-[var(--accent-soft)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--accent)] transition-colors"
                     >

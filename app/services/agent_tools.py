@@ -40,6 +40,11 @@ class Versions(Page):
     source_id: Id
 
 
+class Annotations(Page):
+    source_version_id: Term = ""
+    annotation_id: Term = ""
+
+
 class Read(Arguments):
     start: int = Field(0, ge=0, le=2**31 - 1)
     length: int = Field(2400, ge=1, le=4800)
@@ -114,6 +119,12 @@ class Library:
             return
         if enabled and ids != []:
             self.tools.update(_SOURCE)
+            if workspace:
+                from app.services.agent_galaxy import InspectConcept
+                self.tools.update({
+                    "inspect_concept": (InspectConcept, "查星图概念、关系方向与原文证据。query 或 concept_id 二选一。"),
+                    "read_annotations": (Annotations, "按批注 ID 或资料版本读划线和批注。仅带 citation 的摘录可作原文证据。"),
+                })
             if ids and len(ids) == 1:
                 self.tools["read_source"] = (CurrentSource, "直接读取当前这篇资料的正文。参数可全部省略。")
             if workspace and ids is None:
@@ -126,7 +137,8 @@ class Library:
             self.scope_id = scopes.create_all_latest_scope()["id"]
 
     def needs_snapshot(self, name):
-        return self.ids is None and self.scope_id is None and (name in _SOURCE or name == "read_board")
+        return self.ids is None and self.scope_id is None and (
+            name in _SOURCE or name in {"read_board", "inspect_concept", "read_annotations"})
 
     def schemas(self):
         return [{"type": "function", "function": {
@@ -167,8 +179,11 @@ class Library:
             errors = exc.errors(include_url=False, include_context=False, include_input=False)
             first = errors[0]
             path = ".".join(map(str, first["loc"]))[:96]
-            return {"error": f"参数不符合声明，未执行。请核对 {path} ({first['type']})。"}
-        if name in _SOURCE:
+            hint = getattr(self.tools[name][0], "parameter_hint", None)
+            detail = hint(first["loc"]) if hint else ""
+            return {"error": f"参数不符合声明，未执行。请核对 {path} ({first['type']})。{detail}",
+                    "invalid_arguments": True}
+        if name in _SOURCE or name in {"inspect_concept", "read_annotations"}:
             self._freeze()
         if name in ("search_passages", "search_web"):
             self.queries.append(args.query)
@@ -187,6 +202,11 @@ class Library:
                                  "text": hit.get("context_excerpt") or hit.get("snippet", "")})
             return {"matches": excerpts, "coverage": "ranked_candidates"}
         with closing(get_connection()) as conn:
+            if name == "inspect_concept":
+                from app.services.agent_galaxy import inspect_concept
+                return inspect_concept(conn, self, args)
+            if name == "read_annotations":
+                return self._annotations(conn, args)
             if name in _SOURCE:
                 return self._source(conn, name, args)
             return self._workspace(conn, name, args)
@@ -208,6 +228,31 @@ class Library:
         return {"items": items, "filters": args.model_dump(exclude={"cursor"}),
                 "next_cursor": cursor, "exhausted": not cursor,
                 "consistency": "fixed_versions" if frozen else "实时列表，跨页可能变化，不能保证完整"}
+
+    def _annotations(self, conn, args):
+        version = args.source_version_id or (self.ids[0] if self.ids and len(self.ids) == 1 else "")
+        if not version and not args.annotation_id:
+            return {"error": "请先指定资料版本或批注。"}
+        predicate, params = scopes.scope_sql(conn, source_version_ids=self.ids, source_scope_id=self.scope_id)
+        page = self._page(conn, "read_annotations", args, f"""
+            SELECT a.id annotation_id, v.id source_version_id, d.id source_id,
+                   substr(d.title,1,160) title, v.version_number, a.page,
+                   substr(a.note,1,320) note, length(a.note)>320 note_truncated,
+                   substr(a.quote,1,400) quote, length(a.quote)>400 quote_truncated,
+                   CASE WHEN a.char_start>=0 AND a.char_end-a.char_start=length(a.quote)
+                         AND substr(v.parsed_content,a.char_start+1,length(a.quote))=a.quote
+                        THEN a.char_start END exact_start
+            FROM source_annotations a JOIN source_versions v ON v.id=a.source_version_id
+            JOIN source_documents d ON d.id=v.source_id AND d.id=a.source_id
+            WHERE d.deleted_at IS NULL AND a.deleted_at IS NULL AND v.parse_status='ready'
+              AND ({predicate}) AND (?='' OR v.id=?) AND (?='' OR a.id=?)""",
+            (*params, version, version, args.annotation_id, args.annotation_id), "a.id")
+        for item in page["items"]:
+            start = item.pop("exact_start")
+            if start is not None and item["quote"].strip():
+                item["citation"] = self._cite(dict(item, text=item["quote"], char_start=start,
+                                                   char_end=start + len(item["quote"])))
+        return page
 
     def _source(self, conn, name, args):
         predicate, params = scopes.scope_sql(conn, source_version_ids=self.ids, source_scope_id=self.scope_id)
@@ -256,7 +301,7 @@ class Library:
                 FROM standalone_notes n WHERE n.deleted_at IS NULL AND instr(lower(n.title),lower(?))>0
                 AND {self._membership("note", "n.id")}""", (args.query, args.space_id, args.space_id), "n.id")
         row = conn.execute("""
-            SELECT id, title, content, updated_at, source_id FROM standalone_notes
+            SELECT id, title, content, updated_at, source_id, tags_json, pinned FROM standalone_notes
             WHERE deleted_at IS NULL AND id=?""", (args.note_id,)).fetchone()
         if not row:
             return {"error": "未找到该笔记。"}

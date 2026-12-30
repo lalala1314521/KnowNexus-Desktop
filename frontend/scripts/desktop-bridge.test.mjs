@@ -658,7 +658,7 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
       "./desktopBridge": "export const desktopBridge = { window: { emitStateSync: (domain, entityId) => { globalThis.__localUndo = { domain, entityId }; }, onStateSync: (cb) => { globalThis.__sendWorkspaceSync = cb; return () => {}; } } };",
       "../stores/annotationStore": "export const useAnnotationStore = { getState: () => ({ hydrateAllFromServer: async () => {} }) };",
       "../stores/askSessionStore":
-        "export const normalizeReasoningEffort = (x) => x; export const sanitizeAskTurns = (x) => x || []; export const sessionDisplayTitle = () => ''; export const useAskSessionStore = { getState: () => ({ sessions: {}, hydrateFromWorkspace: () => {} }) };",
+        "export const readAgentTarget = (x) => x; export const normalizeReasoningEffort = (x) => x; export const sanitizeAskTurns = (x) => x || []; export const sessionDisplayTitle = () => ''; export const useAskSessionStore = { getState: () => ({ sessions: {}, hydrateFromWorkspace: () => {} }) };",
       "../stores/boardStore":
         "export const normalizeBoardOverlay = (x) => x; export const useBoardStore = { getState: () => ({ byGraph: {}, hydrateFromWorkspace: () => {} }) };",
       "../stores/islandStore":

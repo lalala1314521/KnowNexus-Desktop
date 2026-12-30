@@ -124,6 +124,21 @@ def _undo_card(conn, effect):
     repo.upsert_board_overlay(key, payload, expected_version=version, connection=conn)
 
 
+def note_metadata(row):
+    if not row:
+        raise ActionConflict(CONFLICT)
+    tags = json.loads(row["tags_json"])
+    if not isinstance(tags, list) or repo._clean_tags(tags) != tags:
+        raise ActionConflict("标签格式异常，请先核对笔记。")
+    return {"tags": tags, "pinned": bool(row["pinned"])}
+
+
+def read_metadata(conn, nid):
+    return note_metadata(conn.execute(
+        "SELECT tags_json,pinned FROM standalone_notes WHERE id=? AND deleted_at IS NULL", (nid,),
+    ).fetchone())
+
+
 def _undo_effect(conn, effect):
     op = effect["op"]
     if effect.get("source_version_id"):
@@ -138,6 +153,14 @@ def _undo_effect(conn, effect):
             raise ActionConflict(CONFLICT)
         restored = restore_field(row[field], effect)
         repo.update_standalone_note(effect["note_id"], connection=conn, **{field: restored})
+    elif op == "organize_note":
+        nid, field = effect["note_id"], effect["field"]
+        current = read_metadata(conn, nid)
+        if field not in current or fingerprint(current[field]) != effect["after"]:
+            raise ActionConflict(CONFLICT)
+        repo.update_standalone_note(nid, connection=conn, **{field: effect["before"]})
+        if read_metadata(conn, nid)[field] != effect["before"]:
+            raise ActionConflict(CONFLICT)
     elif op == "create_space":
         sid = effect["space_id"]
         if (space_hash(conn, sid) != effect["after"]

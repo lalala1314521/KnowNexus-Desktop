@@ -11,7 +11,7 @@ from app.memory import database
 class ReadWindow:
     # Exclude remote searches and retrieval pipelines with non-SQLite state.
     LOCAL = {"read_source", "read_note", "read_board", "find_spaces", "find_notes",
-             "find_sources", "source_versions", "list_operations"}
+             "find_sources", "source_versions", "list_operations", "inspect_concept", "read_annotations"}
 
     def __init__(self, library):
         self.library = library

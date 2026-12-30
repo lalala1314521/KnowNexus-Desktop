@@ -111,8 +111,15 @@ class AskFocus(BaseModel):
     quote: str = Field(..., min_length=1, max_length=2_000_000)
 
 
+class AgentTarget(BaseModel, extra="forbid"):
+    """A locator from the active window. No user instructions or object text."""
+    kind: str = Field(pattern="^(note|space|concept|annotation|board)$")
+    id: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9._:-]+$")
+
+
 class AskRequest(BaseModel):
     agent_mode: bool = False
+    agent_target: AgentTarget | None = None
     resume_request_id: str | None = Field(None, min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
     agent_task_id: str | None = Field(None, min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
     amendments: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]] = Field(
@@ -131,6 +138,13 @@ class AskRequest(BaseModel):
     # 固定全库快照与显式版本范围互斥；空数组表示明确的空资料范围。
     source_scope_id: Optional[str] = Field(None, min_length=1, max_length=80)
     source_version_ids: Optional[list[str]] = Field(None, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_target(self):
+        if self.agent_target and (not self.agent_mode or not self.use_database or self.focus
+                                  or self.source_version_ids == []):
+            raise ValueError("当前问答范围不支持工作区定位。")
+        return self
 
 
 class AskScopeCreateRequest(BaseModel):

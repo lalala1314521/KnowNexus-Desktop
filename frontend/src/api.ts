@@ -364,6 +364,7 @@ export function createAskRequestId(): string {
 }
 
 export type AskAsyncOptions = {
+  agentTarget?: import("./types").AgentTarget;
   agentMode?: boolean;
   amendments?: ReadonlyArray<string>;
   agentTaskId?: string;
@@ -819,6 +820,8 @@ export const api = {
             ? { source_version_ids: sourceVersionIds }
             : {}),
         ...(typeof options?.agentMode === "boolean" ? { agent_mode: options.agentMode } : {}),
+        ...(options?.agentMode && options.agentTarget && useDatabase && !focus && sourceVersionIds?.length !== 0
+          ? { agent_target: options.agentTarget } : {}),
         ...(cleanAgentTaskId ? { agent_task_id: cleanAgentTaskId } : {}),
         ...(cleanResumeRequestId ? { resume_request_id: cleanResumeRequestId } : {}),
         ...(cleanAmendments !== undefined ? { amendments: cleanAmendments } : {}),

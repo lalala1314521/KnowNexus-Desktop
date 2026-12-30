@@ -68,6 +68,7 @@ def _raw_ask_request_fingerprint(payload: AskRequest) -> str:
         "question": payload.question,
         "agent_mode": payload.agent_mode,
         "agent_task_id": payload.agent_task_id,
+        "agent_target": payload.agent_target.model_dump() if payload.agent_target else None,
         "resume_request_id": payload.resume_request_id,
         "amendments": payload.amendments,
         "use_database": payload.use_database,
@@ -314,6 +315,7 @@ def ask_knowledge(payload: AskRequest):
         result = answer_question(
             payload.question,
             agent_mode=payload.agent_mode, amendments=payload.amendments,
+            **({"agent_target": payload.agent_target.model_dump()} if payload.agent_target else {}),
             use_database=payload.use_database,
             web_fallback=payload.web_search_enabled,
             force_web_search=payload.web_search_enabled,
@@ -372,6 +374,7 @@ def ask_knowledge_async(payload: AskRequest):
         if payload.resume_request_id:
             saved = agent_runs.resume_info(payload.thread_id)
             if (not payload.agent_mode or not payload.use_database or payload.focus or not saved
+                    or saved.get("agent_target") != (payload.agent_target.model_dump() if payload.agent_target else None)
                     or saved["request_id"] != payload.resume_request_id or request_id == payload.resume_request_id
                     or any(saved[k] != getattr(payload, k) for k in (
                         "agent_task_id", "question", "amendments", "source_version_ids", "source_scope_id",
@@ -472,6 +475,7 @@ def ask_knowledge_async(payload: AskRequest):
         result = answer_question(
             payload.question,
             agent_mode=payload.agent_mode, amendments=payload.amendments, on_reset=on_reset,
+            **({"agent_target": payload.agent_target.model_dump()} if payload.agent_target else {}),
             **({"resume_request_id": payload.resume_request_id} if payload.resume_request_id else {}),
             **({"agent_task_id": payload.agent_task_id, "request_id": request_id, "storage": storage}
                if payload.agent_task_id and payload.agent_mode else {}),

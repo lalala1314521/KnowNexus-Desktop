@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Compass,
   Copy,
   Crosshair,
   GitBranch,
@@ -56,6 +57,13 @@ import {
   REASONING_EFFORT_OPTIONS,
 } from "../../lib/askTelemetry";
 import { AgentTraceAccordion } from "./AgentTraceAccordion";
+import {
+  AskDiscoveryEmptySection,
+  AskDiscoveryGuideContent,
+  buildAskComposerPlaceholder,
+  mergePromptExampleIntoDraft,
+  type AskDiscoveryContext,
+} from "./AskDiscoveryGuide";
 import { AskResumeBanner } from "./AskResumeBanner";
 import { cn } from "../../lib/cn";
 import {
@@ -373,7 +381,7 @@ const AskTurnRow = memo(function AskTurnRow({
             <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
               <button
                 type="button"
-                title="预览中心主题和要点，确认后写入白板"
+                title="手动保存：预览中心主题和要点，确认后写入白板（不会重新发起伴读）"
                 disabled={isBoardExported || isRunning}
                 onClick={() => onExportToBoard(turn, turnIdx)}
                 className={cn(
@@ -388,6 +396,7 @@ const AskTurnRow = memo(function AskTurnRow({
               </button>
               <button
                 type="button"
+                title="手动整理：选择目标后预览变更，确认再写入随记与白板（不重新发起伴读）"
                 disabled={isRunning}
                 onClick={() => onOrganize(turn)}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
@@ -398,6 +407,7 @@ const AskTurnRow = memo(function AskTurnRow({
               {canSaveNote ? (
                 <button
                   type="button"
+                  title="手动保存：预览后确认将本条答复收进本文随记（不重新发起伴读）"
                   disabled={isSavedNote || isRunning}
                   onClick={() => onSaveAsNote(turn, turnIdx)}
                   className={cn(
@@ -647,10 +657,12 @@ export function AskPane({
   const [renameDraft, setRenameDraft] = useState("");
   const renameCancelledRef = useRef(false);
   const [focusContextEnabled, setFocusContextEnabled] = useState(false);
+  const [picked, setPicked] = useState<{ thread: string; focus: AskFocus } | null>(null);
   const [scopeOpen, setScopeOpen] = useState(false);
   const [scopeSearch, setScopeSearch] = useState("");
   const [draftScopeIds, setDraftScopeIds] = useState<string[]>([]);
   const [effortOpen, setEffortOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
 
   const runStatus = runtime.status;
@@ -747,6 +759,24 @@ export function AskPane({
     [session.threadId, updateSession],
   );
 
+  const handleInsertPromptExample = useCallback(
+    (examplePrompt: string) => {
+      const result = mergePromptExampleIntoDraft(draftStateRef.current.draft, examplePrompt);
+      setGuideOpen(false);
+      if (result.mode !== "unchanged") {
+        handleDraftChange(result.nextDraft);
+      }
+      const nextLen = result.nextDraft.length;
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextLen, nextLen);
+      });
+    },
+    [handleDraftChange],
+  );
+
   const handleThreadScroll = useCallback(() => {
     const el = threadScrollRef.current;
     if (!el) return;
@@ -807,6 +837,12 @@ export function AskPane({
   }, [sessionList, historyQuery]);
 
   const focusTarget = useMemo(() => {
+    if (picked?.thread === session.threadId) {
+      return {
+        kind: "selection" as const, pillLabel: "聚焦划词", badgeLabel: "当前划词",
+        tooltip: picked.focus.quote.slice(0, 160), focus: picked.focus,
+      };
+    }
     const selection = (activeSelectionText ?? "").trim();
     const version = activeSectionContext?.versionId ?? activeDoc?.versionId;
     if (selection.length >= 3 && version) {
@@ -814,7 +850,7 @@ export function AskPane({
         kind: "selection" as const,
         pillLabel: "聚焦划词",
         badgeLabel: "当前划词",
-        tooltip: `仅聚焦当前划词片段提问（${selection.length} 字），减少全篇检索噪音`,
+        tooltip: `仅聚焦当前划词片段提问（${selection.length} 字 · 只读模式，不查阅其他资料，也不执行笔记/专题/白板写入）`,
         focus: { source_version_id: version, quote: selection } satisfies AskFocus,
       };
     }
@@ -826,7 +862,7 @@ export function AskPane({
         kind: "section" as const,
         pillLabel: `聚焦当前章节（${shortTitle}）`,
         badgeLabel: `章节：${secTitle}`,
-        tooltip: `仅聚焦当前章节《${secTitle}》（${secContent.length} 字）提问，减少全篇检索噪音`,
+        tooltip: `仅聚焦当前章节《${secTitle}》（${secContent.length} 字 · 只读模式，不查阅其他资料，也不执行笔记/专题/白板写入）`,
         focus: {
           source_version_id: activeSectionContext.versionId,
           char_start: activeSectionContext.start,
@@ -835,7 +871,12 @@ export function AskPane({
       };
     }
     return null;
-  }, [activeSelectionText, activeSectionContext, activeDoc?.versionId]);
+  }, [activeSelectionText, activeSectionContext, activeDoc?.versionId, picked, session.threadId]);
+
+  useEffect(() => {
+    setPicked(null);
+    setFocusContextEnabled(false);
+  }, [session.threadId]);
 
   const filteredScopeSources = useMemo(() => {
     const q = scopeSearch.trim().toLowerCase();
@@ -895,27 +936,34 @@ export function AskPane({
     if (!incomingPrompt || consumedPromptIdRef.current === incomingPrompt.id) return;
     consumedPromptIdRef.current = incomingPrompt.id;
     onConsumeIncomingPrompt?.();
-    if (runStatus === "running" || runStatus === "cancelling") {
-      if (incomingPrompt.focus) {
-        pushToast({ kind: "info", title: "请在当前回答结束后重新选择原文提问。" });
+    if (incomingPrompt.focus) {
+      setPicked({ thread: session.threadId, focus: incomingPrompt.focus });
+      setFocusContextEnabled(true);
+      if (runStatus === "running" || runStatus === "cancelling") {
+        pushToast({ kind: "info", title: "划词已留给下一轮，当前任务不会读取它" });
         return;
       }
-      handleDraftChange(incomingPrompt.prompt);
-      textareaRef.current?.focus();
-    } else if (incomingPrompt.focus) {
-      void storeSubmitQuestion(session.threadId, incomingPrompt.prompt, {
-        focus: incomingPrompt.focus, focusLabel: "当前划词",
-      });
-    } else {
-      void submitQuestion(incomingPrompt.prompt);
     }
+    if (incomingPrompt.prompt && !localDraft.trim()) handleDraftChange(incomingPrompt.prompt);
+    textareaRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingPrompt]);
 
   const applyScopeChoice = (nextScope: V2AskScope) => {
+    if (nextScope.kind !== "all" && nextScope.sourceVersionIds.length !== nextScope.sourceIds.length) {
+      pushToast({ kind: "error", title: "部分资料没有可用版本，请重新选择" });
+      return;
+    }
     setScopeOpen(false);
     setScopeSearch("");
+    setPicked(null);
+    setFocusContextEnabled(false);
     if (session.turns.length === 0) {
+      const target = session.scope.target;
+      if (target?.kind === "note" || target?.kind === "concept") {
+        const objectLabel = session.scope.label.split(" ｜ ")[0];
+        nextScope = { ...nextScope, target, label: objectLabel + " ｜ " + nextScope.label };
+      }
       updateSession(session.threadId, (cur) => ({
         ...cur,
         scope: nextScope,
@@ -1024,6 +1072,10 @@ export function AskPane({
           ? focusTarget.badgeLabel
           : undefined;
 
+      if (!isRetry && picked) {
+        setPicked(null);
+        setFocusContextEnabled(false);
+      }
       await storeSubmitQuestion(session.threadId, question, {
         isRetry,
         replaceFromIndex,
@@ -1036,6 +1088,7 @@ export function AskPane({
       runStatus,
       session.threadId,
       storeSubmitQuestion,
+      picked,
       focusContextEnabled,
       focusTarget,
       runtime.lastFocus,
@@ -1459,7 +1512,7 @@ export function AskPane({
             const isRenaming = renamingThreadId === item.threadId;
             const title = sessionDisplayTitle(item);
             const itemScope =
-              item.scope.kind === "all"
+              item.scope.kind === "all" && !item.scope.target
                 ? "全部资料"
                 : cleanDisplayTitle(item.scope.label, item.scope.label);
             const contentSnippet = historyQuery.trim()
@@ -1590,38 +1643,39 @@ export function AskPane({
   );
 
   const cleanScopeLabel =
-    session.scope.kind === "all"
+    session.scope.kind === "all" && !session.scope.target
       ? "全部资料"
       : cleanDisplayTitle(session.scope.label, session.scope.label);
-  const starterPrompts = useMemo(
-    () =>
-      session.scope.kind === "all"
-        ? [
-            "查阅资料、笔记与专题，梳理核心观点与关键结论",
-            "对照已有笔记与专题，查找相关记录与异同",
-            "有哪些容易忽略的前提假设或边界反例？",
-          ]
-        : [
-            "提炼当前范围内资料的核心论点、方法与关键结论",
-            "梳理其中最重要的 3 个概念及其论证结构",
-            "有哪些容易忽略的前提假设或边界反例？",
-          ],
-    [session.scope.kind],
+  const scopeReadable =
+    session.scope.kind === "all" ||
+    Boolean(session.scope.sourceScopeId) ||
+    session.scope.sourceVersionIds.length > 0;
+  const focusActive = Boolean(focusContextEnabled && focusTarget);
+  const discoveryContext = useMemo<AskDiscoveryContext>(
+    () => ({
+      scopeKind: session.scope.kind,
+      targetKind: session.scope.target?.kind,
+      scopeLabel: cleanScopeLabel,
+      scopeReadable,
+      focusActive,
+      focusLabel: focusTarget?.badgeLabel ?? null,
+    }),
+    [session.scope.kind, session.scope.target, cleanScopeLabel, scopeReadable, focusActive, focusTarget?.badgeLabel],
   );
   const liveStatusText =
     runStatus === "cancelling"
       ? stageText || "正在停止…"
       : stageText || (liveAnswer ? "正在输出回答…" : "正在处理请求…");
-  const composerPlaceholder =
-    runStatus === "cancelling"
-      ? "正在停止当前回答…"
-      : runStatus === "running"
-        ? amendmentCountReached
-          ? `本轮调整已达上限（${MAX_ASK_AMENDMENTS} 条），可先停止或待完成后继续提问`
-          : "补充要求或调整方向…（Enter 立即调整，Shift+Enter 换行）"
-        : session.scope.kind === "all"
-          ? "向全部资料提问，可查阅资料、笔记与专题或整理记录…（Enter 发送，Shift+Enter 换行）"
-          : `向「${cleanScopeLabel}」提问或整理记录（切至全部资料可查笔记与专题）…（Enter 发送，Shift+Enter 换行）`;
+  const composerPlaceholder = buildAskComposerPlaceholder({
+    runStatus,
+    amendmentCountReached,
+    maxAmendments: MAX_ASK_AMENDMENTS,
+    scopeKind: session.scope.kind,
+    scopeLabel: cleanScopeLabel,
+    scopeReadable,
+    focusActive,
+    focusLabel: focusTarget?.badgeLabel ?? null,
+  });
   const hasCustomOptions = session.webEnabled || session.reasoningEffort !== "medium";
   const compactOptionsLabel = useMemo(() => {
     const parts: string[] = [];
@@ -1682,7 +1736,7 @@ export function AskPane({
                   variant="ghost"
                   disabled={dialog.busy || isRunning || savedThreadTurn === session.turns.at(-1)?.id}
                   onClick={handleSaveThreadAsNote}
-                  title="将整段伴读对话整理沉淀为一篇随记"
+                  title="手动保存：预览整段伴读对话并确认沉淀为一篇随记（不重新发起伴读）"
                   className="h-7 px-2.5 text-xs"
                 >
                   <StickyNote className="h-3.5 w-3.5 text-[var(--warm)]" />
@@ -1826,7 +1880,7 @@ export function AskPane({
             style={compactIsland ? undefined : { maxWidth: "var(--kn-content-width, 680px)" }}
           >
             {session.turns.length === 0 ? (
-              <div className="py-4 space-y-5">
+              <div className="py-4 space-y-4">
                 {briefing ? (
                   <div className="rounded-2xl bg-[var(--bg-app)] p-4 sm:p-5 space-y-3 text-left v2-spotlight-enter">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1860,37 +1914,17 @@ export function AskPane({
                       </ol>
                     ) : null}
                   </div>
-                ) : (
-                  <div className="rounded-2xl bg-[var(--bg-app)] p-5 text-center space-y-2 v2-spotlight-enter">
-                    <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent)]">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>伴读工作台</span>
-                    </div>
-                    <h3 className="text-base font-semibold text-[var(--ink-primary)]">
-                      {session.scope.kind === "all"
-                        ? "统一伴读，支持查阅资料、笔记与专题"
-                        : `基于「${cleanScopeLabel}」展开伴读`}
-                    </h3>
-                    <p className="text-xs text-[var(--ink-secondary)] max-w-md mx-auto leading-relaxed">
-                      {session.scope.kind === "all"
-                        ? "可按需查阅资料原文、个人笔记与专题内容，也可按你的指令整理随记或白板卡片；写入结果会展示回执并可在操作记录中撤销。回答中的 [1] 引用支持悬停展开上下文并直达原文。"
-                        : "当前聚焦所选资料范围展开伴读，也可按你的指令整理随记或白板卡片；切至「全部资料」可同时查资料、笔记与专题。写入结果会展示回执并可在操作记录中撤销。"}
-                    </p>
-                  </div>
-                )}
+                ) : null}
 
-                <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  {starterPrompts.map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      onClick={() => void submitQuestion(prompt)}
-                      className="px-3 py-1.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
-                    >
-                      {prompt}
-                    </button>
-                  ))}
-                </div>
+                <AskDiscoveryEmptySection
+                  context={discoveryContext}
+                  compactIsland={compactIsland}
+                  hasBriefing={Boolean(briefing)}
+                  isRunning={isRunning}
+                  isCancelling={runStatus === "cancelling"}
+                  onInsertExample={handleInsertPromptExample}
+                  onOpenGuide={() => setGuideOpen(true)}
+                />
               </div>
             ) : (
               session.turns.map((turn, turnIdx) => (
@@ -2056,6 +2090,25 @@ export function AskPane({
                   ) : null}
                 </span>
               </div>
+            ) : !isRunning && focusActive && focusTarget ? (
+              <div
+                data-testid="ask-focus-readonly-bar"
+                className="px-4 pt-2 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--warn)]"
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <Crosshair className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    聚焦选区只读：仅解读{focusTarget.badgeLabel}，不查阅其他资料也不执行写入
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => { setPicked(null); setFocusContextEnabled(false); }}
+                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] shrink-0"
+                >
+                  关闭聚焦
+                </button>
+              </div>
             ) : null}
             <textarea
               ref={textareaRef}
@@ -2099,6 +2152,9 @@ export function AskPane({
                         全部资料
                       </button>
                     </div>
+                    <p className="px-1 text-[11px] leading-snug text-[var(--ink-muted)]">
+                      仅限定可查阅的资料原文与关联白板；笔记与专题在任意可读范围内均可查阅与整理。
+                    </p>
 
                     {sources.length > 5 ? (
                       <label className="relative block">
@@ -2169,7 +2225,10 @@ export function AskPane({
                     type="button"
                     aria-pressed={focusContextEnabled}
                     title={focusTarget.tooltip}
-                    onClick={() => setFocusContextEnabled((v) => !v)}
+                    onClick={() => {
+                      if (focusContextEnabled) setPicked(null);
+                      setFocusContextEnabled((v) => !v);
+                    }}
                     className={cn(
                       "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium max-w-48 transition-colors",
                       focusContextEnabled
@@ -2290,6 +2349,42 @@ export function AskPane({
                         );
                       })}
                     </div>
+                  </PopoverContent>
+                </Popover>
+
+                <Popover open={guideOpen} onOpenChange={setGuideOpen}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      data-testid="ask-discovery-trigger"
+                      title="查看伴读自主能力、实际边界、手动按钮区别与指令示例"
+                      aria-label="查看伴读自主能力与边界说明"
+                      className={cn(
+                        "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition-colors",
+                        guideOpen
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      <Compass className="h-3.5 w-3.5 shrink-0" />
+                      <span>能力说明</span>
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    align="start"
+                    side="top"
+                    sideOffset={8}
+                    className={cn(
+                      "max-h-[70vh] overflow-y-auto rounded-2xl p-3",
+                      compactIsland ? "w-80" : "w-96",
+                    )}
+                  >
+                    <AskDiscoveryGuideContent
+                      context={discoveryContext}
+                      isRunning={isRunning}
+                      isCancelling={runStatus === "cancelling"}
+                      onInsertExample={handleInsertPromptExample}
+                    />
                   </PopoverContent>
                 </Popover>
               </div>

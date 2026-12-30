@@ -37,6 +37,17 @@ class PatchNote(Patch):
     field: Literal["title", "content"]
 
 
+class NoteOrganization(Edit):
+    add_tags: list[Id] = Field(default_factory=list, max_length=16)
+    remove_tags: list[Id] = Field(default_factory=list, max_length=16)
+    pin: Literal["keep", "pin", "unpin"] = "keep"
+
+
+class OrganizeNote(NoteOrganization):
+    op: Literal["organize_note"]
+    note_id: Id
+
+
 class Attach(Edit):
     op: Literal["attach_source"]
     note_id: Id
@@ -69,7 +80,7 @@ class PatchCard(Patch):
     field: Literal["title", "body"]
 
 
-Operation = Annotated[NewNote | PatchNote | NewSpace | Member | NewCard | PatchCard | Attach,
+Operation = Annotated[NewNote | PatchNote | OrganizeNote | NewSpace | Member | NewCard | PatchCard | Attach,
                       Field(discriminator="op")]
 
 
@@ -83,8 +94,31 @@ class Changes(Commit):
     def tool_schema(cls):
         return change_parameters(cls)
 
+    @classmethod
+    def parameter_hint(cls, location):
+        # A flattened provider schema exposes the fields of unrelated operations.
+        # On failure return the selected branch only, never values supplied by the model.
+        if len(location) < 3 or location[0] != "changes":
+            return ""
+        for variant in cls.model_json_schema()["$defs"].values():
+            fields = variant["properties"]
+            tag = fields["op"]
+            if location[2] not in (tag.get("enum") or [tag.get("const")]):
+                continue
+            names = [key for key in fields if key != "op"]
+            return f"这项 op={location[2]} 只能另传 {', '.join(names)}，不相关字段请省略。"
+        return ""
+
     changes: list[Operation] = Field(
         min_length=1, max_length=16, description="一起生效，@1 引用第1项创建的对象。")
+
+
+class OrganizeCurrentNote(Commit, NoteOrganization):
+    """A bound single-object signature, backed by the same typed transaction."""
+    def bind(self, note_id):
+        edit = OrganizeNote(op="organize_note", note_id=note_id,
+                            **self.model_dump(include=set(NoteOrganization.model_fields)))
+        return Changes(instruction=self.instruction, finish=self.finish, changes=[edit])
 
 
 class Undo(Commit):
@@ -121,7 +155,7 @@ def change_parameters(cls):
             else:
                 args.append(key if key in variant["required"] else key + "?")
         signatures.append("/".join(names) + "(" + ",".join(args) + ")")
-    properties["op"] = {"type": "string", "enum": operations}
+    properties = {"op": {"type": "string", "enum": operations}, **properties}
     schema["properties"]["changes"]["items"] = {
         "type": "object", "properties": properties, "additionalProperties": False,
         "required": ["op"], "description": "每项只传对应参数，?为可选：" + "；".join(signatures),
@@ -159,6 +193,7 @@ class Batch:
         self.ids = {}
         self.changed_boards = {}
         self.changed_fields = {}
+        self.metadata = {}
         self.preserved_fields = {}
         # Expected values come from the requested edits, never from a repository
         # success flag. Later edits to one field supersede its intermediate state.
@@ -315,10 +350,37 @@ class Batch:
         self.effects.append(effect)
         return {"card_id": key}
 
+    def organize(self, change):
+        nid = self.resolve("note", change.note_id)
+        add, remove = repo._clean_tags(change.add_tags), repo._clean_tags(change.remove_tags)
+        if (set(add).intersection(remove) or len(add) != len(change.add_tags)
+                or len(remove) != len(change.remove_tags) or not (add or remove or change.pin != "keep")):
+            raise ActionConflict("请指定置顶状态或互不重复的有效标签。")
+        current = history.read_metadata(self.conn, nid)
+        observed = self.workspace.note_metadata.get(nid, {}) if nid not in self.created_notes else current
+        updates = {}
+        if add or remove:
+            updates["tags"] = repo._clean_tags([t for t in current["tags"] if t not in remove] + add)
+        if change.pin != "keep":
+            updates["pinned"] = change.pin == "pin"
+        for field, value in updates.items():
+            before = current[field]
+            if before != self.metadata.get((nid, field), observed.get(field)):
+                raise ActionConflict("标签或置顶状态已变化，请重新查阅笔记。")
+            self.metadata[nid, field] = value
+            if before != value:
+                self.effects.append(dict(op=change.op, note_id=nid, field=field, before=before,
+                                         after=fingerprint(value)))
+        changed = {k: v for k, v in updates.items() if current[k] != v}
+        if changed:
+            repo.update_standalone_note(nid, expected={k: current[k] for k in changed},
+                                        connection=self.conn, **changed)
+        return {"note_id": nid, **updates}
+
     def execute(self, changes):
         # Validate explicit scope predicates before this group can intentionally
         # move a note. An edit in another window may have changed only membership.
-        targets = {c.note_id for c in changes if isinstance(c, (PatchNote, Attach))}
+        targets = {c.note_id for c in changes if isinstance(c, (PatchNote, Attach, OrganizeNote))}
         targets.update(c.item_id for c in changes if isinstance(c, Member) and c.kind == "note")
         for nid in sorted(targets):
             spaces = self.workspace.note_scopes.get(nid)
@@ -340,6 +402,8 @@ class Batch:
                 result = self.create(change)
             elif isinstance(change, PatchNote):
                 result = self.patch_note(change)
+            elif isinstance(change, OrganizeNote):
+                result = self.organize(change)
             elif isinstance(change, Member):
                 result = self.member(change)
             elif isinstance(change, Attach):
@@ -360,6 +424,8 @@ class Batch:
             if not ok:
                 raise ActionConflict("写入结果与请求不一致，整组未提交。请核对目标后再操作。")
 
+        for (nid, field), expected in self.metadata.items():
+            require(history.read_metadata(self.conn, nid)[field] == expected)
         for sid, name in self.created_spaces.items():
             require(self.conn.execute("SELECT 1 FROM spaces WHERE id=? AND name=? AND deleted_at IS NULL",
                                       (sid, name)).fetchone())
@@ -398,11 +464,11 @@ class Batch:
 
 _LABELS = {"create_note": "新建笔记", "patch_note": "编辑笔记", "add_card": "新增卡片",
            "patch_card": "修改卡片", "create_space": "新建专题", "add_member": "加入专题",
-           "remove_member": "移出专题", "attach_source": "关联原文"}
+           "remove_member": "移出专题", "attach_source": "关联原文", "organize_note": "整理笔记"}
 
 
 def _written_field(effect):
-    if effect["op"] in ("patch_note", "patch_card"):
+    if effect["op"] in ("patch_note", "patch_card", "organize_note"):
         return tuple(effect.get(k) for k in ("op", "note_id", "graph_id", "card_id", "field"))
     if effect["op"] in ("add_member", "remove_member", "attach_source"):
         return tuple(effect.get(k) for k in ("op", "space_id", "note_id", "source_id"))
@@ -436,7 +502,7 @@ def apply(workspace, args):
         if not batch.effects:
             return {"status": "unchanged", "objects": batch.ids, "verified": verified}
         key = "ag_" + secrets.token_hex(12)
-        summary = "、".join(_LABELS[e["op"]] for e in batch.effects)
+        summary = "、".join(_LABELS[c.op] for i, c in enumerate(args.changes, 1) if i not in batch.unchanged)
         conn.execute("""INSERT INTO agent_action_receipts
             (id,request_id,task_id,thread_id,slot,payload_hash,summary,effects_json,created_at)
             VALUES (?,?,?,?,?,?,?,?,?)""", (key, task.request, task.id, task.thread, slot, signature, summary,

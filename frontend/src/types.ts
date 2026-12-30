@@ -898,7 +898,13 @@ export type AgentReceipt = {
   undone: boolean;
 };
 
+export type AgentTarget = {
+  kind: "note" | "annotation" | "space" | "concept" | "board";
+  id: string;
+};
+
 export type AskResumeCandidate = {
+  agent_target?: AgentTarget;
   request_id: string;
   agent_task_id: string;
   thread_id: string;

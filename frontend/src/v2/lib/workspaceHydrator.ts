@@ -7,6 +7,7 @@ import type {
 import { desktopBridge, type SyncDomain } from "./desktopBridge";
 import {
   normalizeReasoningEffort,
+  readAgentTarget,
   sanitizeAskTurns,
   sessionDisplayTitle,
   useAskSessionStore,
@@ -296,6 +297,7 @@ export function applyWorkspaceSnapshot(
           sourceVersionIds: Array.isArray(rawScope.sourceVersionIds)
             ? rawScope.sourceVersionIds
             : [],
+          ...(rawScope.target ? { target: readAgentTarget(rawScope.target) } : {}),
           sourceScopeId:
             typeof rawScope.sourceScopeId === "string" ? rawScope.sourceScopeId : null,
         },

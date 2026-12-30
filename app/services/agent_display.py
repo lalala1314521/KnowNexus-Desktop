@@ -2,10 +2,12 @@
 import re
 
 _LABELS = {"source_id": "资料", "source_version_id": "资料版本", "space_id": "专题", "turn_id": "任务",
-           "graph_id": "白板", "note_id": "笔记", "card_id": "卡片", "receipt_id": "操作记录"}
+           "graph_id": "白板", "note_id": "笔记", "card_id": "卡片", "receipt_id": "操作记录",
+           "annotation_id": "批注", "concept_id": "概念", "link_id": "关系",
+           "from_concept_id": "概念", "to_concept_id": "概念", "other_concept_id": "概念"}
 _GENERATED = re.compile(r"(note_|spc_|ag_|pnote-|source-board:)[0-9a-f]{12,32}\Z")
 _PREFIX = {"note_": "笔记", "spc_": "专题", "ag_": "操作记录", "pnote-": "卡片", "source-board:": "白板"}
-_TOKEN = re.compile(r"(?:source-board:)?[a-zA-Z0-9_-]+")
+_TOKEN = re.compile(r"(?:(?:source-board|gr):)?[a-zA-Z0-9_-]+")
 _TAIL = re.compile(r"[a-zA-Z0-9_:-]{1,160}\Z")
 
 

@@ -319,6 +319,21 @@ test("normalizeAskAmendments, sanitizeAskTurnRecord, and describeTraceStep cover
   });
 });
 
+test("assistant attachments keep exact IDs, omit note contents and follow annotation promotion", async () => {
+  const { noteEntry } = await loadTsModule("frontend/src/v2/lib/assistantEntry.ts", {});
+  const item = { kind: "annotation", id: "hl-1", raw: { sourceId: "doc", versionId: "v1" } };
+  assert.equal(noteEntry(item, {}), null);
+  assert.equal(noteEntry(item, { "doc:v2": [{ id: "a", clientKey: "hl-1" }] }), null);
+  const state = noteEntry(item, { "doc:v1": [{ id: "a", clientKey: "hl-1", synced: true }] });
+  assert.deepEqual(state.assistantEntry.target, { kind: "annotation", id: "a" });
+  assert.deepEqual(state.assistantEntry.selection.sourceVersionIds, ["v1"]);
+  const note = noteEntry({ kind: "standalone", id: "n", raw: { title: "旧名", body: "私人正文" } },
+    {}, [{ id: "n", title: "已保存" }]);
+  assert.match(note.assistantEntry.label, /已保存/);
+  assert.deepEqual(note.assistantEntry.target, { kind: "note", id: "n" });
+  assert.doesNotMatch(JSON.stringify(note), /私人正文|prompt|draft/);
+});
+
 test("api.askAsync keeps legacy positional compatibility and serializes optional agent_mode & amendments", async () => {
   await withMockBrowserGlobals(async () => {
     const sent = [];
@@ -354,9 +369,10 @@ test("api.askAsync keeps legacy positional compatibility and serializes optional
       undefined,
       "medium",
       focus,
-      { agentMode: true, amendments: [] },
+      { agentMode: true, amendments: [], agentTarget: { kind: "concept", id: "concept-x" } },
     );
     assert.equal(sent[1].body.agent_mode, true);
+    assert.equal("agent_target" in sent[1].body, false, "focused selections exclude workspace attachments");
     assert.equal("agent_task_id" in sent[1].body, false);
     assert.deepEqual(sent[1].body.amendments, []);
     assert.deepEqual(sent[1].body.focus, focus);
@@ -413,9 +429,10 @@ test("api.askAsync keeps legacy positional compatibility and serializes optional
       undefined,
       "medium",
       undefined,
-      { agentMode: false, agentTaskId: validTaskUuid },
+      { agentMode: false, agentTaskId: validTaskUuid, agentTarget: { kind: "space", id: "space-x" } },
     );
     assert.equal(sent[3].body.agent_mode, false);
+    assert.equal("agent_target" in sent[3].body, false);
     assert.equal("agent_task_id" in sent[3].body, false);
 
     await api.askAsync(
@@ -429,9 +446,10 @@ test("api.askAsync keeps legacy positional compatibility and serializes optional
       undefined,
       "medium",
       undefined,
-      { agentMode: true, agentTaskId: "not-a-uuid" },
+      { agentMode: true, agentTaskId: "not-a-uuid", agentTarget: { kind: "concept", id: "concept-x" } },
     );
     assert.equal(sent[4].body.agent_mode, true);
+    assert.deepEqual(sent[4].body.agent_target, { kind: "concept", id: "concept-x" });
     assert.equal("agent_task_id" in sent[4].body, false);
   });
 });
@@ -516,7 +534,11 @@ test("askSessionStore lazy-freezes all scope on finalResult.source_scope_id, cle
         });
 
         const store = mod.useAskSessionStore;
-        const session = store.getState().createSession(mod.buildAllScope());
+        const target = mod.readAgentTarget({ kind: "note", id: "note-x", prompt: "ignored" });
+        assert.deepEqual(target, { kind: "note", id: "note-x" });
+        assert.equal(mod.readAgentTarget({ kind: "note", id: "x\ny" }), undefined);
+        assert.equal(mod.readAgentTarget({ kind: "unknown", id: "x" }), undefined);
+        const session = store.getState().createSession({ ...mod.buildAllScope(), target });
         const unsub = store.subscribe((state) => {
           const rt = state.runtimeByThread[session.threadId];
           if (rt) {
@@ -538,6 +560,7 @@ test("askSessionStore lazy-freezes all scope on finalResult.source_scope_id, cle
         assert.equal(askCalls[0][5], undefined, "unfrozen all scope omits sourceVersionIds");
         assert.equal(askCalls[0][7], undefined, "unfrozen all scope omits sourceScopeId");
         assert.equal(askCalls[0][10].agentMode, true);
+        assert.deepEqual(askCalls[0][10].agentTarget, { kind: "note", id: "note-x" });
         assert.deepEqual(askCalls[0][10].amendments, []);
         assert.equal(mod.isAsciiUuid(askCalls[0][10].agentTaskId), true);
 
@@ -568,6 +591,15 @@ test("askSessionStore lazy-freezes all scope on finalResult.source_scope_id, cle
           askCalls[0][10].agentTaskId,
           "new task in same thread must use a new agent_task_id",
         );
+        const left = store.getState().createSession({
+          ...mod.buildAllScope(), kind: "source", sourceIds: ["a"], sourceVersionIds: ["v-left"],
+        });
+        await store.getState().submitQuestion(left.threadId, "解释右栏", {
+          focus: { source_version_id: "v-right", quote: "右侧原文" },
+        });
+        assert.equal(askCalls[2][3], undefined);
+        assert.deepEqual(askCalls[2][5], ["v-right"]);
+        assert.deepEqual(store.getState().sessions[left.threadId].scope.sourceVersionIds, ["v-left"]);
       } finally {
         delete globalThis.__askStoreTestApi;
         delete globalThis.__askStoreNextReqId;

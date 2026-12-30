@@ -1,3 +1,4 @@
+import { assistantEntry } from "../../lib/assistantEntry";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -917,24 +918,27 @@ export default function LibraryPage() {
     );
   };
 
-  const askSources = (targetSources: SourceSummary[], label: string) => {
+  const askSources = (targetSources: SourceSummary[], label: string, spaceId?: string) => {
     const chosen = targetSources.filter((s) => s.latest_version_id);
-    if (chosen.length === 0) {
-      pushToast({ kind: "error", title: "所选资料缺少可用版本" });
+    if (spaceId && !targetSources.length) {
+      navigate("/ask", { state: assistantEntry({
+        label: label + " ｜ 全库可查", target: { kind: "space", id: spaceId },
+      }) });
       return;
     }
-    if (chosen.length === 1) {
-      openWorkspace(chosen[0]);
+    if (!chosen.length || chosen.length !== targetSources.length || chosen.length > 200) {
+      pushToast({ kind: "error", title: chosen.length > 200 ? "请选择不超过 200 份资料" : "所选资料缺少可用版本" });
       return;
     }
     navigate("/ask", {
-      state: {
-        createSelectedScope: {
+      state: assistantEntry({
+        label,
+        ...(spaceId ? { target: { kind: "space", id: spaceId } as const } : {}),
+        selection: {
           sourceIds: chosen.map((s) => s.id),
           sourceVersionIds: chosen.map((s) => s.latest_version_id!),
-          label,
         },
-      },
+      }),
     });
   };
 
@@ -1395,15 +1399,11 @@ export default function LibraryPage() {
                                 label: "进入专题空间",
                                 onSelect: () => openCollectionInLibrary(col.id),
                               },
-                              ...(members.length > 0
-                                ? [
-                                    {
-                                      id: "ask-space",
-                                      label: "空间伴读",
-                                      onSelect: () => askSources(members, `空间：${col.name}`),
-                                    },
-                                  ]
-                                : []),
+                              {
+                                id: "ask-space",
+                                label: members.length ? "空间伴读" : "专题伴读（全库可查）",
+                                onSelect: () => askSources(members, `空间：${col.name}`, col.id),
+                              },
                               {
                                 id: "customize-space-folder",
                                 label: "自定义颜色与符号",
@@ -1422,18 +1422,16 @@ export default function LibraryPage() {
                         }}
                         quickActions={
                           <>
-                            {members.length > 0 ? (
-                              <SimpleTooltip label={`空间伴读：${col.name}`}>
+                              <SimpleTooltip label={members.length ? `空间伴读：${col.name}` : "专题伴读（全库可查）"}>
                                 <button
                                   type="button"
-                                  aria-label={`空间伴读：${col.name}`}
-                                  onClick={() => askSources(members, `空间：${col.name}`)}
+                                  aria-label={members.length ? `空间伴读：${col.name}` : "专题伴读（全库可查）"}
+                                  onClick={() => askSources(members, `空间：${col.name}`, col.id)}
                                   className="kn-folder-action-btn"
                                 >
                                   <MessageSquare className="h-3.5 w-3.5" />
                                 </button>
                               </SimpleTooltip>
-                            ) : null}
                             <SimpleTooltip label={`删除专题空间「${col.name}」`}>
                               <button
                                 type="button"

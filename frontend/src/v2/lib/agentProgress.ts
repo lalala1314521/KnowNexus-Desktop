@@ -130,7 +130,7 @@ const MODEL_PLAN_TOOL_NAMES = new Set<string>([
   "write_plan",
 ]);
 
-const WRITE_TOOL_NAMES = new Set<string>(["change_workspace", "undo_changes"]);
+const WRITE_TOOL_NAMES = new Set<string>(["change_workspace", "organize_current_note", "undo_changes"]);
 
 const READ_ONLY_TOOL_NAMES = new Set<string>([
   "read_source",
@@ -143,6 +143,8 @@ const READ_ONLY_TOOL_NAMES = new Set<string>([
   "search_passages",
   "search_source_chunks",
   "search_annotations",
+  "read_annotations",
+  "inspect_concept",
   "search_knowledge_graph",
   "search_web",
   "web_search",
@@ -163,6 +165,9 @@ const KNOWN_TOOL_LABELS: Record<string, { badge: string; kind: "tool" | "web" }>
   read_note: { badge: "读取笔记", kind: "tool" },
   find_spaces: { badge: "查找专题", kind: "tool" },
   search_annotations: { badge: "批注检索", kind: "tool" },
+  read_annotations: { badge: "批注查阅", kind: "tool" },
+  inspect_concept: { badge: "星图查证", kind: "tool" },
+  organize_current_note: { badge: "整理笔记", kind: "tool" },
   search_knowledge_graph: { badge: "脉络检索", kind: "tool" },
   search_web: { badge: "联网检索", kind: "web" },
   web_search: { badge: "联网检索", kind: "web" },
@@ -179,7 +184,7 @@ const PREFIXED_HYPHEN_ID_RE =
   /\b(?:call|tool_call|receipt|rcpt|op|note|space|graph|source|src|ver|version|card|node|chunk|req|job|task|scope|thread|turn|cite|run)-(?=[a-zA-Z0-9_-]*\d)[a-zA-Z0-9_-]{2,}\b/g;
 const RAW_SNAKE_IDENT_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
 const KNOWN_TOOL_TOKEN_RE =
-  /\b(?:read_source|read_note|read_board|find_sources|find_notes|find_spaces|source_versions|search_passages|search_source_chunks|search_annotations|search_knowledge_graph|search_web|web_search|change_workspace|undo_changes|list_operations|update_plan|agent_plan|set_plan|plan_retrieval|model_reasoning|synthesize_answer)\b/g;
+  /\b(?:read_source|read_note|read_board|find_sources|find_notes|find_spaces|source_versions|search_passages|search_source_chunks|read_annotations|inspect_concept|organize_current_note|search_annotations|search_knowledge_graph|search_web|web_search|change_workspace|undo_changes|list_operations|update_plan|agent_plan|set_plan|plan_retrieval|model_reasoning|synthesize_answer)\b/g;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;

@@ -45,10 +45,10 @@ class Operations(Arguments):
     pass
 
 
-WRITE = {"change_workspace", "undo_changes"}
+WRITE = {"change_workspace", "undo_changes", "organize_current_note"}
 
 GUIDE = """遵循本轮授权，分清目标、排除项、条件边界和所需答复。只核对、草稿或禁止修改均只读。前提逐项有据才执行，否则按备选或停下。已满足就不重复操作。
-按专题全名直接用 space_name 消歧。数量、标题、归属只查列表，勿读正文。需要笔记内容时按标题查并传 include_text=true，缺正文才另读。指定卡片用 titles 一次查齐。非资料问题不查原文。
+按专题全名直接用 space_name 消歧。数量、标题、标签、归属只查列表。按标题查正文用 include_text=true，缺正文才另读。指定卡片用 titles 一次查齐。非资料问题不查原文。区分批注与引文、待审与已核实关系。
 计划不授权。用户指定计划与调整时机时分别公示，初始计划可与查阅同轮，调整用 reason 说明依据。写前定位目标，同组变更合并，写工具单独调用。只撤销 list_operations 核实的指定组。
 仅需回执用 finish=true。否则对照 verified 的生效数 changed、未变项序号 unchanged 和返回的终稿核实要求，缺证才重查。冲突停止，未提交勿报成功。只答所问，用名称代替内部编号，不补推未经核实的细节。"""
 
@@ -59,6 +59,7 @@ class Workspace(Library):
         self.task = task
         self.versions, self.notes, self.members, self.boards, self.spaces = {}, {}, {}, {}, {}
         self.note_scopes = {}
+        self.note_metadata = {}
         self.operations = set()
         self.reads = []
         self.last_areas = []
@@ -66,7 +67,7 @@ class Workspace(Library):
         self.tools.update({
             "update_plan": (UpdatePlan, "替换公开计划。简短标题或上版序号(从1起)，前缀 >进行中(限一项) +完成 ~跳过，无前缀待办。如[\">查阅\",\"整理\"]→[\"+1\",\">2\"]。勿含ID或推理。"),
             "read_board": (Board, "读白板。核对指定卡片时用 titles 一次查齐多个已知标题，保留重名。单篇可省版本，多画布选 graph_id。"),
-            "change_workspace": (agent_changes.Changes, "按用户要求原子提交工作区变更。先定位已有对象，禁止猜 ID。"),
+            "change_workspace": (agent_changes.Changes, "提交跨对象或多项变更。instruction 摘录用户原话，changes 是对象数组。禁止猜 ID。"),
             "list_operations": (Operations, "查看本会话最近的操作组、对象和撤销状态。"),
             "undo_changes": (agent_changes.Undo, "撤销已查到的一组操作。instruction 必须引用用户本次撤销指令。"),
         })
@@ -75,6 +76,28 @@ class Workspace(Library):
             FindNotes,
             "按标题查笔记。指定专题仅列其成员，否则按标题查询附所属专题。",
         )
+
+    def target_metadata(self, target):
+        """Bind an explicit UI attachment at turn start, never prefetch note content."""
+        kind, key = target["kind"], target["id"]
+        if kind not in ("note", "space"):
+            return None
+        with database.storage_lock, closing(database.get_connection()) as conn:
+            self.task.check_storage()
+            if kind == "space":
+                row = conn.execute("SELECT * FROM spaces WHERE id=? AND deleted_at IS NULL", (key,)).fetchone()
+                if row:
+                    self.spaces[key] = agent_history.space_fingerprint(row)
+                    return {"space_id": key, "name": row["name"][:160]}
+            else:
+                row = conn.execute("SELECT id,title,tags_json,pinned FROM standalone_notes "
+                                   "WHERE id=? AND deleted_at IS NULL", (key,)).fetchone()
+                if row:
+                    self.notes[key] = {"title": fingerprint(row["title"])}
+                    self.tools["organize_current_note"] = (
+                        agent_changes.OrganizeCurrentNote, "仅调整当前笔记的标签或置顶。已绑定对象，无需编号。")
+                    return {"note_id": key, "title": row["title"][:160], **self._metadata(row)}
+        return {"error": "当前对象已失效，不可代用同名对象。"}
 
     def prepare_snapshot(self):
         # Creating a lazy scope can itself commit. Observe data_version only
@@ -92,7 +115,10 @@ class Workspace(Library):
                 return super().call(name, raw)
             with database.storage_lock:
                 self.task.check_storage()
+                first_citation = len(self.sources)
                 result = super().call(name, raw)
+                if name in ("inspect_concept", "read_annotations") and len(self.sources) > first_citation:
+                    self._remember(name, {"items": self.sources[first_citation:]})
                 if name in ("read_source", "find_sources", "search_passages", "find_spaces") and not result.get("error"):
                     self._remember(name, result)
                 if not result.get("error") and name in ("read_source", "read_board", "read_note"):
@@ -111,8 +137,9 @@ class Workspace(Library):
         self.last_areas = effect_areas(effects)
         self.operations.clear()
         for effect in effects:
-            if effect["op"] in ("create_note", "patch_note"):
+            if effect["op"] in ("create_note", "patch_note", "organize_note"):
                 nid = effect["note_id"]
+                self.note_metadata.pop(nid, None)
                 self.note_versions.pop(nid, None)
                 self.complete_text.pop(nid, None)
                 self.notes.pop(nid, None)
@@ -140,6 +167,11 @@ class Workspace(Library):
         if len(rows) > 12:
             item["spaces_incomplete"] = True
 
+    def _metadata(self, row):
+        meta = agent_history.note_metadata(row)
+        self.note_metadata[row["id"]] = meta
+        return meta
+
     def _note_details(self, conn, row, args):
         key = row["id"]
         details = {"source_id": row["source_id"], "source_version_ids": [r[0] for r in conn.execute(
@@ -148,7 +180,7 @@ class Workspace(Library):
             self._observe_spaces(conn, "note", key, details)
         # Bind the edit to the very same row used to produce this page.
         self.notes[key] = dict(self.note_versions[key])
-        return details
+        return {**details, **self._metadata(row)}
 
     def _remember(self, name, result):
         filters = result.get("filters", {})
@@ -213,8 +245,9 @@ class Workspace(Library):
             and len(items) == 1
         )
         # Avoid loading a long document into Python for an optional preview.
-        cols = ("id,title,updated_at,source_id,CASE WHEN length(content)<=? THEN content END AS content"
-                if inline else "title,source_id")
+        cols = "id,title,source_id,tags_json,pinned"
+        if inline:
+            cols += ",updated_at,CASE WHEN length(content)<=? THEN content END AS content"
         for item in items:
             key = item["note_id"]
             row = conn.execute(
@@ -224,6 +257,7 @@ class Workspace(Library):
             if not row or row["title"][:160] != item["title"] or (inline and row["updated_at"] != item["updated_at"]):
                 raise ActionConflict("笔记已变化。")
             item["source_id"] = row["source_id"]
+            item.update(self._metadata(row))
             if space:
                 member_key = (space, "note", key)
                 observed = agent_history.membership(conn, *member_key)
@@ -266,6 +300,8 @@ class Workspace(Library):
             raise ActionConflict("此请求已有回执，重试只核对已有结果。请新发指令进行其他操作。")
         if not args.instruction.strip() or args.instruction not in self.task.instruction:
             raise ActionConflict("只能按本轮用户明确的写入指令操作。")
+        if name == "organize_current_note":
+            return agent_changes.apply(self, args.bind(self.target["id"]))
         if name == "change_workspace":
             return agent_changes.apply(self, args)
         if args.receipt_id not in self.operations:
@@ -307,8 +343,11 @@ class Workspace(Library):
         if args.titles:
             cards = [c for c in cards if c.get("title") in args.titles]
         end = args.start + 10
+        limit = 8000 if args.titles and len(cards) == 1 else 480
         page = [{"card_id": c.get("id"), "title": str(c.get("title", ""))[:200],
-                 "body": str(c.get("body", ""))[:480]} for c in cards[args.start:end]]
+                 "body": str(c.get("body", ""))[:limit],
+                 **({"body_truncated": True} if len(str(c.get("body", ""))) > limit else {})}
+                for c in cards[args.start:end]]
         self.versions[version] = (source, info["content_hash"])
         visible = {c["card_id"] for c in page}
         previous = self.boards.get(key)

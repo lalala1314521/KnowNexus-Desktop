@@ -1,3 +1,4 @@
+import { assistantEntry } from "../../lib/assistantEntry";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
@@ -2105,11 +2106,15 @@ export default function GalaxyPage() {
 
                   <div className="space-y-2">
                     <Link
-                      to={`/ask?question=${encodeURIComponent(`请结合我的全部资料，系统梳理「${selectedConcept.canonical_label}」的定义、核心机制、关联概念与原文依据。`)}`}
+                      to="/ask"
+                      state={assistantEntry({
+                        target: { kind: "concept", id: selectedConcept.id },
+                        label: "星图 · " + selectedConcept.canonical_label,
+                      })}
                       className="v2-pressable w-full h-9 px-3.5 rounded-full inline-flex items-center justify-center gap-2 text-xs font-semibold bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] transition-colors"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span>伴读深挖此概念</span>
+                      <span>带到伴读</span>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </Link>
                     {conceptDetail && conceptDetail.mentions.length > 0 ? (

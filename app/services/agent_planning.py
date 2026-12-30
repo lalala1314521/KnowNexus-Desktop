@@ -34,6 +34,8 @@ class UpdatePlan(Arguments):
 
 
 _AREAS = {
+    "organize_current_note": "笔记",
+    "read_annotations": "批注", "inspect_concept": "星图",
     "find_notes": "笔记", "read_note": "笔记", "find_spaces": "专题", "read_board": "白板",
     "list_operations": "操作记录", "search_web": "网络", "find_sources": "资料库",
     "read_source": "资料库", "source_versions": "资料库", "search_passages": "资料库",
@@ -44,7 +46,7 @@ def effect_areas(effects):
     areas = []
     for effect in effects:
         op = effect.get("op")
-        if op in ("create_note", "patch_note", "attach_source") or effect.get("kind") == "note":
+        if op in ("create_note", "patch_note", "organize_note", "attach_source") or effect.get("kind") == "note":
             areas.append("笔记")
         if op in ("create_space", "add_member", "remove_member"):
             areas.append("专题")
@@ -56,7 +58,7 @@ def effect_areas(effects):
 
 
 def tool_event(library, name, call_id, result, args):
-    error = result.get("error")
+    error = "助手给出的操作参数无效，请核对后重试。" if result.get("invalid_arguments") else result.get("error")
     status = "failed" if error else result.get("status", "read")
     label = library.tools[name][1].split("。")[0] if name in library.tools else "未开放的工具"
     action = {"committed": "已提交", "unchanged": "无需变更", "undone": "已撤销",
@@ -86,6 +88,7 @@ class Progress:
         self.observed = set()
         self.attempts = {}
         self.failed = set()
+        self.failed_writes = 0
 
     def expand(self, raw):
         if not isinstance(raw, str):
@@ -136,6 +139,8 @@ class Progress:
         return {"error": error, "recovery": hint}
 
     def check(self, identity, writing):
+        if writing and self.failed_writes >= 2:
+            raise ProtocolError("连续两次变更均未提交，缺少新的核对结果。请检查目标或参数后重试。")
         count = self.attempts.get(identity, 0) + 1
         self.attempts[identity] = count
         if count > 3:
@@ -147,9 +152,11 @@ class Progress:
     def observe(self, identity, result, writing):
         if result.get("error"):
             if writing:
+                self.failed_writes += 1
                 self.failed.add(identity)
             result.update(self.feedback(result["error"], writing=writing))
         elif not writing or result.get("status") in ("committed", "undone"):
+            self.failed_writes = 0
             self.observed.add(identity)
             for key in self.failed:
                 self.attempts.pop(key, None)

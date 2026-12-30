@@ -26,7 +26,17 @@ import { reportWriteFailure } from "./uiStore";
 
 export { selectDefaultAskSession };
 
+type AgentTarget = import("../../types").AgentTarget;
+
+export function readAgentTarget(raw: unknown): AgentTarget | undefined {
+  const value = raw as Partial<AgentTarget> | null;
+  if (!value?.kind || !["note", "annotation", "space", "concept", "board"].includes(value.kind) ||
+      typeof value.id !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(value.id)) return undefined;
+  return { kind: value.kind, id: value.id };
+}
+
 export type V2AskScope = {
+  target?: AgentTarget;
   kind: "all" | "source" | "selected";
   label: string;
   sourceIds: string[];
@@ -246,6 +256,7 @@ export function sanitizeAskResumeCandidate(
     thread_id: threadId,
     question,
     amendments: normalizeAskAmendments(rec.amendments),
+    ...(rec.agent_target ? { agent_target: readAgentTarget(rec.agent_target) } : {}),
     source_version_ids: sourceVersionIds,
     source_scope_id: sourceScopeId,
     web_search_enabled: Boolean(rec.web_search_enabled),
@@ -385,6 +396,7 @@ export function sanitizeSession(raw: unknown): V2AskSession | null {
     threadId: s.threadId,
     scope: {
       kind: s.scope.kind === "source" || s.scope.kind === "selected" ? s.scope.kind : "all",
+      ...(s.scope.target ? { target: readAgentTarget(s.scope.target) } : {}),
       label: typeof s.scope.label === "string" ? s.scope.label : "全部资料",
       sourceIds: Array.isArray(s.scope.sourceIds) ? s.scope.sourceIds : [],
       sourceVersionIds: Array.isArray(s.scope.sourceVersionIds) ? s.scope.sourceVersionIds : [],
@@ -623,6 +635,7 @@ export function buildAllScope(sourceScopeId: string | null = null): V2AskScope {
 
 function cloneAskScope(scope: V2AskScope): V2AskScope {
   return {
+    ...(scope.target ? { target: { ...scope.target } } : {}),
     kind: scope.kind,
     label: scope.label,
     sourceIds: [...scope.sourceIds],
@@ -1000,19 +1013,23 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
           ? (runRecord.reasoningEffortOverride ?? undefined)
           : latestSession.reasoningEffort;
 
+      // A right-pane selection is an isolated, read-only turn. Never rebind the left thread.
+      const separateFocus = focus && (sourceScopeId ||
+        (sourceVersionIds?.length && !sourceVersionIds.includes(focus.source_version_id)));
       const started = await api.askAsync(
         question,
         true,
         controller.signal,
-        threadId,
+        separateFocus ? undefined : threadId,
         webSearchEnabled,
-        sourceVersionIds,
+        separateFocus ? [focus.source_version_id] : sourceVersionIds,
         requestId,
-        sourceScopeId,
+        separateFocus ? undefined : sourceScopeId,
         reasoningEffort,
         focus,
         {
           agentMode: true,
+          ...(!focus && scopeSnapshot.target ? { agentTarget: scopeSnapshot.target } : {}),
           agentTaskId,
           amendments,
           ...(runRecord.resumeRequestId ? { resumeRequestId: runRecord.resumeRequestId } : {}),
@@ -1605,6 +1622,10 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
               sourceScopeId: null,
             }
           : cloneAskScope(session.scope);
+
+      // Resume the original object even when another window has changed the current scope.
+      if (candidate.agent_target) scopeSnapshot.target = { ...candidate.agent_target };
+      else delete scopeSnapshot.target;
 
       const rawEffort = candidate.reasoning_effort;
       const reasoningEffortOverride: AskReasoningEffort | null =
