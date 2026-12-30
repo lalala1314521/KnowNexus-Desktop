@@ -15,6 +15,7 @@ from typing import Any
 from app.prompts.relation_claims import (
     RELATION_CLAIM_ALIGNMENT_PROMPT,
     RELATION_CLAIM_EXTRACTION_PROMPT,
+    STRICT_RELATION_CLAIMS,
 )
 from app.services.llm import get_llm, invoke_structured
 from app.services.token_budget import BudgetExceeded, OutputTruncated, model_budget
@@ -29,7 +30,7 @@ RELATION_CUES = {
     "depends": re.compile(r"依赖|取决于|取决|依靠|需要|要求|depends? on|requires?", re.I),
     "prerequisite": re.compile(r"必须先|需要先|先.{1,30}(?:再|然后|之后)|(?:后|之后)|before|after", re.I),
     "cause": re.compile(r"导致|引起|造成|使得?|会让|会使|让|可能(?:会)?(?:导致|引起|造成|增加|减少|变长|变短|使|让)|因此|所以|因为|由于|否则|causes?|leads? to|results? in", re.I),
-    "contrast": re.compile(r"不等于|不代表|不表示|不同于|区别于|对比|相反|不能互换|contrasts?|unlike|rather than", re.I),
+    "contrast": re.compile(r"不等于|不代表|不表示|不同于|区别于|对比|相反|不能互换|comparison|contrasts?|unlike|rather than", re.I),
     "extends": re.compile(r"扩展|拓展|延伸|基于.{1,20}(?:扩展|拓展|延伸)|extends?|builds? on", re.I),
     "example": re.compile(r"例如|比如|譬如|such as|for example|e\.g\.", re.I),
     "supports": re.compile(r"支持|支撑|验证|证明|表明|显示|说明|限制|supports?|validates?|demonstrates?", re.I),
@@ -156,7 +157,52 @@ class RelationClaimError(ValueError):
     """Raised when a source claim or node mapping cannot be validated."""
 
 
-def _source_windows(source: str, llm=None) -> list[tuple[int, int, str]]:
+def _claim_prompt(body: str, budget, strict: bool = False) -> str:
+    template = RELATION_CLAIM_EXTRACTION_PROMPT
+    if strict:
+        # Match the evidence and direction checks below. A dense section must not
+        # spend the entire response on claims that cannot be mapped.
+        limit = max(1, min(16, (budget.output - 256) // 224))
+        template = STRICT_RELATION_CLAIMS.replace("{limit}", str(limit))
+    return template.replace("{source}", body)
+
+
+def _comparison_tables(source: str) -> list[dict]:
+    """Only explicitly labelled, binary comparison tables with a complete data row."""
+    from app.services.evidence_selection import _fenced_ranges
+
+    fences = iter(_fenced_ranges(source))
+    blocked = next(fences, None)
+    rows = source.splitlines(keepends=True)
+    offset = 0
+    claims = []
+    for index, line in enumerate(rows):
+        start = offset
+        offset += len(line)
+        if index + 2 >= len(rows) or not line.lstrip().startswith("|"):
+            continue
+        while blocked and start >= blocked[1]:
+            blocked = next(fences, None)
+        if blocked and start >= blocked[0]:
+            continue
+        table = [r.strip().strip("|").split("|") for r in rows[index:index + 3]]
+        if any(len(row) != 3 or not all(c.strip() for c in row) for row in table):
+            continue
+        heading, left, right = (c.strip().strip("\x60*").strip() for c in table[0])
+        if (heading.casefold() not in {"对比项", "对比", "comparison"}
+                or not all(re.fullmatch(r":?-{3,}:?", c.strip()) for c in table[1])
+                or not left or not right or left == right or max(len(left), len(right)) > 80):
+            continue
+        quote = "".join(rows[index:index + 3]).rstrip()
+        claims.append({
+            "subject": left, "subject_quote": left, "predicate": heading,
+            "object": right, "object_quote": right, "evidence": [quote],
+            "evidence_spans": [{"start": start, "end": start + len(quote), "quote": quote}],
+        })
+    return claims
+
+
+def _source_windows(source: str, llm=None, *, strict: bool = False) -> list[tuple[int, int, str]]:
     """Split source into exact, overlapping windows with absolute offsets."""
     from app.memory.source_structure import window_ranges
 
@@ -164,7 +210,7 @@ def _source_windows(source: str, llm=None) -> list[tuple[int, int, str]]:
 
     def fit(text: str) -> int:
         return budget.window_size(
-            lambda body: RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", body),
+            lambda body: _claim_prompt(body, budget, strict),
             text, MAX_WINDOW_CHARS,
         )
 
@@ -540,16 +586,19 @@ def generate_source_first_relations(
             if remaining < min_remaining:
                 raise JobTimeout(f"任务剩余时间不足 ({remaining:.1f}s)，提前结束二次关系抽取以保留已生成脉络")
 
-    claims: list[dict[str, Any]] = []
+    claims = _comparison_tables(source) if strict_direction else []
     quality_issues: list[dict[str, str]] = []
     partial = False
-    windows = [(a, body, False) for a, _, body in reversed(_source_windows(source, current_llm))]
+    budget = model_budget(current_llm)
+    windows = [(a, body, False) for a, _, body in reversed(
+        _source_windows(source, current_llm, strict=strict_direction)
+    )]
     window_index = -1
     while windows:
         window_index += 1
         window_start, window_text, retried = windows.pop()
         _ensure_relation_budget(45.0)
-        prompt = RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", window_text)
+        prompt = _claim_prompt(window_text, budget, strict_direction)
         try:
             response = invoke_structured(prompt, llm=current_llm, retries=1)
             chunk_claims, chunk_issues = _validate_claims(
@@ -594,9 +643,9 @@ def generate_source_first_relations(
             if len(claim["evidence_spans"]) != len(claim["evidence"]):
                 continue
             claims.append(claim)
-            if len(claims) > MAX_CLAIMS:
-                raise RelationClaimError(f"关系命题超过单次处理上限 {MAX_CLAIMS}")
 
+    # Preserve source order across table anchors, retried subwindows and model claims.
+    claims.sort(key=lambda item: item["evidence_spans"][0]["start"])
     # Overlapping source windows can yield the same proposition twice.
     unique_claims: list[dict[str, Any]] = []
     seen_claims: dict[tuple[str, str, str, tuple[str, ...]], dict] = {}
@@ -615,6 +664,16 @@ def generate_source_first_relations(
         claim["claim_id"] = f"claim-{len(unique_claims) + 1}"
         unique_claims.append(claim)
 
+    # Apply the global budget after overlap deduplication, sampling the entire
+    # document rather than losing all prior work at candidate MAX_CLAIMS + 1.
+    if len(unique_claims) > MAX_CLAIMS:
+        partial = True
+        quality_issues.append(_issue(
+            "relation_claim_budget", "relation_claims",
+            f"去重后共 {len(unique_claims)} 条命题，按全文分布保留 {MAX_CLAIMS} 条待映射",
+        ))
+        unique_claims = [unique_claims[i * (len(unique_claims) - 1) // max(1, MAX_CLAIMS - 1)]
+                         for i in range(MAX_CLAIMS)]
     decisions: dict[str, dict[str, str]] = {}
     if unique_claims and len(node_ids) < 2 and not include_source_endpoints:
         quality_issues.extend(
@@ -622,10 +681,12 @@ def generate_source_first_relations(
             for claim in unique_claims
         )
     endpoint_node_by_id: dict[str, dict[str, Any]] = {}
-    budget = model_budget(current_llm)
     pending = [unique_claims[i:i + ALIGNMENT_BATCH_SIZE]
                for i in range(0, len(unique_claims), ALIGNMENT_BATCH_SIZE)]
     pending.reverse()
+    if pending:
+        from app.services.jobs import report_job_progress
+        report_job_progress(trace_text="核对关系类型与方向", trace_detail=f"{len(unique_claims)} 条候选")
     while pending:
         batch = pending.pop()
         if len(node_ids) < 2 and not include_source_endpoints:
@@ -634,7 +695,12 @@ def generate_source_first_relations(
         batch_endpoint_pairs: dict[str, tuple[str, str]] = {}
         if include_source_endpoints:
             batch_endpoint_nodes, batch_endpoint_pairs = _source_endpoint_candidates(batch, relation_nodes)
-            mapping_nodes = [*relation_nodes, *batch_endpoint_nodes]
+            if strict_direction:
+                # Only the unambiguous exact matches and this batch's verified
+                # anchors can pass strict identity checks. Do not send every card.
+                ids = {node_id for pair in batch_endpoint_pairs.values() for node_id in pair}
+                mapping_nodes = [n for n in relation_nodes if str(n["id"]) in ids]
+            mapping_nodes = [*mapping_nodes, *batch_endpoint_nodes]
         prompt = _alignment_prompt(mapping_nodes, batch)
         if not budget.fits(prompt):
             if len(batch) > 1:
@@ -672,7 +738,10 @@ def generate_source_first_relations(
                         endpoint_id for endpoint_id in (decision["from_node_id"], decision["to_node_id"])
                         if endpoint_id in batch_virtual_ids
                     }
-                    if not selected_virtual_ids <= claim_virtual_ids:
+                    if (not selected_virtual_ids <= claim_virtual_ids or (
+                        strict_direction and {decision["from_node_id"], decision["to_node_id"]}
+                        != set(batch_endpoint_pairs[claim_id])
+                    )):
                         batch_decisions.pop(claim_id)
                         batch_issues.append(_issue(
                             "relation_claim_cross_claim_endpoint",
@@ -724,6 +793,18 @@ def generate_source_first_relations(
         from_id = decision["from_node_id"]
         to_id = decision["to_node_id"]
         relation_type = decision["relation_type"]
+        # A repeated table header alone must not create another pair of virtual
+        # nodes. Require the separator and a populated row, as for table seeds.
+        if (strict_direction and relation_type == "contrast"
+                and all(q.lstrip().startswith("|") and len(q.strip().splitlines()) < 3
+                        for q in claim["evidence"])):
+            skipped_claim_ids.add(claim["claim_id"])
+            audit_row["reason"] = "仅有表头，缺少实际对比行"
+            quality_issues.append(_issue(
+                "relation_claim_incomplete_evidence", f"relation_claims.{claim['claim_id']}", audit_row["reason"]
+            ))
+            claim_audit.append(audit_row)
+            continue
         temporal, operation_order = (False, False) if strict_direction else _temporal_operation_order(claim)
         temporal_check = relation_type == "prerequisite" or (
             relation_type == "cause" and not _has_explicit_type_cue("cause", claim)

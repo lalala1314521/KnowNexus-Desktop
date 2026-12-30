@@ -947,6 +947,27 @@ class GenerationRecoveryTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             _project_public_concepts([invalid_public_value])
 
+    def test_empty_langgraph_update_after_save_preserves_later_stream_events(self):
+        from app.web.routers import graphs as graph_routes
+        from app.web.schemas import GenerateRequest
+
+        graph_id = graph_repo.create_graph(title="Synthetic empty update")
+
+        class Stream:
+            def stream(self, *_args, **_kwargs):
+                yield {"save_graph": {"current_graph_id": graph_id}}
+                yield {"align_concepts": None}
+                yield {"persist_graph_memory": {"memory_snapshot_id": "after-empty-update"}}
+
+        request = GenerateRequest(content="Synthetic saved graph", auto_link=False)
+        runner = graph_routes._graph_generation_runner_factory(request.model_dump(mode="json"))
+        with patch.object(graph_routes, "get_graph_runner", return_value=Stream()), patch.object(
+            graph_routes, "generate_quiz", return_value=None,
+        ):
+            response = runner()
+        self.assertEqual(response["memory_snapshot_id"], "after-empty-update")
+        self.assertNotIn("NoneType", str(response.get("warnings")))
+
     def test_invalid_public_concept_values_warn_without_losing_saved_graph_identity(self):
         from app.graph.trace import build_trace_events
         from app.web.routers import graphs as graph_routes

@@ -123,6 +123,73 @@ class GenerationRelationDirectionTest(unittest.TestCase):
         self.assertEqual(edge["evidence"][0]["start"], len(first))
         self.assertEqual(edge["review_status"], "pending")
 
+    def test_global_limit_after_dedup_preserves_supported_relations_at_both_ends(self):
+        from app.services import relation_claim_pipeline as pipeline
+
+        nodes = [{"id": name, "label": name} for name in "甲乙丙丁戊己"] + [{"id": "extra", "label": "无关卡片"}]
+        claims = [{"subject": a, "subject_quote": a, "object": b, "object_quote": b,
+                   "predicate": "依赖", "evidence": [f"{a}依赖{b}。"]} for a,b in ("甲乙", "甲乙", "丙丁", "戊己")]
+        decisions = [{"claim_id": f"claim-{i}", "action": "map", "from_node_id": a,
+                      "to_node_id": b, "relation_type": "depends", "reason": "直接表述"}
+                     for i, (a,b) in ((1, "甲乙"), (3, "戊己"))]
+        with patch.object(pipeline, "MAX_CLAIMS", 2), patch.object(
+            pipeline, "invoke_structured", side_effect=[{"claims": claims}, {"decisions": decisions}],
+        ) as send:
+            result = generate_source_first_relations("甲依赖乙。丙依赖丁。戊依赖己。", nodes,
+                llm=object(), strict_direction=True, include_source_endpoints=True)
+        self.assertTrue(result["partial"])
+        self.assertEqual(result["claims_extracted"], 2)
+        self.assertEqual([(r["from"], r["to"]) for r in result["relations"]], [("甲", "乙"), ("戊", "己")])
+        self.assertIn("本次最多", send.call_args_list[0].args[0])
+        self.assertNotIn("无关卡片", send.call_args_list[1].args[0])
+        self.assertEqual(result["quality_issues"][0]["code"], "relation_claim_budget")
+
+    def test_header_only_claim_does_not_duplicate_table_anchors(self):
+        header = "| 对比项 | 方案甲 | 方案乙 |"
+        table = header + "\n|---|---|---|\n| 场地 | 室内 | 室外 |"
+        claim = {"subject": "方案甲", "subject_quote": "方案甲", "object": "方案乙",
+                 "object_quote": "方案乙", "predicate": "对比", "evidence": [header]}
+        decisions = [{"claim_id": key, "action": "map", "from_node_id": f"src-{key}-s",
+                      "to_node_id": f"src-{key}-o", "relation_type": "contrast", "reason": "对比"}
+                     for key in ("claim-1", "claim-2")]
+        with patch("app.services.relation_claim_pipeline.invoke_structured", side_effect=[
+            {"claims": [claim]}, {"decisions": decisions},
+        ]):
+            result = generate_source_first_relations(table, [{"id": "a", "label": "场地"}],
+                llm=object(), strict_direction=True, include_source_endpoints=True)
+        self.assertEqual(result["claims_extracted"], 2)
+        self.assertEqual(result["claims_mapped"], 1)
+        self.assertEqual(len(result["endpoint_nodes"]), 2)
+        edge, = result["relations"]
+        self.assertEqual(edge["evidence"][0]["quote"], table)
+        self.assertEqual(result["claim_audit"][1]["reason"], "仅有表头，缺少实际对比行")
+
+    def test_table_comparison_requires_evidence_model_and_matching_pair(self):
+        from app.services import relation_claim_pipeline as pipeline
+
+        table = "| 对比项 | 方案甲 | 方案乙 |\n|:---|---:|---|\n| 场地 | 室内 | 室外 |"
+        text = "前言\n~~~\n" + table + "\n~~~\n" + table
+        nodes = [{"id": "a", "label": "方案甲"}, {"id": "b", "label": "方案乙"}]
+        self.assertFalse(pipeline._comparison_tables(table.replace("对比项", "清单")))
+        self.assertFalse(pipeline._comparison_tables(table.splitlines()[0]))
+        claim, = pipeline._comparison_tables(text)
+        self.assertEqual(claim["evidence_spans"][0]["start"], text.rindex(table))
+        for action in ("map", "skip"):
+            decision = {"claim_id": "claim-1", "action": action, "from_node_id": "a",
+                        "to_node_id": "b", "relation_type": "contrast", "reason": "逐列比较"}
+            with self.subTest(action=action), patch.object(pipeline, "invoke_structured", side_effect=[
+                {"claims": []}, {"decisions": [decision]},
+            ]):
+                result = generate_source_first_relations(text, nodes, llm=object(),
+                    strict_direction=True, include_source_endpoints=True)
+            if action == "skip":
+                self.assertFalse(result["relations"])
+            else:
+                edge, = result["relations"]
+                self.assertEqual(edge["evidence"], claim["evidence_spans"])
+                self.assertEqual(edge["review_status"], "pending")
+                self.assertFalse(edge["directed"])
+
     def test_default_mapping_behavior_remains_available(self):
         result = _generate("甲依赖乙。", "甲", "依赖", "乙", "depends", "b", "a", strict=False)
         self.assertEqual(len(result["relations"]), 1)

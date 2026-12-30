@@ -180,6 +180,18 @@ class BudgetFlowTest(unittest.TestCase):
         planned = tb.model_budget(provider="anthropic_compatible", model="fixture", reasoning_effort="high")
         self.assertEqual(planned.output, model.effective_max_tokens)
 
+    def test_fast_reading_recognizes_deepseek_model_on_compatible_gateway(self):
+        from app.services import llm
+        for name, expected in (("DeepSeek-Flash", {"thinking": {"type": "disabled"}}), ("other", None)):
+            with self.subTest(model=name), patch(
+                "app.services.model_profiles.active_model_configuration",
+                return_value=("openai_compatible", name, "test-only", "https://api.minimaxi.com/v1"),
+            ), patch("langchain_openai.ChatOpenAI") as create:
+                llm.get_fast_llm()
+                self.assertEqual(create.call_args.kwargs.get("extra_body"), expected)
+                llm.get_llm()
+                self.assertNotIn("extra_body", create.call_args.kwargs)
+
     def test_responses_api_incomplete_and_usage(self):
         response = AIMessage(content="{}", response_metadata={
             "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
@@ -187,7 +199,7 @@ class BudgetFlowTest(unittest.TestCase):
         })
         with self.assertRaises(tb.OutputTruncated):
             tb.reject_truncated(response)
-        self.assertEqual(generation_observability._usage_values(response)["total_tokens"], 28)
+        self.assertEqual(generation_observability.provider_usage(response)["total_tokens"], 28)
 
     def test_summary_uses_full_outline_or_stays_local(self):
         from app.services import generation_postprocess as memory

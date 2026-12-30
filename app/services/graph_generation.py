@@ -546,6 +546,11 @@ def _generation_pipeline_fingerprint() -> str | None:
             _directives,
             sourced_outline.prompt,
             sourced_outline.card_limit,
+            sourced_outline._reading_parts,
+            sourced_outline._uncovered_sections,
+            sourced_outline._bind_reading,
+            sourced_outline._selected_points,
+            sourced_outline._extract_points,
             sourced_outline._merge_prompt,
             sourced_outline.frames,
             sourced_outline._plain,
@@ -661,6 +666,8 @@ def _generation_pipeline_fingerprint() -> str | None:
             chunking_service.select_chapters,
             chunking_service.detect_chapters,
             chunking_service.classify_content,
+            relation_service._comparison_tables,
+            relation_service._claim_prompt,
             relation_service._source_windows,
             relation_service._validate_claims,
             relation_service._validate_alignment,
@@ -704,7 +711,8 @@ def _generation_pipeline_fingerprint() -> str | None:
                 "graph": GRAPH_GEN_PROMPT,
                 "strict_relations": [relation_service._DIRECTION_FORMS, relation_service._DIRECTION_QUALIFIER.pattern],
                 "placeholders": sorted(generation_guards._PLACEHOLDERS),
-                "reading": [sourced_outline.READ, sourced_outline.MERGE, generation_guards.MAX_OUTLINE_POINTS],
+                "reading": [sourced_outline.READ, sourced_outline.PICK, sourced_outline.MERGE,
+                            generation_guards.MAX_OUTLINE_POINTS],
                 "conditions": [sourced_outline._ARTICLE.pattern, sourced_outline._LIMIT.pattern],
                 "select": hierarchical_reduce.SELECT,
                 "max_rows": hierarchical_reduce.MAX_ROWS,
@@ -712,6 +720,7 @@ def _generation_pipeline_fingerprint() -> str | None:
                 "quantity_pattern": longtext_service._QUANTITY.pattern,
                 "longtext_reduce": longtext_service._REDUCE_PROMPT,
                 "relation_claim_extraction": relation_claims.RELATION_CLAIM_EXTRACTION_PROMPT,
+                "strict_relation_extraction": relation_claims.STRICT_RELATION_CLAIMS,
                 "relation_claim_alignment": relation_claims.RELATION_CLAIM_ALIGNMENT_PROMPT,
             },
             "code_sha256": code_hashes,
@@ -1034,7 +1043,7 @@ def _generate_graph_fields_impl(
         and isinstance(extra_body.get("thinking"), dict)
         and extra_body["thinking"].get("type") == "disabled"
     )
-    mode_suffix = " · 已关闭思考链" if thinking_disabled else ""
+    mode_suffix = " · 已请求关闭思考" if thinking_disabled else ""
     report_job_progress(
         f"正在提取概念与脉络（长文本 {tier} 级处理）…" if tier in ("M", "L") else "正在提取核心概念与脉络…",
         progress=24,
@@ -1095,7 +1104,7 @@ def _generate_graph_fields_impl(
         return result
     report = result["long_text_report"]
     recovery = report.get("extraction_recovery") or {}
-    if report.get("incomplete_chunks") and report["incomplete_chunks"] == recovery.get("truncated"):
+    if report.get("incomplete_chunks") and set(report["incomplete_chunks"]).issubset(recovery.get("truncated") or []):
         # An extract-only preview can diagnose the cut, but has no complete model reading.
         return {"error": "模型输出已截断，未保存脉络，请提高输出上限或分段重试。", "long_text_report": report}
     if report.get("incomplete_chunks") or report.get("incomplete_chapters"):
@@ -1106,7 +1115,7 @@ def _generate_graph_fields_impl(
     ):
         return {"error": "模型未返回有效节点，未保存脉络。"}
     if depth_norm != "overview" and not selected_chapters and model_tier(current) == "standard":
-        report_job_progress("正在抽取并核验原文关系证据…", progress=76)
+        report_job_progress("正在抽取并核验原文关系证据…", progress=76, trace_text="开始抽取原文关系证据")
         _generate_source_bound_relation_candidates(result, content, fast_current)
         relation_info = result["knowledge_contract"].get("relation_generation") or {}
         if relation_info.get("status") == "partial":

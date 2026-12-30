@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 from app.config import config
 from app.logging_config import get_logger
 from app.services.token_budget import (
-    BudgetExceeded, check_messages, estimate_text_tokens, message_text, model_budget, reject_truncated,
+    BudgetExceeded, OutputTruncated, check_messages, estimate_text_tokens, message_text,
+    model_budget, reject_truncated, stop_reason,
 )
 
 logger = get_logger("services.llm")
@@ -104,6 +105,10 @@ def _supports_openai_reasoning_effort(model_name: str, endpoint_url: str | None)
     )
 
 
+def _is_deepseek_compatible(model: str, endpoint_url: str | None) -> bool:
+    return "deepseek" in str(model or "").lower() or "deepseek" in str(endpoint_url or "").lower()
+
+
 def build_llm(
     provider: str,
     selected_model: str,
@@ -169,10 +174,7 @@ def build_llm(
             or getattr(config, "OPENAI_COMPATIBLE_BASE_URL", None)
             or "https://api.openai.com/v1"
         )
-        is_deepseek_endpoint = (
-            "deepseek" in str(normalized_url or "").lower()
-            or "deepseek" in str(selected_model or "").lower()
-        )
+        is_deepseek_endpoint = _is_deepseek_compatible(selected_model, normalized_url)
         if thinking_mode is not None and not (is_deepseek_endpoint and thinking_mode == "disabled"):
             raise ValueError("thinking_mode is only supported for DeepSeek")
         from langchain_openai import ChatOpenAI
@@ -272,11 +274,11 @@ def get_fast_llm():
     try:
         from app.services.model_profiles import active_model_configuration
 
-        provider, _selected_model, _api_key, endpoint_url = active_model_configuration()
+        provider, selected_model, _api_key, endpoint_url = active_model_configuration()
     except Exception:
         return get_llm()
     if provider == "deepseek" or (
-        provider == "openai_compatible" and "deepseek" in str(endpoint_url or "").lower()
+        provider == "openai_compatible" and _is_deepseek_compatible(selected_model, endpoint_url)
     ):
         return get_llm(thinking_mode="disabled")
     return get_llm()
@@ -319,6 +321,8 @@ def invoke_safe(llm, messages, *, context: str = ""):
     active_check = ensure_job_active if current_job() is not None else None
     with llm_concurrency(check_active=active_check):
         from app.services.generation_observability import (
+            provider_reasoning_tokens,
+            provider_usage,
             record_model_call_finished,
             record_model_call_started,
         )
@@ -359,16 +363,29 @@ def invoke_safe(llm, messages, *, context: str = ""):
                 error=error,
             )
             if job is not None:
-                usage = getattr(response, "usage_metadata", None) if response is not None else None
-                tok = 0
-                if isinstance(usage, dict):
-                    tok = int(usage.get("total_tokens") or 0)
+                usage = provider_usage(response)
+                tok = usage["total_tokens"] or 0
+                detail = f"单次耗时 {elapsed_ms / 1000:.1f}s" + (f"，{tok} tok" if tok else "")
+                if context in _GENERATION_CONTEXTS and response is not None:
+                    actual = usage["output_tokens"]
+                    detail += f"，输出 {actual if actual is not None else '未报告'} / 请求上限 {model_budget(llm).output} tok"
+                    reasoning = provider_reasoning_tokens(response)
+                    if reasoning is not None:
+                        detail += f"，其中思考 {reasoning} tok"
                 if error is None:
                     report_job_progress(
                         stage_hint,
                         progress_step=6,
                         trace_text=f"模型阶段完成（{context or 'llm'}）",
-                        trace_detail=f"单次耗时 {(elapsed_ms / 1000):.1f}s" + (f"，{tok} tok" if tok else ""),
+                        trace_detail=detail,
+                        tokens_delta=tok,
+                        job=job,
+                    )
+                elif isinstance(error, OutputTruncated):
+                    report_job_progress(
+                        stage_hint,
+                        trace_text="模型输出截断",
+                        trace_detail=f"{stop_reason(response)}，{detail}，已丢弃不完整响应",
                         tokens_delta=tok,
                         job=job,
                     )

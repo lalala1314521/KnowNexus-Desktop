@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from app.services import graph_generation as graph, longtext, sourced_outline as outline
+from app.services.jobs import JobCancelled, job_context
 from app.services.token_budget import OutputTruncated
 
 
@@ -70,6 +71,123 @@ class ProductionOutlineTests(unittest.TestCase):
         self.assertTrue(result["long_text_report"]["partial"])
         self.assertEqual(result["long_text_report"]["extraction_recovery"]["truncated"], [0])
         self.assertEqual(result["knowledge_contract"]["key_points"][0]["origin"], "extract")
+
+    def test_106380_chars_retry_same_window_without_moving_evidence_or_resending_completed_work(self):
+        source = "".join(f"第{i:05d}站收集屋顶雨水并过滤泥沙。\n" for i in range(7000))[:106380]
+        llm = model()
+        reads = []
+        job = {"status": "running", "kind": "graph_generation", "progress": 0}
+
+        def send(messages):
+            request = messages[0].content
+            if request.startswith(outline.MERGE):
+                return SimpleNamespace(content='{"outline_order":[1,3]}', response_metadata={})
+            reads.append(request)
+            if len(reads) == 2:
+                # Even a parseable prefix must be rejected on a provider length stop.
+                return SimpleNamespace(content=json.dumps(reading("禁止使用的截断响应。")),
+                                       response_metadata={"finish_reason": "length", "token_usage": {
+                                           "prompt_tokens": 11000, "completion_tokens": 2048,
+                                           "completion_tokens_details": {"reasoning_tokens": 1660},
+                                           "total_tokens": 13048}})
+            rows = request.split("\n原文\n")[1].splitlines()
+            text = [line.split("] ", 1)[1] for line in rows[:2]]
+            return SimpleNamespace(content=json.dumps(reading(*text)), response_metadata={})
+
+        llm.invoke = send
+        with job_context(job), patch.object(longtext, "_embed_chunks", return_value={
+            "semantic_available": False, "backend": "off",
+        }), patch.object(graph, "generate_source_first_relations", return_value={}) as relations:
+            result = graph._generate_graph_fields_impl(source, llm=llm)
+        self.assertNotIn("error", result)
+        report = result["long_text_report"]
+        self.assertEqual(report["tier"], "M")
+        self.assertEqual(report["source_chars"], 106380)
+        self.assertEqual(report["extraction_recovery"]["truncated"], [1])
+        self.assertFalse(report["incomplete_chunks"])
+        self.assertFalse(report["partial"])
+        self.assertGreater(report["concepts"], 8)
+        self.assertNotIn("禁止使用的截断响应", str(result))
+        self.assertEqual(reads.count(reads[0]), 1)
+        self.assertIn("最多 12 项", reads[1])
+        self.assertTrue(all("最多 6 项" in request for request in reads[2:]))
+        self.assertLess(len(reads[2]), len(reads[1]))
+        self.assertLess(len(reads[3]), len(reads[1]))
+        def quotes(request):
+            return [row.split("] ", 1)[1] for row in request.split("\n原文\n")[1].splitlines()]
+        self.assertEqual(quotes(reads[1]), quotes(reads[2]) + quotes(reads[3]))
+        self.assertLessEqual(len(reads), 2 * report["chunks"] + 1)
+        self.assert_evidence(source, result["knowledge_contract"])
+        self.assertEqual(job["total_tokens"], 13048)
+        trace = str(job["trace"])
+        self.assertIn("输出 2048 / 请求上限 2048", trace)
+        self.assertIn("其中思考 1660 tok", trace)
+        self.assertIn("缩小范围重试", trace)
+        self.assertIn("已恢复", trace)
+        self.assertIn("归并全文主线", trace)
+        self.assertIn("开始抽取原文关系证据", trace)
+        relations.assert_called_once()
+
+    def test_repeated_cut_can_select_exact_sentences_but_never_cache_as_full_reading(self):
+        source = "屋顶收集雨水。沉降池去除泥沙。滤网过滤雨水。蓄水池储存净水。"
+        responses = [OutputTruncated(), OutputTruncated(), '{"ids":[2]}', '{"ids":[1]}']
+        with patch.object(graph, "_invoke_text", side_effect=responses) as invoke:
+            result = graph._generate_single_shot(source, "both", model())
+        self.assertIn("唯一字段 ids", invoke.call_args_list[2].args[1])
+        report = result["long_text_report"]
+        self.assertTrue(report["partial"])
+        self.assertEqual(report["incomplete_chunks"], [])
+        self.assertEqual(report["extraction_recovery"]["recovered"], [0])
+        result["long_text_tier"] = "S"
+        reusable, reason = graph._revalidate_cache_result(result, source, None)
+        self.assertIsNone(reusable)
+        self.assertEqual(reason, "long_text_report_invalid")
+        points = result["knowledge_contract"]["key_points"][:2]
+        self.assertEqual([p["text"] for p in points], ["沉降池去除泥沙。", "滤网过滤雨水。"])
+        self.assertTrue(all(p["origin"] == "extract" for p in points))
+        self.assert_evidence(source, result["knowledge_contract"])
+
+    def test_failed_recovery_stops_early_and_cannot_publish_or_cache(self):
+        source = "水箱回收雨水。滤网拦截泥沙。\n" * 5000
+        for last in (OutputTruncated(), {"ids": [1, 999999]}, {"ids": [True]}, {"ids": [0]}):
+            with self.subTest(last=last), patch.object(longtext, "invoke_structured", side_effect=[
+                OutputTruncated(), OutputTruncated(), last,
+            ]) as invoke, patch.object(longtext, "_embed_chunks") as embed, patch.object(
+                graph, "save_generated_graph"
+            ) as save, patch.object(graph.generation_cache_repo, "put_entry") as put:
+                result = graph.generate_and_save_graph(source, llm=model())
+            self.assertIn("未保存", result["error"])
+            self.assertEqual(result["long_text_report"]["incomplete_chunks"], [0])
+            self.assertEqual(invoke.call_count, 3)
+            embed.assert_not_called()
+            save.assert_not_called()
+            put.assert_not_called()
+
+    def test_missing_section_card_is_an_exact_excerpt_not_a_model_claim(self):
+        a = "## 水源\n屋顶收集雨水。\n"
+        b = "### 储存\n净水流入蓄水池。\n"
+        c = " ### [#](https://example.org) 过滤\n~~~\n### 代码示例\n不能采纳这条。\n~~~\n滤网去除泥沙和杂质。\n"
+        chunks = [{"text": a, "char_start": 0}, {"text": b + c, "char_start": len(a)}]
+        first, second = reading("屋顶收集雨水。"), reading("净水流入蓄水池。")
+        for item in (first, second):
+            item["key_points"][0]["cite_ids"] = ["S2"]
+        replies = iter([first, second, {"outline_order": [1, 2]}])
+        result = outline.generate(a + b + c, chunks, "", longtext.model_budget(model()), lambda _: next(replies))
+        self.assertEqual(result["report"]["extraction_recovery"]["section_excerpts"], 1)
+        last = result["node_payloads"][-1]
+        self.assertEqual((last["label"], last["note"]), ("过滤", "滤网去除泥沙和杂质。"))
+        self.assertEqual(result["knowledge_contract"]["key_points"][2]["origin"], "extract")
+        self.assert_evidence(a + b + c, result["knowledge_contract"])
+
+    def test_cancel_during_cut_stops_before_retry(self):
+        job = {"status": "running"}
+        def cancel(*args):
+            job["cancel_requested"] = True
+            raise OutputTruncated()
+        with job_context(job), patch.object(graph, "_invoke_text", side_effect=cancel) as read:
+            with self.assertRaises(JobCancelled):
+                graph._generate_single_shot("系统收集雨水。滤网过滤泥沙。", "both", model())
+        read.assert_called_once()
 
     def test_entirely_truncated_selected_chapter_cannot_publish_parent_or_cache(self):
         body = "# 第一章\n雨水回收系统收集屋顶径流。\n# 第二章\n沉降池去除泥沙。"

@@ -464,6 +464,9 @@ def _graph_generation_runner_factory(payload_data: dict):
             for chunk in graph.stream(initial, config_ctx):
                 ensure_job_active(job)
                 for node_name, update in chunk.items():
+                    # LangGraph emits None for nodes deferred to the persisted dispatcher.
+                    if update is None:
+                        continue
                     final.update(update)
                     _record_trusted_generated_save(job, node_name, update)
                     for event in build_trace_events(node_name, update):

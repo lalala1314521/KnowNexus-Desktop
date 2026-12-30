@@ -139,7 +139,21 @@ def _response_member(value: Any, key: str) -> Any:
         return None
 
 
-def _usage_values(response: Any) -> dict[str, int | None]:
+def provider_reasoning_tokens(response: Any) -> int | None:
+    """Report only measured counts. Never inspect model reasoning text."""
+    meta = _response_member(response, "response_metadata")
+    for source, field, count in (
+        (_response_member(response, "usage_metadata"), "output_token_details", "reasoning"),
+        (_response_member(meta, "token_usage"), "completion_tokens_details", "reasoning_tokens"),
+        (_response_member(meta, "usage"), "output_tokens_details", "reasoning_tokens"),
+    ):
+        value = _token_count(_response_member(_response_member(source, field), count))
+        if value is not None:
+            return value
+    return None
+
+
+def provider_usage(response: Any) -> dict[str, int | None]:
     usage_metadata = _response_member(response, "usage_metadata")
     response_metadata = _response_member(response, "response_metadata")
     token_usage = _response_member(response_metadata, "token_usage")
@@ -294,7 +308,7 @@ def record_model_call_finished(
     elapsed = _nonnegative_elapsed(elapsed_ms)
     if elapsed is None:
         elapsed = max(0, round((time.monotonic_ns() - context.started_ns) / 1_000_000))
-    usage = _usage_values(response)
+    usage = provider_usage(response)
     succeeded = error is None
 
     lock = _job_lock(context.job)
