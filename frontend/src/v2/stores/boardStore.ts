@@ -253,6 +253,7 @@ type BoardStoreState = {
         | "body"
         | "color"
         | "width"
+        | "height"
         | "collapsed"
         | "kind"
         | "heading"

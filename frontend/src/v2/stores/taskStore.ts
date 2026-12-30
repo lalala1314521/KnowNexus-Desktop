@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type BackgroundTaskStatus = "parsing" | "generating" | "done" | "error" | "cancelled";
+export type BackgroundTaskStatus = "parsing" | "generating" | "done" | "saved" | "error" | "cancelled";
 
 export type TaskTraceItem = {
   text?: string;
@@ -21,6 +21,9 @@ export type BackgroundTask = {
   graphId?: string;
   error?: string;
   retryable?: boolean;
+  resumable?: boolean;
+  cancellationBlocked?: boolean;
+  attempt?: number;
   totalTokens?: number | null;
   elapsedMs?: number | null;
   trace?: TaskTraceItem[];

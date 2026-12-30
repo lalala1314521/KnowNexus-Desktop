@@ -367,6 +367,87 @@ class GenerationRecoveryTest(unittest.TestCase):
         )
         self.assertEqual(snapshot["status"], "queued")
 
+    def test_generation_progress_outlives_five_minutes_but_polling_and_errors_do_not(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.services.llm import invoke_safe
+        from app.services.token_budget import OutputTruncated
+
+        job = self._create_claimed("g-long-reading")
+        start = job["started_at"]
+        job["progress"] = 24
+        model = Mock()
+        response = SimpleNamespace(content="{}", response_metadata={}, usage_metadata={})
+        model.invoke.return_value = response
+        with job_context(job), patch("app.services.llm.check_messages", return_value=10):
+            for elapsed in (30.6, 64, 106.8, 138.4, 176.3, 217.7, 232.4):
+                with patch("time.time", return_value=start + elapsed):
+                    invoke_safe(model, [], context="structured")
+            deadline = job["deadline_at"]
+            self.assertAlmostEqual(deadline, start + 232.4 + 300)
+            with patch("time.time", return_value=start + 286.6):
+                response.response_metadata = {"finish_reason": "length"}
+                with self.assertRaises(OutputTruncated):
+                    invoke_safe(model, [], context="structured")
+                self.assertEqual(job["deadline_at"], deadline)
+            with patch("time.time", return_value=start + 302.4):
+                response.response_metadata = {}
+                invoke_safe(model, [], context="structured")
+                jobs.ensure_job_active(job)
+                self.assertEqual(job["progress"], 84)
+            deadline = job["deadline_at"]
+            with patch("time.time", return_value=deadline - 1):
+                jobs.report_job_progress("等待", job=job)
+                jobs.ensure_job_active(job)
+                self.assertEqual(job["deadline_at"], deadline)
+            with patch("time.time", return_value=deadline):
+                with self.assertRaises(jobs.JobTimeout):
+                    jobs.ensure_job_active(job, completed_step=True)
+
+    def test_queue_wait_and_cancel_do_not_leak_into_graph_work_budget(self):
+        now = time.time()
+        with patch("time.time", return_value=now):
+            generation_job_repo.create_job(
+                job_id="g-wait", kind="graph_generation", payload_version=1,
+                payload={"content": "queued"}, title="queued", timeout_seconds=300,
+                attempt=1, retry_of=None, runtime_id=jobs._runtime_id, path=self.db_a,
+            )
+        with patch("time.time", return_value=now + 290):
+            claimed = generation_job_repo.claim_job(
+                "g-wait", attempt=1, owner_token="worker", runtime_id=jobs._runtime_id, path=self.db_a,
+            )
+        self.assertEqual(claimed["deadline_at"], now + 590)
+        with patch("time.time", return_value=now + 310):
+            stale = generation_job_repo.control_state(
+                "g-wait", attempt=1, owner_token="other", runtime_id=jobs._runtime_id,
+                completed_step=True, path=self.db_a,
+            )
+            self.assertIsNone(stale)
+            generation_job_repo.request_cancel("g-wait", runtime_id=jobs._runtime_id, path=self.db_a)
+            controls = generation_job_repo.control_state(
+                "g-wait", attempt=1, owner_token="worker", runtime_id=jobs._runtime_id,
+                completed_step=True, path=self.db_a,
+            )
+            self.assertTrue(controls["cancel_requested"])
+            self.assertEqual(controls["deadline_at"], claimed["deadline_at"])
+
+    def test_core_save_preserves_progress_and_late_timeout_keeps_original_graph(self):
+        job, gid = self._create_verified_core("g-core-pause")
+        jobs.report_job_progress("正在对齐", job=job, progress_step=6)
+        self.assertGreaterEqual(job["progress"], 90)
+        original_deadline = job["deadline_at"]
+        jobs.ensure_job_active(job)
+        self.assertGreaterEqual(job["deadline_at"], original_deadline)
+        with patch("time.time", return_value=job["deadline_at"] + 1):
+            with self.assertRaises(jobs.JobTimeout):
+                jobs.ensure_job_active(job)
+            self._finish_claimed(job, status="timeout")
+            snap = jobs.get_job(job["id"])
+        self.assertEqual(snap["persisted_graph_id"], gid)
+        self.assertTrue(snap["core_saved"])
+        self.assertFalse(snap["retryable"])
+        self.assertTrue(snap["resumable"])
+
     def test_expired_queue_deadline_becomes_timeout_without_automatic_dispatch(self):
         generation_job_repo.create_job(
             job_id="g-expired-queue",

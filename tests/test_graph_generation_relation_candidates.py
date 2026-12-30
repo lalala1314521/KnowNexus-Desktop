@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -54,6 +55,38 @@ class GraphGenerationRelationCandidatesTest(unittest.TestCase):
     def tearDown(self):
         config.DATABASE_PATH = self.old_database_path
         self.temp_dir.cleanup()
+
+    def test_reading_cards_and_mapped_edge_survive_save_and_http_readback(self):
+        texts = ["- **容器** 依赖 **镜像**。", "镜像为只读模板。", *[f"第{i}节介绍运行配置。" for i in range(10)]]
+        source = "\n".join(texts)
+        reading = {"title": "容器", "outline_order": [1, 2], "key_points": [
+            {"label": label, "text": text, "kind": "definition", "cite_ids": [f"S{i}"]}
+            for i, (label, text) in enumerate(zip(["容器", "镜像"] + [""] * 10, texts), 1)
+        ]}
+        claims = {"claims": [{"subject": "容器", "subject_quote": "容器", "predicate": "依赖",
+                              "object": "镜像", "object_quote": "镜像", "evidence": [texts[0]]}]}
+        decisions = {"decisions": [{"claim_id": "claim-1", "action": "map", "from_node_id": "N0",
+                                   "to_node_id": "N1", "relation_type": "depends", "reason": "原文明确"}]}
+        with (patch("app.services.graph_generation._invoke_text", return_value=json.dumps(reading)),
+              patch("app.services.relation_claim_pipeline.invoke_structured", side_effect=[claims, decisions]),
+              patch("app.services.graph_generation.embed_texts_detailed",
+                    return_value={"semantic_available": False, "vectors": []})):
+            fields = generate_graph_fields(source, llm=SimpleNamespace(model_name="deepseek-flash", max_tokens=2048))
+            self.assertNotIn("error", fields)
+            self.assertIn("N0 --> N1", fields["graph_mermaid"])
+            saved = save_generated_graph(
+                content=source, input_type="text", source_name="容器原理", graph_mermaid=fields["graph_mermaid"],
+                graph_markdown=fields["graph_markdown"], node_payloads=fields["node_payloads"], long_text_tier="S",
+                long_text_chunks=[], chapter_payloads=[], knowledge_contract=fields["knowledge_contract"],
+            )
+        self.assertFalse(saved.get("error"), saved)
+        detail = self.client.get(f"/api/v1/graphs/{saved['current_graph_id']}").json()["data"]
+        labels = {n["id"]: n["label"] for n in detail["nodes"]}
+        self.assertEqual(len(labels), 12)
+        edge, = detail["relations"]
+        self.assertEqual((labels[edge["from_node_id"]], labels[edge["to_node_id"]]), ("容器", "镜像"))
+        self.assertEqual(edge["review_status"], "pending")
+        self.assertEqual(edge["evidence"][0]["quote"], texts[0])
 
     def _generate(self, source_result, *, existing_relations=None):
         with (

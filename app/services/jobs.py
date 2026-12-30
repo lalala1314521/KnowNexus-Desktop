@@ -109,7 +109,7 @@ def _deadline_elapsed(job: dict) -> bool:
     return bool(timeout_seconds and started_at and time.time() - started_at > timeout_seconds)
 
 
-def _ensure_job_active_locked(job: dict) -> None:
+def _ensure_job_active_locked(job: dict, *, completed_step: bool = False) -> None:
     if job.get("status") not in {"running", "pending"}:
         if job.get("status") == "cancelled":
             raise JobCancelled()
@@ -122,6 +122,7 @@ def _ensure_job_active_locked(job: dict) -> None:
     if job.get("_persisted"):
         controls = generation_job_repo.control_state(
             str(job["id"]),
+            completed_step=completed_step,
             attempt=int(job.get("attempt") or 1),
             owner_token=str(job.get("_owner_token") or ""),
             runtime_id=str(job.get("_runtime_id") or ""),
@@ -129,6 +130,7 @@ def _ensure_job_active_locked(job: dict) -> None:
         )
         if controls is None:
             raise RuntimeError("任务租约或执行权已失效")
+        job["deadline_at"] = controls["deadline_at"]
         job["cancel_requested"] = controls["cancel_requested"]
         job["commit_started"] = controls["commit_started"]
         job["core_saved"] = controls["core_saved"]
@@ -570,14 +572,14 @@ def get_job(job_id: str) -> dict | None:
             return _snapshot(job)
 
 
-def ensure_job_active(job: dict | None = None) -> None:
-    """让长任务在安全边界主动响应取消和超时，同时续租。"""
+def ensure_job_active(job: dict | None = None, *, completed_step: bool = False) -> None:
+    """检查取消、超时和执行权。仅生成任务实际完成一步时续期。"""
 
     target = job if job is not None else current_job()
     if target is None:
         return
     with _state_lock(target):
-        _ensure_job_active_locked(target)
+        _ensure_job_active_locked(target, completed_step=completed_step)
 
 
 def update_job(job: dict, **fields) -> bool:
@@ -652,7 +654,7 @@ def report_job_progress(
             if progress is not None:
                 next_progress = max(cur_progress, min(88, int(progress)))
             elif progress_step > 0:
-                next_progress = min(84, cur_progress + progress_step)
+                next_progress = max(cur_progress, min(84, cur_progress + progress_step))
             next_stage = stage or target.get("stage") or "正在处理…"
             next_tokens = int(target.get("total_tokens") or 0) + max(0, int(tokens_delta))
             trace = list(target.get("trace") or [])

@@ -342,6 +342,8 @@ def invoke_safe(llm, messages, *, context: str = ""):
             response = llm.invoke(messages)
             if context in _GENERATION_CONTEXTS:
                 reject_truncated(response)
+            if job is not None and job.get("_persisted") and job.get("kind") == "graph_generation":
+                ensure_job_active(job, completed_step=True)
             return response
         except BaseException as exc:
             error = exc

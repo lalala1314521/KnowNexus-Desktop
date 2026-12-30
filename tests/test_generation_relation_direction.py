@@ -94,6 +94,35 @@ class GenerationRelationDirectionTest(unittest.TestCase):
         self.assertEqual(len(result["relations"]), 1)
         self.assertEqual(len(result["endpoint_nodes"]), 2)
 
+    def test_markdown_wrappers_preserve_exact_span_and_direction(self):
+        source = "- **容器** 依赖 **镜像**。"
+        result = _generate(source, "容器", "依赖", "镜像", "depends", "a", "b")
+        edge, = result["relations"]
+        self.assertEqual(edge["evidence"], [{"start": 0, "end": len(source), "quote": source}])
+        self.assertFalse(_generate(source, "容器", "依赖", "镜像", "depends", "b", "a")["relations"])
+        for prefix in ("如果", "假设", "不是", "通常"):
+            self.assertFalse(_generate("- " + prefix + source[2:], "容器", "依赖",
+                                       "镜像", "depends", "a", "b")["relations"])
+
+    def test_truncated_relation_window_does_not_erase_valid_sibling(self):
+        from app.services.token_budget import OutputTruncated
+        first = "关系不详。"
+        second = "容器依赖镜像。"
+        extraction = {"claims": [{
+            "subject": "容器", "subject_quote": "容器", "predicate": "依赖",
+            "object": "镜像", "object_quote": "镜像", "evidence": [second],
+        }]}
+        mapping = {"decisions": [{"claim_id": "claim-1", "action": "map",
+                    "from_node_id": "a", "to_node_id": "b", "relation_type": "depends", "reason": "原文"}]}
+        nodes = [{"id": "a", "label": "容器"}, {"id": "b", "label": "镜像"}]
+        with patch("app.services.relation_claim_pipeline.invoke_structured",
+                   side_effect=[OutputTruncated(), OutputTruncated(), extraction, mapping]):
+            result = generate_source_first_relations(first + second, nodes, llm=object(), strict_direction=True)
+        self.assertTrue(result["partial"])
+        edge, = result["relations"]
+        self.assertEqual(edge["evidence"][0]["start"], len(first))
+        self.assertEqual(edge["review_status"], "pending")
+
     def test_default_mapping_behavior_remains_available(self):
         result = _generate("甲依赖乙。", "甲", "依赖", "乙", "depends", "b", "a", strict=False)
         self.assertEqual(len(result["relations"]), 1)

@@ -1,6 +1,5 @@
 import {
   memo,
-  useCallback,
   useEffect,
   useRef,
   useState,
@@ -8,6 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import { cardResizePatch } from "../../lib/boardOverlayUtils";
 import { Handle, Position, useViewport, type NodeProps } from "@xyflow/react";
 import {
   ArrowUpRight,
@@ -98,11 +98,12 @@ export type KnowledgeCardNodeData = {
   multiSelected: boolean;
   customColor?: string;
   customWidth?: number;
+  customHeight?: number;
   collapsed?: boolean;
   customNote?: string;
   hasLinkedSource?: boolean;
   onRecolor?: (nodeId: string, color: string) => void;
-  onResize?: (nodeId: string, width: number) => void;
+  onResize?: (nodeId: string, patch: CardSize) => void;
   onToggleFold?: (nodeId: string, collapsed: boolean) => void;
   onUpdateCustomNote?: (nodeId: string, customNote: string) => void;
   onHideNode?: (nodeId: string) => void;
@@ -124,7 +125,7 @@ export type SpatialCardNodeData = {
   onUpdate: (
     noteId: string,
     patch: Partial<
-      Pick<BoardPinnedNote, "title" | "body" | "color" | "heading" | "width" | "collapsed">
+      Pick<BoardPinnedNote, "title" | "body" | "color" | "heading" | "width" | "height" | "collapsed">
     >,
   ) => void;
   onSpawnChild: (parentNote: BoardPinnedNote) => void;
@@ -212,86 +213,74 @@ function ConnectorKnob({
   );
 }
 
-/** Right-edge tactile drag handle to smoothly resize card width directly on the canvas. */
+type CardSize = { width?: number; height?: number };
+type ResizeAxis = "width" | "height" | "both";
+
 function CardResizeHandle({
-  currentWidth,
-  minWidth = 148,
-  maxWidth = 520,
-  disabled,
-  onPreviewWidth,
-  onCommitWidth,
+  currentWidth, minWidth, maxWidth, disabled, collapsed, onPreview, onCommit,
 }: {
   currentWidth: number;
-  minWidth?: number;
-  maxWidth?: number;
-  disabled?: boolean;
-  onPreviewWidth: (w: number | null) => void;
-  onCommitWidth: (w: number) => void;
+  minWidth: number;
+  maxWidth: number;
+  disabled: boolean;
+  collapsed: boolean;
+  onPreview: (patch: CardSize) => void;
+  onCommit: (patch: CardSize) => void;
 }) {
   const { zoom } = useViewport();
-  const startRef = useRef<{ x: number; w: number; latest: number } | null>(null);
+  const start = useRef<{
+    pointer: number; axis: ResizeAxis; x: number; y: number; width: number; height: number; zoom: number;
+  } | null>(null);
 
-  const handlePointerDown = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (disabled || e.button !== 0) return;
-      e.preventDefault();
-      e.stopPropagation();
-      e.currentTarget.setPointerCapture(e.pointerId);
-      startRef.current = { x: e.clientX, w: currentWidth, latest: currentWidth };
-    },
-    [disabled, currentWidth],
-  );
+  function update(e: ReactPointerEvent<HTMLDivElement>, finish = false) {
+    const drag = start.current;
+    if (!drag || drag.pointer !== e.pointerId) return;
+    e.stopPropagation();
+    const patch = cardResizePatch(drag.axis, drag.width, drag.height, e.clientX - drag.x,
+      e.clientY - drag.y, drag.zoom, minWidth, maxWidth);
+    if (finish) {
+      start.current = null;
+      onPreview({});
+      if (patch.width !== undefined || patch.height !== undefined) onCommit(patch);
+    } else onPreview(patch);
+  }
 
-  const handlePointerMove = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      const start = startRef.current;
-      if (!start) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const dx = (e.clientX - start.x) / Math.max(0.25, zoom);
-      const next = Math.max(minWidth, Math.min(maxWidth, Math.round(start.w + dx)));
-      start.latest = next;
-      onPreviewWidth(next);
-    },
-    [zoom, minWidth, maxWidth, onPreviewWidth],
-  );
-
-  const handlePointerUp = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      const start = startRef.current;
-      if (!start) return;
-      startRef.current = null;
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        try {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        } catch {
-          // Ignore release failures.
-        }
-      }
-      onPreviewWidth(null);
-      if (Math.abs(start.latest - start.w) >= 2) {
-        onCommitWidth(start.latest);
-      }
-    },
-    [onPreviewWidth, onCommitWidth],
-  );
+  function cancel(e: ReactPointerEvent<HTMLDivElement>) {
+    if (start.current?.pointer !== e.pointerId) return;
+    start.current = null;
+    onPreview({});
+  }
 
   if (disabled) return null;
-
-  return (
-    <div
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="拖动调整卡片宽度"
-      title="向右/向左拖动调整卡片宽度"
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
-      onClick={(e) => e.stopPropagation()}
-      className="nodrag nopan v2-card-resize-handle"
-    />
-  );
+  const axes: ResizeAxis[] = collapsed ? ["width"] : ["width", "height", "both"];
+  return axes.map((axis) => {
+    const label = "拖动调整卡片" + ({ width: "宽度", height: "高度", both: "宽高" })[axis];
+    return (
+      <div
+        key={axis}
+        role="separator"
+        aria-orientation={axis === "height" ? "horizontal" : "vertical"}
+        aria-label={label}
+        title={label}
+        onPointerDown={(e) => {
+          const card = e.currentTarget.parentElement;
+          if (e.button !== 0 || !card || start.current) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          start.current = { pointer: e.pointerId, axis, x: e.clientX, y: e.clientY,
+            width: currentWidth, height: card.offsetHeight, zoom };
+        }}
+        onPointerMove={(e) => update(e)}
+        onPointerUp={(e) => update(e, true)}
+        onPointerCancel={cancel}
+        onLostPointerCapture={cancel}
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+        className={"nodrag nopan v2-card-resize-handle resize-" + axis}
+      />
+    );
+  });
 }
 
 /** Bottom-edge tactile grip bar to fold/unfold long card content without leaving the canvas. */
@@ -445,6 +434,7 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
     multiSelected,
     customColor,
     customWidth,
+    customHeight,
     collapsed = false,
     customNote,
     hasLinkedSource,
@@ -458,7 +448,7 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
     onJumpToSource,
   } = data as KnowledgeCardNodeData;
 
-  const [resizingWidth, setResizingWidth] = useState<number | null>(null);
+  const [resize, setResize] = useState<CardSize>({});
   const [editingNote, setEditingNote] = useState(false);
   const cleanedPreview = cleanKnowledgeNodePreview(node.note);
   const displayPreview = customNote !== undefined ? customNote.trim() : cleanedPreview;
@@ -480,7 +470,8 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
     !displayPreview || collapsed
       ? Math.max(156, Math.min(240, 68 + titleLen * 11))
       : spec.width;
-  const effectiveWidth = resizingWidth ?? customWidth ?? autoCompactWidth;
+  const effectiveWidth = resize.width ?? customWidth ?? autoCompactWidth;
+  const height = collapsed || editingNote ? undefined : resize.height ?? customHeight;
 
   const cardBg = stickySurface ? stickySurface.bg : spec.cardBg;
   const borderCol = isSearchMatch
@@ -493,6 +484,7 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
 
   const cardStyle: CSSProperties = {
     width: effectiveWidth,
+    height,
     borderRadius: `${spec.borderRadius}px`,
     backgroundColor: cardBg,
     borderColor: borderCol,
@@ -530,9 +522,10 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
         currentWidth={effectiveWidth}
         minWidth={156}
         maxWidth={480}
-        disabled={locked || !onResize}
-        onPreviewWidth={setResizingWidth}
-        onCommitWidth={(w) => onResize?.(node.id, w)}
+        disabled={locked || editingNote || !onResize}
+        collapsed={collapsed}
+        onPreview={setResize}
+        onCommit={(patch) => onResize?.(node.id, patch)}
       />
 
       {/* Compact floating quick-action pill on selected concept card */}
@@ -621,7 +614,7 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
       ) : null}
 
       {/* Minimalist tactile title row: color dot + crisp label (no heavy top badge bar) */}
-      <div className="flex items-start gap-1.5">
+      <div className={cn("flex items-start gap-1.5", height !== undefined && "v2-sized-card-content nowheel")}>
         <span
           aria-hidden="true"
           className="mt-[5px] h-2 w-2 rounded-full shrink-0"
@@ -631,7 +624,7 @@ export const KnowledgeCardNode = memo(function KnowledgeCardNode({ data }: NodeP
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <span className="text-[13px] font-semibold text-[var(--ink-primary)] line-clamp-2 leading-snug">
-              {node.label || "未命名概念"}
+              {node.label?.replace(/^\s*(?:[-*+]\s+)?/, "").replace(/\*\*/g, "") || "未命名概念"}
             </span>
             {locked ? <Lock className="h-3 w-3 text-[var(--ink-muted)] shrink-0" aria-label="已锁定" /> : null}
           </div>
@@ -718,7 +711,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
   const [editing, setEditing] = useState(autoEdit);
   const [draftTitle, setDraftTitle] = useState(note.title);
   const [draftBody, setDraftBody] = useState(note.body);
-  const [resizingWidth, setResizingWidth] = useState<number | null>(null);
+  const [resize, setResize] = useState<CardSize>({});
   const bodyRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -769,7 +762,9 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
           : textLen > 0 && textLen <= 16 && !note.body.includes("\n")
             ? Math.max(152, Math.min(220, 62 + textLen * 11))
             : 232;
-  const width = resizingWidth ?? note.width ?? defaultWidth;
+  const width = resize.width ?? note.width ?? defaultWidth;
+  const collapsed = note.collapsed === true && !editing;
+  const height = collapsed || editing ? undefined : resize.height ?? note.height;
 
   const surface = resolveStickyCardSurface(note.color, isDark);
   const borderColor = isSearchMatch
@@ -781,7 +776,6 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
   const bodyLines = note.body ? note.body.split(/\r?\n/) : [];
   const hasChecklist = bodyLines.some((l) => /^\s*[-*]\s+\[[ xX]\]\s+/.test(l));
   const isFoldable = !editing && (bodyLines.length > 2 || note.body.length > 72 || isExcerpt || isImage);
-  const collapsed = note.collapsed === true && !editing;
 
   const handleToggleChecklistMode = () => {
     if (!note.body.trim()) {
@@ -811,6 +805,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
       )}
       style={{
         width,
+        height,
         backgroundColor: surface.bg,
         borderColor,
         borderWidth: isSearchMatch || selected ? 1.5 : 1,
@@ -835,8 +830,9 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
         minWidth={148}
         maxWidth={520}
         disabled={locked || editing}
-        onPreviewWidth={setResizingWidth}
-        onCommitWidth={(w) => onUpdate(note.id, { width: w })}
+        collapsed={collapsed}
+        onPreview={setResize}
+        onCommit={(patch) => onUpdate(note.id, patch)}
       />
 
       {/* Compact floating quick-action pill when selected */}
@@ -917,290 +913,292 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
         </div>
       ) : null}
 
-      {/* URL Link Card Header */}
-      {isLink && note.linkUrl ? (
-        <div className="mb-1.5 flex items-center justify-between gap-2">
-          <a
-            href={note.linkUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="nodrag nopan inline-flex items-center gap-1.5 min-w-0 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--bg-surface)]/80 border border-[var(--border-default)] text-[var(--accent)] hover:underline"
-          >
-            <Globe className="h-3 w-3 shrink-0" />
-            <span className="truncate">{formatLinkHost(note.linkUrl)}</span>
-            <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-75" />
-          </a>
-        </div>
-      ) : null}
+      <div className={height ? "v2-sized-card-content nowheel" : undefined}>
+        {/* URL Link Card Header */}
+        {isLink && note.linkUrl ? (
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <a
+              href={note.linkUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="nodrag nopan inline-flex items-center gap-1.5 min-w-0 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--bg-surface)]/80 border border-[var(--border-default)] text-[var(--accent)] hover:underline"
+            >
+              <Globe className="h-3 w-3 shrink-0" />
+              <span className="truncate">{formatLinkHost(note.linkUrl)}</span>
+              <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-75" />
+            </a>
+          </div>
+        ) : null}
 
-      {/* Rich Image Card Preview */}
-      {!collapsed && isImage && note.imageUrl ? (
-        <div className="mb-2 space-y-1.5">
-          {note.sourceAnchor ? (
+        {/* Rich Image Card Preview */}
+        {!collapsed && isImage && note.imageUrl ? (
+          <div className="mb-2 space-y-1.5">
+            {note.sourceAnchor ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onJumpToAnchor?.(note.sourceAnchor!);
+                }}
+                title="点击回跳原文来源"
+                className="nodrag nopan inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[11px] font-medium transition-opacity hover:opacity-90 bg-[var(--bg-surface)]/75"
+                style={{ color: surface.accent }}
+              >
+                <ImageIcon className="h-3 w-3 shrink-0" />
+                <span className="truncate max-w-40">{note.sourceAnchor.sourceTitle}</span>
+                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
+              </button>
+            ) : null}
+            <div className="v2-image-card-frame group/pic relative overflow-hidden rounded-lg border border-black/10 bg-[var(--bg-subtle)]">
+              <MarkdownImage
+                src={note.imageUrl}
+                alt={note.imageAlt || note.title || "白板图片"}
+                className="!my-0 w-full max-h-64 !rounded-none !border-0 object-contain"
+              />
+              {onPreviewImage ? (
+                <button
+                  type="button"
+                  aria-label="放大预览图片"
+                  title="放大预览原图"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPreviewImage({
+                      url: note.imageUrl!,
+                      alt: note.imageAlt || note.title || "白板图片",
+                    });
+                  }}
+                  className="nodrag nopan opacity-0 group-hover/pic:opacity-100 focus:opacity-100 transition-opacity absolute bottom-2 right-2 h-6 w-6 rounded-full v2-glass-bar inline-flex items-center justify-center text-[var(--ink-primary)] hover:text-[var(--accent)]"
+                >
+                  <Expand className="h-3 w-3" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Excerpt quote block + live two-way source anchor chip */}
+        {isExcerpt && note.sourceAnchor ? (
+          <div className="mb-1.5 space-y-1.5">
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
                 onJumpToAnchor?.(note.sourceAnchor!);
               }}
-              title="点击回跳原文来源"
+              title="点击回跳原文并高亮此摘录"
               className="nodrag nopan inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[11px] font-medium transition-opacity hover:opacity-90 bg-[var(--bg-surface)]/75"
               style={{ color: surface.accent }}
             >
-              <ImageIcon className="h-3 w-3 shrink-0" />
-              <span className="truncate max-w-40">{note.sourceAnchor.sourceTitle}</span>
+              <FileText className="h-3 w-3 shrink-0" />
+              <span className="truncate max-w-36">{note.sourceAnchor.sourceTitle}</span>
+              {typeof note.sourceAnchor.page === "number" && note.sourceAnchor.page > 0 ? (
+                <span className="shrink-0 tabular-nums opacity-85">· P.{note.sourceAnchor.page}</span>
+              ) : null}
               <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
             </button>
-          ) : null}
-          <div className="v2-image-card-frame group/pic relative overflow-hidden rounded-lg border border-black/10 bg-[var(--bg-subtle)]">
-            <MarkdownImage
-              src={note.imageUrl}
-              alt={note.imageAlt || note.title || "白板图片"}
-              className="!my-0 w-full max-h-64 !rounded-none !border-0 object-contain"
-            />
-            {onPreviewImage ? (
-              <button
-                type="button"
-                aria-label="放大预览图片"
-                title="放大预览原图"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onPreviewImage({
-                    url: note.imageUrl!,
-                    alt: note.imageAlt || note.title || "白板图片",
-                  });
-                }}
-                className="nodrag nopan opacity-0 group-hover/pic:opacity-100 focus:opacity-100 transition-opacity absolute bottom-2 right-2 h-6 w-6 rounded-full v2-glass-bar inline-flex items-center justify-center text-[var(--ink-primary)] hover:text-[var(--accent)]"
+
+            {!collapsed && note.sourceAnchor.quote ? (
+              <blockquote
+                className="pl-2.5 py-0.5 border-l-2 text-xs text-[var(--ink-primary)] leading-relaxed line-clamp-4"
+                style={{ borderLeftColor: surface.accent }}
               >
-                <Expand className="h-3 w-3" />
-              </button>
+                {note.sourceAnchor.quote}
+              </blockquote>
             ) : null}
           </div>
-        </div>
-      ) : null}
+        ) : null}
 
-      {/* Excerpt quote block + live two-way source anchor chip */}
-      {isExcerpt && note.sourceAnchor ? (
-        <div className="mb-1.5 space-y-1.5">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onJumpToAnchor?.(note.sourceAnchor!);
+        {editing ? (
+          <div
+            className="nodrag nopan space-y-1.5"
+            onClick={(e) => e.stopPropagation()}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                commitEdits();
+              }
             }}
-            title="点击回跳原文并高亮此摘录"
-            className="nodrag nopan inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[11px] font-medium transition-opacity hover:opacity-90 bg-[var(--bg-surface)]/75"
-            style={{ color: surface.accent }}
           >
-            <FileText className="h-3 w-3 shrink-0" />
-            <span className="truncate max-w-36">{note.sourceAnchor.sourceTitle}</span>
-            {typeof note.sourceAnchor.page === "number" && note.sourceAnchor.page > 0 ? (
-              <span className="shrink-0 tabular-nums opacity-85">· P.{note.sourceAnchor.page}</span>
+            {!isExcerpt ? (
+              <input
+                value={draftTitle}
+                onChange={(e) => setDraftTitle(e.target.value)}
+                placeholder={isImage ? "图片标题（可选）" : isLink ? "链接标题（可选）" : "标题（可选）"}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    bodyRef.current?.focus();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    commitEdits();
+                  }
+                }}
+                className="w-full bg-transparent text-xs font-semibold text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              />
             ) : null}
-            <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
-          </button>
-
-          {!collapsed && note.sourceAnchor.quote ? (
-            <blockquote
-              className="pl-2.5 py-0.5 border-l-2 text-xs text-[var(--ink-primary)] leading-relaxed line-clamp-4"
-              style={{ borderLeftColor: surface.accent }}
-            >
-              {note.sourceAnchor.quote}
-            </blockquote>
-          ) : null}
-        </div>
-      ) : null}
-
-      {editing ? (
-        <div
-          className="nodrag nopan space-y-1.5"
-          onClick={(e) => e.stopPropagation()}
-          onBlur={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              commitEdits();
-            }
-          }}
-        >
-          {!isExcerpt ? (
-            <input
-              value={draftTitle}
-              onChange={(e) => setDraftTitle(e.target.value)}
-              placeholder={isImage ? "图片标题（可选）" : isLink ? "链接标题（可选）" : "标题（可选）"}
+            <textarea
+              ref={bodyRef}
+              rows={3}
+              value={draftBody}
+              onChange={(e) => setDraftBody(e.target.value)}
+              placeholder={
+                isImage
+                  ? "为这张图片补充说明或 #标签…"
+                  : isExcerpt
+                    ? "写下你的批注、#标签 或延伸想法…"
+                    : "输入想法、#标签 或 - [ ] 待办…（Shift+Enter 生成关联子卡）"
+              }
               onKeyDown={(e) => {
                 e.stopPropagation();
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && e.shiftKey) {
                   e.preventDefault();
-                  bodyRef.current?.focus();
+                  const trimmedTitle = draftTitle.trim();
+                  const trimmedBody = draftBody.trim();
+                  onUpdate(note.id, { title: trimmedTitle, body: trimmedBody });
+                  setEditing(false);
+                  onEditDone(note.id);
+                  onSpawnChild({ ...note, title: trimmedTitle, body: trimmedBody });
                 } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  commitEdits();
+                } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
                   commitEdits();
                 }
               }}
-              className="w-full bg-transparent text-xs font-semibold text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              className="w-full resize-none bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] leading-relaxed focus:outline-none"
             />
-          ) : null}
-          <textarea
-            ref={bodyRef}
-            rows={3}
-            value={draftBody}
-            onChange={(e) => setDraftBody(e.target.value)}
-            placeholder={
-              isImage
-                ? "为这张图片补充说明或 #标签…"
-                : isExcerpt
-                  ? "写下你的批注、#标签 或延伸想法…"
-                  : "输入想法、#标签 或 - [ ] 待办…（Shift+Enter 生成关联子卡）"
-            }
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (e.key === "Enter" && e.shiftKey) {
-                e.preventDefault();
-                const trimmedTitle = draftTitle.trim();
-                const trimmedBody = draftBody.trim();
-                onUpdate(note.id, { title: trimmedTitle, body: trimmedBody });
-                setEditing(false);
-                onEditDone(note.id);
-                onSpawnChild({ ...note, title: trimmedTitle, body: trimmedBody });
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                commitEdits();
-              } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                commitEdits();
-              }
-            }}
-            className="w-full resize-none bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] leading-relaxed focus:outline-none"
-          />
-          <div className="flex items-center justify-between text-[10px] text-[var(--ink-muted)] pt-0.5">
-            <span>Shift+Enter 子卡 · #标签 · Esc 完成</span>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={commitEdits}
-              className="font-medium text-[var(--accent)] hover:underline"
-            >
-              完成
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="space-y-1">
-          {note.title && !isExcerpt ? (
-            <div className="flex items-center gap-1.5">
-              <span
-                className={cn(
-                  "font-semibold text-[var(--ink-primary)] leading-snug break-words",
-                  note.heading === "h1"
-                    ? "text-base"
-                    : note.heading === "h2"
-                      ? "text-sm"
-                      : "text-[13px]",
-                )}
+            <div className="flex items-center justify-between text-[10px] text-[var(--ink-muted)] pt-0.5">
+              <span>Shift+Enter 子卡 · #标签 · Esc 完成</span>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={commitEdits}
+                className="font-medium text-[var(--accent)] hover:underline"
               >
-                {note.title}
-              </span>
-              {locked ? <Lock className="h-3 w-3 text-[var(--ink-muted)] ml-auto shrink-0" /> : null}
+                完成
+              </button>
             </div>
-          ) : null}
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {note.title && !isExcerpt ? (
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={cn(
+                    "font-semibold text-[var(--ink-primary)] leading-snug break-words",
+                    note.heading === "h1"
+                      ? "text-base"
+                      : note.heading === "h2"
+                        ? "text-sm"
+                        : "text-[13px]",
+                  )}
+                >
+                  {note.title}
+                </span>
+                {locked ? <Lock className="h-3 w-3 text-[var(--ink-muted)] ml-auto shrink-0" /> : null}
+              </div>
+            ) : null}
 
-          {collapsed ? (
-            <p className="text-xs text-[var(--ink-secondary)] truncate">
-              {isImage
-                ? `[图片] ${note.imageAlt || note.title || "已折叠"}`
-                : note.sourceAnchor?.quote || note.body || note.linkUrl || "已折叠内容"}
-            </p>
-          ) : note.body ? (
-            hasChecklist ? (
-              <div className="space-y-1">
-                {bodyLines.map((line, lineIdx) => {
-                  const taskMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
-                  if (!taskMatch) {
-                    return line.trim() ? (
-                      <p key={lineIdx} className="text-xs text-[var(--ink-primary)] leading-relaxed break-words">
-                        {line}
-                      </p>
-                    ) : null;
-                  }
-                  const checked = taskMatch[1].toLowerCase() === "x";
-                  return (
-                    <label
-                      key={lineIdx}
-                      onClick={(e) => e.stopPropagation()}
-                      className="nodrag nopan flex items-start gap-1.5 text-xs leading-relaxed cursor-pointer select-none"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() =>
-                          onUpdate(note.id, { body: toggleChecklistLine(note.body, lineIdx) })
-                        }
-                        className="mt-0.5 h-3.5 w-3.5 rounded accent-[var(--accent)] shrink-0"
-                      />
-                      <span
-                        className={cn(
-                          "break-words",
-                          checked
-                            ? "line-through text-[var(--ink-muted)]"
-                            : "text-[var(--ink-primary)]",
-                        )}
+            {collapsed ? (
+              <p className="text-xs text-[var(--ink-secondary)] truncate">
+                {isImage
+                  ? `[图片] ${note.imageAlt || note.title || "已折叠"}`
+                  : note.sourceAnchor?.quote || note.body || note.linkUrl || "已折叠内容"}
+              </p>
+            ) : note.body ? (
+              hasChecklist ? (
+                <div className="space-y-1">
+                  {bodyLines.map((line, lineIdx) => {
+                    const taskMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
+                    if (!taskMatch) {
+                      return line.trim() ? (
+                        <p key={lineIdx} className="text-xs text-[var(--ink-primary)] leading-relaxed break-words">
+                          {line}
+                        </p>
+                      ) : null;
+                    }
+                    const checked = taskMatch[1].toLowerCase() === "x";
+                    return (
+                      <label
+                        key={lineIdx}
+                        onClick={(e) => e.stopPropagation()}
+                        className="nodrag nopan flex items-start gap-1.5 text-xs leading-relaxed cursor-pointer select-none"
                       >
-                        {taskMatch[2]}
-                      </span>
-                    </label>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            onUpdate(note.id, { body: toggleChecklistLine(note.body, lineIdx) })
+                          }
+                          className="mt-0.5 h-3.5 w-3.5 rounded accent-[var(--accent)] shrink-0"
+                        />
+                        <span
+                          className={cn(
+                            "break-words",
+                            checked
+                              ? "line-through text-[var(--ink-muted)]"
+                              : "text-[var(--ink-primary)]",
+                          )}
+                        >
+                          {taskMatch[2]}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p
+                  className={cn(
+                    "whitespace-pre-wrap break-words leading-relaxed",
+                    isExcerpt || isImage || isLink
+                      ? "text-xs text-[var(--ink-secondary)]"
+                      : note.heading === "h1" && !note.title
+                        ? "text-base font-semibold text-[var(--ink-primary)]"
+                        : note.heading === "h2" && !note.title
+                          ? "text-sm font-semibold text-[var(--ink-primary)]"
+                          : "text-[13px] text-[var(--ink-primary)]",
+                  )}
+                >
+                  {note.body}
+                </p>
+              )
+            ) : !isExcerpt && !isImage && !isLink && !note.title ? (
+              <p className="text-xs text-[var(--ink-muted)] italic">双击输入内容…</p>
+            ) : null}
+
+            {!collapsed && cardTags.length > 0 ? (
+              <div className="pt-1 flex flex-wrap gap-1">
+                {cardTags.map((tag) => {
+                  const isActive = activeTag === tag;
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectTag?.(tag);
+                      }}
+                      className={cn(
+                        "nodrag nopan v2-card-tag-chip",
+                        isActive && "is-active",
+                      )}
+                      style={
+                        isActive
+                          ? { backgroundColor: surface.accent, color: "#ffffff", borderColor: surface.accent }
+                          : { borderColor: `${surface.accent}44`, color: surface.accent }
+                      }
+                    >
+                      #{tag}
+                    </button>
                   );
                 })}
               </div>
-            ) : (
-              <p
-                className={cn(
-                  "whitespace-pre-wrap break-words leading-relaxed",
-                  isExcerpt || isImage || isLink
-                    ? "text-xs text-[var(--ink-secondary)]"
-                    : note.heading === "h1" && !note.title
-                      ? "text-base font-semibold text-[var(--ink-primary)]"
-                      : note.heading === "h2" && !note.title
-                        ? "text-sm font-semibold text-[var(--ink-primary)]"
-                        : "text-[13px] text-[var(--ink-primary)]",
-                )}
-              >
-                {note.body}
-              </p>
-            )
-          ) : !isExcerpt && !isImage && !isLink && !note.title ? (
-            <p className="text-xs text-[var(--ink-muted)] italic">双击输入内容…</p>
-          ) : null}
-
-          {!collapsed && cardTags.length > 0 ? (
-            <div className="pt-1 flex flex-wrap gap-1">
-              {cardTags.map((tag) => {
-                const isActive = activeTag === tag;
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onSelectTag?.(tag);
-                    }}
-                    className={cn(
-                      "nodrag nopan v2-card-tag-chip",
-                      isActive && "is-active",
-                    )}
-                    style={
-                      isActive
-                        ? { backgroundColor: surface.accent, color: "#ffffff", borderColor: surface.accent }
-                        : { borderColor: `${surface.accent}44`, color: surface.accent }
-                    }
-                  >
-                    #{tag}
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-        </div>
-      )}
+            ) : null}
+          </div>
+        )}
+      </div>
 
       {isFoldable ? (
         <CardFoldBar

@@ -625,7 +625,21 @@
     background: transparent;
   }
 
-  /* Direct Right-Edge Card Resize Handle */
+  .v2-sized-card-content {
+    height: 100%;
+    overflow: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+    scrollbar-width: thin;
+  }
+
+  .v2-sized-card-content :is(.line-clamp-2, .line-clamp-4) {
+    display: block;
+    overflow: visible;
+    -webkit-line-clamp: unset;
+  }
+
+  /* Keep the middle fold control above the height grip. */
   .v2-card-resize-handle {
     position: absolute;
     top: 26px;
@@ -633,6 +647,7 @@
     bottom: 10px;
     width: 8px;
     cursor: ew-resize;
+    touch-action: none;
     z-index: 8;
     display: flex;
     align-items: center;
@@ -660,6 +675,34 @@
   .v2-card-resize-handle:hover::after {
     opacity: 0.9;
     transform: scaleY(1.15);
+  }
+
+  .v2-card-resize-handle.resize-height {
+    inset: auto 12px -4px 8px;
+    width: auto;
+    height: 10px;
+    cursor: ns-resize;
+  }
+
+  .v2-card-resize-handle.resize-height::after {
+    width: 70%;
+    height: 2px;
+  }
+
+  .v2-card-resize-handle.resize-both {
+    inset: auto -3px -3px auto;
+    width: 16px;
+    height: 16px;
+    cursor: nwse-resize;
+  }
+
+  .v2-card-resize-handle.resize-both::after {
+    width: 10px;
+    height: 10px;
+    border: solid var(--accent);
+    border-width: 0 2px 2px 0;
+    border-radius: 0 0 6px;
+    background: transparent;
   }
 
   /* Direct Bottom-Edge Card Fold/Truncate Bar */

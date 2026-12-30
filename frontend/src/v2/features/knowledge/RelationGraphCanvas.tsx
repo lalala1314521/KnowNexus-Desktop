@@ -144,6 +144,7 @@ export type NormalizedEdge = {
   reviewable: boolean;
   evidence: Array<{ quote: string; start?: number | null; end?: number | null }>;
   auditReason?: string;
+  mention?: boolean;
 };
 
 export type PendingBoardExcerpt = {
@@ -155,7 +156,7 @@ export type PendingBoardExcerpt = {
 };
 
 type ElkLayoutResult = {
-  children?: Array<{ id: string; x?: number; y?: number }>;
+  children?: Array<{ id: string; x?: number; y?: number; height?: number }>;
 };
 
 type ElkLayoutEngine = {
@@ -971,6 +972,15 @@ function RelationGraphCanvasInner({
     const secondaryNodes =
       linkedSet.size > 0 ? layoutScopeNodes.filter((n) => !linkedSet.has(n.id)) : [];
 
+    const layoutBox = (n: (typeof layoutScopeNodes)[number]) => {
+      const spec = getNodeVisualSpec(n.node_type, false);
+      const meta = overlay.node_meta[n.id];
+      const preview = meta?.customNote ?? cleanKnowledgeNodePreview(n.note);
+      return {
+        id: n.id, width: meta?.width ?? spec.width,
+        height: meta?.collapsed ? 62 : meta?.height ?? (preview ? Math.max(104, spec.height) : 62),
+      };
+    };
     const graph = {
       id: "root",
       layoutOptions: {
@@ -980,11 +990,7 @@ function RelationGraphCanvasInner({
         "elk.layered.spacing.nodeNodeBetweenLayers": "78",
         "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
       },
-      children: primaryNodes.map((n) => {
-        const spec = getNodeVisualSpec(n.node_type, false);
-        const hasNote = Boolean(cleanKnowledgeNodePreview(n.note));
-        return { id: n.id, width: spec.width, height: hasNote ? spec.height : 62 };
-      }),
+      children: primaryNodes.map(layoutBox),
       edges: validEdges.map((e) => ({ id: e.id, sources: [e.from], targets: [e.to] })),
     };
 
@@ -999,19 +1005,21 @@ function RelationGraphCanvasInner({
           const cx = child.x ?? 0;
           const cy = child.y ?? 0;
           next.set(child.id, { x: cx, y: cy });
-          if (cy + 100 > maxY) maxY = cy + 100;
+          maxY = Math.max(maxY, cy + (child.height ?? 104));
           if (cx < minX) minX = cx;
         }
         if (secondaryNodes.length > 0) {
           const baseX = Number.isFinite(minX) ? minX : 0;
           const baseY = maxY + 110;
           const cols = Math.max(3, Math.min(7, Math.ceil(Math.sqrt(secondaryNodes.length))));
-          secondaryNodes.forEach((n, idx) => {
-            next.set(n.id, {
-              x: baseX + (idx % cols) * 244,
-              y: baseY + Math.floor(idx / cols) * 102,
-            });
-          });
+          const boxes = secondaryNodes.map(layoutBox);
+          const stride = Math.max(...boxes.map((box) => box.width)) + 32;
+          let rowTop = baseY;
+          for (let i = 0; i < boxes.length; i += cols) {
+            const row = boxes.slice(i, i + cols);
+            row.forEach((box, col) => next.set(box.id, { x: baseX + col * stride, y: rowTop }));
+            rowTop += Math.max(...row.map((box) => box.height)) + 32;
+          }
         }
         setPositions(next);
         laidOutSignatureRef.current = layoutSignature;
@@ -1093,7 +1101,7 @@ function RelationGraphCanvasInner({
     (
       noteId: string,
       patch: Partial<
-        Pick<BoardPinnedNote, "title" | "body" | "color" | "heading" | "width" | "collapsed">
+        Pick<BoardPinnedNote, "title" | "body" | "color" | "heading" | "width" | "height" | "collapsed">
       >,
     ) => {
       updatePinnedNote(graphId, noteId, patch);
@@ -1109,8 +1117,8 @@ function RelationGraphCanvasInner({
   );
 
   const handleResizeKnowledgeNode = useCallback(
-    (nodeId: string, width: number) => {
-      updateNodeMeta(graphId, [nodeId], { width });
+    (nodeId: string, size: { width?: number; height?: number }) => {
+      updateNodeMeta(graphId, [nodeId], size);
     },
     [graphId, updateNodeMeta],
   );
@@ -1241,8 +1249,8 @@ function RelationGraphCanvasInner({
         id: n.id,
         x: pos.x,
         y: pos.y,
-        width: spec.width,
-        height: spec.height,
+        width: meta?.width ?? spec.width,
+        height: meta?.collapsed ? 62 : meta?.height ?? spec.height,
         locked: meta?.locked === true,
         parentId: meta?.parentId ?? null,
       });
@@ -1255,7 +1263,7 @@ function RelationGraphCanvasInner({
         x: pn.x,
         y: pn.y,
         width: pn.width ?? (pn.kind === "excerpt" ? 268 : 228),
-        height: pn.kind === "excerpt" ? 124 : 92,
+        height: pn.collapsed ? 62 : pn.height ?? (pn.kind === "excerpt" ? 124 : 92),
         locked: meta?.locked === true,
         parentId: meta?.parentId ?? null,
         isPinned: true,
@@ -1543,6 +1551,7 @@ function RelationGraphCanvasInner({
           multiSelected: selectedIds.size > 1,
           customColor: meta?.color,
           customWidth: meta?.width,
+          customHeight: meta?.height,
           collapsed: meta?.collapsed,
           customNote: meta?.customNote,
           hasLinkedSource,
@@ -1762,7 +1771,7 @@ function RelationGraphCanvasInner({
           stroke,
           strokeWidth: isSelected ? 4 : isIncident ? 3.2 : e.status === "confirmed" ? 2.8 : 2.1,
           strokeLinecap: "round",
-          strokeDasharray: e.status === "pending" && !isSelected ? "6 5" : undefined,
+          strokeDasharray: e.mention ? "2 6" : e.status === "pending" && !isSelected ? "6 5" : undefined,
           opacity: isDimmed ? 0.14 : e.status === "confirmed" || isIncident || isSelected ? 0.92 : 0.68,
         },
         labelStyle: {

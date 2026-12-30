@@ -194,11 +194,25 @@ class Library:
             else:
                 _, hits = knowledge._web_retrieval(args.query, fetch_top=0)
             excerpts = []
+            # Reuse the original number across queries. Never renumber citations
+            # after the model has seen them, or conflate different source spans.
+            web_ids = {s["url"]: i for i, s in enumerate(self.sources, 1)
+                       if s.get("type") == "web" and s.get("url")}
+            returned = set()
             for hit in hits[:8]:
                 if name == "search_passages" and not hit.get("source_version_id"):
                     continue
-                self.sources.append(hit)
-                excerpts.append({"citation": len(self.sources), "source_version_id": hit.get("source_version_id"),
+                url = hit.get("url") if name == "search_web" else None
+                number = web_ids.get(url)
+                if number is None:
+                    self.sources.append(hit)
+                    number = len(self.sources)
+                    if url:
+                        web_ids[url] = number
+                if number in returned:
+                    continue
+                returned.add(number)
+                excerpts.append({"citation": number, "source_version_id": hit.get("source_version_id"),
                                  "text": hit.get("context_excerpt") or hit.get("snippet", "")})
             return {"matches": excerpts, "coverage": "ranked_candidates"}
         with closing(get_connection()) as conn:

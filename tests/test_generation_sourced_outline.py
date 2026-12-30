@@ -122,6 +122,35 @@ class ProductionOutlineTests(unittest.TestCase):
         data["key_points"][1]["text"] = texts[0]
         self.assertLessEqual(len(outline.align(data, "".join(texts))), 8)
 
+    def test_summary_limit_is_not_a_board_limit_and_labels_require_quotes(self):
+        texts = [f"第{i}站收集雨水。" for i in range(1, 13)]
+        source = "".join(texts)
+        data = reading(*texts)
+        data["key_points"][0]["label"] = "第1站"
+        data["key_points"][1]["label"] = "不存在的术语"
+        with patch.object(graph, "_invoke_text", return_value=json.dumps(data)):
+            result = graph._generate_single_shot(source, "both", model())
+        nodes = result["knowledge_contract"]["nodes"]
+        self.assertEqual(len(nodes), 12)
+        self.assertEqual(nodes[0]["label"], "第1站")
+        self.assertNotIn("不存在的术语", str(nodes))
+        self.assertEqual(result["long_text_report"]["reduction"]["ordered_points"], 8)
+        self.assertEqual(result["long_text_report"]["concepts"], 12)
+        self.assertIn("N11[", result["graph_mermaid"])
+        self.assert_evidence(source, result["knowledge_contract"])
+
+    def test_reduction_preserves_other_window_cards_without_order_edges(self):
+        texts = [f"第{i}站收集雨水。" for i in range(1, 13)]
+        source = "".join(texts)
+        chunks = [{"char_start": len("".join(texts[:i])), "text": "".join(texts[i:i+6])}
+                  for i in (0, 6)]
+        responses = iter([reading(*texts[:6]), reading(*texts[6:]), {"outline_order": [1, 12]}])
+        result = outline.generate(source, chunks, "", longtext.model_budget(model()), lambda _: next(responses))
+        self.assertEqual(result["report"]["reduction"]["ordered_points"], 2)
+        self.assertEqual([n["note"] for n in result["node_payloads"]], [texts[0], texts[-1], *texts[1:-1]])
+        self.assertFalse(result["relations"])
+        self.assert_evidence(source, result["knowledge_contract"])
+
     def test_outlying_zero_cannot_shift_an_existing_bare_reference(self):
         data = reading("回收雨水。", "回收。")
         data["key_points"][0]["cite_ids"] = [1]

@@ -51,6 +51,40 @@ class AgentWriteTests(unittest.TestCase):
         self.enterContext(task.session())
         return Workspace(task=task, enabled=True, ids=None, scope_id=None, workspace=True, web=False)
 
+    def test_web_supplement_keeps_same_task_write_quote_and_reuses_citations(self):
+        goal = "帮我创建一篇关于 Transformer 的笔记，并联网搜索相关内容"
+        model = fake(("search_web", {"query": "Transformer"}),
+                     ("search_web", {"query": "Transformer 结构"}),
+                     ("change_workspace", changes(NOTE, instruction="创建一篇关于 Transformer 的笔记")))
+        hit = dict(type="web", title="资料", url="https://example.org/t", snippet="原文")
+        with patch("app.services.knowledge._web_retrieval", return_value=([], [hit, hit])):
+            result = self.ask(model, goal, thread_id="a2", agent_task_id="with-info",
+                              web_fallback=True, amendments=["我把联网功能打开了，现在可以使用"])
+        self.assertEqual(len(repo.list_standalone_notes()), 1)
+        self.assertEqual(len(result["agent_receipts"]), 1)
+        self.assertEqual(result["sources"], [hit])
+        self.assertIn(goal, model.requests[0][-1].content)
+        self.assertIn("联网功能打开了", model.requests[0][-1].content)
+        self.assertNotIn("已停止。", str(model.requests[0]))
+        for request in model.requests[1:3]:
+            matches = json.loads(request[-1].content)["matches"]
+            self.assertEqual([item["citation"] for item in matches], [1])
+
+    def test_latest_explicit_write_after_stop_is_still_available(self):
+        result = self.run_agent(fake(("change_workspace", changes(NOTE, instruction="创建笔记"))),
+                                amendments=["先停，不建专题，创建笔记"])
+        self.assertEqual(len(result["agent_receipts"]), 1)
+
+    def test_superseded_quoted_write_and_spliced_instructions_are_rejected(self):
+        for i, (adjustments, quote) in enumerate([
+            (["先停，不建专题"], "执行"), (["改为只解释", "联网已开"], "执行"),
+            (["先别写笔记"], "先别写笔记"), (["联网已开"], "执行联网已开"),
+        ]):
+            with self.subTest(adjustments=adjustments):
+                self.run_agent(fake(("change_workspace", changes(NOTE, instruction=quote))),
+                               task=f"superseded-{i}", amendments=adjustments)
+                self.assertFalse(repo.list_standalone_notes())
+
     def test_atomic_note_space_card_refs_and_recycle(self):
         v = self.document()
         gid = "source-board:" + v["source_id"]

@@ -336,7 +336,9 @@ class Workspace(Library):
             return super()._workspace(conn, name, self._by_space(conn, args))
         if self.task.replayed:
             raise ActionConflict("此请求已有回执，重试只核对已有结果。请新发指令进行其他操作。")
-        if not args.instruction.strip() or args.instruction not in self.task.instruction:
+        if not args.instruction.strip() or not any(
+            args.instruction in text for text in self.task.instructions
+        ):
             raise ActionConflict("只能按本轮用户明确的写入指令操作。")
         if name == "organize_current_note":
             return agent_changes.apply(self, args.bind(self.target["id"]))

@@ -22,6 +22,7 @@ export function SidebarTaskWidget({ collapsed }: SidebarTaskWidgetProps) {
   const focusedTaskRunning =
     focusedTask.status === "parsing" || focusedTask.status === "generating";
   const focusedTaskDone = focusedTask.status === "done";
+  const saved = focusedTask.status === "saved";
   const focusedTaskFailed =
     focusedTask.status === "error" || focusedTask.status === "cancelled";
   const focusedTaskProgress = focusedTaskDone
@@ -40,7 +41,7 @@ export function SidebarTaskWidget({ collapsed }: SidebarTaskWidgetProps) {
         <button
           type="button"
           onClick={() => setDisplayMode(taskDisplayMode === "expanded" ? "pill" : "expanded")}
-          title={`${focusedTask.title} · ${focusedTaskDone ? "已完成" : focusedTaskFailed ? "失败" : `${focusedTaskProgress}%`}`}
+          title={`${focusedTask.title} · ${saved ? focusedTask.stage : focusedTaskDone ? "已完成" : focusedTaskFailed ? "失败" : `${focusedTaskProgress}%`}`}
           aria-label="后台任务进度"
           className={cn(
             "relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition-colors",
@@ -79,7 +80,7 @@ export function SidebarTaskWidget({ collapsed }: SidebarTaskWidgetProps) {
           <span className="absolute inset-0 flex items-center justify-center">
             {focusedTaskRunning ? (
               <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" aria-hidden="true" />
-            ) : focusedTaskDone ? (
+            ) : focusedTaskDone || saved ? (
               <CheckCircle2 className="h-3 w-3 text-[var(--ok)]" aria-hidden="true" />
             ) : (
               <AlertCircle className="h-3 w-3 text-[var(--danger)]" aria-hidden="true" />
@@ -122,7 +123,7 @@ export function SidebarTaskWidget({ collapsed }: SidebarTaskWidgetProps) {
         >
           {focusedTaskRunning ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)] shrink-0" aria-hidden="true" />
-          ) : focusedTaskDone ? (
+          ) : focusedTaskDone || saved ? (
             <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok)] shrink-0" aria-hidden="true" />
           ) : (
             <AlertCircle className="h-3.5 w-3.5 text-[var(--danger)] shrink-0" aria-hidden="true" />
@@ -142,7 +143,7 @@ export function SidebarTaskWidget({ collapsed }: SidebarTaskWidgetProps) {
                       : "text-[var(--accent)]",
                 )}
               >
-                {focusedTaskDone ? "就绪" : focusedTaskFailed ? "失败" : `${focusedTaskProgress}%`}
+                {saved ? "已保存" : focusedTaskDone ? "就绪" : focusedTaskFailed ? "失败" : `${focusedTaskProgress}%`}
               </span>
             </div>
             <p className="text-xs text-[var(--ink-muted)] truncate" style={{ fontSize: 11 }}>

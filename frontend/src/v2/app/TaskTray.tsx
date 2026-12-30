@@ -15,7 +15,8 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { api } from "../../api";
+import { api, MutationOutcomeUnknownError } from "../../api";
+import { generationTaskUpdate, resumeGenerationRequest } from "../lib/generationTask";
 import { useInvalidateWorkspace } from "../api/queries";
 import { Button } from "../components/ui/Button";
 import { AnimatedCheck } from "../components/ui/MicroMotion";
@@ -101,6 +102,7 @@ export function TaskTray() {
   const pollingRef = useRef<Set<string>>(new Set());
   const popoverRef = useRef<HTMLElement>(null);
   const [traceExpanded, setTraceExpanded] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   const detached = isDetachedWindow();
@@ -200,56 +202,22 @@ export function TaskTray() {
         void api
           .job(jobId)
           .then((snap) => {
-            const latestTask =
-              useTaskStore.getState().tasks.find((t) => t.id === taskId) ?? task;
-            const st = (snap.status || "").toLowerCase();
-            const trace = Array.isArray(snap.trace) ? snap.trace : latestTask.trace;
-            const totalTokens =
-              snap.total_tokens ??
-              snap.metrics?.provider_tokens?.total_tokens ??
-              latestTask.totalTokens;
-            const elapsedMs = snap.elapsed_ms ?? latestTask.elapsedMs;
-
-            if (st === "completed" || st === "done" || st === "succeeded") {
-              const graphId = snap.result?.id || snap.persisted_graph_id || undefined;
-              updateTask(taskId, {
-                status: "done",
-                stage: "脉络生成完成",
-                progress: 100,
-                graphId,
-                trace,
-                totalTokens,
-                elapsedMs,
-              });
+            const latest = useTaskStore.getState().tasks.find((t) => t.id === taskId);
+            const patch = latest && generationTaskUpdate(latest, snap);
+            if (!latest || !patch) return;
+            updateTask(taskId, patch);
+            if (patch.status === "done" || patch.status === "saved") {
               invalidateWorkspace();
+              const graphId = patch.graphId;
               pushToast({
-                kind: "success",
-                title: `「${latestTask.title}」脉络已生成`,
+                kind: patch.status === "saved" ? "info" : "success",
+                title: `「${latest.title}」${patch.stage}`,
                 action: graphId
                   ? {
                       label: "查看脉络",
                       onClick: () => navigate(`/knowledge?graph=${encodeURIComponent(graphId)}`),
                     }
                   : undefined,
-              });
-            } else if (st === "cancelled" || st === "canceled") {
-              updateTask(taskId, { status: "cancelled", stage: "已取消", trace, elapsedMs });
-            } else if (st === "failed" || st === "error" || st === "timeout") {
-              updateTask(taskId, {
-                status: "error",
-                stage: st === "timeout" ? "任务超时" : "生成失败",
-                error: snap.error || "生成任务失败",
-                retryable: snap.retryable !== false,
-                trace,
-                elapsedMs,
-              });
-            } else {
-              updateTask(taskId, {
-                stage: snap.stage || "正在提取脉络…",
-                progress: typeof snap.progress === "number" ? snap.progress : latestTask.progress,
-                trace,
-                totalTokens,
-                elapsedMs,
               });
             }
           })
@@ -273,6 +241,7 @@ export function TaskTray() {
   const runningCount = runningTasks.length;
   const isRunning = focusedTask.status === "parsing" || focusedTask.status === "generating";
   const isDone = focusedTask.status === "done";
+  const isSaved = focusedTask.status === "saved";
   const isFailed = focusedTask.status === "error" || focusedTask.status === "cancelled";
   const stepIndex = resolveStepIndex(focusedTask);
   const progressValue = isDone
@@ -291,15 +260,41 @@ export function TaskTray() {
   const handleCancel = async (task: BackgroundTask) => {
     if (!task.jobId) return;
     try {
+      // Keep polling until the server confirms cancellation or a completed save.
       await api.cancelJob(task.jobId);
-      updateTask(task.id, { status: "cancelled", stage: "已取消" });
     } catch (err) {
       pushToast({ kind: "error", title: "取消任务失败", description: errorMessage(err) });
     }
   };
 
+  const handleResume = async (task: BackgroundTask) => {
+    const input = resumeGenerationRequest(task);
+    if (!task.jobId || !input || resuming) return;
+    setResuming(true);
+    try {
+      await api.resumeJob(task.jobId, input);
+    } catch (err) {
+      if (!(err instanceof MutationOutcomeUnknownError)) {
+        pushToast({ kind: "error", title: "未能继续后处理", description: errorMessage(err) });
+        return;
+      }
+      pushToast({ kind: "info", title: "正在核对后处理状态", description: errorMessage(err) });
+    } finally {
+      setResuming(false);
+    }
+    // The resume API keeps the original job and graph. A lost response
+    // requires a fresh snapshot, never a new generation request.
+    updateTask(task.id, {
+      status: "generating",
+      stage: "核对后处理进度…",
+      resumable: false,
+      createdAt: Date.now(),
+      elapsedMs: 0,
+    });
+  };
+
   const handleRetry = async (task: BackgroundTask) => {
-    if (!task.jobId) return;
+    if (!task.jobId || task.graphId || task.retryable === false) return;
     try {
       const next = await api.retryJob(task.jobId);
       updateTask(task.id, {
@@ -307,6 +302,10 @@ export function TaskTray() {
         jobId: next.id,
         stage: "已重新排队…",
         progress: 10,
+        attempt: undefined,
+        createdAt: Date.now(),
+        elapsedMs: 0,
+        totalTokens: 0,
         error: undefined,
         trace: [],
       });
@@ -355,7 +354,7 @@ export function TaskTray() {
         >
           {isRunning ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)] shrink-0" />
-          ) : isDone ? (
+          ) : isDone || isSaved ? (
             <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok)] shrink-0" />
           ) : (
             <AlertCircle className="h-3.5 w-3.5 text-[var(--danger)] shrink-0" />
@@ -367,7 +366,7 @@ export function TaskTray() {
               isDone ? "text-[var(--ok)]" : isFailed ? "text-[var(--danger)]" : "text-[var(--accent)]",
             )}
           >
-            {isDone ? "就绪" : isFailed ? "失败" : `${progressValue}%`}
+            {isSaved ? "已保存" : isDone ? "就绪" : isFailed ? "失败" : `${progressValue}%`}
           </span>
         </button>
       </div>
@@ -440,7 +439,7 @@ export function TaskTray() {
               >
                 {tRunning ? (
                   <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
-                ) : t.status === "done" ? (
+                ) : t.status === "done" || t.status === "saved" ? (
                   <AnimatedCheck className="h-3 w-3 text-[var(--ok)]" />
                 ) : (
                   <AlertCircle className="h-3 w-3 text-[var(--danger)]" />
@@ -564,9 +563,9 @@ export function TaskTray() {
         ) : null}
 
         {/* Actions */}
-        <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)]">
           <div className="flex items-center gap-1.5">
-            {isRunning && focusedTask.jobId ? (
+            {isRunning && !focusedTask.cancellationBlocked && focusedTask.jobId ? (
               <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => void handleCancel(focusedTask)}>
                 <Square className="h-3 w-3" />
                 取消
@@ -584,19 +583,25 @@ export function TaskTray() {
             ) : null}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {!isRunning && focusedTask.sourceId ? (
               <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => openSource(focusedTask)}>
                 打开原文
               </Button>
             ) : null}
-            {isFailed && focusedTask.jobId ? (
+            {isSaved && focusedTask.resumable ? (
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={resuming}
+                onClick={() => void handleResume(focusedTask)}>
+                {resuming ? "正在继续…" : "继续后处理"}
+              </Button>
+            ) : null}
+            {isFailed && focusedTask.jobId && focusedTask.retryable !== false ? (
               <Button size="sm" variant="primary" className="h-7 px-2.5 text-xs" onClick={() => void handleRetry(focusedTask)}>
                 <RotateCcw className="h-3 w-3" />
                 重试
               </Button>
             ) : null}
-            {isDone && focusedTask.graphId ? (
+            {(isDone || isSaved) && focusedTask.graphId ? (
               <Button size="sm" variant="primary" className="h-7 px-2.5 text-xs" onClick={() => openGraph(focusedTask)}>
                 查看脉络
                 <ArrowRight className="h-3 w-3" />

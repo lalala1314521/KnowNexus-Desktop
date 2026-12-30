@@ -650,12 +650,14 @@ def mark_core_saved(
             )
         changed = conn.execute(
             """UPDATE generation_jobs SET save_completed = 1, stage = '核心保存完成',
+                   deadline_at = CASE WHEN save_completed = 0 AND deadline_at > ?
+                       THEN MAX(deadline_at, ? + timeout_seconds) ELSE deadline_at END,
                    updated_at = ?
                WHERE job_id = ? AND status = 'running' AND attempt = ?
                  AND owner_token = ? AND runtime_id = ? AND lease_expires_at > ?
                  AND cancel_requested = 0 AND commit_started = 1
                  AND persisted_graph_id = ?""",
-            (time.time(), job_id, attempt, owner_token, runtime_id, time.time(), graph_id),
+            (saved_at, saved_at, time.time(), job_id, attempt, owner_token, runtime_id, time.time(), graph_id),
         ).rowcount
         if changed != 1:
             raise JobOwnerError("task owner fence changed before core completion")

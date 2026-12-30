@@ -717,12 +717,16 @@ def claim_job(
             conn.commit()
             return None
         lease_seconds = max(float(row["timeout_seconds"] or 300.0), 30.0) + DEFAULT_LEASE_GRACE_SECONDS
+        # The queue deadline was checked above. A claimed graph gets a full
+        # inactivity interval, including when resuming an existing graph.
+        if row["kind"] == "graph_generation" and row["timeout_seconds"]:
+            deadline = now + float(row["timeout_seconds"])
         changed = conn.execute(
             """UPDATE generation_jobs SET status = 'running', stage = '处理中',
                    progress = MAX(progress, 5), owner_token = ?, runtime_id = ?,
-                   started_at = COALESCE(started_at, ?), lease_expires_at = ?, updated_at = ?
+                   started_at = COALESCE(started_at, ?), lease_expires_at = ?, updated_at = ?, deadline_at = ?
                WHERE job_id = ? AND status = 'queued' AND attempt = ? AND cancel_requested = 0""",
-            (owner_token, runtime_id, now, now + lease_seconds, now, job_id, int(attempt)),
+            (owner_token, runtime_id, now, now + lease_seconds, now, deadline, job_id, int(attempt)),
         ).rowcount
         if changed != 1:
             conn.rollback()
@@ -951,6 +955,7 @@ def control_state(
     attempt: int,
     owner_token: str,
     runtime_id: str,
+    completed_step: bool = False,
     path: str | None = None,
 ) -> dict[str, Any] | None:
     """Read cross-process cancellation/fencing controls and renew the lease."""
@@ -973,9 +978,17 @@ def control_state(
             if bool(row["commit_started"])
             else max(float(row["timeout_seconds"] or 300.0), 30.0) + DEFAULT_LEASE_GRACE_SECONDS
         )
+        # Reading controls renews ownership, never the work deadline. Only
+        # completed work by this attempt can extend a still-live interval.
+        deadline = row["deadline_at"]
+        if (completed_step and row["kind"] == "graph_generation"
+                and not row["cancel_requested"] and row["timeout_seconds"]
+                and deadline is not None and now < deadline):
+            deadline = max(deadline, now + float(row["timeout_seconds"]))
         conn.execute(
-            "UPDATE generation_jobs SET lease_expires_at = MAX(COALESCE(lease_expires_at, 0), ?), updated_at = ? WHERE job_id = ? AND attempt = ? AND owner_token = ?",
-            (now + lease_seconds, now, job_id, int(attempt), owner_token),
+            """UPDATE generation_jobs SET lease_expires_at = MAX(COALESCE(lease_expires_at, 0), ?),
+                   updated_at = ?, deadline_at = ? WHERE job_id = ? AND attempt = ? AND owner_token = ?""",
+            (now + lease_seconds, now, deadline, job_id, int(attempt), owner_token),
         )
         mapping = conn.execute(
             "SELECT graph_id FROM generation_job_graphs WHERE job_id = ?",
@@ -997,7 +1010,7 @@ def control_state(
             "cancel_requested": bool(row["cancel_requested"]),
             "commit_started": bool(row["commit_started"]),
             "core_saved": core_saved,
-            "deadline_at": row["deadline_at"],
+            "deadline_at": deadline,
         }
         conn.commit()
         return result

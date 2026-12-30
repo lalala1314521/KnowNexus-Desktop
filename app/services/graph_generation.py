@@ -284,8 +284,9 @@ def _invoke_text(llm, prompt: str) -> str:
         return ""
 
 
-def _single_prompt(content: str, directives: str) -> str:
-    return sourced_outline.prompt(content, directives)
+def _single_prompt(content: str, directives: str, budget=None) -> str:
+    limit = sourced_outline.card_limit(budget) if budget is not None else 32
+    return sourced_outline.prompt(content, directives, limit=limit)
 
 
 def _generate_single_shot(content: str, output_format: str, llm, directives: str = "") -> dict:
@@ -445,7 +446,7 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
     )
     contract["quality_issues"] = issues
     contract["relation_generation"] = {
-        "status": "completed",
+        "status": "partial" if generated.get("partial") else "completed",
         "strategy": "source_first_v1",
         "claims_extracted": int(generated.get("claims_extracted") or 0),
         "claims_mapped": int(generated.get("claims_mapped") or 0),
@@ -457,6 +458,24 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
     }
     result["knowledge_contract"] = contract
     result["node_payloads"] = json.dumps(relation_nodes, ensure_ascii=False)
+    report = result.get("long_text_report")
+    if isinstance(report, dict):
+        report.update(concepts=len(relation_nodes), relations=len(contract["relations"]),
+                      relation_status=contract["relation_generation"]["status"])
+    if source_relations and result.get("graph_mermaid") and not original_relations:
+        # Reuse the same evidence-checked candidates in the exported diagram.
+        # Use local rendering IDs so provider-supplied IDs cannot become syntax.
+        from app.services.contract_graph_generation import render_contract_graph
+        aliases = {n["id"]: f"N{i}" for i, n in enumerate(relation_nodes)}
+        diagram = {
+            "nodes": [{"id": aliases[n["id"]], "label": n["label"]} for n in relation_nodes],
+            "relations": [
+                {"from": aliases[r["from"]], "to": aliases[r["to"]], "directed": r.get("directed", True)}
+                for r in source_relations if r.get("from") in aliases and r.get("to") in aliases
+            ],
+        }
+        if diagram["relations"]:
+            result["graph_mermaid"] = render_contract_graph(diagram)[0]
 
 
 def _merge_pending_relation_candidates(
@@ -517,6 +536,7 @@ def _generation_pipeline_fingerprint() -> str | None:
         from app.services import llm as llm_service
         from app.services import longtext as longtext_service
         from app.services import relation_claim_pipeline as relation_service
+        from app.services import contract_graph_generation as contract_renderer
 
         functions = (
             _extract_graph_output,
@@ -525,6 +545,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             sourced_outline.generate,
             _directives,
             sourced_outline.prompt,
+            sourced_outline.card_limit,
             sourced_outline._merge_prompt,
             sourced_outline.frames,
             sourced_outline._plain,
@@ -539,6 +560,8 @@ def _generation_pipeline_fingerprint() -> str | None:
             sourced_outline.protect,
             sourced_outline.protected_spans,
             sourced_outline.render,
+            contract_renderer.render_contract_graph,
+            contract_renderer._label,
             generation_guards.is_placeholder,
             generation_guards.normalize_order,
             model_tier,
@@ -999,7 +1022,7 @@ def _generate_graph_fields_impl(
     budget = model_budget(current)
     if tier == "S" and current is not None:
         # Reserve output once. The numbered source and user directives both count.
-        prompt = _single_prompt(content, directives)
+        prompt = _single_prompt(content, directives, budget)
         if (len(content) > config.MAX_CONTENT_LENGTH
                 or not budget.conservative().fits(prompt) or not budget.fits(prompt)):
             tier = "M"
@@ -1085,6 +1108,10 @@ def _generate_graph_fields_impl(
     if depth_norm != "overview" and not selected_chapters and model_tier(current) == "standard":
         report_job_progress("正在抽取并核验原文关系证据…", progress=76)
         _generate_source_bound_relation_candidates(result, content, fast_current)
+        relation_info = result["knowledge_contract"].get("relation_generation") or {}
+        if relation_info.get("status") == "partial":
+            report_job_progress(trace_text="部分关系未能完整提取",
+                                trace_detail=f"已保留 {relation_info.get('candidate_count', 0)} 条待审核关系")
     else:
         # The book outline has no semantic nodes. Never send unselected text
         # to a second pass. Review decisions belong to the user in every mode.

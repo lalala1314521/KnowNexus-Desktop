@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from contextlib import closing, contextmanager
 
@@ -12,6 +13,34 @@ from app.services.agent_planning import UpdatePlan
 from app.services.jobs import JobCancelled
 
 _OWNER = generation_runtime.new_runtime_id()
+
+# A task may be amended while an older worker is still reading. Keep only
+# literal user messages from this revision chain, never history or tool text.
+_STOP = re.compile(
+    r"^(?:请)?(?:先)?(?:停下|停止|暂停|取消|算了|不用了|住手|别做了|停(?:[吧了]|$))"
+    r"|^(?:请)?(?:先)?(?:别|不要|不用|无需|禁止|不)(?:再|继续)?(?:写入|保存|建|创建|新建|提交|执行|修改|改动|删除|添加|操作|做|写(?:笔记|了|$))"
+    r"|^只(?:读$|回答|解释|给草稿|要草稿|核对)|^(?:stop|cancel|read.only|do not write)\b", re.I,
+)
+_REPLACE = re.compile(r"^(?:请)?(?:改为|改成|换成|换个任务|忽略之前|重新开始)|^instead\b", re.I)
+
+
+def _write_instructions(question, amendments):
+    active = [question]
+    for text in amendments:
+        # A clear stop or replacement fences earlier quotes. If the user
+        # continues in the same message, keep its exact suffix (no splicing).
+        start = 0
+        for clause in re.finditer(r"[^，。；！,;!\n]+", text):
+            value = clause[0].strip()
+            if _STOP.search(value):
+                active.clear()
+                start = clause.end()
+            elif _REPLACE.search(value):
+                active.clear()
+                start = clause.start()
+        if tail := text[start:].strip("，。；！,;! \t\n"):
+            active.append(text if start == 0 else tail)
+    return tuple(active)
 
 
 def _receipts(conn, task_id):
@@ -85,7 +114,7 @@ class Task:
         self.thread = thread
         self.revision = len(amendments)
         self.hashes = [_goal_hash(question, scope, amendments[:i], target) for i in range(self.revision + 1)]
-        self.instruction = amendments[-1] if amendments else question
+        self.instructions = _write_instructions(question, amendments)
         self.active = active
         self.storage = storage
         self.epoch = fingerprint(storage)

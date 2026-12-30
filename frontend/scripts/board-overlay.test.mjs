@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   BOARD_SCHEMA_VERSION,
+  cardResizePatch,
   NEXUS_CONCEPT_MIME,
   buildArrowHeadPath,
   buildSmoothCubicSegments,
@@ -31,6 +32,7 @@ import {
   toggleChecklistLine,
   undoBoardHistory,
 } from "../src/v2/lib/boardOverlayUtils.ts";
+import { boardMentions } from "../src/v2/lib/boardMentions.ts";
 import { computeSmartSnap } from "../src/v2/lib/boardSnapUtils.ts";
 
 test("normalizeBoardOverlay preserves v1 overlays without groups or node_meta", () => {
@@ -690,4 +692,33 @@ test("computeSmartSnap ignores self and peers beyond threshold", () => {
   assert.equal(result.x, 200);
   assert.equal(result.y, 200);
   assert.deepEqual(result.guides, []);
+});
+
+test("height-only resize survives normalization, zoom and folding without pinning the width", () => {
+  const height = cardResizePatch("height", 220, 96, 50, 60, 0.5, 156, 480);
+  assert.deepEqual(height, { height: 216 });
+  assert.deepEqual(cardResizePatch("width", 220, 96, 30, 85, 1.5, 156, 480), { width: 240 });
+  assert.deepEqual(cardResizePatch("both", 220, 96, 400, -80, 1, 156, 480), { width: 480, height: 60 });
+  const saved = normalizeBoardOverlay({
+    ...emptyOverlay(),
+    node_meta: { n1: height, n2: { ...height, collapsed: true }, n3: { height: NaN } },
+    pinnedNotes: [{ id: "free", title: "笔记", body: "正文", x: 5, y: 8, height: 400 }],
+  });
+  assert.deepEqual(saved.node_meta.n1, height);
+  assert.equal(saved.node_meta.n2.height, 216);
+  assert.equal(saved.node_meta.n3, undefined);
+  assert.equal(saved.pinnedNotes[0].height, 400);
+});
+
+test("board mentions use unique literal evidence, excluding rejected pairs and partial identifiers", () => {
+  const nodes = [
+    { id: "a", label: "- **镜像**：只读模板", evidence: "镜像是只读模板。" },
+    { id: "b", label: "容器", evidence: "容器依赖镜像，执行 CMDLINE。" },
+    { id: "c", label: "CMD", evidence: "执行 CMD 时" },
+    { id: "d", label: "只读模板", evidence: "找不到该词" },
+  ];
+  const edges = boardMentions(nodes, []);
+  assert.deepEqual(edges.map((e) => [e.from, e.to, e.quote]), [["b", "a", nodes[1].evidence]]);
+  assert.deepEqual(boardMentions(nodes, [{ from: "a", to: "b" }]), []);
+  assert.deepEqual(boardMentions([...nodes, { ...nodes[0], id: "a2" }], []), []);
 });

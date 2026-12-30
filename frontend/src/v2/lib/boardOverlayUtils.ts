@@ -43,6 +43,7 @@ export type BoardNodeMeta = {
   parentId?: string | null;
   color?: string;
   width?: number;
+  height?: number;
   collapsed?: boolean;
   customNote?: string;
 };
@@ -77,6 +78,7 @@ export type BoardPinnedNote = {
   x: number;
   y: number;
   width?: number;
+  height?: number;
   collapsed?: boolean;
   kind?: "note" | "excerpt" | "image" | "link";
   heading?: "normal" | "h1" | "h2";
@@ -359,6 +361,9 @@ export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
         x: Math.round(finiteNumber(rec.x, 80)),
         y: Math.round(finiteNumber(rec.y, 80)),
       };
+      if (typeof rec.height === "number" && Number.isFinite(rec.height)) {
+        note.height = clampCardHeight(rec.height);
+      }
       if (typeof rec.width === "number" && Number.isFinite(rec.width)) {
         note.width = Math.max(148, Math.min(520, Math.round(rec.width)));
       }
@@ -474,6 +479,9 @@ export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
       if (typeof rec.color === "string" && rec.color.trim()) {
         clean.color = rec.color.trim();
       }
+      if (typeof rec.height === "number" && Number.isFinite(rec.height)) {
+        clean.height = clampCardHeight(rec.height);
+      }
       if (typeof rec.width === "number" && Number.isFinite(rec.width)) {
         clean.width = Math.max(156, Math.min(480, Math.round(rec.width)));
       }
@@ -489,6 +497,7 @@ export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
         clean.parentId !== undefined ||
         clean.color !== undefined ||
         clean.width !== undefined ||
+        clean.height !== undefined ||
         clean.collapsed !== undefined ||
         clean.customNote !== undefined
       ) {
@@ -1039,7 +1048,7 @@ export function selectCuratedKnowledgeIds(
     if (
       validIds.has(id) &&
       !hiddenSet.has(id) &&
-      (meta.color || meta.parentId || meta.customNote || meta.width)
+      (meta.color || meta.parentId || meta.customNote || meta.width || meta.height)
     ) {
       keep.add(id);
     }
@@ -1589,4 +1598,21 @@ export function exportBoardToStructuredMarkdown(input: BoardMarkdownExportInput)
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+export function clampCardHeight(height: number) {
+  return Math.max(60, Math.min(1600, Math.round(height)));
+}
+
+export function cardResizePatch(
+  axis: "width" | "height" | "both", width: number, height: number,
+  dx: number, dy: number, zoom: number, minWidth: number, maxWidth: number,
+): { width?: number; height?: number } {
+  const scale = zoom > 0 ? zoom : 1;
+  const w = Math.max(minWidth, Math.min(maxWidth, Math.round(width + dx / scale)));
+  const h = clampCardHeight(height + dy / scale);
+  return {
+    ...(axis !== "height" && Math.abs(w - width) >= 2 ? { width: w } : {}),
+    ...(axis !== "width" && Math.abs(h - height) >= 2 && Math.abs(dy / scale) >= 2 ? { height: h } : {}),
+  };
 }

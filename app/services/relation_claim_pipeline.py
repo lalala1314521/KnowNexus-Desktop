@@ -17,7 +17,7 @@ from app.prompts.relation_claims import (
     RELATION_CLAIM_EXTRACTION_PROMPT,
 )
 from app.services.llm import get_llm, invoke_structured
-from app.services.token_budget import model_budget
+from app.services.token_budget import BudgetExceeded, OutputTruncated, model_budget
 
 RELATION_TYPES = {
     "contains", "depends", "prerequisite", "cause", "contrast",
@@ -115,7 +115,9 @@ def _strict_source_direction(
         left_at, right_at = quote.index(left), quote.index(right)
         if left_at + len(left) > right_at:
             continue
-        gap = quote[left_at + len(left):right_at].strip()
+        # Treat Markdown emphasis and inline-code delimiters as formatting
+        # only. Preserve the original coordinates, polarity and qualifiers.
+        gap = quote[left_at + len(left):right_at].replace("**", "").replace("`", "").strip()
         start = evidence["start"] + left_at
         end = evidence["start"] + right_at + len(right)
         # Inspect context around the exact quote so a cropped quotation cannot
@@ -128,13 +130,14 @@ def _strict_source_direction(
             continue
         proposition = source[start:end]
         if (
-            before[-1].strip()
+            not re.fullmatch(r"\s*(?:(?:[-+*]|\d+[.)、])\s+)?(?:\*\*|\x60)?", before[-1])
             or _SENTENCE_BOUNDARY.search(proposition)
             or _DIRECTION_QUALIFIER.search(proposition)
         ):
             continue
-        suffix = after[0].strip()
-        if suffix and not quote[right_at + len(right):].lstrip().startswith(suffix):
+        tail = after[0].strip()
+        suffix = tail.replace("**", "").replace("`", "").strip()
+        if suffix and not quote[right_at + len(right):].lstrip().startswith(tail):
             continue
         if predicate not in gap.casefold() and predicate not in suffix.casefold():
             continue
@@ -539,13 +542,35 @@ def generate_source_first_relations(
 
     claims: list[dict[str, Any]] = []
     quality_issues: list[dict[str, str]] = []
-    for window_index, (window_start, _window_end, window_text) in enumerate(_source_windows(source, current_llm)):
+    partial = False
+    windows = [(a, body, False) for a, _, body in reversed(_source_windows(source, current_llm))]
+    window_index = -1
+    while windows:
+        window_index += 1
+        window_start, window_text, retried = windows.pop()
         _ensure_relation_budget(45.0)
         prompt = RELATION_CLAIM_EXTRACTION_PROMPT.replace("{source}", window_text)
-        response = invoke_structured(prompt, llm=current_llm, retries=1)
-        chunk_claims, chunk_issues = _validate_claims(
-            response, window_text, issue_prefix=f"window-{window_index + 1}"
-        )
+        try:
+            response = invoke_structured(prompt, llm=current_llm, retries=1)
+            chunk_claims, chunk_issues = _validate_claims(
+                response, window_text, issue_prefix=f"window-{window_index + 1}"
+            )
+        except (RelationClaimError, BudgetExceeded) as exc:
+            # Retry a truncated window once at a sentence boundary. Never
+            # discard earlier complete windows, nor parse unfinished JSON.
+            if isinstance(exc, OutputTruncated) and not retried:
+                mid = len(window_text) // 2
+                split = min((m.end() for m in _SENTENCE_BOUNDARY.finditer(window_text)
+                             if mid // 2 <= m.end() <= mid + mid // 2
+                             and window_text[m.end():].strip()), key=lambda i: abs(i - mid), default=0)
+                if split:
+                    windows.extend([(window_start + split, window_text[split:], True),
+                                    (window_start, window_text[:split], True)])
+                    continue
+            partial = True
+            quality_issues.append(_issue("relation_claim_window_incomplete", f"windows[{window_index}]",
+                                         "该窗口未取得完整关系命题，已保留其他窗口的结果"))
+            continue
         quality_issues.extend(chunk_issues)
         for claim in chunk_claims:
             claim["evidence_spans"] = []
@@ -656,7 +681,12 @@ def generate_source_first_relations(
                         ))
             decisions.update(batch_decisions)
             quality_issues.extend(batch_issues)
-        except RelationClaimError as exc:
+        except (RelationClaimError, BudgetExceeded) as exc:
+            if isinstance(exc, OutputTruncated) and len(batch) > 1:
+                mid = len(batch) // 2
+                pending.extend((batch[mid:], batch[:mid]))
+                continue
+            partial = True
             quality_issues.extend(
                 _issue("relation_claim_mapping_unavailable", f"relation_claims.{claim['claim_id']}", str(exc))
                 for claim in batch
@@ -797,6 +827,7 @@ def generate_source_first_relations(
             node for node_id, node in endpoint_node_by_id.items()
             if any(node_id in (relation["from"], relation["to"]) for relation in relations)
         ],
+        "partial": partial,
         "claims_extracted": len(unique_claims),
         "claims_mapped": len(mapped_claim_ids),
         "claims_skipped": len(skipped_claim_ids),

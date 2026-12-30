@@ -13,6 +13,44 @@ function read(relPath) {
   return fs.readFileSync(path.join(repoRoot, relPath), "utf8");
 }
 
+test("saved graph keeps its verified identity and only resumes unfinished phases", async () => {
+  const { generationTaskUpdate, resumeGenerationRequest } = await loadTsModule(
+    "frontend/src/v2/lib/generationTask.ts",
+  );
+  const task = { id: "local", jobId: "g1", status: "generating", progress: 84 };
+  const snap = {
+    id: "g1", attempt: 1, status: "timeout", core_saved: true, resumable: true,
+    persisted_graph_id: "original", result: { id: "stale", resumable: true },
+    elapsed_ms: 302400, total_tokens: 123197, error: "任务超过允许处理时间",
+  };
+  const saved = { ...task, ...generationTaskUpdate(task, snap) };
+  assert.equal(saved.status, "saved");
+  assert.equal(saved.retryable, false);
+  assert.equal(saved.graphId, "original");
+  assert.equal(saved.progress, 90);
+  assert.equal(saved.totalTokens, snap.total_tokens);
+  assert.equal(saved.error, undefined);
+  assert.deepEqual(resumeGenerationRequest(saved), { graph_id: "original", request_id: "post-save-1" });
+  assert.deepEqual(resumeGenerationRequest(saved), resumeGenerationRequest({ ...saved }));
+  assert.notEqual(resumeGenerationRequest({ ...saved, attempt: 2 }).request_id, "post-save-1");
+
+  for (const override of [
+    { core_saved: false }, { resumable: false }, { phase_status_unavailable: true }, { persisted_graph_id: null },
+  ]) {
+    const next = generationTaskUpdate(task, { ...snap, ...override });
+    assert.equal(next.retryable, false);
+    assert.equal(resumeGenerationRequest(next), null);
+  }
+  for (const status of ["interrupted", "cancelled", "error", "done"]) {
+    assert.equal(generationTaskUpdate(task, { ...snap, status }).status, "saved");
+  }
+  assert.equal(generationTaskUpdate(task, { id: "g1", status: "done", result: { id: "graph" } }).status, "done");
+  assert.equal(generationTaskUpdate(task, { id: "g1", status: "timeout", retryable: true }).retryable, true);
+  assert.equal(generationTaskUpdate(task, { ...snap, id: "old" }), null);
+  assert.equal(generationTaskUpdate({ ...task, attempt: 2 }, snap), null);
+  assert.equal(generationTaskUpdate(saved, snap), null);
+});
+
 test("api.ts injects X-KnowNexus-Token across all fetch transports and raises ApiHttpError", () => {
   const apiSrc = read("frontend/src/api.ts");
   assert.match(apiSrc, /export const SIDECAR_TOKEN_HEADER = "X-KnowNexus-Token"/);
@@ -1114,7 +1152,7 @@ test("Audit #6, #10, #18 & #19: recursive tag filter, stable job key, WCAG AA mu
 
     // Audit #10: TaskTray buildActiveJobIdsKey ignores progress/stage churn and array order
     const taskTrayMod = await loadTsModule("frontend/src/v2/app/TaskTray.tsx", {
-      "../../api": "export const api={};",
+      "../../api": "export const api={}; export class MutationOutcomeUnknownError extends Error {};",
       "../api/queries": "export const useInvalidateWorkspace=()=>()=>{};",
       "../components/ui/Button": "export const Button=()=>null;",
       "../components/ui/MicroMotion": "export const AnimatedCheck=()=>null;",

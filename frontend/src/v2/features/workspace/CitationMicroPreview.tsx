@@ -1,3 +1,4 @@
+import { useCitationPreview } from "../../lib/useCitationPreview";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import type { QueryClient } from "@tanstack/react-query";
@@ -335,34 +336,10 @@ export function CitationChipWithPreview({
     index: number,
   ) => Promise<CitationContextPreview | null> | CitationContextPreview | null;
 }) {
-  const [open, setOpen] = useState(false);
+  const { open, close, hover, openNow, scheduleClose } = useCitationPreview();
   const [contextPreview, setContextPreview] = useState<CitationContextPreview | null>(null);
   const [loading, setLoading] = useState(false);
   const resolvedKeyRef = useRef("");
-  const closeTimerRef = useRef<number | null>(null);
-
-  const clearTimer = () => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  };
-
-  const openNow = () => {
-    clearTimer();
-    setOpen(true);
-  };
-
-  const scheduleClose = () => {
-    clearTimer();
-    closeTimerRef.current = window.setTimeout(() => {
-      setOpen(false);
-      closeTimerRef.current = null;
-    }, 150);
-  };
-
-  useEffect(() => clearTimer, []);
-
   const citeKey = `${citation.id}:${citation.sourceId ?? ""}:${citation.versionId ?? ""}:${citation.chunkId ?? ""}:${citation.start ?? ""}:${citation.end ?? ""}`;
 
   useEffect(() => {
@@ -404,24 +381,20 @@ export function CitationChipWithPreview({
   const view = citationView(citation);
 
   const handleJump = () => {
-    clearTimer();
-    setOpen(false);
+    close();
     onOpenCitation(citation);
   };
 
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
+    <Popover.Root open={open} onOpenChange={(next) => { if (!next) close(); }}>
       <Popover.Trigger asChild>
         <button
           type="button"
-          onMouseMove={() => {
-            // Scrolling a citation underneath a stationary pointer must not cover the compare action.
-            if (!open || closeTimerRef.current !== null) openNow();
-          }}
+          onMouseMove={hover}
           onMouseLeave={scheduleClose}
           onFocus={openNow}
           onBlur={scheduleClose}
-          onClick={handleJump}
+          onClick={(e) => { e.preventDefault(); e.stopPropagation(); handleJump(); }}
           className="w-full text-left p-2.5 rounded-xl bg-[var(--bg-subtle)]/75 hover:bg-[var(--bg-hover)] border border-[var(--border-default)]/70 transition-colors group"
         >
           <div className="flex items-center gap-2">
@@ -449,13 +422,22 @@ export function CitationChipWithPreview({
         <Popover.Content
           side="top"
           align="start"
-          sideOffset={8}
+          sideOffset={0}
           collisionPadding={12}
           onOpenAutoFocus={(e) => e.preventDefault()}
           onCloseAutoFocus={(e) => e.preventDefault()}
           onMouseEnter={openNow}
           onMouseLeave={scheduleClose}
-          style={{ width: "min(25rem, calc(100vw - 24px))" }}
+          onFocusCapture={openNow}
+          onBlurCapture={scheduleClose}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          data-citation-preview=""
+          style={{
+            width: "min(25rem, calc(100vw - 24px))", pointerEvents: "auto",
+            maxHeight: "var(--radix-popover-content-available-height)", overflowY: "auto",
+            overscrollBehavior: "contain", zIndex: 120,
+          }}
           className="z-50 kn-citation-lens p-0 v2-spotlight-enter"
         >
           {/* Optical Source-Spine Color Bar (2px) */}

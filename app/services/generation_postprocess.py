@@ -1302,6 +1302,7 @@ def run_postprocess(manifest: dict[str, Any], job: dict[str, Any]) -> dict[str, 
         else:
             raise PostprocessUnavailable("核心清单包含未知后处理阶段")
         results.append(current)
+        ensure_job_active(job, completed_step=True)
 
     warnings = list(job.pop("_postprocess_warnings", []))
     result = {

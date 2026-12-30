@@ -104,6 +104,7 @@ import { useUiStore } from "../../stores/uiStore";
 import { MoveToTrashDialog } from "../trash/MoveToTrashDialog";
 import type { DocumentLocator } from "../workspace/DocumentPane";
 import { ConceptAlignmentDrawer } from "./ConceptAlignmentDrawer";
+import { boardMentions } from "../../lib/boardMentions";
 import type { NormalizedEdge, PendingBoardExcerpt } from "./RelationGraphCanvas";
 
 const LazyRelationGraphCanvas = lazy(() =>
@@ -700,10 +701,16 @@ export default function KnowledgePage() {
   }, [entries, catalogQuery]);
 
   const allEdges = useMemo(() => normalizeEdges(detail), [detail]);
+  const mentions = useMemo<NormalizedEdge[]>(() =>
+    boardMentions(detail?.nodes ?? [], allEdges).map(({ id, from, to, quote }) => ({
+      id, from, to, relationType: "原文提及", directed: false, status: "unmarked",
+      reviewable: false, evidence: [{ quote }], mention: true,
+    })), [detail?.nodes, allEdges]);
   const visibleEdges = useMemo(
     () => (showRejected ? allEdges : allEdges.filter((e) => e.status !== "rejected")),
     [allEdges, showRejected],
   );
+  const canvasEdges = useMemo(() => [...visibleEdges, ...mentions], [visibleEdges, mentions]);
   const nodeById = useMemo(
     () => new Map((detail?.nodes ?? []).map((n) => [n.id, n])),
     [detail?.nodes],
@@ -739,7 +746,7 @@ export default function KnowledgePage() {
 
   const selectedNode: GraphNode | null = selectedNodeId ? nodeById.get(selectedNodeId) ?? null : null;
   const selectedEdge: NormalizedEdge | null = selectedEdgeId
-    ? allEdges.find((e) => e.id === selectedEdgeId) ?? null
+    ? canvasEdges.find((e) => e.id === selectedEdgeId) ?? null
     : null;
 
   const pendingCount = allEdges.filter((e) => e.status === "pending").length;
@@ -1702,7 +1709,7 @@ export default function KnowledgePage() {
                   boardTitle={activeTitle}
                   linkedSourceId={detail.graph.source_id ?? undefined}
                   nodes={detail.nodes}
-                  edges={visibleEdges}
+                  edges={canvasEdges}
                   selectedNodeId={selectedNodeId}
                   selectedEdgeId={selectedEdgeId}
                   focusNodeId={focusParam}
@@ -2421,7 +2428,9 @@ export default function KnowledgePage() {
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <Badge variant="brand">{relationTypeLabel(selectedEdge.relationType)}</Badge>
-                        {statusBadge(selectedEdge.status)}
+                        {selectedEdge.mention
+                          ? <Badge variant="neutral">仅供定位原文</Badge>
+                          : statusBadge(selectedEdge.status)}
                       </div>
                       <div className="reader-serif text-base font-semibold text-[var(--ink-primary)] leading-snug flex flex-wrap items-center gap-1.5">
                         <button

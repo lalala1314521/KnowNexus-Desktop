@@ -1,3 +1,4 @@
+import { useCitationPreview } from "../../lib/useCitationPreview";
 import {
   Children,
   Fragment,
@@ -905,34 +906,10 @@ function InlineCitationBadge({
     index: number,
   ) => Promise<CitationContextPreview | null> | CitationContextPreview | null;
 }) {
-  const [open, setOpen] = useState(false);
+  const { open, close, hover, openNow, scheduleClose } = useCitationPreview();
   const [contextPreview, setContextPreview] = useState<CitationContextPreview | null>(null);
   const [loadingContext, setLoadingContext] = useState(false);
   const resolvedKeyRef = useRef<string>("");
-  const closeTimerRef = useRef<number | null>(null);
-
-  const clearTimer = () => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  };
-
-  const openNow = () => {
-    clearTimer();
-    setOpen(true);
-  };
-
-  const scheduleClose = () => {
-    clearTimer();
-    closeTimerRef.current = window.setTimeout(() => {
-      setOpen(false);
-      closeTimerRef.current = null;
-    }, 150);
-  };
-
-  useEffect(() => clearTimer, []);
-
   const citationKey = `${citation.id}:${citation.sourceId ?? ""}:${citation.versionId ?? ""}:${citation.chunkId ?? ""}:${citation.start ?? ""}:${citation.end ?? ""}`;
 
   useEffect(() => {
@@ -977,19 +954,18 @@ function InlineCitationBadge({
   const sectionLabel = contextPreview?.sectionTitle || citation.section || "";
 
   const handleActivate = () => {
-    clearTimer();
-    setOpen(false);
+    close();
     onClick?.(index);
   };
 
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
+    <Popover.Root open={open} onOpenChange={(next) => { if (!next) close(); }}>
       <Popover.Trigger asChild>
         <button
           type="button"
           data-v2-widget="citation"
           aria-label={`引用 ${displayNum}：${displayTitle}`}
-          onMouseEnter={openNow}
+          onMouseMove={hover}
           onMouseLeave={scheduleClose}
           onFocus={openNow}
           onBlur={scheduleClose}
@@ -1007,13 +983,22 @@ function InlineCitationBadge({
         <Popover.Content
           side="top"
           align="center"
-          sideOffset={8}
+          sideOffset={0}
           collisionPadding={12}
           onOpenAutoFocus={(e) => e.preventDefault()}
           onCloseAutoFocus={(e) => e.preventDefault()}
           onMouseEnter={openNow}
           onMouseLeave={scheduleClose}
-          style={{ width: "min(24rem, calc(100vw - 24px))" }}
+          onFocusCapture={openNow}
+          onBlurCapture={scheduleClose}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          data-citation-preview=""
+          style={{
+            width: "min(25rem, calc(100vw - 24px))", pointerEvents: "auto",
+            maxHeight: "var(--radix-popover-content-available-height)", overflowY: "auto",
+            overscrollBehavior: "contain", zIndex: 120,
+          }}
           className="z-50 v2-glass-island rounded-xl p-3 space-y-2.5 v2-spotlight-enter"
         >
           <div className="flex items-start gap-2">
