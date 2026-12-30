@@ -471,6 +471,42 @@ const inFlightSyncThreads = new Set<string>();
 const inFlightSyncPromises = new Map<string, Promise<void>>();
 const failedSyncThreads = new Set<string>();
 const activeRunControllers = new Map<string, ActiveAskRun>();
+
+type ComposerDraft = { dirty: () => boolean; flush: () => void };
+const composerDrafts = new Set<ComposerDraft>();
+
+export function registerComposerDraft(draft: ComposerDraft) {
+  composerDrafts.add(draft);
+  return () => { composerDrafts.delete(draft); };
+}
+
+export function hasActiveAskRun(): boolean {
+  return activeRunControllers.size > 0 ||
+    Object.keys(useAskSessionStore.getState().pendingReceiptSyncs).length > 0;
+}
+
+// The turn outlives its originating pane. Listen once per window, even when
+// the user is already looking at the destination note or board.
+const syncingReceipts = new Set<string>();
+export function watchAgentReceipts(sync: (entry: PendingReceiptSync) => Promise<void>) {
+  const drain = () => {
+    for (const entry of Object.values(useAskSessionStore.getState().pendingReceiptSyncs)) {
+      if (syncingReceipts.has(entry.turnId)) continue;
+      syncingReceipts.add(entry.turnId);
+      void sync(entry).catch((err) => {
+        console.warn("[KnowNexus][actions] receipt sync failed", err);
+      }).finally(() => {
+        useAskSessionStore.getState().consumePendingReceiptSync(entry.turnId);
+        syncingReceipts.delete(entry.turnId);
+      });
+    }
+  };
+  const unsubscribe = useAskSessionStore.subscribe((next, prev) => {
+    if (next.pendingReceiptSyncs !== prev.pendingReceiptSyncs) drain();
+  });
+  drain();
+  return unsubscribe;
+}
 const resumeCheckControllers = new Map<string, AbortController>();
 const resumeCheckSeqByThread = new Map<string, number>();
 
@@ -492,13 +528,19 @@ async function syncAskSessionNow(threadId: string, options?: { rethrow?: boolean
     clearTimeout(pendingTimer);
     sessionSyncTimers.delete(threadId);
   }
-  const latest = useAskSessionStore.getState().sessions[threadId];
-  if (!latest) {
-    failedSyncThreads.delete(threadId);
-    return;
-  }
+  // Serialize saves per thread. A slow draft PUT must never land after the final turn.
+  const previous = inFlightSyncPromises.get(threadId);
   inFlightSyncThreads.add(threadId);
   const run = (async () => {
+    if (previous) {
+      // A failed earlier save has already been reported. Still try the newer draft.
+      await Promise.allSettled([previous]);
+    }
+    const latest = useAskSessionStore.getState().sessions[threadId];
+    if (!latest) {
+      failedSyncThreads.delete(threadId);
+      return;
+    }
     try {
       await api.workspaceUpsertAskSession(latest.threadId, {
         title: sessionDisplayTitle(latest).slice(0, 180),
@@ -525,8 +567,6 @@ async function syncAskSessionNow(threadId: string, options?: { rethrow?: boolean
       if (rethrow) {
         throw err;
       }
-    } finally {
-      inFlightSyncThreads.delete(threadId);
     }
   })();
   inFlightSyncPromises.set(threadId, run);
@@ -534,6 +574,7 @@ async function syncAskSessionNow(threadId: string, options?: { rethrow?: boolean
     await run;
   } finally {
     if (inFlightSyncPromises.get(threadId) === run) {
+      inFlightSyncThreads.delete(threadId);
       inFlightSyncPromises.delete(threadId);
     }
   }
@@ -571,35 +612,14 @@ export function mergeHydratedAskSessions(
       turns: sanitizeAskTurns(localSession.turns),
       draft: typeof localSession.draft === "string" ? localSession.draft : "",
     };
-    const remoteSession = merged[threadId];
+    // Once a write has been acknowledged, the server owns the idle thread.
+    // ISO local time and SQLite UTC strings are not comparable revisions.
     const hasPendingSync = pendingSyncIds.has(threadId);
     const isRunning =
       runtimeByThread[threadId]?.status === "running" ||
       runtimeByThread[threadId]?.status === "cancelling";
-
-    if (!remoteSession) {
-      // Do not resurrect sessions that were deleted remotely; keep only active
-      // local runs or freshly created/edited sessions that have not synced yet.
-      if (hasPendingSync || isRunning) {
-        merged[threadId] = cleanLocal;
-      }
-      continue;
-    }
-
-    const localHasMoreTurns = cleanLocal.turns.length > remoteSession.turns.length;
-    const localIsNewer = cleanLocal.updatedAt > remoteSession.updatedAt;
-    if (hasPendingSync || isRunning || localHasMoreTurns || localIsNewer) {
+    if (hasPendingSync || isRunning) {
       merged[threadId] = cleanLocal;
-    } else if (cleanLocal.pinned || cleanLocal.customTitle) {
-      merged[threadId] = {
-        ...remoteSession,
-        ...(remoteSession.pinned !== undefined ? {} : cleanLocal.pinned ? { pinned: true } : {}),
-        ...(remoteSession.customTitle
-          ? {}
-          : cleanLocal.customTitle
-            ? { customTitle: cleanLocal.customTitle }
-            : {}),
-      };
     }
   }
 
@@ -1295,7 +1315,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
     createSession: (scope, initialDraft = "") => {
       const session: V2AskSession = {
         threadId: makeId("ask"),
-        scope,
+        scope: scope.kind === "all" ? { ...scope, sourceScopeId: null } : scope,
         turns: [],
         draft: initialDraft,
         webEnabled: false,
@@ -1421,6 +1441,9 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
     },
 
     flushPendingSync: async () => {
+      // The editor debounce must drain before enumerating pending session PUTs.
+      // Separate flush handlers run concurrently and cannot enforce this order.
+      for (const draft of composerDrafts) if (draft.dirty()) draft.flush();
       const threadIds = new Set<string>([
         ...sessionSyncTimers.keys(),
         ...failedSyncThreads.values(),
@@ -1443,6 +1466,9 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
           const inFlight = inFlightSyncPromises.get(threadId);
           if (inFlight) {
             await inFlight;
+            if (failedSyncThreads.has(threadId)) {
+              await syncAskSessionNow(threadId, { rethrow: true });
+            }
           }
         }),
       );
@@ -1713,7 +1739,7 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         let turnChanged = false;
         const nextReceipts = turn.agentReceipts.map((receipt) => {
           const nextUndone = undoneById.get(receipt.id);
-          if (nextUndone === undefined || nextUndone === receipt.undone) return receipt;
+          if (!nextUndone || receipt.undone) return receipt;
           turnChanged = true;
           return { ...receipt, undone: nextUndone };
         });
@@ -1722,10 +1748,11 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
         return { ...turn, agentReceipts: nextReceipts };
       });
       if (!changed) return;
-      get().updateSession(threadId, (cur) => ({
-        ...cur,
-        turns: nextTurns,
-      }));
+      // Receipt state is derived from the server's operation log. Saving this
+      // projection as a whole chat would overwrite edits from the other window.
+      const sessions = { ...get().sessions, [threadId]: { ...current, turns: nextTurns } };
+      persistSessions(sessions);
+      set({ sessions });
     },
 
     cancelQuestion: (threadId) => {
@@ -1951,4 +1978,6 @@ export const useAskSessionStore = create<AskStoreState>((set, get) => {
   };
 });
 
-registerPendingFlush("ask-sessions", () => useAskSessionStore.getState().flushPendingSync());
+registerPendingFlush("ask-sessions", () => useAskSessionStore.getState().flushPendingSync(),
+  () => !sessionSyncTimers.size && !failedSyncThreads.size && !inFlightSyncThreads.size &&
+    !Array.from(composerDrafts).some((draft) => draft.dirty()));

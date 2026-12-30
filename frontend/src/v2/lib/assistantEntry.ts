@@ -12,6 +12,20 @@ export function assistantEntry(entry: AssistantEntry) {
   return { assistantEntry: entry };
 }
 
+// A folder preview only contains the loaded library pages. Resolve missing
+// members by space, never by an unfiltered list or a "whole library" fallback.
+export async function spaceSelection<T extends { id: string }>(
+  expected: readonly string[], visible: T[], load: () => Promise<T[]>,
+): Promise<T[] | null> {
+  const ids = new Set(expected);
+  const matches = (items: T[]) =>
+    items.length === ids.size && new Set(items.map((s) => s.id)).size === ids.size &&
+    items.every((s) => ids.has(s.id));
+  if (matches(visible)) return visible;
+  const complete = await load();
+  return matches(complete) ? complete : null;
+}
+
 type NoteTarget =
   | { kind: "standalone"; id: string; raw: { title: string } }
   | { kind: "annotation"; id: string; raw: { sourceId: string; versionId: string } };

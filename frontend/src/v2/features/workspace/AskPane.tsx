@@ -43,7 +43,7 @@ import {
 } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
-import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import {
   computeBoardCardGroupLayout,
   extractAnswerKeyPoints,
@@ -61,7 +61,11 @@ import {
   AskDiscoveryEmptySection,
   AskDiscoveryGuideContent,
   buildAskComposerPlaceholder,
+  formatFocusQuotePreview,
+  getScopeSwitchNotice,
+  isSameAskScopeSelection,
   mergePromptExampleIntoDraft,
+  resolveAppliedAskScope,
   type AskDiscoveryContext,
 } from "./AskDiscoveryGuide";
 import { AskResumeBanner } from "./AskResumeBanner";
@@ -94,6 +98,7 @@ import {
   buildSourceScope,
   IDLE_ASK_RESUME,
   IDLE_ASK_RUNTIME,
+  registerComposerDraft,
   sessionDisplayTitle,
   sortAskSessions,
   useAskSessionStore,
@@ -622,8 +627,6 @@ export function AskPane({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const sessions = useAskSessionStore((s) => s.sessions);
-  const pendingReceiptSyncs = useAskSessionStore((s) => s.pendingReceiptSyncs);
-  const consumePendingReceiptSync = useAskSessionStore((s) => s.consumePendingReceiptSync);
   const syncTurnReceiptsFromHistory = useAskSessionStore((s) => s.syncTurnReceiptsFromHistory);
   const runtime = useAskSessionStore(
     (s) => s.runtimeByThread[session.threadId] ?? IDLE_ASK_RUNTIME,
@@ -684,6 +687,8 @@ export function AskPane({
   const consumedPromptIdRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
+  const focusTextareaAfterGuideCloseRef = useRef(false);
   const conversationColumnRef = useRef<HTMLDivElement>(null);
   const threadScrollRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef(true);
@@ -727,7 +732,15 @@ export function AskPane({
   }, [session.threadId, session.draft, flushLocalDraft]);
 
   useEffect(() => {
+    const unregister = registerComposerDraft({
+      dirty: () => draftStateRef.current.dirty,
+      flush: () => {
+        const latest = draftStateRef.current;
+        flushLocalDraft(latest.threadId, latest.draft);
+      },
+    });
     return () => {
+      unregister();
       const latest = draftStateRef.current;
       if (latest.dirty) {
         flushLocalDraft(latest.threadId, latest.draft);
@@ -762,6 +775,7 @@ export function AskPane({
   const handleInsertPromptExample = useCallback(
     (examplePrompt: string) => {
       const result = mergePromptExampleIntoDraft(draftStateRef.current.draft, examplePrompt);
+      focusTextareaAfterGuideCloseRef.current = true;
       setGuideOpen(false);
       if (result.mode !== "unchanged") {
         handleDraftChange(result.nextDraft);
@@ -878,6 +892,12 @@ export function AskPane({
     setFocusContextEnabled(false);
   }, [session.threadId]);
 
+  useEffect(() => {
+    if (focusContextEnabled && !focusTarget) {
+      setFocusContextEnabled(false);
+    }
+  }, [focusContextEnabled, focusTarget]);
+
   const filteredScopeSources = useMemo(() => {
     const q = scopeSearch.trim().toLowerCase();
     if (!q) return sources;
@@ -936,6 +956,7 @@ export function AskPane({
     if (!incomingPrompt || consumedPromptIdRef.current === incomingPrompt.id) return;
     consumedPromptIdRef.current = incomingPrompt.id;
     onConsumeIncomingPrompt?.();
+    const existingDraft = draftStateRef.current.draft.trim();
     if (incomingPrompt.focus) {
       setPicked({ thread: session.threadId, focus: incomingPrompt.focus });
       setFocusContextEnabled(true);
@@ -943,34 +964,34 @@ export function AskPane({
         pushToast({ kind: "info", title: "划词已留给下一轮，当前任务不会读取它" });
         return;
       }
+      if (existingDraft) {
+        pushToast({ kind: "info", title: "已附加划词选区（只读），并保留输入框中的已有草稿" });
+      }
     }
-    if (incomingPrompt.prompt && !localDraft.trim()) handleDraftChange(incomingPrompt.prompt);
+    if (incomingPrompt.prompt && !existingDraft) handleDraftChange(incomingPrompt.prompt);
     textareaRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingPrompt]);
 
-  const applyScopeChoice = (nextScope: V2AskScope) => {
+  const applyScopeChoice = (nextScope: V2AskScope, options?: { explicitAllButton?: boolean }) => {
     if (nextScope.kind !== "all" && nextScope.sourceVersionIds.length !== nextScope.sourceIds.length) {
       pushToast({ kind: "error", title: "部分资料没有可用版本，请重新选择" });
       return;
     }
+    const decision = resolveAppliedAskScope(session.scope, nextScope, session.turns.length, options);
     setScopeOpen(false);
     setScopeSearch("");
+    if (decision.kind === "noop") return;
     setPicked(null);
     setFocusContextEnabled(false);
-    if (session.turns.length === 0) {
-      const target = session.scope.target;
-      if (target?.kind === "note" || target?.kind === "concept") {
-        const objectLabel = session.scope.label.split(" ｜ ")[0];
-        nextScope = { ...nextScope, target, label: objectLabel + " ｜ " + nextScope.label };
-      }
+    if (decision.kind === "update") {
       updateSession(session.threadId, (cur) => ({
         ...cur,
-        scope: nextScope,
+        scope: decision.scope,
         updatedAt: new Date().toISOString(),
       }));
     } else {
-      onNewSession(nextScope);
+      onNewSession(decision.scope);
     }
   };
 
@@ -983,6 +1004,11 @@ export function AskPane({
   };
 
   const handleApplyMultiScope = () => {
+    if (isSameAskScopeSelection(session.scope, draftScopeIds)) {
+      setScopeOpen(false);
+      setScopeSearch("");
+      return;
+    }
     if (draftScopeIds.length === 0) {
       applyScopeChoice(buildAllScope());
       return;
@@ -992,15 +1018,6 @@ export function AskPane({
       const vid = session.scope.sourceVersionIds[idx];
       if (sid && vid) existingVersionBySourceId.set(sid, vid);
     });
-    const sameSourceSelection =
-      session.scope.kind !== "all" &&
-      draftScopeIds.length === session.scope.sourceIds.length &&
-      draftScopeIds.every((id) => session.scope.sourceIds.includes(id));
-    if (sameSourceSelection) {
-      setScopeOpen(false);
-      setScopeSearch("");
-      return;
-    }
     if (draftScopeIds.length === 1) {
       const sid = draftScopeIds[0];
       const only = sources.find((s) => s.id === sid);
@@ -1018,9 +1035,12 @@ export function AskPane({
       });
       return;
     }
-    const chosenSources = sources.filter((s) => draftScopeIds.includes(s.id));
-    const orderedIds =
-      chosenSources.length > 0 ? chosenSources.map((s) => s.id) : [...draftScopeIds];
+    const sourceOrder = new Map(sources.map((s, idx) => [s.id, idx]));
+    const orderedIds = [...draftScopeIds].sort((a, b) => {
+      const ia = sourceOrder.get(a) ?? Number.MAX_SAFE_INTEGER;
+      const ib = sourceOrder.get(b) ?? Number.MAX_SAFE_INTEGER;
+      return ia - ib;
+    });
     const versionIds = orderedIds
       .map((sid) => {
         const existing = existingVersionBySourceId.get(sid);
@@ -1063,16 +1083,19 @@ export function AskPane({
       setEditingTurnId(null);
       setEditingTurnDraft("");
 
+      const useComposerFocus = !isRetry && replaceFromIndex === undefined;
       const focus = isRetry
         ? runtime.lastFocus
-        : focusContextEnabled ? focusTarget?.focus : undefined;
+        : useComposerFocus && focusContextEnabled
+          ? focusTarget?.focus
+          : undefined;
       const focusLabel = isRetry
         ? runtime.lastFocusLabel
-        : focusContextEnabled && focusTarget
+        : useComposerFocus && focusContextEnabled && focusTarget
           ? focusTarget.badgeLabel
           : undefined;
 
-      if (!isRetry && picked) {
+      if (useComposerFocus && picked) {
         setPicked(null);
         setFocusContextEnabled(false);
       }
@@ -1181,7 +1204,8 @@ export function AskPane({
   const currentEffortMeta = getReasoningEffortMeta(session.reasoningEffort);
 
   const noteTarget = useMemo(() => {
-    if (session.scope.kind === "source" && session.scope.sourceIds[0]) {
+    if (session.scope.kind !== "all" && session.scope.sourceIds.length === 1 &&
+        session.scope.sourceVersionIds.length <= 1) {
       const sid = session.scope.sourceIds[0];
       const vid =
         session.scope.sourceVersionIds[0] ||
@@ -1238,28 +1262,6 @@ export function AskPane({
     void historyRef.current.show();
   }, []);
 
-  const syncedReceiptTurnsRef = useRef(new Set<string>());
-  useEffect(() => {
-    const entries = Object.values(pendingReceiptSyncs);
-    if (entries.length === 0) return;
-    for (const entry of entries) {
-      if (syncedReceiptTurnsRef.current.has(entry.turnId)) continue;
-      syncedReceiptTurnsRef.current.add(entry.turnId);
-      consumePendingReceiptSync(entry.turnId);
-      void historyRef.current
-        .syncAgentReceipts(entry.threadId, entry.receipts, refreshMembership)
-        .then((res) => {
-          if (res.history) {
-            syncTurnReceiptsFromHistory(entry.threadId, res.history);
-          }
-        });
-    }
-  }, [
-    pendingReceiptSyncs,
-    consumePendingReceiptSync,
-    refreshMembership,
-    syncTurnReceiptsFromHistory,
-  ]);
   const historyButton = (
     <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" title="操作记录"
       disabled={isRunning} onClick={() => void history.show()}>
@@ -1440,13 +1442,28 @@ export function AskPane({
     });
   };
 
+  const hasQueuedSelection = Boolean(picked?.thread === session.threadId && focusContextEnabled);
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.nativeEvent.isComposing &&
+      event.nativeEvent.keyCode !== 229
+    ) {
       event.preventDefault();
       if (runStatus === "running") {
-        if (localDraft.trim()) {
-          void handleAmendQuestion(localDraft);
+        if (!localDraft.trim()) return;
+        if (hasQueuedSelection) {
+          pushToast({
+            kind: "info",
+            title: "当前回答进行中，已保留草稿与暂存划词供下轮使用",
+            description: "若要修改正在执行的任务，请点击「调整」或先清除暂存划词。",
+          });
+          return;
         }
+        void handleAmendQuestion(localDraft);
       } else if (runStatus !== "cancelling" && localDraft.trim()) {
         void submitQuestion(localDraft);
       }
@@ -1651,6 +1668,28 @@ export function AskPane({
     Boolean(session.scope.sourceScopeId) ||
     session.scope.sourceVersionIds.length > 0;
   const focusActive = Boolean(focusContextEnabled && focusTarget);
+  const focusOutsideScope = Boolean(
+    focusActive &&
+      focusTarget &&
+      session.scope.sourceVersionIds.length > 0 &&
+      !session.scope.sourceVersionIds.includes(focusTarget.focus.source_version_id),
+  );
+  const focusQuotePreview = focusTarget ? formatFocusQuotePreview(focusTarget.focus.quote) : "";
+  const existingPinnedVersionBySourceId = useMemo(() => {
+    const map = new Map<string, string>();
+    session.scope.sourceIds.forEach((sid, idx) => {
+      const vid = session.scope.sourceVersionIds[idx];
+      if (sid && vid) map.set(sid, vid);
+    });
+    return map;
+  }, [session.scope.sourceIds, session.scope.sourceVersionIds]);
+  const scopeSwitchNotice = getScopeSwitchNotice({
+    turnCount: session.turns.length,
+    hasDraft: Boolean(trimmedDraft),
+    targetKind: session.scope.target?.kind,
+    scopeLabel: cleanScopeLabel,
+    focusActive,
+  });
   const discoveryContext = useMemo<AskDiscoveryContext>(
     () => ({
       scopeKind: session.scope.kind,
@@ -1659,8 +1698,17 @@ export function AskPane({
       scopeReadable,
       focusActive,
       focusLabel: focusTarget?.badgeLabel ?? null,
+      focusOutsideScope,
     }),
-    [session.scope.kind, session.scope.target, cleanScopeLabel, scopeReadable, focusActive, focusTarget?.badgeLabel],
+    [
+      session.scope.kind,
+      session.scope.target,
+      cleanScopeLabel,
+      scopeReadable,
+      focusActive,
+      focusTarget?.badgeLabel,
+      focusOutsideScope,
+    ],
   );
   const liveStatusText =
     runStatus === "cancelling"
@@ -1670,11 +1718,13 @@ export function AskPane({
     runStatus,
     amendmentCountReached,
     maxAmendments: MAX_ASK_AMENDMENTS,
+    targetKind: session.scope.target?.kind,
     scopeKind: session.scope.kind,
     scopeLabel: cleanScopeLabel,
     scopeReadable,
-    focusActive,
+    focusActive: isRunning ? hasQueuedSelection : focusActive,
     focusLabel: focusTarget?.badgeLabel ?? null,
+    focusOutsideScope,
   });
   const hasCustomOptions = session.webEnabled || session.reasoningEffort !== "medium";
   const compactOptionsLabel = useMemo(() => {
@@ -1714,7 +1764,10 @@ export function AskPane({
           }
           actions={
             <>
-              <span className="hidden lg:inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 text-xs text-[var(--ink-secondary)] max-w-44 truncate">
+              <span
+                title={`问答范围：${cleanScopeLabel}`}
+                className="hidden lg:inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 text-xs text-[var(--ink-secondary)] max-w-44 truncate"
+              >
                 <Layers className="h-3 w-3 text-[var(--accent)] shrink-0" />
                 <span className="truncate">{cleanScopeLabel}</span>
               </span>
@@ -1871,7 +1924,7 @@ export function AskPane({
           onScroll={handleThreadScroll}
           data-width-scrollport="true"
           className={cn(
-            "flex-1 overflow-y-auto py-4",
+            "flex-1 min-h-0 overflow-y-auto py-4",
             compactIsland ? "px-3.5" : "px-4 sm:px-6 kn-width-scrollport",
           )}
         >
@@ -1881,6 +1934,18 @@ export function AskPane({
           >
             {session.turns.length === 0 ? (
               <div className="py-4 space-y-4">
+                {focusActive ? (
+                  <AskDiscoveryEmptySection
+                    context={discoveryContext}
+                    compactIsland={compactIsland}
+                    hasBriefing={Boolean(briefing)}
+                    hasDraft={Boolean(trimmedDraft)}
+                    isRunning={isRunning}
+                    isCancelling={runStatus === "cancelling"}
+                    onInsertExample={handleInsertPromptExample}
+                    onOpenGuide={() => setGuideOpen(true)}
+                  />
+                ) : null}
                 {briefing ? (
                   <div className="rounded-2xl bg-[var(--bg-app)] p-4 sm:p-5 space-y-3 text-left v2-spotlight-enter">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1916,15 +1981,18 @@ export function AskPane({
                   </div>
                 ) : null}
 
-                <AskDiscoveryEmptySection
-                  context={discoveryContext}
-                  compactIsland={compactIsland}
-                  hasBriefing={Boolean(briefing)}
-                  isRunning={isRunning}
-                  isCancelling={runStatus === "cancelling"}
-                  onInsertExample={handleInsertPromptExample}
-                  onOpenGuide={() => setGuideOpen(true)}
-                />
+                {!focusActive ? (
+                  <AskDiscoveryEmptySection
+                    context={discoveryContext}
+                    compactIsland={compactIsland}
+                    hasBriefing={Boolean(briefing)}
+                    hasDraft={Boolean(trimmedDraft)}
+                    isRunning={isRunning}
+                    isCancelling={runStatus === "cancelling"}
+                    onInsertExample={handleInsertPromptExample}
+                    onOpenGuide={() => setGuideOpen(true)}
+                  />
+                ) : null}
               </div>
             ) : (
               session.turns.map((turn, turnIdx) => (
@@ -2067,6 +2135,7 @@ export function AskPane({
           )}
         >
           <div
+            ref={composerBoxRef}
             className="w-full mx-auto v2-ask-composer-glass overflow-hidden"
             style={compactIsland ? undefined : { maxWidth: "var(--kn-content-width, 680px)" }}
           >
@@ -2075,7 +2144,9 @@ export function AskPane({
                 <span className="truncate">
                   {amendmentCountReached
                     ? `本轮已调整 ${MAX_ASK_AMENDMENTS}/${MAX_ASK_AMENDMENTS} 次，达到上限`
-                    : "回答进行中：输入补充后按 Enter 或点「调整」可立即改意重答"}
+                    : hasQueuedSelection
+                      ? "回答进行中：暂存划词留给下轮；如需修改当前任务请点「调整」"
+                      : "回答进行中：输入补充后按 Enter 或点「调整」可立即改意重答"}
                 </span>
                 <span className="inline-flex items-center gap-2 shrink-0 tabular-nums">
                   {activeAmendments.length > 0 ? (
@@ -2090,15 +2161,39 @@ export function AskPane({
                   ) : null}
                 </span>
               </div>
+            ) : null}
+            {isRunning && hasQueuedSelection && focusTarget ? (
+              <div
+                data-testid="ask-queued-focus-bar"
+                title={focusTarget.focus.quote}
+                className="px-4 pt-1 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--warn)]"
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <Crosshair className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    已暂存下轮只读聚焦{focusQuotePreview ? `「${focusQuotePreview}」` : `（${focusTarget.badgeLabel}）`}，当前任务不会读取
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => { setPicked(null); setFocusContextEnabled(false); }}
+                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] shrink-0"
+                >
+                  清除暂存
+                </button>
+              </div>
             ) : !isRunning && focusActive && focusTarget ? (
               <div
                 data-testid="ask-focus-readonly-bar"
+                title={focusTarget.focus.quote}
                 className="px-4 pt-2 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--warn)]"
               >
                 <span className="inline-flex items-center gap-1.5 min-w-0">
                   <Crosshair className="h-3 w-3 shrink-0" />
                   <span className="truncate">
-                    聚焦选区只读：仅解读{focusTarget.badgeLabel}，不查阅其他资料也不执行写入
+                    {focusOutsideScope
+                      ? `跨范围只读聚焦${focusQuotePreview ? `「${focusQuotePreview}」` : `（${focusTarget.badgeLabel}）`}：独立解读，不改变会话范围也不执行写入`
+                      : `聚焦选区只读：仅解读${focusTarget.badgeLabel}${focusQuotePreview ? `「${focusQuotePreview}」` : ""}，${session.scope.target ? "暂停对象绑定，" : ""}不查阅其他资料也不执行写入`}
                   </span>
                 </span>
                 <button
@@ -2107,6 +2202,25 @@ export function AskPane({
                   className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] shrink-0"
                 >
                   关闭聚焦
+                </button>
+              </div>
+            ) : !isRunning && !scopeReadable ? (
+              <div
+                data-testid="ask-readonly-scope-bar"
+                className="px-4 pt-2 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--warn)]"
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <AlertCircle className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    「{cleanScopeLabel}」暂无可读版本（只读模式，不查阅正文也不执行写入）
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleOpenScopePopover(true)}
+                  className="text-[var(--accent)] hover:underline shrink-0"
+                >
+                  切换范围
                 </button>
               </div>
             ) : null}
@@ -2123,10 +2237,11 @@ export function AskPane({
             <div className="px-3 pt-1 pb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1 min-w-0">
                 <Popover open={scopeOpen} onOpenChange={handleOpenScopePopover}>
+                  <PopoverAnchor virtualRef={composerBoxRef} />
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      title="切换问答资料范围"
+                      title={`当前范围：${cleanScopeLabel}${focusActive ? "（聚焦选区期间暂不读取该范围）" : ""}（点击切换资料范围）`}
                       className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--ink-primary)] max-w-44 transition-colors"
                     >
                       <Layers className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
@@ -2138,7 +2253,8 @@ export function AskPane({
                     align="start"
                     side="top"
                     sideOffset={8}
-                    className="w-72 rounded-2xl p-2.5 space-y-2"
+                    collisionPadding={12}
+                    className="w-72 max-w-[min(18rem,calc(100vw-24px),var(--radix-popover-content-available-width,18rem))] max-h-[min(65vh,var(--radix-popover-content-available-height,65vh))] overflow-y-auto rounded-2xl p-2.5 space-y-2"
                   >
                     <div className="flex items-center justify-between px-1">
                       <span className="text-xs font-semibold text-[var(--ink-primary)]">
@@ -2146,7 +2262,7 @@ export function AskPane({
                       </span>
                       <button
                         type="button"
-                        onClick={() => applyScopeChoice(buildAllScope())}
+                        onClick={() => applyScopeChoice(buildAllScope(), { explicitAllButton: true })}
                         className="text-[11px] font-medium text-[var(--accent)] hover:underline"
                       >
                         全部资料
@@ -2155,6 +2271,14 @@ export function AskPane({
                     <p className="px-1 text-[11px] leading-snug text-[var(--ink-muted)]">
                       仅限定可查阅的资料原文与关联白板；笔记与专题在任意可读范围内均可查阅与整理。
                     </p>
+                    {scopeSwitchNotice ? (
+                      <p
+                        data-testid="ask-scope-switch-notice"
+                        className="rounded-lg bg-[var(--warn-soft)]/70 px-2 py-1.5 text-[11px] leading-snug text-[var(--ink-primary)]"
+                      >
+                        {scopeSwitchNotice}
+                      </p>
+                    ) : null}
 
                     {sources.length > 5 ? (
                       <label className="relative block">
@@ -2174,21 +2298,27 @@ export function AskPane({
                       ) : (
                         filteredScopeSources.map((src) => {
                           const checked = draftScopeIds.includes(src.id);
+                          const readable = Boolean(
+                            src.latest_version_id || existingPinnedVersionBySourceId.has(src.id),
+                          );
                           const label = cleanDisplayTitle(src.title || src.source_name);
                           const tint = sourceTypeTint(src.type);
                           return (
                             <label
                               key={src.id}
                               className={cn(
-                                "flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors",
-                                checked
-                                  ? "bg-[var(--accent-soft)] text-[var(--ink-primary)]"
-                                  : "hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)]",
+                                "flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs transition-colors",
+                                !readable && !checked
+                                  ? "opacity-55 cursor-not-allowed text-[var(--ink-muted)]"
+                                  : checked
+                                    ? "bg-[var(--accent-soft)] text-[var(--ink-primary)] cursor-pointer"
+                                    : "hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)] cursor-pointer",
                               )}
                             >
                               <input
                                 type="checkbox"
                                 checked={checked}
+                                disabled={!readable && !checked}
                                 onChange={() =>
                                   setDraftScopeIds((prev) =>
                                     prev.includes(src.id)
@@ -2203,6 +2333,9 @@ export function AskPane({
                                 style={{ backgroundColor: tint }}
                               />
                               <span className="truncate flex-1">{label}</span>
+                              {!readable ? (
+                                <span className="text-[10px] text-[var(--warn)] shrink-0">暂无可读版本</span>
+                              ) : null}
                             </label>
                           );
                         })
@@ -2226,8 +2359,15 @@ export function AskPane({
                     aria-pressed={focusContextEnabled}
                     title={focusTarget.tooltip}
                     onClick={() => {
-                      if (focusContextEnabled) setPicked(null);
-                      setFocusContextEnabled((v) => !v);
+                      if (focusContextEnabled) {
+                        setPicked(null);
+                        setFocusContextEnabled(false);
+                      } else {
+                        if (focusTarget.kind === "selection") {
+                          setPicked({ thread: session.threadId, focus: focusTarget.focus });
+                        }
+                        setFocusContextEnabled(true);
+                      }
                     }}
                     className={cn(
                       "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium max-w-48 transition-colors",
@@ -2243,6 +2383,7 @@ export function AskPane({
 
                 {/* Folded Low-Frequency Retrieval & Reasoning Controls (Web Search + Reasoning Effort) */}
                 <Popover open={effortOpen} onOpenChange={setEffortOpen}>
+                  <PopoverAnchor virtualRef={composerBoxRef} />
                   <PopoverTrigger asChild>
                     <button
                       type="button"
@@ -2259,7 +2400,13 @@ export function AskPane({
                       <span>{hasCustomOptions ? compactOptionsLabel : "选项"}</span>
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent align="start" side="top" sideOffset={8} className="w-72 rounded-2xl p-2.5 space-y-2.5">
+                  <PopoverContent
+                    align="start"
+                    side="top"
+                    sideOffset={8}
+                    collisionPadding={12}
+                    className="w-72 max-w-[min(18rem,calc(100vw-24px),var(--radix-popover-content-available-width,18rem))] max-h-[min(65vh,var(--radix-popover-content-available-height,65vh))] overflow-y-auto rounded-2xl p-2.5 space-y-2.5"
+                  >
                     {/* Web Search Switch */}
                     <button
                       type="button"
@@ -2353,6 +2500,7 @@ export function AskPane({
                 </Popover>
 
                 <Popover open={guideOpen} onOpenChange={setGuideOpen}>
+                  <PopoverAnchor virtualRef={composerBoxRef} />
                   <PopoverTrigger asChild>
                     <button
                       type="button"
@@ -2374,13 +2522,24 @@ export function AskPane({
                     align="start"
                     side="top"
                     sideOffset={8}
+                    collisionPadding={12}
+                    onCloseAutoFocus={(e) => {
+                      if (focusTextareaAfterGuideCloseRef.current) {
+                        e.preventDefault();
+                        focusTextareaAfterGuideCloseRef.current = false;
+                        textareaRef.current?.focus();
+                      }
+                    }}
                     className={cn(
-                      "max-h-[70vh] overflow-y-auto rounded-2xl p-3",
-                      compactIsland ? "w-80" : "w-96",
+                      "max-h-[min(65vh,var(--radix-popover-content-available-height,65vh))] overflow-y-auto rounded-2xl p-3",
+                      compactIsland
+                        ? "w-80 max-w-[min(20rem,calc(100vw-24px),var(--radix-popover-content-available-width,20rem))]"
+                        : "w-96 max-w-[min(24rem,calc(100vw-24px),var(--radix-popover-content-available-width,24rem))]",
                     )}
                   >
                     <AskDiscoveryGuideContent
                       context={discoveryContext}
+                      hasDraft={Boolean(trimmedDraft)}
                       isRunning={isRunning}
                       isCancelling={runStatus === "cancelling"}
                       onInsertExample={handleInsertPromptExample}
@@ -2391,6 +2550,7 @@ export function AskPane({
 
               <div className="flex items-center gap-1.5">
                 <Popover open={contextOpen} onOpenChange={setContextOpen}>
+                  <PopoverAnchor virtualRef={composerBoxRef} />
                   <PopoverTrigger asChild>
                     <button
                       type="button"
@@ -2434,7 +2594,13 @@ export function AskPane({
                       ) : null}
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent align="end" side="top" sideOffset={8} className="w-76 rounded-2xl p-3 space-y-2.5 text-xs">
+                  <PopoverContent
+                    align="end"
+                    side="top"
+                    sideOffset={8}
+                    collisionPadding={12}
+                    className="w-76 max-w-[min(19rem,calc(100vw-24px),var(--radix-popover-content-available-width,19rem))] max-h-[min(65vh,var(--radix-popover-content-available-height,65vh))] overflow-y-auto rounded-2xl p-3 space-y-2.5 text-xs"
+                  >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-[var(--ink-primary)]">上下文窗口占用</span>
                       <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-muted)] truncate max-w-32" title={contextSummary.modelLabel}>

@@ -12,7 +12,7 @@ from app.services.action_history import ActionConflict, fingerprint
 CONFLICT = "目标或关联已变化，整组未撤销。请核对最新内容。"
 
 
-def public(row):
+def public(row, *, include_targets=False):
     effects = json.loads(row["effects_json"])
     item = dict(id=row["id"], turn_id=row["task_id"], action="agent_changes", title="助手操作",
                 destination="工作区", summary=row["summary"], created_at=row["created_at"],
@@ -24,11 +24,15 @@ def public(row):
               or next((e for e in effects if e.get("source_version_id")), {}))
     for field in ("graph_id", "source_id", "source_version_id"):
         item[field] = anchor.get(field)
+    if include_targets:
+        # A deep link has one destination, but draft checks must cover the batch.
+        for field in ("note_id", "graph_id"):
+            item[field + "s"] = list(dict.fromkeys(e[field] for e in effects if e.get(field)))
     return item
 
 
 def history(conn, thread):
-    return [public(row) for row in conn.execute(
+    return [public(row, include_targets=True) for row in conn.execute(
         "SELECT * FROM agent_action_receipts WHERE thread_id=? ORDER BY created_at DESC,rowid DESC",
         (thread,))]
 

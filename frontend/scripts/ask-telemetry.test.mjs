@@ -1110,10 +1110,20 @@ test("A2: askSessionStore uses UUID request_id as first agent_task_id, blocks se
         assert.ok(pendingSync, "completed turn with real receipts must enqueue receipt sync");
         assert.equal(pendingSync.threadId, session.threadId);
         assert.equal(pendingSync.receipts.length, 2);
-        store.getState().consumePendingReceiptSync(assistantTurn.id);
+        assert.equal(mod.hasActiveAskRun(), true, "don't close before the receipt has been reconciled");
+        const handled = [];
+        const stopWatch = mod.watchAgentReceipts(async (entry) => handled.push(entry.turnId));
+        const stopDuplicate = mod.watchAgentReceipts(async (entry) => handled.push(entry.turnId));
+        await Promise.resolve();
+        await Promise.resolve();
+        stopWatch();
+        stopDuplicate();
+        assert.deepEqual(handled, [assistantTurn.id]);
+        assert.equal(mod.hasActiveAskRun(), false);
         assert.equal(store.getState().pendingReceiptSyncs[assistantTurn.id], undefined);
 
         // 3. Undoing an operation in history updates the turn's receipt state to undone: true.
+        const savedTime = store.getState().sessions[session.threadId].updatedAt;
         store.getState().syncTurnReceiptsFromHistory(session.threadId, [
           { id: "ag_note_1", undone_at: 1735400000000 },
           { id: "ag_board_1", undone_at: null },
@@ -1123,12 +1133,24 @@ test("A2: askSessionStore uses UUID request_id as first agent_task_id, blocks se
           { id: "ag_board_1", summary: "在白板新增 2 张卡片", undone: false },
         ]);
 
+        store.getState().syncTurnReceiptsFromHistory(session.threadId, [{ id: "ag_note_1", undone_at: null }]);
+        assert.equal(store.getState().sessions[session.threadId].turns[1].agentReceipts[0].undone, true);
+        assert.equal(store.getState().sessions[session.threadId].updatedAt, savedTime);
+
         // 4. Editing and resending an earlier turn creates a NEW agent_task_id (= uuids[2]).
         await store.getState().submitQuestion(session.threadId, "改写成对照表", { replaceFromIndex: 0 });
         assert.equal(askCalls.length, 2);
         assert.equal(askCalls[1][6], uuids[2]);
         assert.equal(askCalls[1][10].agentTaskId, uuids[2]);
         assert.notEqual(askCalls[1][10].agentTaskId, uuids[0]);
+        const local = { ...session, updatedAt: "2026-12-30T09:00:00Z", pinned: true, customTitle: "旧名称" };
+        const remote = { ...session, updatedAt: "2026-12-30 10:00:00", draft: "另一窗口的草稿" };
+        const merge = (pending) => mod.mergeHydratedAskSessions({ t: remote }, { t: local }, {}, new Set(pending)).t;
+        assert.equal(merge([]).draft, remote.draft);
+        assert.equal(merge([]).pinned, undefined);
+        assert.equal(merge([]).customTitle, undefined);
+        assert.equal(merge(["t"]).customTitle, local.customTitle);
+        assert.equal(store.getState().createSession(mod.buildAllScope("old-snapshot")).scope.sourceScopeId, null);
       } finally {
         delete globalThis.__a2StoreApi;
         delete globalThis.__a2ReqId;
@@ -1271,7 +1293,10 @@ test("AskPane exposes A2 receipt UI, action history link, in-flight amend contro
   assert.match(askSrc, /资料.*笔记.*专题/);
   assert.match(askSrc, /turn\.agentReceipts/);
   assert.match(askSrc, /查看操作记录/);
-  assert.match(askSrc, /syncAgentReceipts/);
+  const appSrc = fs.readFileSync(path.resolve(frontendRoot, "src/v2/app/V2App.tsx"), "utf8");
+  assert.match(appSrc, /watchAgentReceipts/);
+  assert.match(appSrc, /reconcileAgentReceipts/);
+  assert.doesNotMatch(askSrc, /consumePendingReceiptSync/);
   assert.match(askSrc, /syncTurnReceiptsFromHistory/);
   assert.match(historyDialogSrc, /打开随记/);
 
@@ -2731,4 +2756,60 @@ test("A6-followup: resuming after [user, partial assistant] reuses original user
     },
     { fastPoll: true },
   );
+});
+
+test("关闭窗口先收取输入框草稿，防抖保存失败时必须重试或拒绝关闭", async () => {
+  await withMockBrowserGlobals(async () => {
+    const started = deferred();
+    const pending = deferred();
+    const writes = [];
+    globalThis.__a9Save = async (id, record) => {
+      writes.push(record.scope.draft);
+      if (writes.length === 1) { started.resolve(); return pending.promise; }
+      if (writes.length === 2) throw new Error("retry failed");
+    };
+    try {
+      const mod = await loadTsModule("frontend/src/v2/stores/askSessionStore.ts", {
+        "../../api": "export const api = {workspaceUpsertAskSession: globalThis.__a9Save}; export const createAskRequestId = () => 'id';",
+        "../lib/desktopBridge": "export const desktopBridge = {window: {emitStateSync() {}}};",
+        "../lib/flushRegistry": "export function registerPendingFlush(id, flush, saved) {globalThis.__a9Check = {flush, saved}} export function flushAllPendingWrites() {}",
+        "./uiStore": "export function reportWriteFailure() {}",
+      });
+      const store = mod.useAskSessionStore;
+      const { threadId } = store.getState().createSession(mod.buildAllScope(), "在途");
+      const { flush, saved } = globalThis.__a9Check;
+      await started.promise;
+      const closing = flush();
+      pending.reject(new Error("write failed"));
+      await assert.rejects(closing, /retry failed/);
+      assert.equal(saved(), false);
+      await flush();
+      assert.equal(saved(), true);
+      let dirty = true;
+      const off = mod.registerComposerDraft({ dirty: () => dirty, flush: () => {
+        dirty = false;
+        store.getState().updateSession(threadId, (s) => ({ ...s, draft: "最后一次按键" }));
+      }});
+      assert.equal(saved(), false);
+      await flush();
+      assert.equal(saved(), true);
+      off();
+      assert.deepEqual(writes, ["在途", "在途", "在途", "最后一次按键"]);
+    } finally {
+      delete globalThis.__a9Save;
+      delete globalThis.__a9Check;
+    }
+  });
+});
+
+test("专题伴读只补读未载全的成员，拒绝等长错位或残缺列表", async () => {
+  const { spaceSelection } = await loadTsModule("frontend/src/v2/lib/assistantEntry.ts", {});
+  const all = [{ id: "a" }, { id: "b", archived_at: "2026-12-01" }];
+  const never = () => assert.fail("完整列表不应重复读取");
+  assert.deepEqual(await spaceSelection([], [], never), []);
+  assert.equal(await spaceSelection(["b", "a"], all, never), all);
+  assert.equal(await spaceSelection(["a", "b"], [all[0]], async () => all), all);
+  assert.equal(await spaceSelection(["a", "b"], [], async () => []), null);
+  assert.equal(await spaceSelection(["a", "c"], all, async () => all), null);
+  assert.equal(await spaceSelection(["a", "b"], [], async () => [all[0], all[0]]), null);
 });

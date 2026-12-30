@@ -5,14 +5,14 @@ import json
 from contextlib import closing
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.memory import database
 from app.memory.repos import source_scope_repo as scopes
 from app.services import action_history as legacy, agent_changes, agent_history
 from app.services.action_history import ActionConflict, fingerprint
 from app.services.agent_planning import UpdatePlan, effect_areas
-from app.services.agent_tools import Arguments, CurrentSource, Library, Members, ReadNote, Term, _WORKSPACE
+from app.services.agent_tools import Arguments, CurrentSource, Library, Members, Read, ReadNote, Term, _WORKSPACE
 
 
 _INLINE_NOTE_LIMIT = 600
@@ -27,6 +27,21 @@ class FindNotes(ScopedMembers):
         False,
         description="需要正文传 true，首屏按标题唯一命中且不超过600字则附全文。",
     )
+
+
+class NotePage(Read):
+    note_id: str = Field("", max_length=128)
+    title: str = Field("", max_length=500)
+    space_name: Term = ""
+
+    @model_validator(mode="after")
+    def check_selector(self):
+        if self.note_id:
+            if self.title or self.space_name:
+                raise ValueError("不能混用笔记编号和名称。")
+        elif not self.title or self.start:
+            raise ValueError("请指定唯一标题，续读用 note_id。")
+        return self
 
 
 class Board(CurrentSource):
@@ -48,7 +63,7 @@ class Operations(Arguments):
 WRITE = {"change_workspace", "undo_changes", "organize_current_note"}
 
 GUIDE = """遵循本轮授权，分清目标、排除项、条件边界和所需答复。只核对、草稿或禁止修改均只读。前提逐项有据才执行，否则按备选或停下。已满足就不重复操作。
-按专题全名直接用 space_name 消歧。数量、标题、标签、归属只查列表。按标题查正文用 include_text=true，缺正文才另读。指定卡片用 titles 一次查齐。非资料问题不查原文。区分批注与引文、待审与已核实关系。
+已知标题读正文直接用 read_note(title,space_name)，无需先查专题。模糊查正文用 find_notes(include_text=true)。数量、标题、标签、归属只查列表。指定卡片用 titles 一次查齐。非资料问题不查原文。区分批注与引文、待审与已核实关系。
 计划不授权。用户指定计划与调整时机时分别公示，初始计划可与查阅同轮，调整用 reason 说明依据。写前定位目标，同组变更合并，写工具单独调用。只撤销 list_operations 核实的指定组。
 仅需回执用 finish=true。否则对照 verified 的生效数 changed、未变项序号 unchanged 和返回的终稿核实要求，缺证才重查。冲突停止，未提交勿报成功。只答所问，用名称代替内部编号，不补推未经核实的细节。"""
 
@@ -68,7 +83,7 @@ class Workspace(Library):
             "update_plan": (UpdatePlan, "替换公开计划。简短标题或上版序号(从1起)，前缀 >进行中(限一项) +完成 ~跳过，无前缀待办。如[\">查阅\",\"整理\"]→[\"+1\",\">2\"]。勿含ID或推理。"),
             "read_board": (Board, "读白板。核对指定卡片时用 titles 一次查齐多个已知标题，保留重名。单篇可省版本，多画布选 graph_id。"),
             "change_workspace": (agent_changes.Changes, "提交跨对象或多项变更。instruction 摘录用户原话，changes 是对象数组。禁止猜 ID。"),
-            "list_operations": (Operations, "查看本会话最近的操作组、对象和撤销状态。"),
+            "list_operations": (Operations, "查看本会话操作与撤销状态，取得可用撤销回执。"),
             "undo_changes": (agent_changes.Undo, "撤销已查到的一组操作。instruction 必须引用用户本次撤销指令。"),
         })
         self.tools["find_sources"] = (ScopedMembers, self.tools["find_sources"][1])
@@ -76,6 +91,7 @@ class Workspace(Library):
             FindNotes,
             "按标题查笔记。指定专题仅列其成员，否则按标题查询附所属专题。",
         )
+        self.tools["read_note"] = (NotePage, "按 note_id 或精确 title（可加专题全名 space_name）读正文。续读用 note_id 和 next_start。")
 
     def target_metadata(self, target):
         """Bind an explicit UI attachment at turn start, never prefetch note content."""
@@ -95,7 +111,7 @@ class Workspace(Library):
                 if row:
                     self.notes[key] = {"title": fingerprint(row["title"])}
                     self.tools["organize_current_note"] = (
-                        agent_changes.OrganizeCurrentNote, "仅调整当前笔记的标签或置顶。已绑定对象，无需编号。")
+                        agent_changes.OrganizeCurrentNote, "当前笔记已定位，直接调整标签或置顶，无需先读正文。")
                     return {"note_id": key, "title": row["title"][:160], **self._metadata(row)}
         return {"error": "当前对象已失效，不可代用同名对象。"}
 
@@ -284,7 +300,29 @@ class Workspace(Library):
                     self._observe_spaces(conn, "note", key, item)
         return result
 
+    def _named_note(self, conn, args):
+        # A name lookup must not drift between resolving the title, membership and text.
+        conn.execute("BEGIN")
+        sid = self._resolve_space(conn, args.space_name, "") if args.space_name else ""
+        rows = conn.execute(f"""SELECT n.id FROM standalone_notes n
+            WHERE n.deleted_at IS NULL AND n.title=? AND {self._membership("note", "n.id")}
+            LIMIT 2""", (args.title, sid, sid)).fetchall()
+        if not rows:
+            return {"error": "指定范围未找到完全同名笔记，可用 find_notes 核对标题。"}
+        if len(rows) != 1:
+            return {"error": "存在同名笔记，请核对专题或让用户指定目标。"}
+        key = rows[0][0]
+        page = super()._workspace(conn, "read_note", ReadNote(note_id=key, length=args.length))
+        if sid:
+            # Preserve the filter even when the note has more than 12 memberships.
+            self.members[sid, "note", key] = agent_history.membership(conn, sid, "note", key)
+            self.spaces[sid] = agent_history.space_hash(conn, sid)
+            self.note_scopes.setdefault(key, set()).add(sid)
+        return page
+
     def _workspace(self, conn, name, args):
+        if name == "read_note" and args.title:
+            return self._named_note(conn, args)
         if name == "read_board":
             return self._board(conn, args)
         if name == "find_notes":

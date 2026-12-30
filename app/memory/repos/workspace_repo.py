@@ -1154,7 +1154,24 @@ def list_ask_ui_sessions(*, connection: sqlite3.Connection | None = None) -> lis
                FROM ask_ui_sessions
                ORDER BY updated_at DESC"""
         ).fetchall()
-        return [_ask_session_row_to_dict(row) for row in rows]
+        sessions = [_ask_session_row_to_dict(row) for row in rows]
+        # A second window may undo a receipt after the originating turn was
+        # persisted. Project current state without rewriting another window's chat.
+        pending: dict[tuple[str, str], list[dict]] = {}
+        for session in sessions:
+            for turn in session["messages"] if isinstance(session["messages"], list) else ():
+                receipts = turn.get("agentReceipts") if isinstance(turn, dict) else None
+                for receipt in receipts if isinstance(receipts, list) else ():
+                    if isinstance(receipt, dict) and isinstance(receipt.get("id"), str):
+                        pending.setdefault((session["thread_id"], receipt["id"]), []).append(receipt)
+        if pending:
+            for tid, rid, undone_at in conn.execute(
+                "SELECT r.thread_id, r.id, r.undone_at FROM agent_action_receipts r "
+                "JOIN ask_ui_sessions s ON s.thread_id = r.thread_id"
+            ):
+                for receipt in pending.get((tid, rid), ()):
+                    receipt["undone"] = undone_at is not None
+        return sessions
 
 
 def upsert_ask_ui_session(

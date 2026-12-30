@@ -53,6 +53,13 @@ class ReadWindow:
             # Only infer default -> explicit, never the reverse on multi-board sources.
             yield self.library.read_key(name, dict(args, graph_id=result["graph_id"],
                                                     source_version_id=result["source_version_id"]))
+        elif name == "read_note" and args.get("title"):
+            # A unique scoped name resolves to an ID, never the reverse. Never
+            # cache distinct title lookups under an empty object identity.
+            nid = result["note_id"]
+            yield self.library.read_key(name, {"note_id": nid, "length": args["length"]})
+            if result["next_start"] is None:
+                yield (name, nid, 0)
         elif name in ("read_source", "read_note") and result.get("next_start") is None:
             # A terminal read is identical for every limit covering its whole tail.
             yield (name, args.get("note_id") or args.get("source_version_id"), args["start"])
@@ -98,12 +105,27 @@ class ReadWindow:
         hit = self.results.get(key)
         if not hit and key[0] in ("read_note", "read_source"):
             args = json.loads(key[1])
+            if args.get("title"):
+                return False
             hit = self.results.get((key[0], args.get("note_id") or args.get("source_version_id"), args["start"]))
             if hit and args["length"] < hit[2]:
                 return False
             if not hit and key[0] == "read_note" and not args["start"]:
-                page = self.inline_notes.get(args["note_id"])
-                if page and args["length"] >= page["total"]:
+                inline = self.inline_notes.get(args["note_id"])
+                if inline and args["length"] >= inline[0]["total"]:
+                    page, original = inline
+                    # Keep the list, metadata and cursor. Put the full text only
+                    # in the newer exchange which survives context eviction.
+                    previous, index, _ = original
+                    old = previous[index]
+                    lookup = json.loads(old.content)
+                    lookup["items"][0].pop("text", None)
+                    lookup["items"][0]["text_repeated_later"] = True
+                    # Do not serve a compacted history message as a fresh full
+                    # lookup, including equivalent space-name/ID cache keys.
+                    self.results = {k: v for k, v in self.results.items() if v is not original}
+                    previous[index] = ToolMessage(content=json.dumps(lookup, ensure_ascii=False, separators=(",", ":")),
+                                                  tool_call_id=old.tool_call_id)
                     self.remember(key, exchange, page)
                     exchange.append(ToolMessage(content=json.dumps(page, ensure_ascii=False, separators=(",", ":")),
                                                 tool_call_id=call_id))
@@ -132,4 +154,4 @@ class ReadWindow:
                 required = {"note_id", "title", "text", "total", "updated_at", "next_start",
                             "source_id", "source_version_ids", "spaces"}
                 if required <= item.keys() and item["next_start"] is None and len(item["text"]) == item["total"]:
-                    self.inline_notes[item["note_id"]] = dict(item, start=0)
+                    self.inline_notes[item["note_id"]] = (dict(item, start=0), hit)

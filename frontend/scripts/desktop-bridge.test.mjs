@@ -654,11 +654,11 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
     assert.ok(merged["t-pending-sync"], "unsynced new local session is preserved");
 
     const hydratorMod = await loadTsModule("frontend/src/v2/lib/workspaceHydrator.ts", {
-      "../../api": "export const api = { workspaceSnapshot: async () => globalThis.__workspaceSnap };",
+      "../../api": "export const api = { actionHistory: async () => [{ id: 'ag_1', undone_at: 1 }], workspaceSnapshot: async () => globalThis.__workspaceSnap };",
       "./desktopBridge": "export const desktopBridge = { window: { emitStateSync: (domain, entityId) => { globalThis.__localUndo = { domain, entityId }; }, onStateSync: (cb) => { globalThis.__sendWorkspaceSync = cb; return () => {}; } } };",
       "../stores/annotationStore": "export const useAnnotationStore = { getState: () => ({ hydrateAllFromServer: async () => {} }) };",
       "../stores/askSessionStore":
-        "export const readAgentTarget = (x) => x; export const normalizeReasoningEffort = (x) => x; export const sanitizeAskTurns = (x) => x || []; export const sessionDisplayTitle = () => ''; export const useAskSessionStore = { getState: () => ({ sessions: {}, hydrateFromWorkspace: () => {} }) };",
+        "export const readAgentTarget = (x) => x; export const normalizeReasoningEffort = (x) => x; export const sanitizeAskTurns = (x) => x || []; export const sessionDisplayTitle = () => ''; export const useAskSessionStore = { getState: () => ({ sessions: globalThis.__a9Sessions || {}, syncTurnReceiptsFromHistory(id, rows) { globalThis.__a9Undo = [id, rows] }, hydrateFromWorkspace: () => {} }) };",
       "../stores/boardStore":
         "export const normalizeBoardOverlay = (x) => x; export const useBoardStore = { getState: () => ({ byGraph: {}, hydrateFromWorkspace: () => {} }) };",
       "../stores/islandStore":
@@ -691,6 +691,10 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
     window.localStorage.setItem("nexus-v2-migrated-v1", "1");
     try {
       assert.equal(await hydratorMod.initWorkspaceHydration(), populatedSnap);
+      globalThis.__a9Sessions = { t: { turns: [{ agentReceipts: [{ id: "ag_1" }] }] } };
+      globalThis.__sendWorkspaceSync({ domain: "actions", entityId: "t" });
+      await Promise.resolve();
+      assert.deepEqual(globalThis.__a9Undo, ["t", [{ id: "ag_1", undone_at: 1 }]]);
       const first = hydratorMod.watchActionUndos();
       const second = hydratorMod.watchActionUndos();
       globalThis.__sendWorkspaceSync({ domain: "notes", entityId: "action:receipt-1" });
@@ -710,6 +714,8 @@ test("Audit #8: cross-window deletions do not resurrect in askSessionStore, work
       delete globalThis.__localUndo;
       delete globalThis.__sendWorkspaceSync;
       delete globalThis.__workspaceSnap;
+      delete globalThis.__a9Sessions;
+      delete globalThis.__a9Undo;
     }
     assert.equal(hydratorMod.isServerWorkspaceEmpty(emptySnap), true);
     assert.equal(hydratorMod.isServerWorkspaceEmpty(populatedSnap), false);
@@ -1301,5 +1307,228 @@ test("Slice B: zero silent write swallows, debounced error toast with retry, and
     assert.equal(toasts[0].action?.label, "重试");
     await toasts[0].action?.onClick();
     assert.equal(retried, true);
+  });
+});
+
+test("A9-G2b: confirmed PATCH 404 on a remotely deleted/undone note forks a conflict copy and unblocks close", async () => {
+  await withMockBrowserGlobals(async ({ storage }) => {
+    let flushCheck = null;
+    let lastFailure = null;
+    const toasts = [];
+    const syncEvents = [];
+    const createdPayloads = [];
+    let getMode = "404";
+    let createMode = "ok";
+    let updateMode = "404";
+    let getCalls = 0;
+
+    globalThis.__a9g2bNotesMock = {
+      registerFlush: (_id, _fn, check) => { flushCheck = check; },
+      pushToast: (item) => toasts.push(item),
+      reportWriteFailure: (info) => { lastFailure = info; },
+      emitStateSync: (domain, entityId) => syncEvents.push([domain, entityId]),
+      workspaceGetNote: async (id) => {
+        getCalls += 1;
+        if (getMode === "404") throw { status: 404, message: "独立笔记不存在" };
+        if (getMode === "500") throw { status: 500, message: "server error" };
+        return {
+          id,
+          title: "远端正文",
+          content: "winning",
+          color: "amber",
+          tags: ["远程"],
+          pinned: false,
+          source_id: "src-1",
+          created_at: "2026-12-30 01:00:00",
+          updated_at: "2026-12-30 01:05:00",
+        };
+      },
+      workspaceUpdateNote: async () => {
+        if (updateMode === "404") throw { status: 404, message: "独立笔记不存在" };
+        if (updateMode === "409") throw { status: 409, message: "正文冲突" };
+        return {};
+      },
+      workspaceCreateNote: async (payload) => {
+        if (createMode === "fail") throw new Error("disk full");
+        createdPayloads.push(payload);
+        return {
+          ...payload,
+          created_at: "2026-12-30 02:00:00",
+          updated_at: "2026-12-30 02:00:00",
+        };
+      },
+    };
+
+    try {
+      const notesMod = await loadTsModule("frontend/src/v2/stores/notesExtensionStore.ts", {
+        "../../api": `
+          export class ApiHttpError extends Error {
+            constructor(message, status) { super(message); this.status = status; }
+          }
+          const wrap = (fn) => (...args) => fn(...args).catch((e) => {
+            if (e && typeof e.status === "number") throw new ApiHttpError(e.message, e.status);
+            throw e;
+          });
+          export const api = {
+            workspaceGetNote: wrap((...args) => globalThis.__a9g2bNotesMock.workspaceGetNote(...args)),
+            workspaceUpdateNote: wrap((...args) => globalThis.__a9g2bNotesMock.workspaceUpdateNote(...args)),
+            workspaceCreateNote: wrap((...args) => globalThis.__a9g2bNotesMock.workspaceCreateNote(...args)),
+            workspaceDeleteNote: async () => ({ deleted: true }),
+            workspaceCreateNoteLink: async () => ({ id: "srv-link-1" }),
+            workspaceDeleteNoteLink: async () => ({ deleted: true }),
+          };
+        `,
+        "../lib/desktopBridge":
+          "export const desktopBridge = { window: { emitStateSync: (...args) => globalThis.__a9g2bNotesMock.emitStateSync(...args) } };",
+        "../lib/flushRegistry":
+          "export const registerPendingFlush = (...args) => globalThis.__a9g2bNotesMock.registerFlush(...args);",
+        "./annotationStore": "export const registerAnnotationIdReconciler = () => {};",
+        "./uiStore": `
+          export const useUiStore = { getState: () => ({ pushToast: (t) => globalThis.__a9g2bNotesMock.pushToast(t) }) };
+          export const reportWriteFailure = (info) => globalThis.__a9g2bNotesMock.reportWriteFailure(info);
+        `,
+      });
+
+      const store = notesMod.useNotesExtensionStore;
+      const persisted = {
+        id: "note_persisted_1",
+        title: "研读随记",
+        content: "旧正文",
+        color: "sky",
+        tags: ["主题A"],
+        pinned: true,
+        source_id: "src-1",
+        created_at: "2026-12-30 01:00:00",
+        updated_at: "2026-12-30 01:00:00",
+      };
+
+      // 1. Confirmed PATCH 404 + GET 404: forks a new-ID conflict copy, removes dead original, unblocks close.
+      store.getState().acceptStandaloneNote(persisted);
+      store.setState({
+        links: [{ id: "link-1", fromId: persisted.id, toId: "note-other", kind: "supports", createdAt: "" }],
+      });
+      store.getState().setStandaloneNoteDirty(persisted.id, true);
+      assert.equal(flushCheck(), false);
+      assert.equal(
+        await store.getState().updateStandaloneNote(persisted.id, { body: "另一窗删除前的新增改稿" }),
+        true,
+      );
+      assert.equal(createdPayloads.length, 1);
+      assert.notEqual(createdPayloads[0].id, persisted.id, "must never resurrect deleted note with original id");
+      assert.equal(createdPayloads[0].title, "研读随记（冲突副本）");
+      assert.equal(createdPayloads[0].content, "另一窗删除前的新增改稿");
+      assert.deepEqual(createdPayloads[0].tags, ["主题A"]);
+      assert.equal(createdPayloads[0].source_id, "src-1");
+      assert.equal(store.getState().standaloneNotes.some((n) => n.id === persisted.id), false);
+      assert.equal(store.getState().standaloneNotes.some((n) => n.id === createdPayloads[0].id), true);
+      assert.equal(store.getState().links.length, 0);
+      assert.equal(notesMod.hasPendingNoteEdit(persisted.id), false);
+      assert.equal(flushCheck(), true, "close flush guard must unblock once conflict copy is persisted");
+      assert.equal(toasts.at(-1)?.title, "原笔记已在其他窗口删除或撤销");
+      assert.deepEqual(syncEvents.at(-1), ["notes", createdPayloads[0].id]);
+      assert.equal(
+        JSON.parse(storage.getItem("nexus-v2-note-extensions")).standaloneNotes.some((n) => n.id === persisted.id),
+        false,
+      );
+
+      // 2. Copy persistence failure: retains local draft, blocks close, surfaces retry, and recovers on retry.
+      const persisted2 = { ...persisted, id: "note_persisted_2", title: "副本失败用例" };
+      store.getState().acceptStandaloneNote(persisted2);
+      store.getState().setStandaloneNoteDirty(persisted2.id, true);
+      createMode = "fail";
+      lastFailure = null;
+      assert.equal(
+        await store.getState().updateStandaloneNote(persisted2.id, { body: "必须保留的本地草稿" }),
+        false,
+      );
+      assert.equal(lastFailure?.title, "冲突副本保存失败，本地修改已保留");
+      assert.equal(
+        store.getState().standaloneNotes.find((n) => n.id === persisted2.id)?.body,
+        "必须保留的本地草稿",
+        "failed copy must never drop local draft",
+      );
+      assert.equal(flushCheck(), false, "failed conflict copy must keep blocking window close");
+
+      createMode = "ok";
+      lastFailure.onRetry();
+      await store.getState().flushPendingSync();
+      assert.equal(createdPayloads.length, 2);
+      assert.notEqual(createdPayloads[1].id, persisted2.id);
+      assert.equal(createdPayloads[1].content, "必须保留的本地草稿");
+      assert.equal(store.getState().standaloneNotes.some((n) => n.id === persisted2.id), false);
+      assert.equal(flushCheck(), true, "retrying conflict copy must unblock window close");
+
+      // 3. Unconfirmed 404 (GET returns 200 restored note or 500 error): fails closed without forking or deleting.
+      for (const mode of ["200", "500"]) {
+        const persistedGuard = { ...persisted, id: `note_guard_${mode}`, title: `守卫_${mode}` };
+        store.getState().acceptStandaloneNote(persistedGuard);
+        getMode = mode;
+        const countBefore = createdPayloads.length;
+        assert.equal(
+          await store.getState().updateStandaloneNote(persistedGuard.id, { body: "暂不建副本" }),
+          false,
+        );
+        assert.equal(createdPayloads.length, countBefore, `GET ${mode} must not fork a deleted-note copy`);
+        assert.equal(
+          store.getState().standaloneNotes.find((n) => n.id === persistedGuard.id)?.body,
+          "暂不建副本",
+        );
+        assert.equal(flushCheck(), false);
+        // Clean up via confirmed 404 so subsequent assertions start clean.
+        getMode = "404";
+        assert.equal(
+          await store.getState().updateStandaloneNote(persistedGuard.id, { body: "暂不建副本" }),
+          true,
+        );
+        assert.equal(flushCheck(), true);
+      }
+
+      // 4. Metadata-only 404 while editor holds unsent text keeps local note until text flushes.
+      const persistedMeta = { ...persisted, id: "note_meta_dirty", title: "元信息并发" };
+      store.getState().acceptStandaloneNote(persistedMeta);
+      store.getState().setStandaloneNoteDirty(persistedMeta.id, true);
+      assert.equal(await store.getState().updateStandaloneNote(persistedMeta.id, { color: "rose" }), true);
+      assert.equal(
+        store.getState().standaloneNotes.some((n) => n.id === persistedMeta.id),
+        true,
+        "must not drop local note while editor still holds unsent text",
+      );
+      assert.equal(flushCheck(), false, "unsent editor text must still block close");
+      assert.equal(
+        await store.getState().updateStandaloneNote(persistedMeta.id, { body: "编辑器最终正文" }),
+        true,
+      );
+      assert.equal(createdPayloads.at(-1)?.content, "编辑器最终正文");
+      assert.equal(createdPayloads.at(-1)?.color, "rose");
+      assert.equal(store.getState().standaloneNotes.some((n) => n.id === persistedMeta.id), false);
+      assert.equal(flushCheck(), true);
+
+      // 5. Initial create retry (unpersistedCreateIds) still recovers with original ID and skips GET check.
+      createMode = "fail";
+      const localNew = store.getState().addStandaloneNote({ title: "离线新建", body: "初稿" });
+      await store.getState().flushPendingSync();
+      assert.equal(flushCheck(), false);
+      createMode = "ok";
+      const getCallsBeforeInitial = getCalls;
+      assert.equal(await store.getState().updateStandaloneNote(localNew.id, { body: "补写内容" }), true);
+      assert.equal(getCalls, getCallsBeforeInitial, "unpersisted create recovery must not probe GET");
+      assert.equal(createdPayloads.at(-1)?.id, localNew.id, "unpersisted create retry must preserve original id");
+      assert.equal(flushCheck(), true);
+
+      // 6. Same-field 409 conflict remains intact (keeps original with server winner + saves conflict copy).
+      const conflictNote = { ...persisted, id: "note_409", title: "同字段冲突" };
+      store.getState().acceptStandaloneNote(conflictNote);
+      updateMode = "409";
+      getMode = "200";
+      const copiesBefore409 = createdPayloads.length;
+      assert.equal(await store.getState().updateStandaloneNote(conflictNote.id, { body: "我的改稿" }), true);
+      assert.equal(createdPayloads.length, copiesBefore409 + 1);
+      assert.notEqual(createdPayloads.at(-1)?.id, conflictNote.id);
+      assert.equal(createdPayloads.at(-1)?.content, "我的改稿");
+      assert.equal(store.getState().standaloneNotes.find((n) => n.id === conflictNote.id)?.body, "winning");
+      assert.equal(flushCheck(), true);
+    } finally {
+      delete globalThis.__a9g2bNotesMock;
+    }
   });
 });

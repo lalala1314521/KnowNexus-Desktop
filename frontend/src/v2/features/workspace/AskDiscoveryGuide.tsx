@@ -12,7 +12,114 @@ export type AskDiscoveryContext = {
   scopeReadable: boolean;
   focusActive: boolean;
   focusLabel?: string | null;
+  focusOutsideScope?: boolean;
 };
+
+export type AskScopeLike = {
+  kind: AskDiscoveryScopeKind;
+  label: string;
+  sourceIds: string[];
+  sourceVersionIds: string[];
+  sourceScopeId: string | null;
+  target?: import("../../../types").AgentTarget;
+};
+
+export type AskScopeSwitchOutcome =
+  | { kind: "noop" }
+  | { kind: "update"; scope: AskScopeLike }
+  | { kind: "new_session"; scope: AskScopeLike };
+
+const TARGET_KIND_LABEL: Record<NonNullable<AskDiscoveryContext["targetKind"]>, string> = {
+  note: "笔记",
+  board: "白板",
+  annotation: "批注",
+  concept: "概念",
+  space: "专题",
+};
+
+export function formatFocusQuotePreview(quote?: string | null, maxChars = 44): string {
+  const clean = (quote ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const chars = Array.from(clean);
+  if (chars.length <= maxChars) return clean;
+  return `${chars.slice(0, Math.max(1, maxChars)).join("")}…`;
+}
+
+export function isSameAskScopeSelection(
+  current: Pick<AskScopeLike, "kind" | "sourceIds">,
+  draftSourceIds: readonly string[],
+): boolean {
+  if (draftSourceIds.length === 0) {
+    return current.kind === "all";
+  }
+  return (
+    current.kind !== "all" &&
+    draftSourceIds.length === current.sourceIds.length &&
+    draftSourceIds.every((id) => current.sourceIds.includes(id))
+  );
+}
+
+export function resolveAppliedAskScope(
+  current: AskScopeLike,
+  candidate: AskScopeLike,
+  turnCount: number,
+  options?: { explicitAllButton?: boolean },
+): AskScopeSwitchOutcome {
+  if (candidate.kind === "all" && current.kind === "all") {
+    if (!current.target || !options?.explicitAllButton) {
+      return { kind: "noop" };
+    }
+    if (current.target.kind === "note" || current.target.kind === "concept") {
+      return { kind: "noop" };
+    }
+  } else if (
+    candidate.kind !== "all" &&
+    current.kind !== "all" &&
+    candidate.sourceIds.length === current.sourceIds.length &&
+    candidate.sourceIds.every((id) => current.sourceIds.includes(id))
+  ) {
+    return { kind: "noop" };
+  }
+
+  if (turnCount === 0) {
+    const target = current.target;
+    if (target?.kind === "note" || target?.kind === "concept") {
+      const objectLabel = current.label.split(" ｜ ")[0];
+      return {
+        kind: "update",
+        scope: { ...candidate, target, label: `${objectLabel} ｜ ${candidate.label}` },
+      };
+    }
+    return { kind: "update", scope: candidate };
+  }
+  return { kind: "new_session", scope: candidate };
+}
+
+export function getScopeSwitchNotice(options: {
+  turnCount: number;
+  hasDraft: boolean;
+  targetKind?: AskDiscoveryContext["targetKind"];
+  scopeLabel: string;
+  focusActive: boolean;
+}): string | null {
+  if (options.turnCount > 0) {
+    return options.hasDraft
+      ? "当前已有对话，变更范围将开启新会话；输入框中的草稿仍保留在原会话中。"
+      : "当前已有对话，变更范围将开启新会话。";
+  }
+  if (options.targetKind) {
+    const obj = options.scopeLabel.split(" ｜ ")[0] || TARGET_KIND_LABEL[options.targetKind];
+    const keepTarget = options.targetKind === "note" || options.targetKind === "concept";
+    const focusNote = options.focusActive ? "，并关闭当前聚焦选区" : "";
+    return keepTarget
+      ? `当前已绑定「${obj}」；切换资料范围仍保留该对象绑定${focusNote}。`
+      : `当前已绑定「${obj}」；变更资料范围将解除该对象绑定${focusNote}。`;
+  }
+  if (options.focusActive) {
+    return "变更资料范围将同时关闭当前聚焦选区。";
+  }
+  return null;
+}
 
 export type AskPromptExample = {
   id: string;
@@ -66,26 +173,41 @@ export function buildAskComposerPlaceholder(options: {
   runStatus: AskDiscoveryRunStatus;
   amendmentCountReached: boolean;
   maxAmendments: number;
+  targetKind?: AskDiscoveryContext["targetKind"];
   scopeKind: AskDiscoveryScopeKind;
   scopeLabel: string;
   scopeReadable: boolean;
   focusActive: boolean;
   focusLabel?: string | null;
+  focusOutsideScope?: boolean;
 }): string {
   if (options.runStatus === "cancelling") {
     return "正在停止当前回答…";
   }
   if (options.runStatus === "running") {
+    if (options.focusActive) {
+      return "回答进行中：暂存划词留给下一轮；如需调整当前任务请点「调整」或先清除暂存";
+    }
     return options.amendmentCountReached
       ? `本轮调整已达上限（${options.maxAmendments} 条），可先停止或待完成后继续提问`
       : "补充要求或调整方向…（Enter 立即调整，Shift+Enter 换行）";
   }
   if (options.focusActive) {
     const target = options.focusLabel?.trim() || "当前选区";
-    return `聚焦「${target}」提问（只读模式，不查阅其他资料也不执行写入）…（Enter 发送，Shift+Enter 换行）`;
+    const detail = options.focusOutsideScope
+      ? "跨范围独立只读，不改变会话范围也不执行写入"
+      : options.targetKind
+        ? "只读模式，暂停当前对象绑定，不查阅其他资料也不执行写入"
+        : "只读模式，不查阅其他资料也不执行写入";
+    return `聚焦「${target}」提问（${detail}）…（Enter 发送，Shift+Enter 换行）`;
   }
   if (!options.scopeReadable) {
     return `「${options.scopeLabel}」暂无可读版本，当前仅可只读交流…（Enter 发送，Shift+Enter 换行）`;
+  }
+  if (options.targetKind) {
+    return options.scopeKind === "all"
+      ? `围绕「${options.scopeLabel}」提问或整理（全库资料、笔记与专题可用）…（Enter 发送，Shift+Enter 换行）`
+      : `围绕「${options.scopeLabel}」提问或整理，也可查阅笔记、专题与范围内白板…（Enter 发送，Shift+Enter 换行）`;
   }
   if (options.scopeKind === "all") {
     return "直接提问、按需查阅资料/笔记/专题，或说明要求自主整理并附回执…（Enter 发送，Shift+Enter 换行）";
@@ -94,15 +216,26 @@ export function buildAskComposerPlaceholder(options: {
 }
 
 export function getAskBoundaryItems(ctx: AskDiscoveryContext): readonly AskBoundaryItem[] {
-  const scopeSummary =
-    ctx.scopeKind === "all"
-      ? "当前为「全部资料」，可查阅全库资料原文、笔记、专题与关联白板。"
-      : !ctx.scopeReadable
-        ? `「${ctx.scopeLabel}」暂无可读版本，当前仅可只读对话，无法查阅正文或写入工作区；切换含可读版本的资料或切至「全部资料」即可启用整理。`
+  const targetName = ctx.targetKind ? TARGET_KIND_LABEL[ctx.targetKind] : null;
+  const scopeSummary = !ctx.scopeReadable
+    ? `「${ctx.scopeLabel}」暂无可读版本，当前仅可只读对话，无法查阅正文或写入工作区；切换含可读版本的资料或切至「全部资料」即可启用整理。`
+    : targetName
+      ? ctx.scopeKind === "all"
+        ? `已定位当前${targetName}「${ctx.scopeLabel}」（仅用于指代，不自动授权写入）；当前资料范围为「全部资料」，可按需查阅全库资料原文、笔记、专题与关联白板。`
+        : `已定位当前${targetName}「${ctx.scopeLabel}」（仅用于指代，不自动授权写入）；所选资料仅限定可查阅的原文与关联白板，查阅、新建或整理笔记和专题无需切至「全部资料」。`
+      : ctx.scopeKind === "all"
+        ? "当前为「全部资料」，可查阅全库资料原文、笔记、专题与关联白板。"
         : `「${ctx.scopeLabel}」仅限定可查阅的资料原文与关联白板；查阅、新建或整理笔记和专题无需切至「全部资料」。`;
 
+  const focusExtras: string[] = [];
+  if (ctx.focusOutsideScope) {
+    focusExtras.push("该选区位于当前会话范围之外，将独立只读解读且不改变会话范围");
+  }
+  if (targetName) {
+    focusExtras.push(`聚焦期间暂停当前${targetName}对象绑定`);
+  }
   const focusSummary = ctx.focusActive
-    ? `已开启聚焦${ctx.focusLabel ? `（${ctx.focusLabel}）` : ""}，处于只读模式：仅围绕当前选区解读，不查阅其他资料，也不执行笔记、专题或白板写入；如需整理写入请先关闭聚焦。`
+    ? `已开启聚焦${ctx.focusLabel ? `（${ctx.focusLabel}）` : ""}，处于只读模式：仅围绕当前选区解读，不查阅其他资料，也不执行笔记、专题或白板写入${focusExtras.length > 0 ? `；${focusExtras.join("；")}` : ""}；如需整理写入请先关闭聚焦。`
     : "开启「聚焦划词 / 聚焦当前章节」或从阅读器划词问 AI 时仅只读解读选区，不查阅其他资料，也不执行写入。";
 
   return [
@@ -202,12 +335,22 @@ export function getAskPromptExamples(ctx: AskDiscoveryContext): readonly AskProm
   }
 
   if (ctx.targetKind) {
+    const spaceExamples: [string, string] =
+      ctx.scopeKind === "all"
+        ? [
+            "列出当前专题中的笔记，按主题分组（当前为全库可查，也可按需查找相关资料）。",
+            "在当前专题新建一篇复习提纲，结合当前专题笔记列出三个待核对问题。",
+          ]
+        : [
+            "列出当前专题中的笔记和选中的资料，按主题分组。",
+            "在当前专题新建一篇复习提纲，依据选中的资料列出三个问题。",
+          ];
     const [inspect, change] = {
       note: ["读这篇笔记，找出还没有解决的问题。", "给这篇笔记加上「待复习」标签并置顶，保留其他标签和正文。"],
       board: ["按标题列出这块白板上内容重复的卡片，先不修改。", "根据原文，在这块白板新增一张「适用条件」卡片。如果已有同名卡片，先告诉我。"],
       annotation: ["把我的评论和划线原文分开列出，并标注出处。", "把这条批注整理成一篇独立笔记，区分摘录和我的评论，关联原文版本。"],
       concept: ["核对此概念的关系方向和原文，区分已确认与待审核的关系。", "把这个概念有原文支持的关系整理成一篇笔记，关联资料。缺少证据就先不创建。"],
-      space: ["列出当前专题中的笔记和选中的资料，按主题分组。", "在当前专题新建一篇复习提纲，依据选中的资料列出三个问题。"],
+      space: spaceExamples,
     }[ctx.targetKind];
     return [
       { id: "inspect", tag: "查阅", mode: "readonly", prompt: inspect },
@@ -272,7 +415,11 @@ function getStatusBadgeMeta(ctx: AskDiscoveryContext): {
 } {
   if (ctx.focusActive) {
     return {
-      label: "聚焦选区 · 只读",
+      label: ctx.focusOutsideScope
+        ? "跨范围聚焦 · 只读"
+        : ctx.targetKind
+          ? "聚焦选区 · 只读（暂停对象绑定）"
+          : "聚焦选区 · 只读",
       className: "bg-[var(--warn-soft)] text-[var(--warn)]",
     };
   }
@@ -280,6 +427,16 @@ function getStatusBadgeMeta(ctx: AskDiscoveryContext): {
     return {
       label: "暂无可读版本 · 只读",
       className: "bg-[var(--warn-soft)] text-[var(--warn)]",
+    };
+  }
+  if (ctx.targetKind) {
+    const kindName = TARGET_KIND_LABEL[ctx.targetKind];
+    return {
+      label:
+        ctx.scopeKind === "all"
+          ? `已绑定${kindName} · 全库可查`
+          : `已绑定${kindName} · 范围限定原文`,
+      className: "bg-[var(--accent-soft)] text-[var(--accent)]",
     };
   }
   if (ctx.scopeKind === "all") {
@@ -298,6 +455,7 @@ export type AskDiscoveryEmptySectionProps = {
   context: AskDiscoveryContext;
   compactIsland: boolean;
   hasBriefing: boolean;
+  hasDraft?: boolean;
   isRunning: boolean;
   isCancelling: boolean;
   onInsertExample: (prompt: string) => void;
@@ -308,6 +466,7 @@ export function AskDiscoveryEmptySection({
   context,
   compactIsland,
   hasBriefing,
+  hasDraft = false,
   isRunning,
   isCancelling,
   onInsertExample,
@@ -328,6 +487,54 @@ export function AskDiscoveryEmptySection({
       : context.scopeKind === "all"
         ? "按需查阅资料、笔记与专题，或直接发指令整理"
         : `基于「${context.scopeLabel}」伴读，笔记与专题同样可用`;
+
+  const detailsSummaryLabel = context.focusActive
+    ? "聚焦选区只读"
+    : !context.scopeReadable
+      ? "暂无可读版本只读"
+      : context.targetKind
+        ? `${TARGET_KIND_LABEL[context.targetKind]}对象 · ${context.scopeKind === "all" ? "全库可查" : "所选资料"}`
+        : context.scopeKind === "all"
+          ? "全部资料"
+          : "所选资料";
+
+  const exampleButtons = (
+    <div className="grid grid-cols-1 gap-1.5">
+      {examples.map((example) => (
+        <button
+          key={example.id}
+          type="button"
+          disabled={isCancelling}
+          data-testid={`ask-example-${example.id}`}
+          data-example-mode={example.mode}
+          onClick={() => onInsertExample(example.prompt)}
+          className="v2-pressable w-full text-left rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)]/75 hover:bg-[var(--bg-hover)] disabled:opacity-50 px-3 py-2 transition-colors space-y-1"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-primary)]">
+              <span
+                className={cn(
+                  "px-1.5 py-0.5 rounded text-[10px] font-medium",
+                  example.mode === "autonomous"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "bg-[var(--bg-surface)] text-[var(--ink-secondary)]",
+                )}
+              >
+                {example.tag}
+              </span>
+              <span className="text-[10px] text-[var(--ink-muted)]">
+                {example.mode === "autonomous" ? "自主执行 · 附回执" : "只读查证 / 草稿"}
+              </span>
+            </span>
+            <span className="text-[10px] text-[var(--accent)] shrink-0">
+              {hasDraft ? "追加到草稿" : "填入编辑"}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{example.prompt}</p>
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <div
@@ -381,14 +588,17 @@ export function AskDiscoveryEmptySection({
           >
             <Crosshair className="h-3.5 w-3.5 text-[var(--warn)] shrink-0 mt-0.5" />
             <span className="leading-relaxed">
-              聚焦选区仅用于只读解读，不查阅其他资料，也不执行笔记、专题或白板写入；需要自主整理时请先关闭下方「聚焦」开关。
+              聚焦选区仅用于只读解读，不查阅其他资料，也不执行笔记、专题或白板写入
+              {context.focusOutsideScope ? "（该选区独立于当前会话范围）" : ""}
+              {context.targetKind ? `（聚焦期间暂停当前${TARGET_KIND_LABEL[context.targetKind]}对象绑定）` : ""}
+              ；需要自主整理时请先关闭下方「聚焦」开关。
             </span>
           </div>
         ) : null}
 
         <details>
           <summary className="cursor-pointer text-xs text-[var(--ink-secondary)]">
-            {context.scopeKind === "all" ? "全部资料" : "所选资料"} · 查阅范围、保存与撤销
+            {detailsSummaryLabel} · 查阅范围、保存与撤销
           </summary>
         <dl
           data-testid="ask-discovery-boundaries"
@@ -432,56 +642,43 @@ export function AskDiscoveryEmptySection({
         </details>
       </div>
 
-      <div data-testid="ask-discovery-examples" className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-1.5 px-1">
-          <span className="text-xs font-medium text-[var(--ink-primary)]">自然语言示例</span>
-          <span className="text-[11px] text-[var(--ink-muted)]">
-            {isRunning
-              ? "回答进行中：点击仅填入输入框草稿，不会自动发送"
-              : "点击仅填入输入框（保留已有输入），可编辑后再发送"}
-          </span>
+      {hasDraft ? (
+        <details
+          data-testid="ask-discovery-examples-collapsed"
+          className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)]/55 px-3 py-2"
+        >
+          <summary className="cursor-pointer flex flex-wrap items-center justify-between gap-1.5 text-xs text-[var(--ink-secondary)]">
+            <span className="font-medium text-[var(--ink-primary)]">
+              参考表达（输入框已有草稿，可随时展开）
+            </span>
+            <span className="text-[11px] text-[var(--ink-muted)]">
+              点击仅追加到草稿末尾 · 不覆盖也不自动发送
+            </span>
+          </summary>
+          <div data-testid="ask-discovery-examples" className="mt-2">
+            {exampleButtons}
+          </div>
+        </details>
+      ) : (
+        <div data-testid="ask-discovery-examples" className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 px-1">
+            <span className="text-xs font-medium text-[var(--ink-primary)]">自然语言示例</span>
+            <span className="text-[11px] text-[var(--ink-muted)]">
+              {isRunning
+                ? "回答进行中：点击仅填入输入框草稿，不会自动发送"
+                : "点击仅填入输入框（保留已有输入），可编辑后再发送"}
+            </span>
+          </div>
+          {exampleButtons}
         </div>
-
-        <div className="grid grid-cols-1 gap-1.5">
-          {examples.map((example) => (
-            <button
-              key={example.id}
-              type="button"
-              disabled={isCancelling}
-              data-testid={`ask-example-${example.id}`}
-              data-example-mode={example.mode}
-              onClick={() => onInsertExample(example.prompt)}
-              className="v2-pressable w-full text-left rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)]/75 hover:bg-[var(--bg-hover)] disabled:opacity-50 px-3 py-2 transition-colors space-y-1"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-primary)]">
-                  <span
-                    className={cn(
-                      "px-1.5 py-0.5 rounded text-[10px] font-medium",
-                      example.mode === "autonomous"
-                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "bg-[var(--bg-surface)] text-[var(--ink-secondary)]",
-                    )}
-                  >
-                    {example.tag}
-                  </span>
-                  <span className="text-[10px] text-[var(--ink-muted)]">
-                    {example.mode === "autonomous" ? "自主执行 · 附回执" : "只读查证 / 草稿"}
-                  </span>
-                </span>
-                <span className="text-[10px] text-[var(--accent)] shrink-0">填入编辑</span>
-              </div>
-              <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{example.prompt}</p>
-            </button>
-          ))}
-        </div>
-      </div>
+      )}
     </div>
   );
 }
 
 export type AskDiscoveryGuideContentProps = {
   context: AskDiscoveryContext;
+  hasDraft?: boolean;
   isRunning: boolean;
   isCancelling: boolean;
   onInsertExample: (prompt: string) => void;
@@ -489,6 +686,7 @@ export type AskDiscoveryGuideContentProps = {
 
 export function AskDiscoveryGuideContent({
   context,
+  hasDraft = false,
   isRunning,
   isCancelling,
   onInsertExample,
@@ -571,7 +769,11 @@ export function AskDiscoveryGuideContent({
             自然语言例子（点击填入输入框）
           </span>
           <span className="text-[10px] text-[var(--ink-muted)]">
-            {isRunning ? "回答中仅填入草稿" : "保留已有输入 · 不自动发起"}
+            {isRunning
+              ? "回答中仅填入草稿"
+              : hasDraft
+                ? "已有草稿 · 点击追加到末尾"
+                : "保留已有输入 · 不自动发起"}
           </span>
         </div>
         <div className="space-y-1.5">
@@ -596,7 +798,9 @@ export function AskDiscoveryGuideContent({
                 >
                   {example.tag}
                 </span>
-                <span className="text-[10px] text-[var(--accent)]">填入编辑</span>
+                <span className="text-[10px] text-[var(--accent)]">
+                  {hasDraft ? "追加到草稿" : "填入编辑"}
+                </span>
               </div>
               <p className="text-[11px] leading-relaxed text-[var(--ink-secondary)]">
                 {example.prompt}

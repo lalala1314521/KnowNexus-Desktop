@@ -194,7 +194,9 @@ export function acceptActionSpace(space: ActionSpace | null) {
 }
 
 function pending(item: ActionOperation) {
-  return (item.graph_id && hasPendingBoardSync(item.graph_id))
+  return item.graph_ids?.some((id) => hasPendingBoardSync(id))
+    || item.note_ids?.some((id) => hasPendingNoteEdit(id))
+    || (item.graph_id && hasPendingBoardSync(item.graph_id))
     || (item.note_id && hasPendingNoteEdit(item.note_id))
     || (item.annotation_id && item.source_id && item.source_version_id &&
         hasPendingAnnotationEdit(item.source_id, item.source_version_id, item.annotation_id));
@@ -376,25 +378,10 @@ export function useActionHistory(
     revision.current++;
     setOpen(false);
   };
-  const syncAgentReceipts = (
-    targetThreadId: string,
-    receipts: ReadonlyArray<AgentReceipt>,
-    onMembershipChange?: () => void,
-  ) =>
-    reconcileAgentReceipts(targetThreadId, receipts, {
-      onHistory: (history) => {
-        if (targetThreadId === threadId) {
-          setItems(history);
-          historyCallback.current(history);
-        }
-      },
-      onMembershipChange,
-    });
 
   return {
     show,
     checkAfterWrite,
-    syncAgentReceipts,
     dialog: { open, items, loading, busyId, error, onClose, onUndo },
   };
 }

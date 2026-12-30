@@ -1,4 +1,4 @@
-import { assistantEntry } from "../../lib/assistantEntry";
+import { assistantEntry, spaceSelection } from "../../lib/assistantEntry";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -72,6 +72,7 @@ import { getAllAnnotations, useAnnotationStore } from "../../stores/annotationSt
 import { useContextMenuStore } from "../../stores/contextMenuStore";
 import { useTaskStore } from "../../stores/taskStore";
 import { useUiStore, type SourceCoverOverride } from "../../stores/uiStore";
+import { useNotesExtensionStore } from "../../stores/notesExtensionStore";
 import "../../styles/library.css";
 import {
   LibrarySourceCollection,
@@ -114,6 +115,35 @@ function indexBadgeVariant(status?: string | null): "success" | "warning" | "dan
   if (status === "building" || status === "pending") return "warning";
   if (status === "failed" || status === "needs_rebuild") return "danger";
   return "neutral";
+}
+
+function SpaceNotes({ ids }: { ids: string[] }) {
+  const navigate = useNavigate();
+  const notes = useNotesExtensionStore((s) => s.standaloneNotes);
+  const [limit, setLimit] = useState(6);
+  const matches = useMemo(() => {
+    const members = new Set(ids);
+    return notes.filter((note) => members.has(note.id));
+  }, [ids, notes]);
+  if (!matches.length) return null;
+  return (
+    <section aria-label="专题笔记" className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+      <span className="text-[var(--ink-secondary)]">专题笔记 · {matches.length}</span>
+      {matches.slice(0, limit).map((note) => (
+        <button
+          key={note.id} type="button"
+          onClick={() => navigate(`/notes?id=${encodeURIComponent(note.id)}`)}
+          className="inline-flex max-w-60 items-center gap-1 rounded-lg bg-[var(--bg-subtle)] px-2 py-1 hover:bg-[var(--bg-hover)]"
+        >
+          <FileText className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">{note.title.trim() || "无标题笔记"}</span>
+        </button>
+      ))}
+      {matches.length > limit && (
+        <button type="button" onClick={() => setLimit((n) => n + 24)}>显示更多笔记</button>
+      )}
+    </section>
+  );
 }
 
 export default function LibraryPage() {
@@ -918,7 +948,33 @@ export default function LibraryPage() {
     );
   };
 
-  const askSources = (targetSources: SourceSummary[], label: string, spaceId?: string) => {
+  const resolvingScope = useRef<AbortController | null>(null);
+  useEffect(() => () => resolvingScope.current?.abort(), [params]);
+  const askSources = async (targetSources: SourceSummary[], label: string, spaceId?: string) => {
+    resolvingScope.current?.abort();
+    if (spaceId) {
+      const ids = collections.find((c) => c.id === spaceId)?.sourceIds;
+      if (!ids || ids.length > 200) {
+        pushToast({ kind: "error", title: ids ? "请进入专题选择不超过 200 份资料" : "专题已变更，请刷新" });
+        return;
+      }
+      const controller = new AbortController();
+      resolvingScope.current = controller;
+      try {
+        const resolved = await spaceSelection(ids, targetSources, () =>
+          api.sourcesPage({ spaceId, includeArchived: true, limit: 201 }, controller.signal));
+        if (controller.signal.aborted) return;
+        if (!resolved) {
+          pushToast({ kind: "error", title: "专题成员已变化，请刷新后再试" });
+          return;
+        }
+        targetSources = resolved;
+        if (resolved.some((s) => s.archived_at)) label += "（含归档资料）";
+      } catch {
+        if (!controller.signal.aborted) pushToast({ kind: "error", title: "专题资料载入失败，请重试" });
+        return;
+      }
+    }
     const chosen = targetSources.filter((s) => s.latest_version_id);
     if (spaceId && !targetSources.length) {
       navigate("/ask", { state: assistantEntry({
@@ -1198,29 +1254,36 @@ export default function LibraryPage() {
     return null;
   }
 
+  const showSpaceNotes = !!activeCollection?.noteIds?.length && !debouncedQuery &&
+    activeType === "全部" && !tagParam && !archivedOnly && !inDrilledFolder && readingFlow === "all";
   const contextStrip = (
-    <LibraryContextStrip
-      inDrilledFolder={inDrilledFolder}
-      currentFolderName={currentFolderName}
-      folderFullPath={activeFolder?.fullPath}
-      folderItemCount={visibleFlatItems.length}
-      onAskCurrentFolder={() => askSources(visibleFlatItems, `目录：${currentFolderName}`)}
-      activeCollection={activeCollection}
-      onClearCollection={() => selectSpaceFilter("")}
-      readingFlow={readingFlow}
-      onClearReadingFlow={() => setReadingFlow("all")}
-      activeType={activeType}
-      onClearType={() => setActiveType("全部")}
-      tagParam={tagParam}
-      onClearTag={clearTagFilter}
-      archivedOnly={archivedOnly}
-      onClearArchived={clearArchivedOnly}
-      totalOverviewSources={overview?.sources}
-      batchSelectEmpty={batchSelectMode && selectedIds.length === 0}
-      onSelectAllVisible={toggleSelectAllVisible}
-      onExitBatchSelect={() => setBatchSelectMode(false)}
-      onResetAll={resetFilterPopover}
-    />
+    <>
+      <LibraryContextStrip
+        inDrilledFolder={inDrilledFolder}
+        currentFolderName={currentFolderName}
+        folderFullPath={activeFolder?.fullPath}
+        folderItemCount={visibleFlatItems.length}
+        onAskCurrentFolder={() => askSources(visibleFlatItems, `目录：${currentFolderName}`)}
+        activeCollection={activeCollection}
+        onClearCollection={() => selectSpaceFilter("")}
+        readingFlow={readingFlow}
+        onClearReadingFlow={() => setReadingFlow("all")}
+        activeType={activeType}
+        onClearType={() => setActiveType("全部")}
+        tagParam={tagParam}
+        onClearTag={clearTagFilter}
+        archivedOnly={archivedOnly}
+        onClearArchived={clearArchivedOnly}
+        totalOverviewSources={overview?.sources}
+        batchSelectEmpty={batchSelectMode && selectedIds.length === 0}
+        onSelectAllVisible={toggleSelectAllVisible}
+        onExitBatchSelect={() => setBatchSelectMode(false)}
+        onResetAll={resetFilterPopover}
+      />
+      {showSpaceNotes && activeCollection?.noteIds && (
+        <SpaceNotes key={activeCollection.id} ids={activeCollection.noteIds} />
+      )}
+    </>
   );
 
   return (
@@ -1358,7 +1421,8 @@ export default function LibraryPage() {
               <div className="kn-folder-shelf kn-folder-shelf-lg">
                 {collections.map((col) => {
                   const members = sources.filter((s) => col.sourceIds.includes(s.id));
-                  const spaceCount = members.length || col.sourceIds.length;
+                  const noteCount = col.noteIds?.length ?? 0;
+                  const spaceCount = col.sourceIds.length + noteCount;
                   const previews = members.slice(0, 3).map((m) => ({
                     id: m.id,
                     title: resolveCachedSourceHeadline(m),
@@ -1379,7 +1443,7 @@ export default function LibraryPage() {
                         customKey={`space:${col.id}`}
                         name={col.name}
                         count={spaceCount}
-                        subtitle={`${spaceCount} 份资料`}
+                        subtitle={[`${col.sourceIds.length} 份资料`, noteCount && `${noteCount} 篇笔记`].filter(Boolean).join(" · ")}
                         variant="space"
                         color={col.color}
                         size="lg"
@@ -1401,8 +1465,8 @@ export default function LibraryPage() {
                               },
                               {
                                 id: "ask-space",
-                                label: members.length ? "空间伴读" : "专题伴读（全库可查）",
-                                onSelect: () => askSources(members, `空间：${col.name}`, col.id),
+                                label: col.sourceIds.length ? "空间伴读" : "专题伴读（全库可查）",
+                                onSelect: () => void askSources(members, `空间：${col.name}`, col.id),
                               },
                               {
                                 id: "customize-space-folder",
@@ -1422,11 +1486,11 @@ export default function LibraryPage() {
                         }}
                         quickActions={
                           <>
-                              <SimpleTooltip label={members.length ? `空间伴读：${col.name}` : "专题伴读（全库可查）"}>
+                              <SimpleTooltip label={col.sourceIds.length ? `空间伴读：${col.name}` : "专题伴读（全库可查）"}>
                                 <button
                                   type="button"
-                                  aria-label={members.length ? `空间伴读：${col.name}` : "专题伴读（全库可查）"}
-                                  onClick={() => askSources(members, `空间：${col.name}`, col.id)}
+                                  aria-label={col.sourceIds.length ? `空间伴读：${col.name}` : "专题伴读（全库可查）"}
+                                  onClick={() => void askSources(members, `空间：${col.name}`, col.id)}
                                   className="kn-folder-action-btn"
                                 >
                                   <MessageSquare className="h-3.5 w-3.5" />
@@ -1517,27 +1581,29 @@ export default function LibraryPage() {
                   className="mx-auto px-5 sm:px-7 pt-3"
                 >
                   {contextStrip}
-                  <EmptyState
-                    icon={<Search className="h-5 w-5" />}
-                    title="没有匹配的资料"
-                    description="调整搜索词、阅读状态、专题空间或格式筛选即可查看全部资料。"
-                    action={
-                      <Button
-                        size="sm"
-                        onClick={() => {
-                          handleQueryChange("");
-                          setReadingFlow("all");
-                          setActiveType("全部");
-                          selectSpaceFilter("");
-                          if (tagParam) clearTagFilter();
-                          if (archivedOnly) clearArchivedOnly();
-                          exitFolder();
-                        }}
-                      >
-                        显示全部资料
-                      </Button>
-                    }
-                  />
+                  {(!showSpaceNotes || !!activeCollection?.sourceIds.length) && (
+                    <EmptyState
+                      icon={<Search className="h-5 w-5" />}
+                      title="没有匹配的资料"
+                      description="调整搜索词、阅读状态、专题空间或格式筛选即可查看全部资料。"
+                      action={
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            handleQueryChange("");
+                            setReadingFlow("all");
+                            setActiveType("全部");
+                            selectSpaceFilter("");
+                            if (tagParam) clearTagFilter();
+                            if (archivedOnly) clearArchivedOnly();
+                            exitFolder();
+                          }}
+                        >
+                          显示全部资料
+                        </Button>
+                      }
+                    />
+                  )}
                 </div>
               ) : inDrilledFolder ? (
                 /* Drilled into a Specific Directory Folder (Apple Spatial Zoom Continuity) */

@@ -98,13 +98,25 @@ class Run:
         self.estimated = False
         self.retries = 0
         self.events = []
+        self.base_model = model
         self.model = model
         self.tools_disabled = False
-        schemas = library.schemas()
+        self.undo_available = False
+        self._bind_tools()
+
+    def _bind_tools(self):
+        schemas = self.library.schemas()
+        if isinstance(self.library, Workspace):
+            # An undo reference is legal only after observing this thread's receipts.
+            # Other capabilities stay available regardless of the user's wording.
+            self.undo_available = bool(self.library.operations)
+            if not self.undo_available:
+                schemas = [s for s in schemas if s["function"]["name"] != "undo_changes"]
         if schemas:
             try:
-                self.model = model.bind_tools(schemas)
+                self.model = self.base_model.bind_tools(schemas)
             except (AttributeError, NotImplementedError):
+                self.model = self.base_model
                 self.tools_disabled = True
 
     def usage(self, reported, estimated_input, message, reasoning, omitted):
@@ -204,6 +216,9 @@ class Run:
         exchanges = []
         for index in range(_MAX_TURNS + 8):
             self.active()
+            if (isinstance(self.library, Workspace) and not self.tools_disabled
+                    and self.undo_available != bool(self.library.operations)):
+                self._bind_tools()
 
             def checkpoint():
                 if not task or len(exchanges) == index:

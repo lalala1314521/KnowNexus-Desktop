@@ -413,6 +413,7 @@ export type ActionSpace = { id: string; source_ids: string[] };
 export type ActionOperation = {
   id: string; title: string; destination: string; summary: string; turn_id: string;
   action: ActionIntent["action"] | "agent_changes"; created_at: number; undone_at: number | null;
+  graph_ids?: string[]; note_ids?: string[];
   graph_id: string | null; note_id: string | null; annotation_id: string | null;
   source_id: string | null; source_version_id: string | null; space_id: string | null;
 };

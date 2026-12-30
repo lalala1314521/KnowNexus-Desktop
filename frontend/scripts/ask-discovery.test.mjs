@@ -220,6 +220,7 @@ async function loadAskPaneModule(testState) {
       "../../components/ui/Popover": `
         import { createElement } from "react";
         export function Popover({ children }) { return createElement("div", { "data-mock-popover": "true" }, children); }
+        export function PopoverAnchor({ virtualRef }) { return createElement("span", { "data-mock-popover-anchor": virtualRef ? "virtual" : "inline" }); }
         export function PopoverTrigger({ children }) { return children; }
         export function PopoverContent({ children, className }) { return createElement("div", { "data-mock-popover-content": "true", className }, children); }
       `,
@@ -284,6 +285,7 @@ async function loadAskPaneModule(testState) {
         }
       `,
       "../../stores/askSessionStore": `
+        export function registerComposerDraft() { return () => {}; }
         export const IDLE_ASK_RESUME = { status: "idle", candidate: null, dismissedRequestId: null, notice: "" };
         export const IDLE_ASK_RUNTIME = {
           status: "idle", activeRequestId: null, activeAgentTaskId: null, stageText: "",
@@ -903,4 +905,344 @@ test("A8-G1: preserves incomingPrompt contract, manual actions, and terminology 
     guideSrc,
     /\b(?:change_workspace|find_notes|read_note|find_spaces|find_sources|read_source|read_board|search_passages|undo_changes|source_version_id)\b/,
   );
+});
+
+test("A9-G1: scope switching preserves targets on no-op, avoids spawning blank sessions, and produces truthful notices", async (t) => {
+  const { mod, cleanup } = await loadAskDiscoveryModule();
+  t.after(cleanup);
+  const { isSameAskScopeSelection, resolveAppliedAskScope, getScopeSwitchNotice } = mod;
+
+  const allScope = {
+    kind: "all",
+    label: "全部资料",
+    sourceIds: [],
+    sourceVersionIds: [],
+    sourceScopeId: null,
+  };
+  const emptySpaceScope = {
+    kind: "all",
+    target: { kind: "space", id: "sp-1" },
+    label: "空间：研读 ｜ 全库可查",
+    sourceIds: [],
+    sourceVersionIds: [],
+    sourceScopeId: null,
+  };
+  const noteAllScope = {
+    kind: "all",
+    target: { kind: "note", id: "n-1" },
+    label: "笔记 · 春季观察",
+    sourceIds: [],
+    sourceVersionIds: [],
+    sourceScopeId: null,
+  };
+  const sourceAScope = {
+    kind: "source",
+    label: "论文 A",
+    sourceIds: ["src-a"],
+    sourceVersionIds: ["ver-a"],
+    sourceScopeId: null,
+  };
+  const boardScope = {
+    kind: "selected",
+    target: { kind: "board", id: "g-1" },
+    label: "白板 · 系统设计",
+    sourceIds: ["src-a"],
+    sourceVersionIds: ["ver-a"],
+    sourceScopeId: null,
+  };
+
+  // 1. No-op detection for both all-scope and explicit source selections.
+  assert.equal(isSameAskScopeSelection(allScope, []), true);
+  assert.equal(isSameAskScopeSelection(emptySpaceScope, []), true);
+  assert.equal(isSameAskScopeSelection(sourceAScope, ["src-a"]), true);
+  assert.equal(isSameAskScopeSelection(sourceAScope, []), false);
+  assert.equal(isSameAskScopeSelection(allScope, ["src-a"]), false);
+
+  // 2. Clicking "应用" without changing selection never drops empty-space target or spawns a blank multi-turn session.
+  assert.deepEqual(resolveAppliedAskScope(emptySpaceScope, allScope, 0), { kind: "noop" });
+  assert.deepEqual(resolveAppliedAskScope(allScope, allScope, 4), { kind: "noop" });
+  assert.deepEqual(resolveAppliedAskScope(allScope, allScope, 4, { explicitAllButton: true }), { kind: "noop" });
+  assert.deepEqual(resolveAppliedAskScope(noteAllScope, allScope, 0), { kind: "noop" });
+  assert.deepEqual(resolveAppliedAskScope(noteAllScope, allScope, 0, { explicitAllButton: true }), { kind: "noop" });
+  assert.deepEqual(resolveAppliedAskScope(boardScope, sourceAScope, 0), { kind: "noop" });
+
+  // 3. Explicit "全部资料" on an empty-space session clears the space binding cleanly.
+  assert.deepEqual(
+    resolveAppliedAskScope(emptySpaceScope, allScope, 0, { explicitAllButton: true }),
+    { kind: "update", scope: allScope },
+  );
+
+  // 4. Switching scope on a note/concept session preserves target and composes readable label; switching back to all also preserves target.
+  const noteScoped = resolveAppliedAskScope(noteAllScope, sourceAScope, 0);
+  assert.equal(noteScoped.kind, "update");
+  assert.deepEqual(noteScoped.scope.target, { kind: "note", id: "n-1" });
+  assert.equal(noteScoped.scope.label, "笔记 · 春季观察 ｜ 论文 A");
+  const noteBackToAll = resolveAppliedAskScope(noteScoped.scope, allScope, 0, { explicitAllButton: true });
+  assert.equal(noteBackToAll.kind, "update");
+  assert.deepEqual(noteBackToAll.scope.target, { kind: "note", id: "n-1" });
+  assert.equal(noteBackToAll.scope.label, "笔记 · 春季观察 ｜ 全部资料");
+
+  // 5. Switching scope away from a board/annotation detaches target on 0 turns, and spawns a new session on multi-turn threads.
+  const boardToAll = resolveAppliedAskScope(boardScope, allScope, 0, { explicitAllButton: true });
+  assert.equal(boardToAll.kind, "update");
+  assert.equal(boardToAll.scope.target, undefined);
+  const multiTurnSwitch = resolveAppliedAskScope(allScope, sourceAScope, 2);
+  assert.deepEqual(multiTurnSwitch, { kind: "new_session", scope: sourceAScope });
+
+  // 6. Scope switch notices accurately inform users before applying.
+  assert.match(
+    getScopeSwitchNotice({ turnCount: 2, hasDraft: true, scopeLabel: "全部资料", focusActive: false }),
+    /新会话.*草稿仍保留在原会话/,
+  );
+  assert.match(
+    getScopeSwitchNotice({ turnCount: 0, hasDraft: false, targetKind: "note", scopeLabel: "笔记 · 春季观察", focusActive: false }),
+    /保留该对象绑定/,
+  );
+  assert.match(
+    getScopeSwitchNotice({ turnCount: 0, hasDraft: false, targetKind: "board", scopeLabel: "白板 · 系统设计", focusActive: true }),
+    /解除该对象绑定.*关闭当前聚焦选区/,
+  );
+  assert.equal(
+    getScopeSwitchNotice({ turnCount: 0, hasDraft: false, scopeLabel: "全部资料", focusActive: false }),
+    null,
+  );
+});
+
+test("A9-G1: target-bound discovery, empty-space examples, focus read-only & cross-scope copy stay accurate", async (t) => {
+  const { mod, cleanup } = await loadAskDiscoveryModule();
+  t.after(cleanup);
+  const {
+    buildAskComposerPlaceholder,
+    formatFocusQuotePreview,
+    getAskBoundaryItems,
+    getAskPromptExamples,
+  } = mod;
+
+  // 1. Empty space (targetKind="space", scopeKind="all") must NOT claim "选中的资料".
+  const emptySpaceExamples = getAskPromptExamples({
+    targetKind: "space",
+    scopeKind: "all",
+    scopeLabel: "空间：研读 ｜ 全库可查",
+    scopeReadable: true,
+    focusActive: false,
+  });
+  assert.equal(emptySpaceExamples.length, 3);
+  assert.ok(emptySpaceExamples.some((ex) => ex.mode === "autonomous" && ex.prompt.includes("专题")));
+  assert.ok(emptySpaceExamples.some((ex) => ex.mode === "readonly" && ex.prompt.includes("先不要保存")));
+  assert.ok(
+    emptySpaceExamples.every((ex) => !ex.prompt.includes("选中的资料")),
+    "empty space with full-library scope must not refer to non-existent selected sources",
+  );
+
+  // 2. Non-empty space (scopeKind="selected") still references selected sources.
+  const populatedSpaceExamples = getAskPromptExamples({
+    targetKind: "space",
+    scopeKind: "selected",
+    scopeLabel: "空间：研读",
+    scopeReadable: true,
+    focusActive: false,
+  });
+  assert.ok(populatedSpaceExamples.some((ex) => ex.prompt.includes("选中的资料")));
+
+  // 3. Target-bound placeholder & boundaries clarify object reference vs authorization and paused binding under focus.
+  const notePlaceholder = buildAskComposerPlaceholder({
+    runStatus: "idle",
+    amendmentCountReached: false,
+    maxAmendments: 8,
+    targetKind: "note",
+    scopeKind: "all",
+    scopeLabel: "笔记 · 春季观察",
+    scopeReadable: true,
+    focusActive: false,
+  });
+  assert.match(notePlaceholder, /笔记 · 春季观察/);
+
+  const crossFocusPlaceholder = buildAskComposerPlaceholder({
+    runStatus: "idle",
+    amendmentCountReached: false,
+    maxAmendments: 8,
+    targetKind: "note",
+    scopeKind: "source",
+    scopeLabel: "笔记 · 春季观察 ｜ 论文 A",
+    scopeReadable: true,
+    focusActive: true,
+    focusLabel: "当前划词",
+    focusOutsideScope: true,
+  });
+  assert.match(crossFocusPlaceholder, /跨范围独立只读/);
+
+  const runningQueuedPlaceholder = buildAskComposerPlaceholder({
+    runStatus: "running",
+    amendmentCountReached: false,
+    maxAmendments: 8,
+    scopeKind: "source",
+    scopeLabel: "论文 A",
+    scopeReadable: true,
+    focusActive: true,
+    focusLabel: "当前划词",
+  });
+  assert.match(runningQueuedPlaceholder, /暂存划词留给下一轮/);
+  assert.doesNotMatch(runningQueuedPlaceholder, /Enter 立即调整/);
+
+  const boundBoundaries = getAskBoundaryItems({
+    targetKind: "concept",
+    scopeKind: "all",
+    scopeLabel: "星图 · 反向传播",
+    scopeReadable: true,
+    focusActive: true,
+    focusLabel: "当前划词",
+    focusOutsideScope: true,
+  });
+  assert.match(boundBoundaries.find((b) => b.id === "scope").summary, /仅用于指代，不自动授权写入/);
+  assert.match(boundBoundaries.find((b) => b.id === "focus").summary, /暂停当前概念对象绑定/);
+  assert.match(boundBoundaries.find((b) => b.id === "focus").summary, /独立只读解读/);
+
+  // 4. Focus quote preview collapses whitespace and truncates safely on Unicode boundaries.
+  assert.equal(formatFocusQuotePreview("  第一行\n\t第二行  ", 20), "第一行 第二行");
+  assert.equal(formatFocusQuotePreview("一二三四五六七八九十", 5), "一二三四五…");
+  assert.equal(formatFocusQuotePreview("   "), "");
+});
+
+test("A9-G1: AskPane protects existing drafts, shows read-only/unreadable bars, disables unreadable scopes, and anchors popovers above composer", async (t) => {
+  const draftedSession = {
+    threadId: "t-draft-1",
+    scope: {
+      kind: "all",
+      target: { kind: "note", id: "note-1" },
+      label: "笔记 · 春季观察",
+      sourceIds: [],
+      sourceVersionIds: [],
+      sourceScopeId: null,
+    },
+    turns: [],
+    draft: "请核对这篇笔记里的三个待办前提",
+    webEnabled: false,
+    reasoningEffort: "medium",
+    updatedAt: "2026-12-30T00:00:00Z",
+  };
+  const unreadableMultiTurnSession = {
+    threadId: "t-unreadable-multi",
+    scope: {
+      kind: "source",
+      label: "未解析草稿",
+      sourceIds: ["src-unreadable"],
+      sourceVersionIds: [],
+      sourceScopeId: null,
+    },
+    turns: [
+      { id: "u-1", role: "user", text: "大纲怎么写", at: "10:00" },
+      { id: "a-1", role: "assistant", text: "先列框架。", at: "10:01" },
+    ],
+    draft: "继续补充细节",
+    webEnabled: false,
+    reasoningEffort: "medium",
+    updatedAt: "2026-12-30T00:00:00Z",
+  };
+
+  const state = {
+    graphs: [],
+    graphDetail: null,
+    store: {
+      sessions: {
+        [draftedSession.threadId]: draftedSession,
+        [unreadableMultiTurnSession.threadId]: unreadableMultiTurnSession,
+      },
+      pendingReceiptSyncs: {},
+      consumePendingReceiptSync() {},
+      syncTurnReceiptsFromHistory() {},
+      runtimeByThread: {},
+      resumeByThread: {},
+      checkThreadResume: async () => {},
+      resumeInterruptedTask: async () => {},
+      dismissResumeCandidate() {},
+      clearResumeNotice() {},
+      updateSession() {},
+      renameSession() {},
+      togglePinSession() {},
+      deleteSession() {},
+      submitQuestion: async () => {},
+      amendQuestion: async () => {},
+      cancelQuestion() {},
+    },
+  };
+
+  const { AskPane, cleanup } = await loadAskPaneModule(state);
+  t.after(cleanup);
+
+  const commonProps = {
+    sources: [
+      { id: "src-ok", title: "已解析论文", source_name: "ok.pdf", type: "pdf", latest_version_id: "ver-ok", version: 1 },
+      { id: "src-unreadable", title: "未解析草稿", source_name: "pending.pdf", type: "pdf", version: 1 },
+    ],
+    onSelectSession() {},
+    onNewSession() {},
+    onOpenCitation() {},
+    onCompareCitations() {},
+    onFocusConcept() {},
+  };
+
+  // 1. Existing draft on empty target-bound session collapses examples cleanly, keeps draft intact, shows target badge & scope notice, and anchors popovers to composerBoxRef.
+  const draftedHtml = renderToStaticMarkup(
+    React.createElement(AskPane, {
+      ...commonProps,
+      session: draftedSession,
+      compactIsland: false,
+    }),
+  );
+  assert.match(draftedHtml, /data-testid="ask-discovery-examples-collapsed"/);
+  assert.match(draftedHtml, /输入框已有草稿，可随时展开/);
+  assert.match(draftedHtml, /请核对这篇笔记里的三个待办前提/);
+  assert.match(draftedHtml, /已绑定笔记 · 全库可查/);
+  assert.match(draftedHtml, /已有草稿 · 点击追加到末尾/);
+  assert.match(draftedHtml, /data-testid="ask-scope-switch-notice"/);
+  assert.match(draftedHtml, /保留该对象绑定/);
+  assert.match(draftedHtml, /title="当前范围：笔记 · 春季观察（点击切换资料范围）"/);
+  // Unreadable source option is marked and disabled when unchecked.
+  assert.match(draftedHtml, /未解析草稿[\s\S]*?暂无可读版本/);
+  assert.match(draftedHtml, /<input type="checkbox" disabled=""/);
+  // All 4 composer popovers use virtual anchor to composerBoxRef so they never obscure the textarea.
+  const anchorMatches = draftedHtml.match(/data-mock-popover-anchor="virtual"/g) ?? [];
+  assert.equal(anchorMatches.length, 4, "expected all 4 composer popovers to anchor to composerBoxRef");
+
+  // 2. Multi-turn unreadable source session still renders a persistent read-only bar above textarea even when empty guide is gone.
+  const unreadableMultiHtml = renderToStaticMarkup(
+    React.createElement(AskPane, {
+      ...commonProps,
+      session: unreadableMultiTurnSession,
+      compactIsland: true,
+    }),
+  );
+  assert.doesNotMatch(unreadableMultiHtml, /data-testid="ask-discovery-empty"/);
+  assert.match(unreadableMultiHtml, /data-testid="ask-readonly-scope-bar"/);
+  assert.match(unreadableMultiHtml, /切换范围/);
+  assert.match(unreadableMultiHtml, /原会话中/);
+});
+
+test("A9-G1: AskPane pins selection focus, guards Enter against accidental amend when selection is queued, and isolates edit-turn focus", () => {
+  const askSrc = readRepo("frontend/src/v2/features/workspace/AskPane.tsx");
+
+  // 1. Clicking focus pill ON for a selection pins it into `picked` so focusing the textarea cannot silently fall back to section or disable read-only mode.
+  assert.match(
+    askSrc,
+    /if \(focusTarget\.kind === "selection"\) \{\s*setPicked\(\{ thread: session\.threadId, focus: focusTarget\.focus \}\);\s*\}/,
+  );
+  // Stale focusContextEnabled resets whenever focusTarget disappears.
+  assert.match(
+    askSrc,
+    /useEffect\(\(\) => \{\s*if \(focusContextEnabled && !focusTarget\) \{\s*setFocusContextEnabled\(false\);\s*\}\s*\}, \[focusContextEnabled, focusTarget\]\);/,
+  );
+
+  // 2. Queued selection during a running task renders dedicated bar and prevents Enter from silently amending.
+  assert.match(askSrc, /data-testid="ask-queued-focus-bar"/);
+  assert.match(askSrc, /if \(hasQueuedSelection\) \{[\s\S]*?return;/);
+  assert.match(askSrc, /event\.nativeEvent\.keyCode !== 229/);
+
+  // 3. Editing an earlier turn (`replaceFromIndex !== undefined`) never hijacks or clears composer focus.
+  assert.match(askSrc, /const useComposerFocus = !isRetry && replaceFromIndex === undefined;/);
+  assert.match(askSrc, /if \(useComposerFocus && picked\) \{/);
+
+  // 4. Popovers clamp to available Radix viewport dimensions and restore textarea focus after example insert.
+  assert.match(askSrc, /<PopoverAnchor virtualRef=\{composerBoxRef\} \/>/);
+  assert.match(askSrc, /--radix-popover-content-available-height/);
+  assert.match(askSrc, /onCloseAutoFocus=\{/);
 });
