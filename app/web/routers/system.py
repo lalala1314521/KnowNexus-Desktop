@@ -39,7 +39,7 @@ from app.web.sidecar import trigger_shutdown_callback
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-APP_VERSION = "0.6.4"
+APP_VERSION = "0.7.0"
 GITHUB_REPO = "lalala1314521/KnowNexus-Desktop"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -309,6 +309,11 @@ def _persist_web_storage_overrides(
 
 @router.put("/system/storage-paths")
 def update_storage_paths(payload: StoragePathsUpdateRequest):
+    with database.storage_lock:
+        return _update_storage_paths(payload)
+
+
+def _update_storage_paths(payload: StoragePathsUpdateRequest):
     """自定义数据目录、日志目录与备份目录（Web 模式直接生效并持久化；桌面端优先经由 Tauri 命令编排重启）。"""
     new_data_dir = _validate_custom_directory(payload.data_dir, label="数据目录")
     new_backup_dir = _validate_custom_directory(payload.backup_dir, label="备份目录")

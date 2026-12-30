@@ -9,9 +9,7 @@ import {
   ChevronDown,
   Compass,
   Copy,
-  Cpu,
   Crosshair,
-  Database,
   GitBranch,
   Globe,
   History,
@@ -34,7 +32,7 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
-import type { AskFocus, AskReasoningEffort, SourceSummary } from "../../../types";
+import type { AskFocus, SourceSummary } from "../../../types";
 import { useGraphDetailQuery, useGraphsQuery, useModelsQuery } from "../../api/queries";
 import { ContentWidthHandles } from "../../components/desktop/ContentWidthHandles";
 import { DesktopPageHeader } from "../../components/desktop/DesktopPageHeader";
@@ -45,18 +43,32 @@ import {
 } from "../../components/markdown/MarkdownView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
-import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
 import {
   computeBoardCardGroupLayout,
   extractAnswerKeyPoints,
 } from "../../lib/askBoardExport";
 import {
   computeSessionContextSummary,
-  describeTraceStep,
   formatCompactTokens,
   getReasoningEffortMeta,
+  MAX_ASK_AMENDMENTS,
+  MAX_ASK_AMENDMENT_LENGTH,
   REASONING_EFFORT_OPTIONS,
 } from "../../lib/askTelemetry";
+import { AgentTraceAccordion } from "./AgentTraceAccordion";
+import {
+  AskDiscoveryEmptySection,
+  AskDiscoveryGuideContent,
+  buildAskComposerPlaceholder,
+  formatFocusQuotePreview,
+  getScopeSwitchNotice,
+  isSameAskScopeSelection,
+  mergePromptExampleIntoDraft,
+  resolveAppliedAskScope,
+  type AskDiscoveryContext,
+} from "./AskDiscoveryGuide";
+import { AskResumeBanner } from "./AskResumeBanner";
 import { cn } from "../../lib/cn";
 import {
   CitationChipWithPreview,
@@ -68,7 +80,7 @@ import {
   computeAutoTextareaHeight,
   resolveComposerMaxHeight,
 } from "../../lib/contentWidthUtils";
-import { copyPlainText } from "../../lib/desktopBridge";
+import { copyPlainText, desktopBridge } from "../../lib/desktopBridge";
 import { cleanCitationPreview } from "../../lib/citationPreview";
 import { cleanDisplayTitle, cleanPlainSummary, sourceTypeTint } from "../../lib/format";
 import { scrollIntoViewSafe } from "../../lib/motion";
@@ -84,188 +96,18 @@ import { CARD_COLOR_PALETTE, useBoardStore } from "../../stores/boardStore";
 import {
   buildAllScope,
   buildSourceScope,
+  IDLE_ASK_RESUME,
   IDLE_ASK_RUNTIME,
+  registerComposerDraft,
   sessionDisplayTitle,
   sortAskSessions,
   useAskSessionStore,
   type V2AskScope,
   type V2AskSession,
-  type V2AskTraceStep,
   type V2AskTurn,
   type V2Citation,
 } from "../../stores/askSessionStore";
 import { useUiStore } from "../../stores/uiStore";
-
-/** Structured Tool-Call Chain & Model Reasoning Chain Accordion */
-function AgentTraceAccordion({
-  trace,
-  reasoning,
-  reasoningEffort,
-  elapsedMs,
-  live = false,
-}: {
-  trace: V2AskTraceStep[];
-  reasoning?: string;
-  reasoningEffort?: AskReasoningEffort;
-  elapsedMs?: number;
-  live?: boolean;
-}) {
-  const cleanReasoning = (reasoning || "").trim();
-  if (trace.length === 0 && !cleanReasoning) return null;
-
-  const secLabel =
-    typeof elapsedMs === "number" && elapsedMs > 0
-      ? ` · ${(elapsedMs / 1000).toFixed(1)}s`
-      : "";
-  const effortMeta = reasoningEffort ? getReasoningEffortMeta(reasoningEffort) : null;
-  const toolStepsCount = trace.filter((s) => s.type !== "done").length;
-
-  const renderStepIcon = (kind: ReturnType<typeof describeTraceStep>["kind"]) => {
-    switch (kind) {
-      case "plan":
-        return <Compass className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
-      case "tool":
-        return <Database className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
-      case "web":
-        return <Globe className="h-3 w-3 text-[var(--warm)] shrink-0 mt-0.5" />;
-      case "reasoning":
-        return <Brain className="h-3 w-3 text-[var(--accent)] shrink-0 mt-0.5" />;
-      case "done":
-        return <CheckCircle2 className="h-3 w-3 text-[var(--ok)] shrink-0 mt-0.5" />;
-      case "thought":
-      default:
-        return <Sparkles className="h-3 w-3 text-[var(--ink-muted)] shrink-0 mt-0.5" />;
-    }
-  };
-
-  return (
-    <div className="space-y-2">
-      {trace.length > 0 ? (
-        <details
-          open={live}
-          className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-default)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
-        >
-          <summary className="cursor-pointer select-none flex items-center justify-between gap-2 font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]">
-            <span className="inline-flex items-center gap-1.5 min-w-0">
-              <Cpu className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-              <span className="truncate">
-                {live ? "正在执行工具链与推理" : "工具链与检索轨迹"}（{toolStepsCount} 步{secLabel}）
-              </span>
-            </span>
-            {effortMeta ? (
-              <span className="px-1.5 py-0.5 rounded-full bg-[var(--bg-surface)] text-[10px] text-[var(--ink-muted)] shrink-0">
-                {effortMeta.label}
-              </span>
-            ) : null}
-          </summary>
-
-          <ol className="mt-2.5 space-y-2 pl-2.5 border-l border-[var(--border-default)]">
-            {trace.map((step, idx) => {
-              const meta = describeTraceStep(step);
-              const items = Array.isArray(step.items) ? step.items.filter(Boolean) : [];
-              const queries = Array.isArray(step.tool_args?.queries)
-                ? (step.tool_args.queries as unknown[]).filter((q): q is string => typeof q === "string" && q.trim().length > 0)
-                : typeof step.tool_args?.query === "string" && step.tool_args.query.trim()
-                  ? [step.tool_args.query.trim()]
-                  : [];
-              const timingMs = typeof step.duration_ms === "number" && step.duration_ms > 0
-                ? step.duration_ms
-                : typeof step.ms === "number" && step.ms > 0
-                  ? step.ms
-                  : null;
-
-              return (
-                <li key={idx} className="space-y-1">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-1.5 min-w-0">
-                      {renderStepIcon(meta.kind)}
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[10px] font-medium text-[var(--ink-muted)] shrink-0">
-                            {meta.badge}
-                          </span>
-                          <span className="font-medium text-[var(--ink-primary)] break-words">
-                            {step.text || step.type || `步骤 ${idx + 1}`}
-                          </span>
-                        </div>
-                        {step.detail && items.length === 0 ? (
-                          <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] break-words">
-                            {step.detail}
-                          </p>
-                        ) : null}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-[10px] text-[var(--ink-muted)]">
-                      {typeof step.tokens === "number" && step.tokens > 0 ? (
-                        <span>{formatCompactTokens(step.tokens)} tok</span>
-                      ) : null}
-                      {timingMs !== null ? <span>{(timingMs / 1000).toFixed(1)}s</span> : null}
-                    </div>
-                  </div>
-
-                  {queries.length > 0 && meta.kind !== "plan" ? (
-                    <div className="pl-4 flex flex-wrap items-center gap-1">
-                      <span className="text-[10px] text-[var(--ink-muted)]">检索词：</span>
-                      {queries.slice(0, 3).map((q, qIdx) => (
-                        <span
-                          key={qIdx}
-                          className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[10px] text-[var(--ink-secondary)] max-w-44 truncate"
-                          title={q}
-                        >
-                          {q}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  {items.length > 0 ? (
-                    <div className="pl-4 flex flex-wrap gap-1">
-                      {items.slice(0, 6).map((item, iIdx) => (
-                        <span
-                          key={iIdx}
-                          className="px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-default)] text-[10px] text-[var(--ink-secondary)] max-w-44 truncate"
-                          title={item}
-                        >
-                          {item}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ol>
-
-          {!live && !cleanReasoning && reasoningEffort && reasoningEffort !== "off" ? (
-            <p className="mt-2 pt-1.5 border-t border-[var(--border-default)] text-[11px] text-[var(--ink-muted)]">
-              当前模型未输出原生思维链文本，已按「{effortMeta?.label}」策略完成检索与推理。
-            </p>
-          ) : null}
-        </details>
-      ) : null}
-
-      {cleanReasoning ? (
-        <details
-          open={live}
-          className="rounded-xl bg-[var(--accent-soft)] border border-[var(--border-default)] px-3 py-2 text-xs"
-        >
-          <summary className="cursor-pointer select-none flex items-center justify-between gap-2 font-medium text-[var(--ink-primary)]">
-            <span className="inline-flex items-center gap-1.5 min-w-0">
-              <Brain className={cn("h-3.5 w-3.5 text-[var(--accent)] shrink-0", live && "animate-pulse")} />
-              <span>{live ? "模型正在深度思考…" : "模型思考链"}</span>
-            </span>
-            <span className="text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">
-              {cleanReasoning.length} 字
-            </span>
-          </summary>
-          <div className="mt-2 pl-2.5 border-l-2 border-[var(--accent)] text-xs leading-relaxed text-[var(--ink-secondary)] whitespace-pre-wrap max-h-64 overflow-y-auto">
-            {cleanReasoning}
-          </div>
-        </details>
-      ) : null}
-    </div>
-  );
-}
 
 function renderHighlightedMatch(text: string, rawQuery: string) {
   const q = rawQuery.trim();
@@ -289,15 +131,21 @@ function findSessionContentSnippet(session: V2AskSession, rawQuery: string): str
   const q = rawQuery.trim().toLowerCase();
   if (!q) return null;
   for (const turn of session.turns) {
-    const clean = (turn.text ?? "").replace(/\s+/g, " ").trim();
-    if (!clean) continue;
-    const hit = clean.toLowerCase().indexOf(q);
-    if (hit >= 0) {
-      const start = Math.max(0, hit - 14);
-      const end = Math.min(clean.length, hit + q.length + 28);
-      const prefix = start > 0 ? "…" : "";
-      const suffix = end < clean.length ? "…" : "";
-      return `${prefix}${clean.slice(start, end)}${suffix}`;
+    const candidates = [
+      turn.text ?? "",
+      ...(Array.isArray(turn.amendments) ? turn.amendments : []),
+    ];
+    for (const candidate of candidates) {
+      const clean = candidate.replace(/\s+/g, " ").trim();
+      if (!clean) continue;
+      const hit = clean.toLowerCase().indexOf(q);
+      if (hit >= 0) {
+        const start = Math.max(0, hit - 14);
+        const end = Math.min(clean.length, hit + q.length + 28);
+        const prefix = start > 0 ? "…" : "";
+        const suffix = end < clean.length ? "…" : "";
+        return `${prefix}${clean.slice(start, end)}${suffix}`;
+      }
     }
   }
   return null;
@@ -362,6 +210,7 @@ type AskTurnRowProps = {
   onExportToBoard: (turn: V2AskTurn, turnIdx: number) => void;
   onOrganize: (turn: V2AskTurn) => void;
   onCopy: (turn: V2AskTurn) => void;
+  onOpenActionHistory: () => void;
   onObjectClick: (embed: NoteObjectEmbed) => void;
   onOpenCitation: (citation: V2Citation) => void;
   onCompareCitations: (left: V2Citation, right: V2Citation) => void;
@@ -390,6 +239,7 @@ const AskTurnRow = memo(function AskTurnRow({
   onExportToBoard,
   onOrganize,
   onCopy,
+  onOpenActionHistory,
   onObjectClick,
   onOpenCitation,
   onCompareCitations,
@@ -504,6 +354,23 @@ const AskTurnRow = memo(function AskTurnRow({
                 </div>
               ) : null}
               <div>{turn.text}</div>
+              {turn.amendments && turn.amendments.length > 0 ? (
+                <div className="mt-2 pt-2 border-t border-[var(--border-default)] space-y-1.5">
+                  <div className="text-[11px] font-medium text-[var(--accent)]">
+                    已补充调整（{turn.amendments.length}）
+                  </div>
+                  <ol className="space-y-1 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                    {turn.amendments.map((item, idx) => (
+                      <li key={idx} className="flex items-start gap-1.5">
+                        <span className="mt-0.5 inline-flex h-4 min-w-4 px-1 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium tabular-nums shrink-0">
+                          {idx + 1}
+                        </span>
+                        <span className="break-words whitespace-pre-wrap">{item}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              ) : null}
             </div>
           </div>
         )
@@ -519,7 +386,7 @@ const AskTurnRow = memo(function AskTurnRow({
             <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
               <button
                 type="button"
-                title="预览中心主题和要点，确认后写入白板"
+                title="手动保存：预览中心主题和要点，确认后写入白板（不会重新发起伴读）"
                 disabled={isBoardExported || isRunning}
                 onClick={() => onExportToBoard(turn, turnIdx)}
                 className={cn(
@@ -534,6 +401,7 @@ const AskTurnRow = memo(function AskTurnRow({
               </button>
               <button
                 type="button"
+                title="手动整理：选择目标后预览变更，确认再写入随记与白板（不重新发起伴读）"
                 disabled={isRunning}
                 onClick={() => onOrganize(turn)}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
@@ -544,6 +412,7 @@ const AskTurnRow = memo(function AskTurnRow({
               {canSaveNote ? (
                 <button
                   type="button"
+                  title="手动保存：预览后确认将本条答复收进本文随记（不重新发起伴读）"
                   disabled={isSavedNote || isRunning}
                   onClick={() => onSaveAsNote(turn, turnIdx)}
                   className={cn(
@@ -573,6 +442,7 @@ const AskTurnRow = memo(function AskTurnRow({
               trace={turn.trace ?? []}
               reasoning={turn.reasoning}
               reasoningEffort={turn.reasoningEffort}
+              contextUsage={turn.contextUsage}
               elapsedMs={turn.elapsedMs}
             />
           ) : null}
@@ -584,6 +454,57 @@ const AskTurnRow = memo(function AskTurnRow({
             onCitationClick={handleCitationIndexClick}
             resolveCitationContext={resolveSanitizedCitationContext}
           />
+
+          {turn.agentReceipts && turn.agentReceipts.length > 0 ? (
+            <div
+              data-testid="agent-receipts"
+              className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2.5 text-xs space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)] min-w-0">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok)] shrink-0" />
+                  <span className="truncate tabular-nums">
+                    {turn.agentReceipts.every((r) => r.undone)
+                      ? `写入回执（${turn.agentReceipts.length} 条已撤销）`
+                      : `已执行写入回执（${turn.agentReceipts.length}）`}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={onOpenActionHistory}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-50 transition-colors shrink-0"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  查看操作记录
+                </button>
+              </div>
+              <ul className="space-y-1.5">
+                {turn.agentReceipts.map((receipt) => (
+                  <li
+                    key={receipt.id}
+                    className="flex items-start justify-between gap-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] px-2.5 py-1.5"
+                  >
+                    <span
+                      className={cn(
+                        "whitespace-pre-wrap break-words leading-relaxed",
+                        receipt.undone
+                          ? "text-[var(--ink-muted)] line-through"
+                          : "text-[var(--ink-primary)]",
+                      )}
+                    >
+                      {receipt.summary || "已记录伴读写入"}
+                    </span>
+                    {receipt.undone ? (
+                      <Badge variant="neutral" className="shrink-0">
+                        已撤销
+                      </Badge>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
 
           {sanitizedCitations.length > 0 ? (
             <div className="pt-2.5 border-t space-y-2" style={{ borderColor: "var(--border-default)" }}>
@@ -706,14 +627,23 @@ export function AskPane({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const sessions = useAskSessionStore((s) => s.sessions);
+  const syncTurnReceiptsFromHistory = useAskSessionStore((s) => s.syncTurnReceiptsFromHistory);
   const runtime = useAskSessionStore(
     (s) => s.runtimeByThread[session.threadId] ?? IDLE_ASK_RUNTIME,
   );
+  const resumeState = useAskSessionStore(
+    (s) => s.resumeByThread[session.threadId] ?? IDLE_ASK_RESUME,
+  );
+  const checkThreadResume = useAskSessionStore((s) => s.checkThreadResume);
+  const resumeInterruptedTask = useAskSessionStore((s) => s.resumeInterruptedTask);
+  const dismissResumeCandidate = useAskSessionStore((s) => s.dismissResumeCandidate);
+  const clearResumeNotice = useAskSessionStore((s) => s.clearResumeNotice);
   const updateSession = useAskSessionStore((s) => s.updateSession);
   const renameSession = useAskSessionStore((s) => s.renameSession);
   const togglePinSession = useAskSessionStore((s) => s.togglePinSession);
   const deleteSession = useAskSessionStore((s) => s.deleteSession);
   const storeSubmitQuestion = useAskSessionStore((s) => s.submitQuestion);
+  const storeAmendQuestion = useAskSessionStore((s) => s.amendQuestion);
   const storeCancelQuestion = useAskSessionStore((s) => s.cancelQuestion);
   const pushToast = useUiStore((s) => s.pushToast);
 
@@ -730,10 +660,12 @@ export function AskPane({
   const [renameDraft, setRenameDraft] = useState("");
   const renameCancelledRef = useRef(false);
   const [focusContextEnabled, setFocusContextEnabled] = useState(false);
+  const [picked, setPicked] = useState<{ thread: string; focus: AskFocus } | null>(null);
   const [scopeOpen, setScopeOpen] = useState(false);
   const [scopeSearch, setScopeSearch] = useState("");
   const [draftScopeIds, setDraftScopeIds] = useState<string[]>([]);
   const [effortOpen, setEffortOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
 
   const runStatus = runtime.status;
@@ -755,6 +687,8 @@ export function AskPane({
   const consumedPromptIdRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
+  const focusTextareaAfterGuideCloseRef = useRef(false);
   const conversationColumnRef = useRef<HTMLDivElement>(null);
   const threadScrollRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef(true);
@@ -798,7 +732,15 @@ export function AskPane({
   }, [session.threadId, session.draft, flushLocalDraft]);
 
   useEffect(() => {
+    const unregister = registerComposerDraft({
+      dirty: () => draftStateRef.current.dirty,
+      flush: () => {
+        const latest = draftStateRef.current;
+        flushLocalDraft(latest.threadId, latest.draft);
+      },
+    });
     return () => {
+      unregister();
       const latest = draftStateRef.current;
       if (latest.dirty) {
         flushLocalDraft(latest.threadId, latest.draft);
@@ -828,6 +770,25 @@ export function AskPane({
       }, 300);
     },
     [session.threadId, updateSession],
+  );
+
+  const handleInsertPromptExample = useCallback(
+    (examplePrompt: string) => {
+      const result = mergePromptExampleIntoDraft(draftStateRef.current.draft, examplePrompt);
+      focusTextareaAfterGuideCloseRef.current = true;
+      setGuideOpen(false);
+      if (result.mode !== "unchanged") {
+        handleDraftChange(result.nextDraft);
+      }
+      const nextLen = result.nextDraft.length;
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextLen, nextLen);
+      });
+    },
+    [handleDraftChange],
   );
 
   const handleThreadScroll = useCallback(() => {
@@ -880,11 +841,22 @@ export function AskPane({
     return sessionList.filter((s) => {
       if (sessionDisplayTitle(s).toLowerCase().includes(q)) return true;
       if (cleanDisplayTitle(s.scope.label, s.scope.label).toLowerCase().includes(q)) return true;
-      return s.turns.some((turn) => (turn.text ?? "").toLowerCase().includes(q));
+      return s.turns.some(
+        (turn) =>
+          (turn.text ?? "").toLowerCase().includes(q) ||
+          (Array.isArray(turn.amendments) &&
+            turn.amendments.some((item) => item.toLowerCase().includes(q))),
+      );
     });
   }, [sessionList, historyQuery]);
 
   const focusTarget = useMemo(() => {
+    if (picked?.thread === session.threadId) {
+      return {
+        kind: "selection" as const, pillLabel: "聚焦划词", badgeLabel: "当前划词",
+        tooltip: picked.focus.quote.slice(0, 160), focus: picked.focus,
+      };
+    }
     const selection = (activeSelectionText ?? "").trim();
     const version = activeSectionContext?.versionId ?? activeDoc?.versionId;
     if (selection.length >= 3 && version) {
@@ -892,7 +864,7 @@ export function AskPane({
         kind: "selection" as const,
         pillLabel: "聚焦划词",
         badgeLabel: "当前划词",
-        tooltip: `仅聚焦当前划词片段提问（${selection.length} 字），减少全篇检索噪音`,
+        tooltip: `仅聚焦当前划词片段提问（${selection.length} 字 · 只读模式，不查阅其他资料，也不执行笔记/专题/白板写入）`,
         focus: { source_version_id: version, quote: selection } satisfies AskFocus,
       };
     }
@@ -904,7 +876,7 @@ export function AskPane({
         kind: "section" as const,
         pillLabel: `聚焦当前章节（${shortTitle}）`,
         badgeLabel: `章节：${secTitle}`,
-        tooltip: `仅聚焦当前章节《${secTitle}》（${secContent.length} 字）提问，减少全篇检索噪音`,
+        tooltip: `仅聚焦当前章节《${secTitle}》（${secContent.length} 字 · 只读模式，不查阅其他资料，也不执行笔记/专题/白板写入）`,
         focus: {
           source_version_id: activeSectionContext.versionId,
           char_start: activeSectionContext.start,
@@ -913,7 +885,18 @@ export function AskPane({
       };
     }
     return null;
-  }, [activeSelectionText, activeSectionContext, activeDoc?.versionId]);
+  }, [activeSelectionText, activeSectionContext, activeDoc?.versionId, picked, session.threadId]);
+
+  useEffect(() => {
+    setPicked(null);
+    setFocusContextEnabled(false);
+  }, [session.threadId]);
+
+  useEffect(() => {
+    if (focusContextEnabled && !focusTarget) {
+      setFocusContextEnabled(false);
+    }
+  }, [focusContextEnabled, focusTarget]);
 
   const filteredScopeSources = useMemo(() => {
     const q = scopeSearch.trim().toLowerCase();
@@ -973,34 +956,42 @@ export function AskPane({
     if (!incomingPrompt || consumedPromptIdRef.current === incomingPrompt.id) return;
     consumedPromptIdRef.current = incomingPrompt.id;
     onConsumeIncomingPrompt?.();
-    if (runStatus === "running" || runStatus === "cancelling") {
-      if (incomingPrompt.focus) {
-        pushToast({ kind: "info", title: "请在当前回答结束后重新选择原文提问。" });
+    const existingDraft = draftStateRef.current.draft.trim();
+    if (incomingPrompt.focus) {
+      setPicked({ thread: session.threadId, focus: incomingPrompt.focus });
+      setFocusContextEnabled(true);
+      if (runStatus === "running" || runStatus === "cancelling") {
+        pushToast({ kind: "info", title: "划词已留给下一轮，当前任务不会读取它" });
         return;
       }
-      handleDraftChange(incomingPrompt.prompt);
-      textareaRef.current?.focus();
-    } else if (incomingPrompt.focus) {
-      void storeSubmitQuestion(session.threadId, incomingPrompt.prompt, {
-        focus: incomingPrompt.focus, focusLabel: "当前划词",
-      });
-    } else {
-      void submitQuestion(incomingPrompt.prompt);
+      if (existingDraft) {
+        pushToast({ kind: "info", title: "已附加划词选区（只读），并保留输入框中的已有草稿" });
+      }
     }
+    if (incomingPrompt.prompt && !existingDraft) handleDraftChange(incomingPrompt.prompt);
+    textareaRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingPrompt]);
 
-  const applyScopeChoice = (nextScope: V2AskScope) => {
+  const applyScopeChoice = (nextScope: V2AskScope, options?: { explicitAllButton?: boolean }) => {
+    if (nextScope.kind !== "all" && nextScope.sourceVersionIds.length !== nextScope.sourceIds.length) {
+      pushToast({ kind: "error", title: "部分资料没有可用版本，请重新选择" });
+      return;
+    }
+    const decision = resolveAppliedAskScope(session.scope, nextScope, session.turns.length, options);
     setScopeOpen(false);
     setScopeSearch("");
-    if (session.turns.length === 0) {
+    if (decision.kind === "noop") return;
+    setPicked(null);
+    setFocusContextEnabled(false);
+    if (decision.kind === "update") {
       updateSession(session.threadId, (cur) => ({
         ...cur,
-        scope: nextScope,
+        scope: decision.scope,
         updatedAt: new Date().toISOString(),
       }));
     } else {
-      onNewSession(nextScope);
+      onNewSession(decision.scope);
     }
   };
 
@@ -1013,30 +1004,68 @@ export function AskPane({
   };
 
   const handleApplyMultiScope = () => {
+    if (isSameAskScopeSelection(session.scope, draftScopeIds)) {
+      setScopeOpen(false);
+      setScopeSearch("");
+      return;
+    }
     if (draftScopeIds.length === 0) {
       applyScopeChoice(buildAllScope());
       return;
     }
+    const existingVersionBySourceId = new Map<string, string>();
+    session.scope.sourceIds.forEach((sid, idx) => {
+      const vid = session.scope.sourceVersionIds[idx];
+      if (sid && vid) existingVersionBySourceId.set(sid, vid);
+    });
     if (draftScopeIds.length === 1) {
-      const only = sources.find((s) => s.id === draftScopeIds[0]);
+      const sid = draftScopeIds[0];
+      const only = sources.find((s) => s.id === sid);
       if (only) {
-        applyScopeChoice(buildSourceScope(only));
+        applyScopeChoice(buildSourceScope(only, existingVersionBySourceId.get(sid)));
         return;
       }
-    }
-    const chosen = sources.filter((s) => draftScopeIds.includes(s.id) && s.latest_version_id);
-    if (chosen.length === 0) {
-      applyScopeChoice(buildAllScope());
+      const pinnedVid = existingVersionBySourceId.get(sid);
+      applyScopeChoice({
+        kind: "source",
+        label: "已选 1 份资料",
+        sourceIds: [sid],
+        sourceVersionIds: pinnedVid ? [pinnedVid] : [],
+        sourceScopeId: null,
+      });
       return;
     }
+    const sourceOrder = new Map(sources.map((s, idx) => [s.id, idx]));
+    const orderedIds = [...draftScopeIds].sort((a, b) => {
+      const ia = sourceOrder.get(a) ?? Number.MAX_SAFE_INTEGER;
+      const ib = sourceOrder.get(b) ?? Number.MAX_SAFE_INTEGER;
+      return ia - ib;
+    });
+    const versionIds = orderedIds
+      .map((sid) => {
+        const existing = existingVersionBySourceId.get(sid);
+        if (existing) return existing;
+        return sources.find((s) => s.id === sid)?.latest_version_id || "";
+      })
+      .filter((vid) => vid.length > 0);
     applyScopeChoice({
       kind: "selected",
-      label: `已选 ${chosen.length} 份资料`,
-      sourceIds: chosen.map((s) => s.id),
-      sourceVersionIds: chosen.map((s) => s.latest_version_id!),
+      label: `已选 ${orderedIds.length} 份资料`,
+      sourceIds: orderedIds,
+      sourceVersionIds: versionIds,
       sourceScopeId: null,
     });
   };
+
+  const activeAmendments = runtime.lastAmendments ?? [];
+  const trimmedDraft = localDraft.trim();
+  const amendmentCountReached = activeAmendments.length >= MAX_ASK_AMENDMENTS;
+  const amendmentTooLong = trimmedDraft.length > MAX_ASK_AMENDMENT_LENGTH;
+  const canAmend =
+    runStatus === "running" &&
+    trimmedDraft.length > 0 &&
+    !amendmentCountReached &&
+    !amendmentTooLong;
 
   const submitQuestion = useCallback(
     async (rawQuestion: string, isRetry = false, replaceFromIndex?: number) => {
@@ -1054,32 +1083,108 @@ export function AskPane({
       setEditingTurnId(null);
       setEditingTurnDraft("");
 
+      const useComposerFocus = !isRetry && replaceFromIndex === undefined;
       const focus = isRetry
         ? runtime.lastFocus
-        : focusContextEnabled ? focusTarget?.focus : undefined;
+        : useComposerFocus && focusContextEnabled
+          ? focusTarget?.focus
+          : undefined;
       const focusLabel = isRetry
         ? runtime.lastFocusLabel
-        : focusContextEnabled && focusTarget
+        : useComposerFocus && focusContextEnabled && focusTarget
           ? focusTarget.badgeLabel
           : undefined;
 
+      if (useComposerFocus && picked) {
+        setPicked(null);
+        setFocusContextEnabled(false);
+      }
       await storeSubmitQuestion(session.threadId, question, {
         isRetry,
         replaceFromIndex,
         focus,
         focusLabel,
+        ...(isRetry ? { amendments: runtime.lastAmendments } : {}),
       });
     },
     [
       runStatus,
       session.threadId,
       storeSubmitQuestion,
+      picked,
       focusContextEnabled,
       focusTarget,
       runtime.lastFocus,
       runtime.lastFocusLabel,
+      runtime.lastAmendments,
     ],
   );
+
+  const handleAmendQuestion = useCallback(
+    async (rawAmendment: string) => {
+      const trimmed = (rawAmendment ?? "").trim();
+      if (!trimmed || runStatus !== "running") return;
+      if (activeAmendments.length >= MAX_ASK_AMENDMENTS) {
+        pushToast({
+          kind: "info",
+          title: `本轮调整已达上限（最多 ${MAX_ASK_AMENDMENTS} 条）`,
+          description: "可等待当前回答完成，或先停止后重新提问。",
+        });
+        return;
+      }
+      if (trimmed.length > MAX_ASK_AMENDMENT_LENGTH) {
+        pushToast({
+          kind: "info",
+          title: `单条调整不超过 ${MAX_ASK_AMENDMENT_LENGTH} 字`,
+          description: `当前已输入 ${trimmed.length} 字，请精简后再调整。`,
+        });
+        return;
+      }
+      if (draftSyncTimerRef.current !== null) {
+        window.clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      draftStateRef.current = { threadId: session.threadId, draft: "", dirty: false };
+      setLocalDraft("");
+      shouldAutoScrollRef.current = true;
+      setEditingTurnId(null);
+      setEditingTurnDraft("");
+      await storeAmendQuestion(session.threadId, trimmed);
+    },
+    [
+      runStatus,
+      activeAmendments.length,
+      pushToast,
+      session.threadId,
+      storeAmendQuestion,
+    ],
+  );
+
+  useEffect(() => {
+    const threadId = session.threadId;
+    void checkThreadResume(threadId, { clearDismissed: true });
+    if (typeof desktopBridge.window?.onStateSync !== "function") return;
+    return desktopBridge.window.onStateSync((ev) => {
+      if (ev.domain !== "ask" && ev.domain !== "all") return;
+      if (ev.entityId && ev.entityId !== threadId) return;
+      void checkThreadResume(threadId);
+    });
+  }, [session.threadId, checkThreadResume]);
+
+  const visibleResumeCandidate =
+    !isRunning &&
+    resumeState.candidate &&
+    resumeState.dismissedRequestId !== resumeState.candidate.request_id
+      ? resumeState.candidate
+      : null;
+
+  const handleResumeInterruptedTask = useCallback(() => {
+    if (isRunning || !visibleResumeCandidate) return;
+    shouldAutoScrollRef.current = true;
+    setEditingTurnId(null);
+    setEditingTurnDraft("");
+    void resumeInterruptedTask(session.threadId, visibleResumeCandidate);
+  }, [isRunning, visibleResumeCandidate, resumeInterruptedTask, session.threadId]);
 
   const handleCancel = () => {
     storeCancelQuestion(session.threadId);
@@ -1091,14 +1196,16 @@ export function AskPane({
         turns: session.turns,
         draft: session.draft,
         liveContextUsage: runtime.liveContextUsage,
+        liveTrace: runtime.liveTrace,
         activeModel,
       }),
-    [session.turns, session.draft, runtime.liveContextUsage, activeModel],
+    [session.turns, session.draft, runtime.liveContextUsage, runtime.liveTrace, activeModel],
   );
   const currentEffortMeta = getReasoningEffortMeta(session.reasoningEffort);
 
   const noteTarget = useMemo(() => {
-    if (session.scope.kind === "source" && session.scope.sourceIds[0]) {
+    if (session.scope.kind !== "all" && session.scope.sourceIds.length === 1 &&
+        session.scope.sourceVersionIds.length <= 1) {
       const sid = session.scope.sourceIds[0];
       const vid =
         session.scope.sourceVersionIds[0] ||
@@ -1128,23 +1235,33 @@ export function AskPane({
     setSelectBoardFor(null);
     setOrganize(null);
   }, [actionContext]);
-  const refreshMembership = () => {
-    for (const key of ["sources", "libraryOverview", "askScopePreview"]) {
+  const refreshMembership = useCallback(() => {
+    for (const key of ["sources", "libraryOverview", "askScopePreview", "graphs"]) {
       void queryClient.invalidateQueries({ queryKey: [key] });
     }
-  };
+  }, [queryClient]);
   const history = useActionHistory(session.threadId, (item) => {
-    if (item.space_id) refreshMembership();
+    syncTurnReceiptsFromHistory(session.threadId, [item]);
+    refreshMembership();
     if (item.action === "save_note") setSavedThreadTurn((id) => id === item.turn_id ? "" : id);
     if (item.action === "save_annotation") setSavedNoteIds((prev) => ({ ...prev, [item.turn_id]: false }));
     if (item.action === "create_cards") setExportedBoardIds((prev) => ({ ...prev, [item.turn_id]: false }));
   }, (items) => {
-    if (items.some((op) => op.space_id)) refreshMembership();
+    syncTurnReceiptsFromHistory(session.threadId, items);
+    if (items.some((op) => op.space_id || op.action === "agent_changes")) refreshMembership();
     const active = items.filter((op) => op.undone_at === null);
     setSavedThreadTurn(active.find((op) => op.action === "save_note")?.turn_id ?? "");
     setSavedNoteIds(Object.fromEntries(active.filter((op) => op.action === "save_annotation").map((op) => [op.turn_id, true])));
     setExportedBoardIds(Object.fromEntries(active.filter((op) => op.action === "create_cards").map((op) => [op.turn_id, true])));
   });
+
+  const historyRef = useRef(history);
+  historyRef.current = history;
+
+  const handleOpenActionHistory = useCallback(() => {
+    void historyRef.current.show();
+  }, []);
+
   const historyButton = (
     <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" title="操作记录"
       disabled={isRunning} onClick={() => void history.show()}>
@@ -1295,6 +1412,12 @@ export function AskPane({
       if (turn.role === "user") {
         qIndex += 1;
         lines.push(`## 问 ${qIndex}：${(turn.text ?? "").trim().replace(/\s+/g, " ")}`, "");
+        if (turn.amendments && turn.amendments.length > 0) {
+          turn.amendments.forEach((item, idx) => {
+            lines.push(`- 调整 ${idx + 1}：${item.trim().replace(/\s+/g, " ")}`);
+          });
+          lines.push("");
+        }
       } else {
         lines.push((turn.text ?? "").trim(), "");
         if (turn.citations && turn.citations.length > 0) {
@@ -1319,10 +1442,29 @@ export function AskPane({
     });
   };
 
+  const hasQueuedSelection = Boolean(picked?.thread === session.threadId && focusContextEnabled);
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.nativeEvent.isComposing &&
+      event.nativeEvent.keyCode !== 229
+    ) {
       event.preventDefault();
-      if (localDraft.trim() && runStatus !== "running" && runStatus !== "cancelling") {
+      if (runStatus === "running") {
+        if (!localDraft.trim()) return;
+        if (hasQueuedSelection) {
+          pushToast({
+            kind: "info",
+            title: "当前回答进行中，已保留草稿与暂存划词供下轮使用",
+            description: "若要修改正在执行的任务，请点击「调整」或先清除暂存划词。",
+          });
+          return;
+        }
+        void handleAmendQuestion(localDraft);
+      } else if (runStatus !== "cancelling" && localDraft.trim()) {
         void submitQuestion(localDraft);
       }
     }
@@ -1387,7 +1529,7 @@ export function AskPane({
             const isRenaming = renamingThreadId === item.threadId;
             const title = sessionDisplayTitle(item);
             const itemScope =
-              item.scope.kind === "all"
+              item.scope.kind === "all" && !item.scope.target
                 ? "全部资料"
                 : cleanDisplayTitle(item.scope.label, item.scope.label);
             const contentSnippet = historyQuery.trim()
@@ -1518,9 +1660,72 @@ export function AskPane({
   );
 
   const cleanScopeLabel =
-    session.scope.kind === "all"
+    session.scope.kind === "all" && !session.scope.target
       ? "全部资料"
       : cleanDisplayTitle(session.scope.label, session.scope.label);
+  const scopeReadable =
+    session.scope.kind === "all" ||
+    Boolean(session.scope.sourceScopeId) ||
+    session.scope.sourceVersionIds.length > 0;
+  const focusActive = Boolean(focusContextEnabled && focusTarget);
+  const focusOutsideScope = Boolean(
+    focusActive &&
+      focusTarget &&
+      session.scope.sourceVersionIds.length > 0 &&
+      !session.scope.sourceVersionIds.includes(focusTarget.focus.source_version_id),
+  );
+  const focusQuotePreview = focusTarget ? formatFocusQuotePreview(focusTarget.focus.quote) : "";
+  const existingPinnedVersionBySourceId = useMemo(() => {
+    const map = new Map<string, string>();
+    session.scope.sourceIds.forEach((sid, idx) => {
+      const vid = session.scope.sourceVersionIds[idx];
+      if (sid && vid) map.set(sid, vid);
+    });
+    return map;
+  }, [session.scope.sourceIds, session.scope.sourceVersionIds]);
+  const scopeSwitchNotice = getScopeSwitchNotice({
+    turnCount: session.turns.length,
+    hasDraft: Boolean(trimmedDraft),
+    targetKind: session.scope.target?.kind,
+    scopeLabel: cleanScopeLabel,
+    focusActive,
+  });
+  const discoveryContext = useMemo<AskDiscoveryContext>(
+    () => ({
+      scopeKind: session.scope.kind,
+      targetKind: session.scope.target?.kind,
+      scopeLabel: cleanScopeLabel,
+      scopeReadable,
+      focusActive,
+      focusLabel: focusTarget?.badgeLabel ?? null,
+      focusOutsideScope,
+    }),
+    [
+      session.scope.kind,
+      session.scope.target,
+      cleanScopeLabel,
+      scopeReadable,
+      focusActive,
+      focusTarget?.badgeLabel,
+      focusOutsideScope,
+    ],
+  );
+  const liveStatusText =
+    runStatus === "cancelling"
+      ? stageText || "正在停止…"
+      : stageText || (liveAnswer ? "正在输出回答…" : "正在处理请求…");
+  const composerPlaceholder = buildAskComposerPlaceholder({
+    runStatus,
+    amendmentCountReached,
+    maxAmendments: MAX_ASK_AMENDMENTS,
+    targetKind: session.scope.target?.kind,
+    scopeKind: session.scope.kind,
+    scopeLabel: cleanScopeLabel,
+    scopeReadable,
+    focusActive: isRunning ? hasQueuedSelection : focusActive,
+    focusLabel: focusTarget?.badgeLabel ?? null,
+    focusOutsideScope,
+  });
   const hasCustomOptions = session.webEnabled || session.reasoningEffort !== "medium";
   const compactOptionsLabel = useMemo(() => {
     const parts: string[] = [];
@@ -1559,7 +1764,10 @@ export function AskPane({
           }
           actions={
             <>
-              <span className="hidden lg:inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 text-xs text-[var(--ink-secondary)] max-w-44 truncate">
+              <span
+                title={`问答范围：${cleanScopeLabel}`}
+                className="hidden lg:inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 text-xs text-[var(--ink-secondary)] max-w-44 truncate"
+              >
                 <Layers className="h-3 w-3 text-[var(--accent)] shrink-0" />
                 <span className="truncate">{cleanScopeLabel}</span>
               </span>
@@ -1581,7 +1789,7 @@ export function AskPane({
                   variant="ghost"
                   disabled={dialog.busy || isRunning || savedThreadTurn === session.turns.at(-1)?.id}
                   onClick={handleSaveThreadAsNote}
-                  title="将整段伴读对话整理沉淀为一篇随记"
+                  title="手动保存：预览整段伴读对话并确认沉淀为一篇随记（不重新发起伴读）"
                   className="h-7 px-2.5 text-xs"
                 >
                   <StickyNote className="h-3.5 w-3.5 text-[var(--warm)]" />
@@ -1716,7 +1924,7 @@ export function AskPane({
           onScroll={handleThreadScroll}
           data-width-scrollport="true"
           className={cn(
-            "flex-1 overflow-y-auto py-4",
+            "flex-1 min-h-0 overflow-y-auto py-4",
             compactIsland ? "px-3.5" : "px-4 sm:px-6 kn-width-scrollport",
           )}
         >
@@ -1725,7 +1933,19 @@ export function AskPane({
             style={compactIsland ? undefined : { maxWidth: "var(--kn-content-width, 680px)" }}
           >
             {session.turns.length === 0 ? (
-              <div className="py-4 space-y-5">
+              <div className="py-4 space-y-4">
+                {focusActive ? (
+                  <AskDiscoveryEmptySection
+                    context={discoveryContext}
+                    compactIsland={compactIsland}
+                    hasBriefing={Boolean(briefing)}
+                    hasDraft={Boolean(trimmedDraft)}
+                    isRunning={isRunning}
+                    isCancelling={runStatus === "cancelling"}
+                    onInsertExample={handleInsertPromptExample}
+                    onOpenGuide={() => setGuideOpen(true)}
+                  />
+                ) : null}
                 {briefing ? (
                   <div className="rounded-2xl bg-[var(--bg-app)] p-4 sm:p-5 space-y-3 text-left v2-spotlight-enter">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1759,37 +1979,20 @@ export function AskPane({
                       </ol>
                     ) : null}
                   </div>
-                ) : (
-                  <div className="rounded-2xl bg-[var(--bg-app)] p-5 text-center space-y-2 v2-spotlight-enter">
-                    <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent)]">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>伴读</span>
-                    </div>
-                    <h3 className="text-base font-semibold text-[var(--ink-primary)]">
-                      基于「{cleanScopeLabel}」展开伴读问答
-                    </h3>
-                    <p className="text-xs text-[var(--ink-secondary)] max-w-md mx-auto leading-relaxed">
-                      实时展示检索与推理轨迹；回答中的 [1] 引用支持悬停展开原文上下文，点击直达原文位置。
-                    </p>
-                  </div>
-                )}
+                ) : null}
 
-                <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  {[
-                    "提炼核心论点、方法与关键结论",
-                    "梳理其中最重要的 3 个概念及其因果关系",
-                    "有哪些容易忽略的前提假设或边界反例？",
-                  ].map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      onClick={() => void submitQuestion(prompt)}
-                      className="px-3 py-1.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
-                    >
-                      {prompt}
-                    </button>
-                  ))}
-                </div>
+                {!focusActive ? (
+                  <AskDiscoveryEmptySection
+                    context={discoveryContext}
+                    compactIsland={compactIsland}
+                    hasBriefing={Boolean(briefing)}
+                    hasDraft={Boolean(trimmedDraft)}
+                    isRunning={isRunning}
+                    isCancelling={runStatus === "cancelling"}
+                    onInsertExample={handleInsertPromptExample}
+                    onOpenGuide={() => setGuideOpen(true)}
+                  />
+                ) : null}
               </div>
             ) : (
               session.turns.map((turn, turnIdx) => (
@@ -1816,6 +2019,7 @@ export function AskPane({
                     setOrganize(item);
                   }}
                   onCopy={handleCopy}
+                  onOpenActionHistory={handleOpenActionHistory}
                   onObjectClick={handleObjectClick}
                   onOpenCitation={onOpenCitation}
                   onCompareCitations={onCompareCitations}
@@ -1829,11 +2033,16 @@ export function AskPane({
             {isRunning ? (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[var(--bg-subtle)]">
-                  <div className="flex items-center gap-2.5 text-xs text-[var(--ink-secondary)]">
+                  <div className="flex items-center gap-2.5 text-xs text-[var(--ink-secondary)] min-w-0">
                     <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)] shrink-0" />
-                    <span>{stageText || "正在生成回答…"}</span>
+                    <span className="truncate">{liveStatusText}</span>
+                    {activeAmendments.length > 0 ? (
+                      <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium tabular-nums shrink-0">
+                        已调整 {activeAmendments.length}/{MAX_ASK_AMENDMENTS}
+                      </span>
+                    ) : null}
                     {elapsedSec > 0 ? (
-                      <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">{elapsedSec}s</span>
+                      <span className="text-[11px] text-[var(--ink-muted)] tabular-nums shrink-0">{elapsedSec}s</span>
                     ) : null}
                   </div>
                   <Button
@@ -1851,6 +2060,7 @@ export function AskPane({
                     trace={liveTrace}
                     reasoning={liveReasoning}
                     reasoningEffort={session.reasoningEffort}
+                    contextUsage={runtime.liveContextUsage}
                     live
                   />
                 ) : null}
@@ -1868,6 +2078,15 @@ export function AskPane({
               </div>
             ) : null}
 
+            {(runStatus === "error" || runStatus === "cancelled") && runtime.stoppedTrace?.length ? (
+              <div className="space-y-2">
+                <p className="text-xs text-[var(--ink-secondary)]">
+                  已停止，以下为最后收到的进度。已提交的变更可在操作记录中核对或撤销。
+                </p>
+                <AgentTraceAccordion trace={runtime.stoppedTrace} />
+              </div>
+            ) : null}
+
             {runStatus === "error" || runStatus === "cancelled" ? (
               <div
                 role="alert"
@@ -1877,7 +2096,7 @@ export function AskPane({
                   <AlertCircle className="h-4 w-4 shrink-0" />
                   <span>{runStatus === "cancelled" ? "已取消本次提问。" : runError}</span>
                 </div>
-                {runtime.lastQuestion ? (
+                {runtime.lastQuestion && !visibleResumeCandidate ? (
                   <Button
                     size="sm"
                     variant="outline"
@@ -1888,6 +2107,18 @@ export function AskPane({
                   </Button>
                 ) : null}
               </div>
+            ) : null}
+
+            {!isRunning && (visibleResumeCandidate || resumeState.notice) ? (
+              <AskResumeBanner
+                candidate={visibleResumeCandidate}
+                notice={resumeState.notice}
+                disabled={isRunning || resumeState.status === "loading"}
+                onResume={handleResumeInterruptedTask}
+                onDismiss={() => dismissResumeCandidate(session.threadId)}
+                onDismissNotice={() => clearResumeNotice(session.threadId)}
+                onOpenActionHistory={handleOpenActionHistory}
+              />
             ) : null}
 
             <div ref={scrollEndRef} />
@@ -1904,26 +2135,113 @@ export function AskPane({
           )}
         >
           <div
+            ref={composerBoxRef}
             className="w-full mx-auto v2-ask-composer-glass overflow-hidden"
             style={compactIsland ? undefined : { maxWidth: "var(--kn-content-width, 680px)" }}
           >
+            {runStatus === "running" ? (
+              <div className="px-4 pt-2 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                <span className="truncate">
+                  {amendmentCountReached
+                    ? `本轮已调整 ${MAX_ASK_AMENDMENTS}/${MAX_ASK_AMENDMENTS} 次，达到上限`
+                    : hasQueuedSelection
+                      ? "回答进行中：暂存划词留给下轮；如需修改当前任务请点「调整」"
+                      : "回答进行中：输入补充后按 Enter 或点「调整」可立即改意重答"}
+                </span>
+                <span className="inline-flex items-center gap-2 shrink-0 tabular-nums">
+                  {activeAmendments.length > 0 ? (
+                    <span className="text-[var(--accent)] font-medium">
+                      调整 {activeAmendments.length}/{MAX_ASK_AMENDMENTS}
+                    </span>
+                  ) : null}
+                  {amendmentTooLong ? (
+                    <span className="text-[var(--danger)] font-medium">
+                      {trimmedDraft.length}/{MAX_ASK_AMENDMENT_LENGTH} 字
+                    </span>
+                  ) : null}
+                </span>
+              </div>
+            ) : null}
+            {isRunning && hasQueuedSelection && focusTarget ? (
+              <div
+                data-testid="ask-queued-focus-bar"
+                title={focusTarget.focus.quote}
+                className="px-4 pt-1 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--warn)]"
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <Crosshair className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    已暂存下轮只读聚焦{focusQuotePreview ? `「${focusQuotePreview}」` : `（${focusTarget.badgeLabel}）`}，当前任务不会读取
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => { setPicked(null); setFocusContextEnabled(false); }}
+                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] shrink-0"
+                >
+                  清除暂存
+                </button>
+              </div>
+            ) : !isRunning && focusActive && focusTarget ? (
+              <div
+                data-testid="ask-focus-readonly-bar"
+                title={focusTarget.focus.quote}
+                className="px-4 pt-2 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--warn)]"
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <Crosshair className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    {focusOutsideScope
+                      ? `跨范围只读聚焦${focusQuotePreview ? `「${focusQuotePreview}」` : `（${focusTarget.badgeLabel}）`}：独立解读，不改变会话范围也不执行写入`
+                      : `聚焦选区只读：仅解读${focusTarget.badgeLabel}${focusQuotePreview ? `「${focusQuotePreview}」` : ""}，${session.scope.target ? "暂停对象绑定，" : ""}不查阅其他资料也不执行写入`}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => { setPicked(null); setFocusContextEnabled(false); }}
+                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] shrink-0"
+                >
+                  关闭聚焦
+                </button>
+              </div>
+            ) : !isRunning && !scopeReadable ? (
+              <div
+                data-testid="ask-readonly-scope-bar"
+                className="px-4 pt-2 pb-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--warn)]"
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <AlertCircle className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    「{cleanScopeLabel}」暂无可读版本（只读模式，不查阅正文也不执行写入）
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleOpenScopePopover(true)}
+                  className="text-[var(--accent)] hover:underline shrink-0"
+                >
+                  切换范围
+                </button>
+              </div>
+            ) : null}
             <textarea
               ref={textareaRef}
               rows={1}
               value={localDraft}
               onChange={(e) => handleDraftChange(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={`向「${cleanScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`}
-              aria-label="输入提问内容"
+              placeholder={composerPlaceholder}
+              aria-label={runStatus === "running" ? "输入补充调整内容" : "输入提问内容"}
               className="block w-full px-4 pt-3 pb-1.5 bg-transparent text-sm leading-6 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none resize-none"
             />
             <div className="px-3 pt-1 pb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1 min-w-0">
                 <Popover open={scopeOpen} onOpenChange={handleOpenScopePopover}>
+                  <PopoverAnchor virtualRef={composerBoxRef} />
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      title="切换问答资料范围"
+                      title={`当前范围：${cleanScopeLabel}${focusActive ? "（聚焦选区期间暂不读取该范围）" : ""}（点击切换资料范围）`}
                       className="v2-pressable inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--ink-primary)] max-w-44 transition-colors"
                     >
                       <Layers className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
@@ -1935,7 +2253,8 @@ export function AskPane({
                     align="start"
                     side="top"
                     sideOffset={8}
-                    className="w-72 rounded-2xl p-2.5 space-y-2"
+                    collisionPadding={12}
+                    className="w-72 max-w-[min(18rem,calc(100vw-24px),var(--radix-popover-content-available-width,18rem))] max-h-[min(65vh,var(--radix-popover-content-available-height,65vh))] overflow-y-auto rounded-2xl p-2.5 space-y-2"
                   >
                     <div className="flex items-center justify-between px-1">
                       <span className="text-xs font-semibold text-[var(--ink-primary)]">
@@ -1943,12 +2262,23 @@ export function AskPane({
                       </span>
                       <button
                         type="button"
-                        onClick={() => applyScopeChoice(buildAllScope())}
+                        onClick={() => applyScopeChoice(buildAllScope(), { explicitAllButton: true })}
                         className="text-[11px] font-medium text-[var(--accent)] hover:underline"
                       >
                         全部资料
                       </button>
                     </div>
+                    <p className="px-1 text-[11px] leading-snug text-[var(--ink-muted)]">
+                      仅限定可查阅的资料原文与关联白板；笔记与专题在任意可读范围内均可查阅与整理。
+                    </p>
+                    {scopeSwitchNotice ? (
+                      <p
+                        data-testid="ask-scope-switch-notice"
+                        className="rounded-lg bg-[var(--warn-soft)]/70 px-2 py-1.5 text-[11px] leading-snug text-[var(--ink-primary)]"
+                      >
+                        {scopeSwitchNotice}
+                      </p>
+                    ) : null}
 
                     {sources.length > 5 ? (
                       <label className="relative block">
@@ -1968,21 +2298,27 @@ export function AskPane({
                       ) : (
                         filteredScopeSources.map((src) => {
                           const checked = draftScopeIds.includes(src.id);
+                          const readable = Boolean(
+                            src.latest_version_id || existingPinnedVersionBySourceId.has(src.id),
+                          );
                           const label = cleanDisplayTitle(src.title || src.source_name);
                           const tint = sourceTypeTint(src.type);
                           return (
                             <label
                               key={src.id}
                               className={cn(
-                                "flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors",
-                                checked
-                                  ? "bg-[var(--accent-soft)] text-[var(--ink-primary)]"
-                                  : "hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)]",
+                                "flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs transition-colors",
+                                !readable && !checked
+                                  ? "opacity-55 cursor-not-allowed text-[var(--ink-muted)]"
+                                  : checked
+                                    ? "bg-[var(--accent-soft)] text-[var(--ink-primary)] cursor-pointer"
+                                    : "hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)] cursor-pointer",
                               )}
                             >
                               <input
                                 type="checkbox"
                                 checked={checked}
+                                disabled={!readable && !checked}
                                 onChange={() =>
                                   setDraftScopeIds((prev) =>
                                     prev.includes(src.id)
@@ -1997,6 +2333,9 @@ export function AskPane({
                                 style={{ backgroundColor: tint }}
                               />
                               <span className="truncate flex-1">{label}</span>
+                              {!readable ? (
+                                <span className="text-[10px] text-[var(--warn)] shrink-0">暂无可读版本</span>
+                              ) : null}
                             </label>
                           );
                         })
@@ -2019,7 +2358,17 @@ export function AskPane({
                     type="button"
                     aria-pressed={focusContextEnabled}
                     title={focusTarget.tooltip}
-                    onClick={() => setFocusContextEnabled((v) => !v)}
+                    onClick={() => {
+                      if (focusContextEnabled) {
+                        setPicked(null);
+                        setFocusContextEnabled(false);
+                      } else {
+                        if (focusTarget.kind === "selection") {
+                          setPicked({ thread: session.threadId, focus: focusTarget.focus });
+                        }
+                        setFocusContextEnabled(true);
+                      }
+                    }}
                     className={cn(
                       "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium max-w-48 transition-colors",
                       focusContextEnabled
@@ -2034,6 +2383,7 @@ export function AskPane({
 
                 {/* Folded Low-Frequency Retrieval & Reasoning Controls (Web Search + Reasoning Effort) */}
                 <Popover open={effortOpen} onOpenChange={setEffortOpen}>
+                  <PopoverAnchor virtualRef={composerBoxRef} />
                   <PopoverTrigger asChild>
                     <button
                       type="button"
@@ -2050,7 +2400,13 @@ export function AskPane({
                       <span>{hasCustomOptions ? compactOptionsLabel : "选项"}</span>
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent align="start" side="top" sideOffset={8} className="w-72 rounded-2xl p-2.5 space-y-2.5">
+                  <PopoverContent
+                    align="start"
+                    side="top"
+                    sideOffset={8}
+                    collisionPadding={12}
+                    className="w-72 max-w-[min(18rem,calc(100vw-24px),var(--radix-popover-content-available-width,18rem))] max-h-[min(65vh,var(--radix-popover-content-available-height,65vh))] overflow-y-auto rounded-2xl p-2.5 space-y-2.5"
+                  >
                     {/* Web Search Switch */}
                     <button
                       type="button"
@@ -2103,7 +2459,7 @@ export function AskPane({
                     <div className="space-y-1 pt-1 border-t border-[var(--border-default)]">
                       <div className="px-2 py-0.5 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink-muted)]">
                         <Brain className="h-3 w-3 shrink-0" />
-                        <span>思考强度与检索深度</span>
+                        <span>思考强度</span>
                       </div>
                       {REASONING_EFFORT_OPTIONS.map((opt) => {
                         const active = session.reasoningEffort === opt.value;
@@ -2142,15 +2498,64 @@ export function AskPane({
                     </div>
                   </PopoverContent>
                 </Popover>
+
+                <Popover open={guideOpen} onOpenChange={setGuideOpen}>
+                  <PopoverAnchor virtualRef={composerBoxRef} />
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      data-testid="ask-discovery-trigger"
+                      title="查看伴读自主能力、实际边界、手动按钮区别与指令示例"
+                      aria-label="查看伴读自主能力与边界说明"
+                      className={cn(
+                        "v2-pressable inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition-colors",
+                        guideOpen
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                      )}
+                    >
+                      <Compass className="h-3.5 w-3.5 shrink-0" />
+                      <span>能力说明</span>
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    align="start"
+                    side="top"
+                    sideOffset={8}
+                    collisionPadding={12}
+                    onCloseAutoFocus={(e) => {
+                      if (focusTextareaAfterGuideCloseRef.current) {
+                        e.preventDefault();
+                        focusTextareaAfterGuideCloseRef.current = false;
+                        textareaRef.current?.focus();
+                      }
+                    }}
+                    className={cn(
+                      "max-h-[min(65vh,var(--radix-popover-content-available-height,65vh))] overflow-y-auto rounded-2xl p-3",
+                      compactIsland
+                        ? "w-80 max-w-[min(20rem,calc(100vw-24px),var(--radix-popover-content-available-width,20rem))]"
+                        : "w-96 max-w-[min(24rem,calc(100vw-24px),var(--radix-popover-content-available-width,24rem))]",
+                    )}
+                  >
+                    <AskDiscoveryGuideContent
+                      context={discoveryContext}
+                      hasDraft={Boolean(trimmedDraft)}
+                      isRunning={isRunning}
+                      isCancelling={runStatus === "cancelling"}
+                      onInsertExample={handleInsertPromptExample}
+                    />
+                  </PopoverContent>
+                </Popover>
               </div>
 
               <div className="flex items-center gap-1.5">
                 <Popover open={contextOpen} onOpenChange={setContextOpen}>
+                  <PopoverAnchor virtualRef={composerBoxRef} />
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      title={`上下文使用：${formatCompactTokens(contextSummary.usedTokens)} / ${formatCompactTokens(contextSummary.contextWindow)} tok（点击查看明细）`}
-                      aria-label="查看上下文窗口使用情况"
+                      title={`上下文窗口占用：${formatCompactTokens(contextSummary.usedTokens)} / ${formatCompactTokens(contextSummary.contextWindow)} tok（点击查看明细）`}
+                      aria-label="查看上下文窗口占用与模型用量"
                       className={cn(
                         "v2-pressable inline-flex items-center gap-1.5 h-7 px-2 rounded-full text-[11px] tabular-nums transition-colors",
                         contextSummary.level === "high"
@@ -2189,9 +2594,15 @@ export function AskPane({
                       ) : null}
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent align="end" side="top" sideOffset={8} className="w-72 rounded-2xl p-3 space-y-2.5 text-xs">
+                  <PopoverContent
+                    align="end"
+                    side="top"
+                    sideOffset={8}
+                    collisionPadding={12}
+                    className="w-76 max-w-[min(19rem,calc(100vw-24px),var(--radix-popover-content-available-width,19rem))] max-h-[min(65vh,var(--radix-popover-content-available-height,65vh))] overflow-y-auto rounded-2xl p-3 space-y-2.5 text-xs"
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[var(--ink-primary)]">上下文窗口使用</span>
+                      <span className="font-semibold text-[var(--ink-primary)]">上下文窗口占用</span>
                       <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-muted)] truncate max-w-32" title={contextSummary.modelLabel}>
                         {contextSummary.modelLabel}
                       </span>
@@ -2203,7 +2614,16 @@ export function AskPane({
                           {formatCompactTokens(contextSummary.usedTokens)} / {formatCompactTokens(contextSummary.contextWindow)} tok
                         </span>
                         <span className="text-[11px] text-[var(--ink-muted)]">
-                          {contextSummary.usagePct.toFixed(1)}% · {contextSummary.estimated ? "估算" : "实测"}
+                          {contextSummary.usagePct.toFixed(1)}%
+                          {contextSummary.usedTokens > 0 || contextSummary.sessionTurnCount > 0
+                            ? ` · ${
+                                contextSummary.contextUsageStatus === "actual"
+                                  ? "实际"
+                                  : contextSummary.contextUsageStatus === "estimated"
+                                    ? "估算"
+                                    : "缺失"
+                              }`
+                            : ""}
                         </span>
                       </div>
                       <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
@@ -2221,6 +2641,46 @@ export function AskPane({
                         />
                       </div>
                     </div>
+
+                    {contextSummary.sessionTurnCount > 0 ? (
+                      <div className="pt-1.5 border-t border-[var(--border-default)] space-y-1 text-[11px] tabular-nums">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[var(--ink-muted)]">本轮累计用量</span>
+                          <span className="text-[var(--ink-primary)] text-right">
+                            {contextSummary.latestTurnUsageStatus === "actual" &&
+                            contextSummary.latestTurnTotalTokens !== null
+                              ? `${formatCompactTokens(contextSummary.latestTurnTotalTokens)} tok · 实际`
+                              : contextSummary.latestTurnUsageStatus === "estimated" &&
+                                  contextSummary.latestTurnTotalTokens !== null
+                                ? `约 ${formatCompactTokens(contextSummary.latestTurnTotalTokens)} tok · 估算`
+                                : "缺失"}
+                            {contextSummary.latestTurnModelCalls !== null
+                              ? ` · ${contextSummary.latestTurnModelCalls} 次`
+                              : ""}
+                          </span>
+                        </div>
+                        {contextSummary.sessionTurnCount > 1 ? (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[var(--ink-muted)]">
+                              会话累计（{contextSummary.sessionTurnCount} 轮）
+                            </span>
+                            <span className="text-[var(--ink-primary)] text-right">
+                              {contextSummary.sessionUsageStatus === "actual" &&
+                              contextSummary.sessionTotalTokens !== null
+                                ? `${formatCompactTokens(contextSummary.sessionTotalTokens)} tok · 实际`
+                                : contextSummary.sessionUsageStatus === "estimated" &&
+                                    contextSummary.sessionTotalTokens !== null
+                                  ? `约 ${formatCompactTokens(contextSummary.sessionTotalTokens)} tok · 估算${
+                                      contextSummary.sessionMissingUsageTurns > 0
+                                        ? `（含 ${contextSummary.sessionMissingUsageTurns} 轮缺失）`
+                                        : ""
+                                    }`
+                                  : "缺失"}
+                            </span>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
 
                     <dl className="grid grid-cols-2 gap-2 pt-1 border-t border-[var(--border-default)] text-[11px]">
                       <div className="flex items-center justify-between">
@@ -2242,7 +2702,10 @@ export function AskPane({
                       <div className="flex items-center justify-between">
                         <dt className="text-[var(--ink-muted)]">思考 / 输出</dt>
                         <dd className="tabular-nums text-[var(--ink-primary)]">
-                          {formatCompactTokens(contextSummary.reasoningTokens)} / {formatCompactTokens(contextSummary.completionTokens)}
+                          {contextSummary.latestTurnUsageStatus === "missing" &&
+                          contextSummary.sessionTurnCount > 0
+                            ? "缺失"
+                            : `${formatCompactTokens(contextSummary.reasoningTokens)} / ${formatCompactTokens(contextSummary.completionTokens)}`}
                         </dd>
                       </div>
                     </dl>
@@ -2268,15 +2731,40 @@ export function AskPane({
                 </Popover>
 
                 {isRunning ? (
-                  <Button size="sm" variant="danger" onClick={handleCancel} className="h-8 px-3.5 rounded-full">
-                    <Square className="h-3 w-3" />
-                    停止
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={!canAmend}
+                      title={
+                        amendmentCountReached
+                          ? `本轮调整已达 ${MAX_ASK_AMENDMENTS} 条上限`
+                          : amendmentTooLong
+                            ? `单条调整不超过 ${MAX_ASK_AMENDMENT_LENGTH} 字`
+                            : "立即中止旧轮并按补充要求重新回答（Enter）"
+                      }
+                      onClick={() => void handleAmendQuestion(localDraft)}
+                      className="h-8 px-3 rounded-full shadow-xs"
+                    >
+                      <SendHorizontal className="h-3.5 w-3.5" />
+                      调整
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={runStatus === "cancelling"}
+                      onClick={handleCancel}
+                      className="h-8 px-3 rounded-full"
+                    >
+                      <Square className="h-3 w-3" />
+                      停止
+                    </Button>
+                  </div>
                 ) : (
                   <Button
                     size="sm"
                     variant="primary"
-                    disabled={!localDraft.trim()}
+                    disabled={!trimmedDraft}
                     onClick={() => void submitQuestion(localDraft)}
                     className="h-8 px-3.5 rounded-full shadow-xs"
                   >

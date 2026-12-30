@@ -70,7 +70,7 @@ export function NotesConnectIsland({
   onUpdateNote: (id: string, note: string) => void;
   onUpdateColor: (id: string, color: HighlightColor) => void;
   onRemove: (id: string) => void;
-  onAskSelection?: (text: string) => void;
+  onAskSelection?: (text: string, versionId?: string, start?: number | null) => void;
   onExportMarkdown: () => void;
   onEnterSqueeze?: () => void;
 }) {
@@ -425,7 +425,7 @@ export function NotesConnectIsland({
                         <button
                           type="button"
                           aria-label="基于这条摘录问 AI"
-                          onClick={() => onAskSelection(item.quote)}
+                          onClick={() => onAskSelection(item.quote, item.versionId, item.charStart)}
                           className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)]"
                         >
                           <Sparkles className="h-3.5 w-3.5" />

@@ -376,6 +376,39 @@ def scoped_history_key(thread_id: str, scope_fingerprint: str) -> str:
     return f"scoped:{digest}"
 
 
+def recover_agent_snapshot(thread_id: str, pending: str) -> str | None:
+    """Recover the already committed snapshot if the client missed the final poll.
+
+    Never reconstruct an explicit selection or switch to the latest versions.
+    Only the exceptional reconnect path needs to compare snapshot fingerprints.
+    """
+    conn = get_connection()
+    try:
+        bound = conn.execute("SELECT scope_fingerprint FROM ask_thread_scopes WHERE thread_id=?",
+                             (thread_id,)).fetchone()
+        if bound and bound[0] != pending:
+            for row in conn.execute("SELECT id, fingerprint FROM source_scopes ORDER BY rowid DESC"):
+                if ask_scope_fingerprint(row["fingerprint"], use_database=True) == bound[0]:
+                    return row["id"]
+        return None
+    finally:
+        conn.close()
+
+
+def pin_agent_snapshot(conn, thread_id: str, pending: str, fingerprint: str) -> str:
+    """Move only the provisional binding and its turns in the caller's transaction."""
+    changed = conn.execute(
+        "UPDATE ask_thread_scopes SET scope_fingerprint=? WHERE thread_id=? AND scope_fingerprint=?",
+        (fingerprint, thread_id, pending),
+    )
+    if not changed.rowcount:
+        raise ScopeError("会话范围已变化，请重新打开会话。", code="thread_scope_mismatch")
+    key = scoped_history_key(thread_id, fingerprint)
+    conn.execute("UPDATE ask_threads SET thread_id=? WHERE thread_id=?",
+                 (key, scoped_history_key(thread_id, pending)))
+    return key
+
+
 def bind_ask_thread_scope(thread_id: str, scope_fingerprint: str) -> str:
     """Atomically bind one logical thread to one scope and return its storage key."""
     if not thread_id or len(thread_id) > 80:
@@ -422,6 +455,10 @@ def clear_ask_thread_scope(thread_id: str) -> bool:
             deleted += conn.execute("DELETE FROM ask_threads WHERE thread_id = ?", (storage_key,)).rowcount
         deleted += conn.execute("DELETE FROM ask_threads WHERE thread_id = ?", (thread_id,)).rowcount
         deleted += conn.execute("DELETE FROM ask_thread_scopes WHERE thread_id = ?", (thread_id,)).rowcount
+        # A cleared thread cannot retain a resumable goal or authorize a later commit.
+        deleted += conn.execute("""UPDATE agent_runs SET checkpoint_json=NULL,
+            state=CASE WHEN state='active' THEN 'cancelled' ELSE state END
+            WHERE thread_id=? AND (checkpoint_json IS NOT NULL OR state='active')""", (thread_id,)).rowcount
         conn.commit()
         return deleted > 0
     except Exception:

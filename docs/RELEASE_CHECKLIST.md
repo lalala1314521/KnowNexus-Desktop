@@ -1,8 +1,8 @@
 # KnowNexus Desktop 发布检查单（Release Checklist）
 
-> **当前核验版本**：`v0.6.3`（RC 候选发布冻结基线：`codex/architecture-closure @ db4d3cd`，核验日期：`2026-12-27`）
+> **当前候选版本**　[v0.7.0 试用与发布验收](RELEASE_0_7_0_ACCEPTANCE.md) 记录本地安装包、同格式覆盖升级、伴读操作和剩余验证范围。正式发布前需按最终分发文件重新核对校验值。
 >
-> 本检查单用于发版前核对版本号一致性、构建产物、包体预算、系统集成、安全边界与数据安全；每项均填写实际执行结果与环境信息，未实测项明确标注责任与边界，绝不留白或用“应该通过”替代。完整实测日志见 [RELEASE_0_6_3_ACCEPTANCE.md](RELEASE_0_6_3_ACCEPTANCE.md)。
+> **下文为历史记录**　v0.6.3 的核验基线为 `codex/architecture-closure @ db4d3cd`，核验日期为 2026-12-27。详见 [v0.6.3 实测日志](RELEASE_0_6_3_ACCEPTANCE.md)。
 
 ---
 

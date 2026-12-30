@@ -729,6 +729,7 @@ export type AskReasoningEffort = "off" | "low" | "medium" | "high";
 
 export type AskTraceStep = {
   type?: string;
+  tool?: string;
   tool_name?: string;
   text?: string;
   detail?: string;
@@ -736,8 +737,19 @@ export type AskTraceStep = {
   hits?: number;
   duration_ms?: number;
   tokens?: number;
+  model_calls?: number;
+  usage_complete?: boolean;
   ms?: number;
   tool_args?: Record<string, unknown>;
+  steps?: Array<{
+    title: string;
+    status: "pending" | "in_progress" | "completed" | "skipped";
+  }>;
+  plan_version?: number;
+  areas?: string[];
+  ok?: boolean;
+  status?: "read" | "committed" | "undone" | "unchanged" | "failed";
+  summary?: string;
 };
 
 export type AskContextUsage = {
@@ -745,6 +757,9 @@ export type AskContextUsage = {
   provider: string;
   reasoning_effort?: AskReasoningEffort | string;
   context_window: number;
+  /** Latest model turn. total_tokens includes all calls made by this task. */
+  context_tokens?: number;
+  model_calls?: number;
   prompt_tokens: number;
   completion_tokens: number;
   reasoning_tokens?: number;
@@ -765,6 +780,7 @@ export type AskContextUsage = {
 export type JobSnapshot = {
   id: string;
   status: string;
+  timeout_seconds?: number;
   stage?: string;
   progress?: number;
   error?: string;
@@ -876,6 +892,35 @@ export type AskFocus = {
   quote: string;
 };
 
+export type AgentReceipt = {
+  id: string;
+  summary: string;
+  undone: boolean;
+};
+
+export type AgentTarget = {
+  kind: "note" | "annotation" | "space" | "concept" | "board";
+  id: string;
+};
+
+export type AskResumeCandidate = {
+  agent_target?: AgentTarget;
+  request_id: string;
+  agent_task_id: string;
+  thread_id: string;
+  question: string;
+  amendments: string[];
+  source_version_ids: string[] | null;
+  source_scope_id: string | null;
+  web_search_enabled: boolean;
+  reasoning_effort: AskReasoningEffort | string | null;
+  steps: Array<{
+    title: string;
+    status: "pending" | "in_progress" | "completed" | "skipped";
+  }>;
+  receipts: AgentReceipt[];
+};
+
 export type AskResult = {
   finish_reason?: string | null;
   partial?: boolean;
@@ -894,6 +939,7 @@ export type AskResult = {
   source_version_ids?: string[] | null;
   source_scope_id?: string | null;
   retrieval_diagnostics?: AskRetrievalDiagnostics;
+  agent_receipts?: AgentReceipt[];
 };
 
 export type ModelProvider = "moonshot" | "deepseek" | "openai_compatible" | "anthropic_compatible";

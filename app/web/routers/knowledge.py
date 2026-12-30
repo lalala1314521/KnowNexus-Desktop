@@ -5,11 +5,15 @@ import json
 import threading
 import time
 import uuid
+from functools import partial
 
 from fastapi import APIRouter, Query
 
-from app.services.jobs import cancel_job, ensure_job_active, get_job, start_job, update_job_fields
-from app.services.knowledge import answer_question, clear_ask_thread
+from app.services.jobs import JobCancelled, cancel_job, ensure_job_active, get_job, start_job as submit_job, update_job_fields
+from app.services.knowledge import clear_ask_thread
+from app.memory import database
+from app.services.agent_runtime import answer_question, LAZY_LIBRARY
+from app.services import agent_runs
 from app.memory.repos.source_scope_repo import (
     ScopeError,
     ask_scope_fingerprint,
@@ -26,6 +30,7 @@ from app.web.routers.common import ApiError, ok
 from app.web.schemas import AskRequest, AskScopeCreateRequest
 
 router = APIRouter()
+start_job = partial(submit_job, interactive=True)
 
 # `/ask/async` 与 request-key cancel 在本机单进程服务中共享同一登记表。
 # 这和 jobs.py 的进程内任务表采用相同部署边界；多 worker 部署前应迁到共享存储。
@@ -61,6 +66,11 @@ def _raw_ask_request_fingerprint(payload: AskRequest) -> str:
     """Fingerprint the client payload before resolving mutable library state."""
     identity = {
         "question": payload.question,
+        "agent_mode": payload.agent_mode,
+        "agent_task_id": payload.agent_task_id,
+        "agent_target": payload.agent_target.model_dump() if payload.agent_target else None,
+        "resume_request_id": payload.resume_request_id,
+        "amendments": payload.amendments,
         "use_database": payload.use_database,
         "web_search_enabled": payload.web_search_enabled,
         "reasoning_effort": payload.reasoning_effort,
@@ -105,6 +115,40 @@ def _mark_ask_request_failed(request_id: str) -> None:
             entry["status"] = "failed"
             entry["updated_at"] = time.monotonic()
             entry["ready"].set()
+
+
+def _active_agent_requests(thread_id):
+    """Caller holds _ask_request_lock. Include the gap before the job reaches Task.start."""
+    for previous in _ask_requests.values():
+        if (previous.get("agent_thread") != thread_id or previous["cancelled"]
+                or previous["status"] not in ("starting", "started")):
+            continue
+        if previous["job_id"]:
+            job = get_job(previous["job_id"])
+            if not job or job["status"] not in ("pending", "running") or job.get("cancel_requested"):
+                continue
+        yield previous
+
+
+def _claim_agent_revision(payload: AskRequest, entry: dict) -> None:
+    """Under _ask_request_lock, fence a superseded worker even if client cancel was lost."""
+    if not payload.agent_mode or not payload.thread_id:
+        return
+    for previous in _active_agent_requests(payload.thread_id):
+        if previous is entry:
+            continue
+        revision = previous["revision"]
+        if revision >= len(payload.amendments) or previous["raw_fingerprint"] != _raw_ask_request_fingerprint(
+            payload.model_copy(update={"amendments": payload.amendments[:revision],
+                                       "resume_request_id": previous.get("resume_request_id")})
+        ):
+            raise ApiError("此会话已有执行中的任务，请先停止或调整该任务。", status=409)
+        previous.update(cancelled=True, status="cancelled", updated_at=time.monotonic())
+        previous["ready"].set()
+        if previous["job_id"]:
+            cancel_job(previous["job_id"])
+    entry.update(agent_thread=payload.thread_id, revision=len(payload.amendments),
+                 resume_request_id=payload.resume_request_id)
 
 
 def _publish_ask_job(request_id: str, job_id: str) -> bool:
@@ -195,6 +239,8 @@ def _resolve_request_scope(payload: AskRequest) -> tuple[list[str] | None, str |
         scope_id = payload.source_scope_id
         base_fingerprint = metadata["fingerprint"]
     elif source_version_ids is None and payload.use_database:
+        if payload.agent_mode:
+            return None, None, LAZY_LIBRARY, None
         try:
             metadata = create_all_latest_scope()
         except Exception as exc:
@@ -260,12 +306,16 @@ def get_ask_scope_members(source_scope_id: str, offset: int = Query(0, ge=0, le=
 
 @router.post("/ask")
 def ask_knowledge(payload: AskRequest):
+    if payload.resume_request_id:
+        raise ApiError("请通过助手异步续接。", status=409)
     ensure_database()
     source_version_ids, source_scope_id, _scope_fingerprint, _scope_metadata = _resolve_request_scope(payload)
     thread_id = payload.thread_id or f"ask-{uuid.uuid4().hex}"
     try:
         result = answer_question(
             payload.question,
+            agent_mode=payload.agent_mode, amendments=payload.amendments,
+            **({"agent_target": payload.agent_target.model_dump()} if payload.agent_target else {}),
             use_database=payload.use_database,
             web_fallback=payload.web_search_enabled,
             force_web_search=payload.web_search_enabled,
@@ -304,14 +354,32 @@ def ask_knowledge(payload: AskRequest):
 def ask_knowledge_async(payload: AskRequest):
     """异步知识问答：实时返回 Agent 思考链/检索/联网/回答轨迹（复用生成轨迹面板）。"""
     ensure_database()
+    storage = database.storage_identity()
     request_id = payload.request_id or uuid.uuid4().hex
     entry, owns_start = _reserve_ask_request(request_id, _raw_ask_request_fingerprint(payload))
+    with _ask_request_lock:
+        if entry.setdefault("storage", storage) != storage:
+            raise ApiError("此请求属于切换前的资料库，请发起新任务。", status=409)
     if not owns_start:
         return ok({"id": _existing_ask_job(request_id, entry), "request_id": request_id})
     with _ask_request_lock:
         if entry["cancelled"]:
             raise ApiError("该问答请求已取消", status=409)
     try:
+        if payload.agent_task_id and payload.thread_id and not payload.resume_request_id:
+            saved = agent_runs.resume_info(payload.thread_id)
+            if (saved and saved["agent_task_id"] == payload.agent_task_id
+                    and len(saved["amendments"]) == len(payload.amendments)):
+                raise ApiError("此任务已有进度，请选择「继续未完成任务」。", status=409)
+        if payload.resume_request_id:
+            saved = agent_runs.resume_info(payload.thread_id)
+            if (not payload.agent_mode or not payload.use_database or payload.focus or not saved
+                    or saved.get("agent_target") != (payload.agent_target.model_dump() if payload.agent_target else None)
+                    or saved["request_id"] != payload.resume_request_id or request_id == payload.resume_request_id
+                    or any(saved[k] != getattr(payload, k) for k in (
+                        "agent_task_id", "question", "amendments", "source_version_ids", "source_scope_id",
+                        "web_search_enabled", "reasoning_effort"))):
+                raise ApiError("任务已变化或不可续接，请刷新会话。", status=409)
         source_version_ids, source_scope_id, scope_fingerprint, _scope_metadata = _resolve_request_scope(payload)
         execution_identity = {
             "raw_fingerprint": entry["raw_fingerprint"],
@@ -326,6 +394,7 @@ def ask_knowledge_async(payload: AskRequest):
         with _ask_request_lock:
             if entry["cancelled"]:
                 raise ApiError("该问答请求已取消", status=409)
+            _claim_agent_revision(payload, entry)
             entry["execution_fingerprint"] = execution_fingerprint
     except Exception:
         _mark_ask_request_failed(request_id)
@@ -338,6 +407,8 @@ def ask_knowledge_async(payload: AskRequest):
         partial_reasoning_chunks: list[str] = []
 
         def check_active() -> None:
+            if entry["cancelled"]:
+                raise JobCancelled()
             ensure_job_active(job)
 
         def on_event(event: dict) -> None:
@@ -345,13 +416,20 @@ def ask_knowledge_async(payload: AskRequest):
             event["ms"] = int((time.time() - started) * 1000)
             trace.append(event)
             if job is not None:
+                # Extend only a planned task with an actual successful operation.
+                # Anchor to submission time, never slide the deadline on retries.
+                if (payload.agent_mode and job.get("timeout_seconds") == 120.0
+                        and any(e["type"] == "agent_plan" and len(e["steps"]) > 1 for e in trace)
+                        and any(e["type"] == "tool" and e.get("status") in {"read", "committed", "undone"}
+                                for e in trace)):
+                    update_job_fields(job, timeout_seconds=240.0, deadline_at=job["created_at"] + 240.0)
                 update_job_fields(
                     job,
                     trace=list(trace),
                     total_tokens=sum(int(e.get("tokens") or 0) for e in trace),
                     elapsed_ms=int((time.time() - started) * 1000),
                     stage=str(event.get("text") or "知识问答")[:48],
-                    progress=min(85, 10 + len(trace) * 14),
+                    **({} if payload.agent_mode else {"progress": min(85, 10 + len(trace) * 14)}),
                 )
 
         def on_reasoning(delta: str) -> None:
@@ -365,7 +443,7 @@ def ask_knowledge_async(payload: AskRequest):
                     partial_reasoning="".join(partial_reasoning_chunks),
                     stage="模型深度思考推理中…",
                     elapsed_ms=int((time.time() - started) * 1000),
-                    progress=max(int(job.get("progress") or 0), 74),
+                    **({} if payload.agent_mode else {"progress": max(int(job.get("progress") or 0), 74)}),
                 )
 
         def on_token(delta: str) -> None:
@@ -379,15 +457,28 @@ def ask_knowledge_async(payload: AskRequest):
                     partial_answer="".join(partial_chunks),
                     stage="正在流式输出回答…",
                     elapsed_ms=int((time.time() - started) * 1000),
-                    progress=max(int(job.get("progress") or 0), 86),
+                    **({} if payload.agent_mode else {"progress": max(int(job.get("progress") or 0), 86)}),
                 )
 
         def on_context(usage: dict) -> None:
+            check_active()
             if job is not None:
                 update_job_fields(job, context_usage=usage)
 
+        def on_reset() -> None:
+            check_active()
+            partial_chunks.clear()
+            partial_reasoning_chunks.clear()
+            if job is not None:
+                update_job_fields(job, partial_answer="", partial_reasoning="")
+
         result = answer_question(
             payload.question,
+            agent_mode=payload.agent_mode, amendments=payload.amendments, on_reset=on_reset,
+            **({"agent_target": payload.agent_target.model_dump()} if payload.agent_target else {}),
+            **({"resume_request_id": payload.resume_request_id} if payload.resume_request_id else {}),
+            **({"agent_task_id": payload.agent_task_id, "request_id": request_id, "storage": storage}
+               if payload.agent_task_id and payload.agent_mode else {}),
             use_database=payload.use_database,
             web_fallback=payload.web_search_enabled,
             force_web_search=payload.web_search_enabled,
@@ -430,6 +521,17 @@ def ask_knowledge_async(payload: AskRequest):
 def cancel_ask_request(request_id: str):
     """按客户端稳定请求标识取消，也登记尚未到达的启动请求。"""
     return ok(_cancel_ask_request(request_id))
+
+
+@router.get("/ask/threads/{thread_id}/resume")
+def get_agent_resume(thread_id: str):
+    ensure_database()
+    saved = agent_runs.resume_info(thread_id)
+    if saved:
+        with _ask_request_lock:
+            if any(_active_agent_requests(thread_id)):
+                return ok(None)
+    return ok(saved)
 
 
 @router.delete("/ask/thread/{thread_id}")

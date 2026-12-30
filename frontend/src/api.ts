@@ -1,4 +1,4 @@
-import type { Achievement, AppUpdateCheckResult, AskFocus, AskReasoningEffort, AskResult, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelatedSourceItem, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
+import type { Achievement, AppUpdateCheckResult, AskFocus, AskReasoningEffort, AskResult, AskResumeCandidate, AskScope, AskScopePreview, BackupCreateResult, BackupRecord, BackupVerifyResult, ConceptAlignmentReviewDetail, ConceptAlignmentReviewPage, ConceptAlignmentReviewState, ConceptDetail, ConceptLinkSourceEvidenceResult, ConceptPath, ContentChunk, CurrentWeather, GalaxyData, GalaxyDomainRefreshRun, Graph, GraphDetail, JobSnapshot, LibraryOverview, MemorySnapshot, ModelProbeResult, ModelProfile, ModelProfileInput, ModelProfileState, ModelProvider, NewModelProfileInput, RelatedSourceItem, RelationAuditResult, ResolveConceptAlignmentReviewInput, ResolveConceptAlignmentReviewResult, SearchResponse, SourceAnnotation, SourceAnnotationColor, SourceDetail, SourceIndexStatus, SourceSummary, SourceVersionChunk, SourceVersionChunkPage, SystemDiagnostics, SystemRuntimeInfo, TrashItemType, TrashList, TrashSettings, WeatherLocation, WeeklyReport, WorkspaceAnnotationExtensionRecord, WorkspaceAskSessionRecord, WorkspaceBoardOverlayRecord, WorkspaceMigrateLocalPayload, WorkspaceNoteLinkRecord, WorkspaceSnapshot, WorkspaceSpaceItem, WorkspaceSpaceRecord, WorkspaceStandaloneNoteRecord, WorkspaceWatchedVaultRecord, WorkspaceWindowLayoutRecord } from "./types";
 
 import type {
   GalaxyMergePair, GalaxyMergePreview, GalaxyMergeRecord, GalaxyReviewLink, GalaxyReviewStatus,
@@ -352,9 +352,44 @@ async function requestModel<T>(path: string, init?: RequestInit): Promise<T> {
   });
 }
 
+const ASCII_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isAsciiUuid(value: unknown): value is string {
+  return typeof value === "string" && ASCII_UUID_RE.test(value.trim());
+}
+
 export function createAskRequestId(): string {
   return globalThis.crypto?.randomUUID?.()
     ?? `ask_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export type AskAsyncOptions = {
+  agentTarget?: import("./types").AgentTarget;
+  agentMode?: boolean;
+  amendments?: ReadonlyArray<string>;
+  agentTaskId?: string;
+  resumeRequestId?: string;
+};
+
+function sanitizeAgentTaskId(agentTaskId?: string): string | undefined {
+  if (!isAsciiUuid(agentTaskId)) return undefined;
+  return agentTaskId.trim();
+}
+
+function sanitizeResumeRequestId(resumeRequestId?: string): string | undefined {
+  if (typeof resumeRequestId !== "string") return undefined;
+  const trimmed = resumeRequestId.trim();
+  if (!trimmed || trimmed.length > 80 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function sanitizeAskAsyncAmendments(amendments?: ReadonlyArray<string>): string[] | undefined {
+  if (amendments === undefined) return undefined;
+  return amendments
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter((item) => item.length > 0)
+    .slice(0, 8)
+    .map((item) => item.slice(0, 2000));
 }
 
 export function createJobResumeRequestId(): string {
@@ -377,7 +412,8 @@ export type ActionPreview = {
 export type ActionSpace = { id: string; source_ids: string[] };
 export type ActionOperation = {
   id: string; title: string; destination: string; summary: string; turn_id: string;
-  action: ActionIntent["action"]; created_at: number; undone_at: number | null;
+  action: ActionIntent["action"] | "agent_changes"; created_at: number; undone_at: number | null;
+  graph_ids?: string[]; note_ids?: string[];
   graph_id: string | null; note_id: string | null; annotation_id: string | null;
   source_id: string | null; source_version_id: string | null; space_id: string | null;
 };
@@ -746,8 +782,54 @@ export const api = {
     ),
   ask: (question: string, useDatabase = true, webSearchEnabled = false, sourceVersionIds?: string[], sourceScopeId?: string, reasoningEffort?: AskReasoningEffort, focus?: AskFocus) =>
     request<AskResult>("/ask", { method: "POST", body: JSON.stringify({ question, focus, use_database: useDatabase, web_search_enabled: webSearchEnabled, ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}), ...(sourceScopeId ? { source_scope_id: sourceScopeId } : sourceVersionIds !== undefined ? { source_version_ids: sourceVersionIds } : {}) }) }),
-  askAsync: (question: string, useDatabase = true, signal?: AbortSignal, threadId?: string, webSearchEnabled = false, sourceVersionIds?: string[], requestId = createAskRequestId(), sourceScopeId?: string, reasoningEffort?: AskReasoningEffort, focus?: AskFocus) =>
-    request<{ id: string; request_id: string }>("/ask/async", { method: "POST", body: JSON.stringify({ question, focus, use_database: useDatabase, web_search_enabled: webSearchEnabled, request_id: requestId, ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}), ...(threadId ? { thread_id: threadId } : {}), ...(sourceScopeId ? { source_scope_id: sourceScopeId } : sourceVersionIds !== undefined ? { source_version_ids: sourceVersionIds } : {}) }), signal }),
+  askThreadResume: (threadId: string, signal?: AbortSignal) =>
+    request<AskResumeCandidate | null>(
+      `/ask/threads/${encodeURIComponent(threadId)}/resume`,
+      { cache: "no-store", signal },
+    ),
+  askAsync: (
+    question: string,
+    useDatabase = true,
+    signal?: AbortSignal,
+    threadId?: string,
+    webSearchEnabled = false,
+    sourceVersionIds?: string[],
+    requestId = createAskRequestId(),
+    sourceScopeId?: string,
+    reasoningEffort?: AskReasoningEffort,
+    focus?: AskFocus,
+    options?: AskAsyncOptions,
+  ) => {
+    const cleanAmendments = sanitizeAskAsyncAmendments(options?.amendments);
+    const cleanAgentTaskId =
+      options?.agentMode === true ? sanitizeAgentTaskId(options?.agentTaskId) : undefined;
+    const cleanResumeRequestId =
+      options?.agentMode === true ? sanitizeResumeRequestId(options?.resumeRequestId) : undefined;
+    return request<{ id: string; request_id: string }>("/ask/async", {
+      method: "POST",
+      body: JSON.stringify({
+        question,
+        focus,
+        use_database: useDatabase,
+        web_search_enabled: webSearchEnabled,
+        request_id: requestId,
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        ...(threadId ? { thread_id: threadId } : {}),
+        ...(sourceScopeId
+          ? { source_scope_id: sourceScopeId }
+          : sourceVersionIds !== undefined
+            ? { source_version_ids: sourceVersionIds }
+            : {}),
+        ...(typeof options?.agentMode === "boolean" ? { agent_mode: options.agentMode } : {}),
+        ...(options?.agentMode && options.agentTarget && useDatabase && !focus && sourceVersionIds?.length !== 0
+          ? { agent_target: options.agentTarget } : {}),
+        ...(cleanAgentTaskId ? { agent_task_id: cleanAgentTaskId } : {}),
+        ...(cleanResumeRequestId ? { resume_request_id: cleanResumeRequestId } : {}),
+        ...(cleanAmendments !== undefined ? { amendments: cleanAmendments } : {}),
+      }),
+      signal,
+    });
+  },
   cancelAskRequest: (requestId: string) => request<{ request_id: string; cancelled: boolean; job_id?: string | null; job_status?: string | null }>(`/ask/requests/${encodeURIComponent(requestId)}/cancel`, { method: "POST" }),
   clearAskThread: (threadId: string) => request<{ thread_id: string; cleared: boolean }>(`/ask/thread/${encodeURIComponent(threadId)}`, { method: "DELETE" }),
   parse: (text: string) => request<{ content: string; preview: Record<string, unknown>; source_name?: string; source_id?: string; version_id?: string; index_state?: SourceIndexStatus }>("/graphs/parse", {

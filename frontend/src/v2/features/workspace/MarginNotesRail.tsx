@@ -28,7 +28,7 @@ export type MarginNotesRailProps = {
   onUpdateNote: (id: string, note: string) => void;
   onUpdateColor: (id: string, color: HighlightColor) => void;
   onRemove: (id: string) => void;
-  onAskSelection?: (text: string) => void;
+  onAskSelection?: (text: string, versionId?: string, start?: number | null) => void;
   onExportMarkdown: () => void;
   onEnterSqueeze?: () => void;
   onOpenDrawer?: () => void;
@@ -269,7 +269,7 @@ export function MarginNotesRail({
                             type="button"
                             title="基于这条摘录问 AI"
                             aria-label="基于这条摘录问 AI"
-                            onClick={() => onAskSelection(item.quote)}
+                            onClick={() => onAskSelection(item.quote, item.versionId, item.charStart)}
                             className="p-1 rounded text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)] transition-colors"
                           >
                             <Sparkles className="h-3.5 w-3.5" />
@@ -322,7 +322,7 @@ export type HighlightSqueezeViewProps = {
   onUpdateNote: (id: string, note: string) => void;
   onUpdateColor: (id: string, color: HighlightColor) => void;
   onRemove: (id: string) => void;
-  onAskSelection?: (text: string) => void;
+  onAskSelection?: (text: string, versionId?: string, start?: number | null) => void;
 };
 
 export function HighlightSqueezeView({
@@ -496,13 +496,7 @@ export function HighlightSqueezeView({
                   {onAskSelection ? (
                     <button
                       type="button"
-                      onClick={() =>
-                        onAskSelection(
-                          item.note.trim()
-                            ? `${item.quote}\n\n（我的批注：${item.note.trim()}）`
-                            : item.quote,
-                        )
-                      }
+                      onClick={() => onAskSelection(item.quote, item.versionId, item.charStart)}
                       className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] text-[12px] font-medium transition-colors"
                     >
                       <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />

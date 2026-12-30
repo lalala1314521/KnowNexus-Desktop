@@ -9,6 +9,8 @@ import {
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
+import { assistantEntry } from "../../lib/assistantEntry";
+import { flushAllPendingWrites } from "../../lib/flushRegistry";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -22,6 +24,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  MessageSquare,
   Download,
   ExternalLink,
   Eye,
@@ -1386,6 +1389,34 @@ export default function KnowledgePage() {
                   </Button>
                 </SimpleTooltip>
               ) : null}
+
+              {detail?.graph.source_id && detail.graph.source_version_id && !detail.graph.archived_at && (
+                <SimpleTooltip label="带着当前白板和原文版本打开伴读" side="bottom">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label="在伴读中使用当前白板"
+                    onClick={async () => {
+                      const graph = detail.graph;
+                      if (!graph.source_id || !graph.source_version_id) return;
+                      if (!(await flushAllPendingWrites(1800)).ok) {
+                        pushToast({ kind: "error", title: "请先处理未保存的白板改动" });
+                        return;
+                      }
+                      navigate("/ask", {
+                        state: assistantEntry({
+                          target: { kind: "board", id: graph.id },
+                          label: "白板 · " + cleanDisplayTitle(graph.title, "当前白板"),
+                          selection: { sourceIds: [graph.source_id], sourceVersionIds: [graph.source_version_id] },
+                        }),
+                      });
+                    }}
+                  >
+                    <MessageSquare className="h-3.5 w-3.5" />
+                    <span className="hidden md:inline">伴读</span>
+                  </Button>
+                </SimpleTooltip>
+              )}
 
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
