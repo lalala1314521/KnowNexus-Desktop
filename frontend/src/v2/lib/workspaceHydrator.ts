@@ -7,7 +7,6 @@ import type {
 import { desktopBridge, type SyncDomain } from "./desktopBridge";
 import {
   normalizeReasoningEffort,
-  readAgentTarget,
   sanitizeAskTurns,
   sessionDisplayTitle,
   useAskSessionStore,
@@ -136,8 +135,6 @@ export function buildLocalMigrationPayload(): WorkspaceMigrateLocalPayload {
       draft: typeof s.draft === "string" ? s.draft : "",
       webEnabled: s.webEnabled,
       reasoningEffort: s.reasoningEffort,
-      ...(s.pinned ? { pinned: true } : {}),
-      ...(s.customTitle ? { customTitle: s.customTitle } : {}),
     },
     messages: s.turns as unknown as Array<Record<string, unknown>>,
   }));
@@ -189,17 +186,13 @@ export function applyWorkspaceSnapshot(
   options: { preserveLocalOnEmpty?: boolean } = {},
 ): void {
   const preserveLocalOnEmpty = options.preserveLocalOnEmpty === true;
-  if (domain === "all" || domain === "spaces" || domain === "notes") {
-    const activeNotes = new Set((snapshot.standalone_notes || []).map((note) => note.id));
+  if (domain === "all" || domain === "spaces") {
     const collections: SourceCollection[] = (snapshot.spaces || []).map((spc) => ({
       id: spc.id,
       name: spc.name,
       color: spc.color || "#1e56a0",
       sourceIds: (spc.items || [])
         .filter((it) => it.item_type === "source")
-        .map((it) => it.item_id),
-      noteIds: (spc.items || [])
-        .filter((it) => it.item_type === "note" && activeNotes.has(it.item_id))
         .map((it) => it.item_id),
     }));
     // Never wipe local spaces with an empty server snapshot during startup; an
@@ -292,8 +285,6 @@ export function applyWorkspaceSnapshot(
         draft?: unknown;
         webEnabled?: unknown;
         reasoningEffort?: unknown;
-        pinned?: unknown;
-        customTitle?: unknown;
       };
       sessions[rec.thread_id] = {
         threadId: rec.thread_id,
@@ -305,7 +296,6 @@ export function applyWorkspaceSnapshot(
           sourceVersionIds: Array.isArray(rawScope.sourceVersionIds)
             ? rawScope.sourceVersionIds
             : [],
-          ...(rawScope.target ? { target: readAgentTarget(rawScope.target) } : {}),
           sourceScopeId:
             typeof rawScope.sourceScopeId === "string" ? rawScope.sourceScopeId : null,
         },
@@ -313,11 +303,7 @@ export function applyWorkspaceSnapshot(
         draft: typeof rawScope.draft === "string" ? rawScope.draft : "",
         webEnabled: Boolean(rawScope.webEnabled),
         reasoningEffort: normalizeReasoningEffort(rawScope.reasoningEffort),
-        ...(rawScope.pinned === true ? { pinned: true } : {}),
-        ...(typeof rawScope.customTitle === "string" && rawScope.customTitle.trim()
-          ? { customTitle: rawScope.customTitle.trim().slice(0, 80) } : {}),
-        updatedAt: rec.updated_at?.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, "$1T$2.000Z")
-          || new Date().toISOString(),
+        updatedAt: rec.updated_at || new Date().toISOString(),
       };
     }
     useAskSessionStore.getState().hydrateFromWorkspace(sessions);
@@ -402,24 +388,9 @@ export async function initWorkspaceHydration(): Promise<WorkspaceSnapshot | null
 
       applyWorkspaceSnapshot(snapshot, "all", { preserveLocalOnEmpty: !alreadyMigrated });
 
-      return snapshot;
-    } catch {
-      return null;
-    } finally {
       if (!syncUnsubscribe) {
         syncUnsubscribe = desktopBridge.window.onStateSync((ev) => {
-          if (ev.domain === "galaxy") return;
-          if (ev.domain === "actions") {
-            // Manual undo may arrive while this window is on another page.
-            // Read only the affected history, never replace a local draft.
-            const id = ev.entityId;
-            if (id && useAskSessionStore.getState().sessions[id]?.turns.some((t) => t.agentReceipts?.length)) {
-              void api.actionHistory(id).then((items) => {
-                useAskSessionStore.getState().syncTurnReceiptsFromHistory(id, items);
-              }).catch(() => refreshWorkspaceFromBackend("ask"));
-            }
-            return;
-          }
+          if (ev.domain === "galaxy" || ev.domain === "actions") return;
           invalidateWorkspaceRefresh();
           if (ev.domain === "notes" && ev.entityId?.startsWith("action:")) {
             rememberUndo(ev.entityId.slice("action:".length));
@@ -431,6 +402,10 @@ export async function initWorkspaceHydration(): Promise<WorkspaceSnapshot | null
           void refreshWorkspaceFromBackend(ev.domain);
         });
       }
+      return snapshot;
+    } catch {
+      return null;
+    } finally {
       hydratingPromise = null;
     }
   })();

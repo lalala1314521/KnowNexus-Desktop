@@ -119,7 +119,7 @@ import {
   matchHeadingIndex,
   type DocumentSection,
 } from "../../lib/documentToc";
-import { matchingPosition, selectedQuoteStart, type ReadingPoint } from "../../lib/readerViews";
+import { matchingPosition, type ReadingPoint } from "../../lib/readerViews";
 
 export { extractDocumentSections, type DocumentSection };
 
@@ -144,8 +144,6 @@ type AnchorMetrics = {
 };
 type SelectionPopup = {
   text: string;
-  before: string;
-  after: string;
   anchor: AnchorMetrics;
   top: number;
   left: number;
@@ -1279,7 +1277,7 @@ export function DocumentPane({
   onToggleZen?: () => void;
   onVersionChange?: (versionId: string) => void;
   onClearLocator?: () => void;
-  onAskSelection?: (selectedText: string, versionId?: string, start?: number | null) => void;
+  onAskSelection?: (selectedText: string, versionId?: string) => void;
   onSendExcerptToBoard?: (anchor: {
     sourceId: string;
     versionId?: string;
@@ -2370,18 +2368,9 @@ export function DocumentPane({
       preferredPlacement: "above",
     });
 
-    // Keep local context before the toolbar takes focus and the DOM selection disappears.
-    const raw = range.toString();
-    const startText = range.startContainer.nodeValue ?? "";
-    const endText = range.endContainer.nodeValue ?? "";
-    const before = startText.slice(Math.max(0, range.startOffset - 64), range.startOffset) +
-      raw.slice(0, raw.length - raw.trimStart().length);
-    const after = raw.slice(raw.trimEnd().length) + endText.slice(range.endOffset, range.endOffset + 64);
     setActiveSelectionText(selectedText);
     setSelectionPopup({
       text: selectedText.slice(0, 600),
-      before: before.slice(-64),
-      after: after.slice(0, 64),
       anchor,
       top: pos.top,
       left: pos.left,
@@ -3853,7 +3842,7 @@ export function DocumentPane({
                       type="button"
                       onClick={() => {
                         setMarkPopover(null);
-                        onAskSelection(activeItem.quote, activeVersionId, activeItem.charStart);
+                        onAskSelection(activeItem.quote);
                       }}
                       className="flex-1 inline-flex items-center justify-center gap-1 h-7 rounded-xl bg-[var(--accent-soft)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--accent)] transition-colors"
                     >
@@ -3969,8 +3958,7 @@ export function DocumentPane({
                     window.getSelection()?.removeAllRanges();
                     setSelectionPopup(null);
                     setActiveSelectionText("");
-                    onAskSelection(q, activeVersionId,
-                      selectedQuoteStart(text, q, selectionPopup.before, selectionPopup.after));
+                    onAskSelection(q, activeVersionId);
                   }}
                   className="inline-flex items-center gap-1 px-2.5 h-6 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium whitespace-nowrap"
                 >

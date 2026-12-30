@@ -12,20 +12,8 @@ import {
   resolveReaderVersion,
 } from "../src/v2/lib/sourceRevision.ts";
 import {
-  selectedQuoteStart,
   citationDocument, citationView, comparisonItems, matchingPosition, originHref, readTarget, readerHref, shouldEnsureSourceAskSession, withReaderTarget,
 } from "../src/v2/lib/readerViews.ts";
-
-test("伴读划词用相邻原文定位第二处同句，按 Unicode 字符计数，歧义时不猜", () => {
-  const text = "📝甲：写入。乙：写入。";
-  assert.equal(selectedQuoteStart(text, "写入", "乙：", "。"), 8);
-  assert.equal(selectedQuoteStart(text, "写入", "：", "。"), null);
-  assert.equal(selectedQuoteStart(text, "写入", "", ""), null);
-  assert.equal(selectedQuoteStart(text, "写入", "丙：", "。"), null);
-  assert.equal(selectedQuoteStart(text, "甲：", "", ""), 1);
-  const pane = readFileSync(new URL("../src/v2/features/workspace/DocumentPane.tsx", import.meta.url), "utf8");
-  assert.match(pane, /onAskSelection\(q, activeVersionId,\s+selectedQuoteStart\(/);
-});
 
 test("Sigma zoom cannot invalidate every node and edge through a function-valued style predicate", () => {
   const source = readFileSync(new URL("../src/v2/features/galaxy/GalaxySigmaCanvas.tsx", import.meta.url), "utf8");

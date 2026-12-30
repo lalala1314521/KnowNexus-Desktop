@@ -1,21 +1,5 @@
 import type { AskContextUsage, AskReasoningEffort, AskTraceStep } from "../../types";
 
-export const MAX_ASK_AMENDMENTS = 8;
-export const MAX_ASK_AMENDMENT_LENGTH = 2000;
-
-export function normalizeAskAmendments(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    out.push(trimmed.slice(0, MAX_ASK_AMENDMENT_LENGTH));
-    if (out.length >= MAX_ASK_AMENDMENTS) break;
-  }
-  return out;
-}
-
 export type ReasoningEffortMeta = {
   value: AskReasoningEffort;
   label: string;
@@ -28,25 +12,25 @@ export const REASONING_EFFORT_OPTIONS: ReadonlyArray<ReasoningEffortMeta> = [
     value: "off",
     label: "关闭思考",
     shortLabel: "直答",
-    description: "尽量直接作答，响应最快",
+    description: "跳过推理链并收紧检索预算，响应最快",
   },
   {
     value: "low",
     label: "轻度思考",
     shortLabel: "轻度",
-    description: "简要分析后作答，适合事实查阅与释义",
+    description: "简要梳理关键步骤，适合事实查阅与释义",
   },
   {
     value: "medium",
     label: "标准思考",
     shortLabel: "标准",
-    description: "平衡工具查阅与分析深度（推荐）",
+    description: "平衡多子句检索与推理深度（推荐）",
   },
   {
     value: "high",
     label: "深度思考",
     shortLabel: "深度",
-    description: "允许更深入的分析与多步查阅",
+    description: "扩大检索上下文预算并启用深度思考链",
   },
 ];
 
@@ -89,174 +73,6 @@ export function formatCompactTokens(tokens: number): string {
   return String(n);
 }
 
-export type AskUsageStatus = "actual" | "estimated" | "missing";
-
-export type AskModelCallsSource = "done" | "context_usage" | "trace_llm" | "missing";
-
-export type AskTurnUsageSummary = {
-  modelCalls: number | null;
-  modelCallsSource: AskModelCallsSource;
-  totalTokens: number | null;
-  promptTokens: number | null;
-  completionTokens: number | null;
-  reasoningTokens: number | null;
-  contextTokens: number | null;
-  contextWindow: number | null;
-  usageStatus: AskUsageStatus;
-  usageIncomplete: boolean;
-  live: boolean;
-};
-
-function finiteNonNegative(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-function finitePositive(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-}
-
-function finiteNonNegativeInt(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
-  return Math.floor(value);
-}
-
-function findDoneTraceStep(trace?: ReadonlyArray<AskTraceStep> | null): AskTraceStep | null {
-  if (!Array.isArray(trace)) return null;
-  let found: AskTraceStep | null = null;
-  for (const step of trace) {
-    if (!step || typeof step !== "object") continue;
-    if (typeof step.type === "string" && step.type.trim().toLowerCase() === "done") {
-      found = step;
-    }
-  }
-  return found;
-}
-
-export function summarizeAskTurnUsage(input: {
-  trace?: ReadonlyArray<AskTraceStep> | null;
-  contextUsage?: AskContextUsage | null;
-  live?: boolean;
-}): AskTurnUsageSummary {
-  const safeTrace = Array.isArray(input.trace) ? input.trace : [];
-  const usage = input.contextUsage ?? null;
-  const live = Boolean(input.live);
-
-  let doneStep: AskTraceStep | null = null;
-  let llmStepCount = 0;
-  for (const step of safeTrace) {
-    if (!step || typeof step !== "object") continue;
-    const stepType = typeof step.type === "string" ? step.type.trim().toLowerCase() : "";
-    if (stepType === "llm") llmStepCount += 1;
-    if (stepType === "done") doneStep = step;
-  }
-
-  const doneModelCalls = finiteNonNegativeInt(doneStep?.model_calls);
-  const usageModelCalls = finiteNonNegativeInt(usage?.model_calls);
-  let modelCalls: number | null = null;
-  let modelCallsSource: AskModelCallsSource = "missing";
-  if (doneModelCalls !== null) {
-    modelCalls = doneModelCalls;
-    modelCallsSource = "done";
-  } else if (usageModelCalls !== null) {
-    modelCalls = usageModelCalls;
-    modelCallsSource = "context_usage";
-  } else if (llmStepCount > 0) {
-    modelCalls = llmStepCount;
-    modelCallsSource = "trace_llm";
-  }
-
-  const doneUsageComplete =
-    typeof doneStep?.usage_complete === "boolean" ? doneStep.usage_complete : undefined;
-  const doneTokens = finiteNonNegative(doneStep?.tokens);
-  const usageTotalTokens = finiteNonNegative(usage?.total_tokens);
-  const usagePromptTokens = finiteNonNegative(usage?.prompt_tokens);
-  const usageCompletionTokens = finiteNonNegative(usage?.completion_tokens);
-  const usageReasoningTokens = finiteNonNegative(usage?.reasoning_tokens);
-  const usageContextTokens = finiteNonNegative(usage?.context_tokens);
-  const usageContextWindow = finitePositive(usage?.context_window);
-  const usageEstimated = typeof usage?.estimated === "boolean" ? usage.estimated : undefined;
-  const summedUsageTokens =
-    usagePromptTokens !== null && usageCompletionTokens !== null
-      ? usagePromptTokens + usageCompletionTokens
-      : null;
-
-  let totalTokens: number | null = null;
-  let usageStatus: AskUsageStatus = "missing";
-  let usageIncomplete = false;
-
-  if (doneUsageComplete === false) {
-    usageIncomplete = true;
-    const candidate =
-      doneTokens !== null && doneTokens > 0
-        ? doneTokens
-        : usageTotalTokens !== null && usageTotalTokens > 0
-          ? usageTotalTokens
-          : summedUsageTokens !== null && summedUsageTokens > 0
-            ? summedUsageTokens
-            : null;
-    if (candidate !== null) {
-      totalTokens = candidate;
-      usageStatus = "estimated";
-    } else {
-      totalTokens = null;
-      usageStatus = "missing";
-    }
-  } else if (doneUsageComplete === true) {
-    const candidate = doneTokens ?? usageTotalTokens ?? summedUsageTokens;
-    if (candidate === null) {
-      totalTokens = null;
-      usageStatus = "missing";
-    } else if (usageEstimated === true) {
-      totalTokens = candidate;
-      usageStatus = candidate > 0 ? "estimated" : "missing";
-    } else {
-      totalTokens = candidate;
-      usageStatus = "actual";
-    }
-  } else {
-    // Legacy message or live turn without done.usage_complete.
-    const positiveDone = doneTokens !== null && doneTokens > 0 ? doneTokens : null;
-    const positiveUsage = usageTotalTokens !== null && usageTotalTokens > 0 ? usageTotalTokens : null;
-    const positiveSum = summedUsageTokens !== null && summedUsageTokens > 0 ? summedUsageTokens : null;
-    if (usageEstimated === false) {
-      const zeroConfirmed =
-        (doneTokens === 0 || usageTotalTokens === 0 || summedUsageTokens === 0) &&
-        (modelCalls === null || modelCalls === 0);
-      const candidate = positiveDone ?? positiveUsage ?? positiveSum ?? (zeroConfirmed ? 0 : null);
-      if (candidate !== null) {
-        totalTokens = candidate;
-        usageStatus = "actual";
-      }
-    } else {
-      const candidate = positiveDone ?? positiveUsage ?? positiveSum;
-      if (candidate !== null) {
-        totalTokens = candidate;
-        usageStatus = "estimated";
-      }
-    }
-  }
-
-  const hasValidUsageNumbers = usageStatus !== "missing";
-  const contextTokens =
-    hasValidUsageNumbers && usageContextTokens !== null && (usageContextTokens > 0 || totalTokens === 0)
-      ? usageContextTokens
-      : null;
-
-  return {
-    modelCalls,
-    modelCallsSource,
-    totalTokens,
-    promptTokens: hasValidUsageNumbers ? usagePromptTokens : null,
-    completionTokens: hasValidUsageNumbers ? usageCompletionTokens : null,
-    reasoningTokens: hasValidUsageNumbers ? usageReasoningTokens : null,
-    contextTokens,
-    contextWindow: usageContextWindow,
-    usageStatus,
-    usageIncomplete,
-    live,
-  };
-}
-
 export type SessionContextSummary = {
   modelLabel: string;
   provider: string;
@@ -268,16 +84,6 @@ export type SessionContextSummary = {
   usagePct: number;
   level: "ok" | "warn" | "high";
   estimated: boolean;
-  contextUsageStatus: AskUsageStatus;
-  latestTurnTotalTokens: number | null;
-  latestTurnModelCalls: number | null;
-  latestTurnUsageStatus: AskUsageStatus;
-  latestTurnUsageIncomplete: boolean;
-  sessionTotalTokens: number | null;
-  sessionModelCalls: number | null;
-  sessionUsageStatus: AskUsageStatus;
-  sessionTurnCount: number;
-  sessionMissingUsageTurns: number;
   historyTurns: number;
   retrievedSources: number;
   systemTokens: number;
@@ -291,118 +97,18 @@ export function computeSessionContextSummary(input: {
     role: "user" | "assistant";
     text?: string | null;
     contextUsage?: AskContextUsage | null;
-    trace?: ReadonlyArray<AskTraceStep> | null;
   }>;
   draft?: string | null;
   liveContextUsage?: AskContextUsage | null;
-  liveTrace?: ReadonlyArray<AskTraceStep> | null;
   activeModel?: { label?: string; model?: string; provider?: string } | null;
 }): SessionContextSummary {
-  const { turns, draft, liveContextUsage, liveTrace, activeModel } = input;
+  const { turns, draft, liveContextUsage, activeModel } = input;
   const safeTurns = Array.isArray(turns) ? turns : [];
-  const hasLiveTurn =
-    Boolean(liveContextUsage) || (Array.isArray(liveTrace) && liveTrace.length > 0);
-
-  // Aggregate per-turn cumulative model usage across the continuous session.
-  const assistantSummaries: AskTurnUsageSummary[] = [];
-  for (const turn of safeTurns) {
-    if (turn?.role === "assistant") {
-      assistantSummaries.push(
-        summarizeAskTurnUsage({
-          trace: turn.trace,
-          contextUsage: turn.contextUsage,
-          live: false,
-        }),
-      );
-    }
-  }
-  const liveTurnSummary = hasLiveTurn
-    ? summarizeAskTurnUsage({
-        trace: liveTrace,
-        contextUsage: liveContextUsage,
-        live: true,
-      })
-    : null;
-  if (liveTurnSummary) {
-    assistantSummaries.push(liveTurnSummary);
-  }
-
-  const latestTurnSummary =
-    assistantSummaries.length > 0 ? assistantSummaries[assistantSummaries.length - 1] : null;
-  const sessionTurnCount = assistantSummaries.length;
-
-  let sessionTokenSum = 0;
-  let sessionMeasuredTurns = 0;
-  let sessionMissingUsageTurns = 0;
-  let sessionHasEstimated = false;
-  let sessionCallSum = 0;
-  let allTurnsHaveModelCalls = sessionTurnCount > 0;
-
-  for (const item of assistantSummaries) {
-    if (item.usageStatus === "missing" || item.totalTokens === null) {
-      sessionMissingUsageTurns += 1;
-    } else {
-      sessionTokenSum += item.totalTokens;
-      sessionMeasuredTurns += 1;
-      if (item.usageStatus === "estimated") {
-        sessionHasEstimated = true;
-      }
-    }
-    if (item.modelCalls !== null) {
-      sessionCallSum += item.modelCalls;
-    } else {
-      allTurnsHaveModelCalls = false;
-    }
-  }
-
-  const sessionTotalTokens = sessionMeasuredTurns > 0 ? sessionTokenSum : null;
-  const sessionUsageStatus: AskUsageStatus =
-    sessionMeasuredTurns === 0
-      ? "missing"
-      : !sessionHasEstimated && sessionMissingUsageTurns === 0
-        ? "actual"
-        : "estimated";
-  const sessionModelCalls = allTurnsHaveModelCalls ? sessionCallSum : null;
-
-  const turnAggregates = {
-    latestTurnTotalTokens: latestTurnSummary?.totalTokens ?? null,
-    latestTurnModelCalls: latestTurnSummary?.modelCalls ?? null,
-    latestTurnUsageStatus: latestTurnSummary?.usageStatus ?? ("missing" as AskUsageStatus),
-    latestTurnUsageIncomplete: latestTurnSummary?.usageIncomplete ?? false,
-    sessionTotalTokens,
-    sessionModelCalls,
-    sessionUsageStatus,
-    sessionTurnCount,
-    sessionMissingUsageTurns,
-  };
-
-  let latestUsage: AskContextUsage | null = null;
-  let latestUsageTrace: ReadonlyArray<AskTraceStep> | null | undefined = undefined;
-  let latestUsageTurnIndex = -1;
-
-  const hasUsableContextTokens = (
-    u: AskContextUsage | null | undefined,
-    trace?: ReadonlyArray<AskTraceStep> | null,
-  ): boolean => {
-    if (!u) return false;
-    const base = finiteNonNegative(u.context_tokens) ?? finiteNonNegative(u.total_tokens);
-    if (base === null) return false;
-    const doneStep = findDoneTraceStep(trace);
-    if (doneStep?.usage_complete === false && base === 0) return false;
-    return true;
-  };
-
-  if (hasUsableContextTokens(liveContextUsage, liveTrace)) {
-    latestUsage = liveContextUsage ?? null;
-    latestUsageTrace = liveTrace;
-    latestUsageTurnIndex = safeTurns.length;
-  } else {
+  let latestUsage: AskContextUsage | null = liveContextUsage ?? null;
+  if (!latestUsage) {
     for (let i = safeTurns.length - 1; i >= 0; i -= 1) {
-      const turn = safeTurns[i];
-      if (hasUsableContextTokens(turn?.contextUsage, turn?.trace)) {
-        latestUsage = turn.contextUsage ?? null;
-        latestUsageTrace = turn.trace;
-        latestUsageTurnIndex = i;
+      if (safeTurns[i]?.contextUsage) {
+        latestUsage = safeTurns[i].contextUsage ?? null;
         break;
       }
     }
@@ -410,58 +116,21 @@ export function computeSessionContextSummary(input: {
 
   const draftTokens = estimateClientTokens(typeof draft === "string" ? draft : "");
   if (latestUsage) {
-    const contextWindow = Math.max(
-      1024,
-      finitePositive(latestUsage.context_window) ??
-        inferContextWindowTokens(latestUsage.provider, latestUsage.model),
-    );
-    const baseContextTokens =
-      finiteNonNegative(latestUsage.context_tokens) ??
-      finiteNonNegative(latestUsage.total_tokens) ??
-      0;
-
-    let trailingTurnsTokens = 0;
-    let hasTrailingTurns = false;
-    if (latestUsageTurnIndex >= 0 && latestUsageTurnIndex < safeTurns.length - 1) {
-      hasTrailingTurns = true;
-      for (let i = latestUsageTurnIndex + 1; i < safeTurns.length; i += 1) {
-        trailingTurnsTokens += estimateClientTokens(
-          typeof safeTurns[i]?.text === "string" ? safeTurns[i].text ?? "" : "",
-        );
-      }
-    }
-
-    const usedTokens = Math.max(0, baseContextTokens + trailingTurnsTokens + draftTokens);
+    const contextWindow = Math.max(1024, latestUsage.context_window || 128_000);
+    const usedTokens = Math.max(0, latestUsage.total_tokens + draftTokens);
     const usagePct = Math.min(100, (usedTokens / contextWindow) * 100);
-    const doneStep = findDoneTraceStep(latestUsageTrace);
-    const doneUsageComplete =
-      typeof doneStep?.usage_complete === "boolean" ? doneStep.usage_complete : undefined;
-
-    let contextEstimated: boolean;
-    if (hasTrailingTurns || doneUsageComplete === false) {
-      contextEstimated = true;
-    } else if (typeof latestUsage.estimated === "boolean") {
-      contextEstimated = latestUsage.estimated;
-    } else if (doneUsageComplete === true) {
-      contextEstimated = false;
-    } else {
-      contextEstimated = true;
-    }
-
     return {
       modelLabel: latestUsage.model || activeModel?.model || activeModel?.label || "默认模型",
       provider: latestUsage.provider || activeModel?.provider || "unknown",
       contextWindow,
       usedTokens,
-      promptTokens: finiteNonNegative(latestUsage.prompt_tokens) ?? 0,
-      completionTokens: finiteNonNegative(latestUsage.completion_tokens) ?? 0,
-      reasoningTokens: finiteNonNegative(latestUsage.reasoning_tokens) ?? 0,
+      promptTokens: latestUsage.prompt_tokens,
+      completionTokens: latestUsage.completion_tokens,
+      reasoningTokens: latestUsage.reasoning_tokens ?? 0,
       usagePct,
       level: usagePct >= 80 ? "high" : usagePct >= 55 ? "warn" : "ok",
-      estimated: contextEstimated,
-      contextUsageStatus: contextEstimated ? "estimated" : "actual",
-      ...turnAggregates,
-      historyTurns: latestUsage.breakdown?.history_turns ?? Math.floor(safeTurns.length / 2),
+      estimated: Boolean(latestUsage.estimated),
+      historyTurns: latestUsage.breakdown?.history_turns ?? Math.floor(turns.length / 2),
       retrievedSources: latestUsage.breakdown?.retrieved_sources ?? 0,
       systemTokens: latestUsage.breakdown?.system_tokens ?? 0,
       historyTokens: latestUsage.breakdown?.history_tokens ?? 0,
@@ -491,8 +160,6 @@ export function computeSessionContextSummary(input: {
     usagePct,
     level: usagePct >= 80 ? "high" : usagePct >= 55 ? "warn" : "ok",
     estimated: true,
-    contextUsageStatus: usedTokens > 0 ? "estimated" : "missing",
-    ...turnAggregates,
     historyTurns: Math.floor(safeTurns.length / 2),
     retrievedSources: 0,
     systemTokens: usedTokens > 0 ? systemTokens : 0,
@@ -533,19 +200,13 @@ export function sanitizeAskTurnRecord<T extends Record<string, unknown>>(
           snippet: typeof c.snippet === "string" ? c.snippet : "",
         }))
     : undefined;
-  const normalizedAmendments = normalizeAskAmendments(rec.amendments);
-  const rest = { ...(rec as T) };
-  delete (rest as Record<string, unknown>).amendments;
   return {
-    ...rest,
+    ...(rec as T),
     id,
     role,
     text: textCandidate,
     at,
     ...(rawCitations ? { citations: rawCitations } : {}),
-    ...(role === "user" && normalizedAmendments.length > 0
-      ? { amendments: normalizedAmendments }
-      : {}),
   };
 }
 
@@ -576,47 +237,16 @@ export function describeTraceStep(step: AskTraceStep): {
   badge: string;
   kind: "plan" | "tool" | "web" | "reasoning" | "thought" | "done";
 } {
-  const tool = (step.tool_name || step.tool || "").trim().toLowerCase();
+  const tool = (step.tool_name || "").trim().toLowerCase();
   const type = (step.type || "").trim().toLowerCase();
   if (tool === "plan_retrieval" || type === "plan") return { badge: "规划", kind: "plan" };
   if (tool === "search_source_chunks") return { badge: "原文检索", kind: "tool" };
-  if (tool === "search_passages") return { badge: "片段检索", kind: "tool" };
-  if (tool === "find_sources") return { badge: "查找资料", kind: "tool" };
-  if (tool === "source_versions") return { badge: "资料版本", kind: "tool" };
-  if (tool === "read_source") return { badge: "读取原文", kind: "tool" };
-  if (tool === "find_notes") return { badge: "查找笔记", kind: "tool" };
-  if (tool === "read_note") return { badge: "读取笔记", kind: "tool" };
-  if (tool === "find_spaces") return { badge: "查找专题", kind: "tool" };
-  if (tool === "search_annotations" || tool.includes("annotation")) {
-    return { badge: "批注检索", kind: "tool" };
-  }
-  if (
-    tool === "search_knowledge_graph" ||
-    tool.includes("graph") ||
-    tool.includes("concept") ||
-    tool.includes("galaxy")
-  ) {
-    return { badge: "脉络检索", kind: "tool" };
-  }
-  if (tool === "web_search" || tool === "search_web") return { badge: "联网检索", kind: "web" };
-  if (tool.includes("note")) return { badge: "笔记查阅", kind: "tool" };
-  if (tool.includes("space") || tool.includes("topic")) return { badge: "专题查阅", kind: "tool" };
-  if (tool.includes("source") || tool.includes("chunk") || tool.includes("document")) {
-    return { badge: "资料查阅", kind: "tool" };
-  }
+  if (tool === "search_annotations") return { badge: "批注检索", kind: "tool" };
+  if (tool === "search_knowledge_graph") return { badge: "脉络检索", kind: "tool" };
+  if (tool === "web_search") return { badge: "联网检索", kind: "web" };
   if (tool === "model_reasoning" || type === "reasoning") return { badge: "思考链", kind: "reasoning" };
-  if (type === "llm") return { badge: "模型响应", kind: "thought" };
-  if (type === "info") return { badge: "提示", kind: "thought" };
   if (tool === "synthesize_answer" || type === "thought") return { badge: "综合推理", kind: "thought" };
   if (type === "done") return { badge: "完成", kind: "done" };
-  if (
-    type === "tool" ||
-    type === "tool_call" ||
-    type === "tool_result" ||
-    type === "action" ||
-    Boolean(tool)
-  ) {
-    return { badge: "工具调用", kind: "tool" };
-  }
+  if (type === "tool" || type === "action") return { badge: "工具调用", kind: "tool" };
   return { badge: "步骤", kind: "thought" };
 }

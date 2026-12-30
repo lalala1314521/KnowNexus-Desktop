@@ -1,8 +1,8 @@
 """CLI 交互入口。"""
 
 import json
-import uuid
-from app.services.agent_runtime import answer_question
+import sys
+from app.config import Config
 from app.logging_config import setup_logging
 from app.memory.database import init_db, get_checkpointer
 from app.graph.builder import build_graph
@@ -12,8 +12,8 @@ from app.graph.state import build_initial_state
 def print_banner():
     print("=" * 56)
     print("  学习脉络智能体 (Learning Context Agent)")
-    print("  直接输入与助手对话 | /generate <文本> 生成脉络")
-    print("        list 列表 | search <关键词> | /open <图ID> 查看脉络")
+    print("  命令: 输入文本生成脉络 | list 列表 | search <关键词>")
+    print("        回顾 <主题> 检索 | open <图ID> 查看脉络")
     print("        file:<路径> / url:<网址> | files: / urls: 批量")
     print("        添加节点 <图ID> <文本> | 更新节点 / 删除节点 / 关联节点")
     print("        /search on|off | /format mermaid|markdown|both")
@@ -61,30 +61,24 @@ def format_management_result(text: str) -> str:
     return text
 
 
-def _manual_command(text: str) -> bool:
-    """Only explicit CLI commands bypass the assistant."""
-    lower = text.lower()
-    return lower in {"list", "/list", "列表"} or lower.startswith((
-        "search ", "/node ", "/graph ", "/open ", "get graph ", "回顾 ",
-        "file:", "files:", "/file ", "文件:", "批量文件:", "url:", "urls:", "/url ",
-        "网址:", "批量网址:", "http://", "https://",
-        "添加节点 ", "删除节点 ", "修改节点 ", "更新节点 ", "关联节点 ", "删除脉络图 ",
-    ))
-
-
 def run_cli():
+    try:
+        Config.validate()
+    except ValueError as e:
+        print(f"[错误] {e}")
+        sys.exit(1)
+
     init_db()
     print("[OK] 数据库初始化完成")
     setup_logging()
 
     checkpointer = get_checkpointer()
     graph = build_graph(checkpointer=checkpointer)
-    print("[OK] 应用内助手已就绪\n")
+    print("[OK] Agent 图编译完成（ReAct 模式）\n")
 
     print_banner()
 
-    thread_id = f"cli-{uuid.uuid4().hex}"
-    scope_id = None
+    thread_id = "default"
     web_search_enabled = False
     output_format = "both"
     config_ctx = {"configurable": {"thread_id": thread_id}}
@@ -124,31 +118,12 @@ def run_cli():
                 print("用法: /format mermaid | markdown | both")
             continue
 
-        generate = user_input.lower().startswith("/generate ")
-        if generate:
-            user_input = user_input.split(" ", 1)[1].strip()
-        elif not _manual_command(user_input):
-            try:
-                reply = answer_question(user_input, agent_mode=True, thread_id=thread_id,
-                                        agent_task_id=uuid.uuid4().hex,
-                                        source_scope_id=scope_id, web_fallback=web_search_enabled)
-                scope_id = reply["source_scope_id"]
-                print(reply["answer"])
-                for receipt in reply.get("agent_receipts", []):
-                    print("已撤销" if receipt["undone"] else "已提交", receipt["summary"])
-            except KeyboardInterrupt:
-                print("已停止。")
-            except Exception as exc:
-                print(f"[错误] {exc}")
-            continue
-
         initial_state = build_initial_state(
             user_input,
             output_format=output_format,
             web_search_enabled=web_search_enabled,
         )
 
-        initial_state["action"] = "generate_graph" if generate else ""
         result = graph.invoke(initial_state, config_ctx)
 
         error = result.get("error", "")

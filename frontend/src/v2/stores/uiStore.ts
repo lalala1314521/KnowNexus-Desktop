@@ -17,8 +17,6 @@ export type SourceCollection = {
   name: string;
   color: string;
   sourceIds: string[];
-  /** Server membership, kept separate from the source-only selection APIs. */
-  noteIds?: string[];
 };
 
 export type SourceCoverOverride = {

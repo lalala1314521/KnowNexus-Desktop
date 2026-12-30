@@ -1,4 +1,3 @@
-import { assistantEntry } from "../../lib/assistantEntry";
 import {
   useCallback,
   useEffect,
@@ -877,7 +876,7 @@ export default function SearchPage() {
                   <Button
                     size="sm"
                     variant={hasAnyFilters ? "secondary" : "primary"}
-                    onClick={() => navigate("/ask", { state: assistantEntry({ label: "全部资料", draft: queryParam.trim() }) })}
+                    onClick={() => navigate(`/ask?question=${encodeURIComponent(queryParam.trim())}`)}
                   >
                     <Sparkles className="h-3.5 w-3.5" />
                     问伴读
@@ -973,7 +972,7 @@ export default function SearchPage() {
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => navigate("/ask", { state: assistantEntry({ label: "全部资料", draft: queryParam.trim() }) })}
+                onClick={() => navigate(`/ask?question=${encodeURIComponent(queryParam.trim())}`)}
               >
                 <MessageSquare className="h-3.5 w-3.5" />
                 问伴读

@@ -92,25 +92,6 @@ function LegacyRouteNormalizer() {
 }
 
 export function V2App() {
-  useEffect(() => {
-    let disposed = false;
-    let stop: (() => void) | undefined;
-    void import("../stores/askSessionStore").then(({ watchAgentReceipts, useAskSessionStore }) => {
-      if (disposed) return;
-      stop = watchAgentReceipts(async ({ threadId, receipts }) => {
-        const { reconcileAgentReceipts } = await import("../features/workspace/useActionHistory");
-        await reconcileAgentReceipts(threadId, receipts, {
-          onHistory: (items) => useAskSessionStore.getState().syncTurnReceiptsFromHistory(threadId, items),
-          onMembershipChange: () => {
-            for (const key of ["sources", "libraryOverview", "askScopePreview", "graphs", "search"]) {
-              void queryClient.invalidateQueries({ queryKey: [key] });
-            }
-          },
-        });
-      });
-    });
-    return () => { disposed = true; stop?.(); };
-  }, []);
   useEffect(() => desktopBridge.window.onStateSync(({ domain, entityId }) => {
     if (domain === "galaxy") {
       void refreshGalaxyViews(queryClient).catch(() => {
@@ -118,8 +99,8 @@ export function V2App() {
       });
       return;
     }
-    if (domain === "spaces" || domain === "notes" || domain === "boards") {
-      for (const key of ["sources", "libraryOverview", "askScopePreview", "graphs", "search"]) {
+    if (domain === "spaces") {
+      for (const key of ["sources", "libraryOverview", "askScopePreview"]) {
         void queryClient.invalidateQueries({ queryKey: [key] });
       }
       return;

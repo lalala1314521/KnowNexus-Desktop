@@ -1,4 +1,3 @@
-import { assistantEntry } from "../../lib/assistantEntry";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
@@ -435,7 +434,7 @@ export default function HomePage() {
 
   const askWithQuery = () => {
     const q = searchQuery.trim();
-    navigate("/ask", { state: assistantEntry({ label: "全部资料", draft: q }) });
+    navigate(q ? `/ask?question=${encodeURIComponent(q)}` : "/ask");
   };
 
   const handleSaveQuickNote = (e: React.FormEvent) => {

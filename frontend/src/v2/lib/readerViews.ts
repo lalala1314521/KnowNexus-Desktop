@@ -163,19 +163,3 @@ export function shouldEnsureSourceAskSession(state: {
   if (!state.readerVersionId) return false;
   return state.askIslandOpen || state.askDockPopoverOpen || state.hasSelectionAsk;
 }
-
-// Browser offsets are UTF-16. The sidecar expects Python Unicode offsets into
-// the pinned, unrendered source. Never guess between identical occurrences.
-export function selectedQuoteStart(text: string, quote: string, before: string, after: string): number | null {
-  if (!quote) return null;
-  let at = text.indexOf(quote);
-  if (at < 0) return null;
-  if (text.indexOf(quote, at + 1) !== -1) {
-    if (!before && !after) return null;
-    const anchored = before + quote + after;
-    const found = text.indexOf(anchored);
-    if (found < 0 || text.indexOf(anchored, found + 1) !== -1) return null;
-    at = found + before.length;
-  }
-  return Array.from(text.slice(0, at)).length;
-}

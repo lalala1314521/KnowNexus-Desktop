@@ -131,7 +131,11 @@ function readingPoint(
 type WorkspaceNavState = {
   readerOrigin?: ReadingOrigin;
   restoreReader?: ReadingOrigin;
-  assistantEntry?: import("../../lib/assistantEntry").AssistantEntry;
+  createSelectedScope?: {
+    sourceIds: string[];
+    sourceVersionIds: string[];
+    label: string;
+  };
 };
 
 export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
@@ -674,22 +678,44 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   }, [compareSourceId]);
 
   useEffect(() => {
-    const entry = navState?.assistantEntry;
-    if (mode !== "ask" || (!entry && !questionParam)) return;
-    if (handledQuestionKeyRef.current === location.key) return;
-    handledQuestionKeyRef.current = location.key;
-    // A URL may come from outside the app. It can only create an editable draft.
-    const selected = entry?.selection;
-    const scope = selected
-      ? { ...buildAllScope(), ...selected, kind: "selected" as const }
-      : buildAllScope();
-    if (entry?.target) scope.target = entry.target;
-    if (entry?.label) scope.label = entry.label;
-    const next = createSession(scope, entry?.draft ?? questionParam);
-    setActiveThreadId(next.threadId);
+    if (mode !== "ask" || !questionParam) return;
+    const dedupeKey = `${location.key}:${questionParam}`;
+    if (handledQuestionKeyRef.current === dedupeKey) return;
+    handledQuestionKeyRef.current = dedupeKey;
+
+    const currentSessions = useAskSessionStore.getState().sessions;
+    const reusableEmptyAll = Object.values(currentSessions)
+      .filter((s) => s.scope.kind === "all" && s.turns.length === 0)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    const target =
+      (threadParam && currentSessions[threadParam]) ||
+      reusableEmptyAll ||
+      createSession(buildAllScope());
+
+    setActiveThreadId(target.threadId);
     setMobileTab("ask");
-    navigate("/ask?thread=" + encodeURIComponent(next.threadId), { replace: true });
-  }, [mode, questionParam, location.key, navState, createSession, navigate]);
+    setSelectionAsk({ id: Date.now(), prompt: questionParam });
+
+    const next = new URLSearchParams(params);
+    next.delete("question");
+    next.set("thread", target.threadId);
+    setParams(next, { replace: true });
+  }, [mode, questionParam, location.key, threadParam, createSession, params, setParams]);
+
+  useEffect(() => {
+    const state = location.state as WorkspaceNavState | null;
+    if (state?.createSelectedScope) {
+      const next = createSession({
+        kind: "selected",
+        label: state.createSelectedScope.label,
+        sourceIds: state.createSelectedScope.sourceIds,
+        sourceVersionIds: state.createSelectedScope.sourceVersionIds,
+        sourceScopeId: null,
+      });
+      setActiveThreadId(next.threadId);
+      navigate(`/ask?thread=${encodeURIComponent(next.threadId)}`, { replace: true });
+    }
+  }, [location.state, createSession, navigate]);
 
 
   const activeSession = useMemo(() => {
@@ -722,7 +748,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   const askDockPopoverOpen = !askIslandOpen && activeDockPanel === "ask";
 
   useEffect(() => {
-    if (mode === "ask" && (questionParam || navState?.assistantEntry)) return;
+    if (mode === "ask" && questionParam) return;
     if (activeSession) {
       if (activeSession.threadId !== activeThreadId) setActiveThreadId(activeSession.threadId);
       if (mode === "ask") {
@@ -768,7 +794,6 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
     selectionAsk,
     mode,
     questionParam,
-    navState?.assistantEntry,
     routeSourceId,
     readerVersionId,
     sources,
@@ -932,15 +957,14 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
   };
 
   const handleAskSelection = useCallback(
-    (quoted: string, versionId?: string, start?: number | null) => {
+    (quoted: string, versionId?: string) => {
       if (zenMode) setZenMode(false);
       const version = versionId || readerMeta?.versionId;
       if (!version || !quoted.trim()) return;
       setSelectionAsk({
         id: Date.now(),
-        prompt: "",
-        focus: { source_version_id: version, quote: start == null ? quoted.trim() : quoted,
-          ...(start == null ? {} : { char_start: start }) },
+        prompt: "请解释所选原文的核心含义及适用条件。",
+        focus: { source_version_id: version, quote: quoted.trim() },
       });
       if (mode === "source") {
         setActiveDockPanel((cur) => (cur === "ask" ? null : cur));

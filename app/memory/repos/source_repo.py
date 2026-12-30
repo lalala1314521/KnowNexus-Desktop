@@ -263,28 +263,6 @@ def get_version(version_id: str, *, database_path=None) -> dict | None:
         conn.close()
 
 
-def _rendered_span(text: str, quote: str) -> tuple[int, int] | None:
-    """Map collapsed DOM whitespace back to a single contiguous span in the original."""
-    import re
-
-    needle = " ".join(quote.split())
-    if not needle:
-        return None
-    rendered = re.sub(r"\s+", " ", text)
-    left = rendered.find(needle)
-    if left < 0 or rendered.find(needle, left + 1) >= 0:
-        return None
-    right = left + len(needle)
-    for run in re.finditer(r"\s{2,}", text):
-        if run.start() >= right:
-            break
-        delta = len(run[0]) - 1
-        if run.start() < left:
-            left += delta
-        right += delta
-    return left, right
-
-
 def read_focused_passage(
     focus: dict, source_version_ids: list[str] | None, source_scope_id: str | None,
 ) -> dict:
@@ -312,9 +290,6 @@ def read_focused_passage(
     start = focus.get("char_start")
     if start is None:
         start = text.find(quote)
-        if start < 0 and (span := _rendered_span(text, quote)):
-            start, end = span
-            return {**result, "text": text[start:end], "char_start": start, "char_end": end}
         if start >= 0 and text.find(quote, start + 1) >= 0:
             raise ScopeError("划词片段在原文中多次出现，请扩大选区后重试。")
     end = start + len(quote)

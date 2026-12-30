@@ -195,14 +195,14 @@ def create_space(
     description: str = "",
     sort_order: int = 0,
     space_id: str | None = None,
-    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     clean_name = (name or "").strip()
     if not clean_name:
         raise ValueError("空间名称不能为空")
     sid = (space_id or "").strip() or f"spc_{uuid.uuid4().hex[:12]}"
     now = _now()
-    with write_transaction(connection) as conn:
+    conn = get_connection()
+    try:
         try:
             conn.execute(
                 """INSERT INTO spaces (id, name, icon, color, description, sort_order, created_at, updated_at)
@@ -224,11 +224,14 @@ def create_space(
                 raise SpaceAlreadyExistsError(msg, space_id=sid, in_trash=in_trash) from None
             raise
         upsert_workspace_fts(conn, "space", sid, clean_name, "")
+        conn.commit()
         row = conn.execute(
             "SELECT id, name, icon, color, description, sort_order, created_at, updated_at FROM spaces WHERE id = ?",
             (sid,),
         ).fetchone()
         return _space_row_to_dict(row, [])
+    finally:
+        conn.close()
 
 
 def update_space(
@@ -618,9 +621,8 @@ def update_standalone_note(
     tags: list[str] | None = None,
     pinned: bool | None = None,
     expected: dict[str, Any] | None = None,
-    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any] | None:
-    with write_transaction(connection) as conn:
+    with write_transaction() as conn:
         row = conn.execute(
             """SELECT id, title, content, color, tags_json, pinned, source_id, created_at, updated_at
                FROM standalone_notes WHERE id = ? AND deleted_at IS NULL""",
@@ -1154,24 +1156,7 @@ def list_ask_ui_sessions(*, connection: sqlite3.Connection | None = None) -> lis
                FROM ask_ui_sessions
                ORDER BY updated_at DESC"""
         ).fetchall()
-        sessions = [_ask_session_row_to_dict(row) for row in rows]
-        # A second window may undo a receipt after the originating turn was
-        # persisted. Project current state without rewriting another window's chat.
-        pending: dict[tuple[str, str], list[dict]] = {}
-        for session in sessions:
-            for turn in session["messages"] if isinstance(session["messages"], list) else ():
-                receipts = turn.get("agentReceipts") if isinstance(turn, dict) else None
-                for receipt in receipts if isinstance(receipts, list) else ():
-                    if isinstance(receipt, dict) and isinstance(receipt.get("id"), str):
-                        pending.setdefault((session["thread_id"], receipt["id"]), []).append(receipt)
-        if pending:
-            for tid, rid, undone_at in conn.execute(
-                "SELECT r.thread_id, r.id, r.undone_at FROM agent_action_receipts r "
-                "JOIN ask_ui_sessions s ON s.thread_id = r.thread_id"
-            ):
-                for receipt in pending.get((tid, rid), ()):
-                    receipt["undone"] = undone_at is not None
-        return sessions
+        return [_ask_session_row_to_dict(row) for row in rows]
 
 
 def upsert_ask_ui_session(

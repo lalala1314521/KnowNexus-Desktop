@@ -194,17 +194,7 @@ export function AppShell({
   useEffect(() => {
     const unlistenClose = desktopBridge.window.onPrepareClose(
       createPrepareCloseHandler(
-        async () => {
-          const { hasActiveAskRun } = await import("../stores/askSessionStore");
-          if (!hasActiveAskRun()) {
-            const { ok } = await flushAllPendingWrites(1800);
-            if (!hasActiveAskRun()) return ok;
-          }
-          useUiStore.getState().pushToast({
-            kind: "info", title: "伴读任务仍在执行或同步，请等待完成或停止任务后再关闭窗口",
-          });
-          return false;
-        },
+        async () => (await flushAllPendingWrites(1800)).ok,
         desktopBridge.window.confirmCloseReady,
       ),
     );

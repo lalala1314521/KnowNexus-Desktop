@@ -24,7 +24,6 @@ MAX_WORKERS = 4
 MAX_PENDING_JOBS = 64
 MAX_MEMORY_TERMINAL_JOBS = 1000
 _QUEUE: queue.Queue[tuple[str, str, int, str]] = queue.Queue(maxsize=MAX_PENDING_JOBS)
-_INTERACTIVE: queue.Queue[tuple[str, str, int, str]] = queue.Queue(maxsize=16)
 _jobs: dict[str, dict] = {}
 _lock = threading.Lock()
 _current_job: ContextVar[dict | None] = ContextVar("generation_job", default=None)
@@ -286,12 +285,10 @@ def _ensure_workers_started() -> None:
         _shutdown_event.clear()
         _worker_threads.clear()
         _workers_started = True
-        for index in range(MAX_WORKERS + 2):
+        for index in range(MAX_WORKERS):
             thread = threading.Thread(
                 target=_worker_loop,
-                args=(index >= MAX_WORKERS,),
-                name=(f"generation-worker-{index + 1}" if index < MAX_WORKERS
-                      else f"agent-worker-{index - MAX_WORKERS + 1}"),
+                name=f"generation-worker-{index + 1}",
                 daemon=True,
             )
             thread.start()
@@ -353,14 +350,14 @@ def _new_memory_job(
     }
 
 
-def _enqueue(item: tuple[str, str, int, str], *, interactive: bool = False) -> bool:
+def _enqueue(item: tuple[str, str, int, str]) -> bool:
     if _shutdown_event.is_set():
         return False
     _ensure_workers_started()
     if _shutdown_event.is_set():
         return False
     try:
-        (_INTERACTIVE if interactive else _QUEUE).put_nowait(item)
+        _QUEUE.put_nowait(item)
         return True
     except queue.Full:
         return False
@@ -370,7 +367,6 @@ def start_job(
     runner: Callable[[dict | None], dict],
     title: str = "",
     timeout_seconds: float | None = 180.0,
-    *, interactive: bool = False,
 ) -> str:
     """Keep the process-local API used by ASK, with bounded worker capacity."""
 
@@ -379,8 +375,7 @@ def start_job(
     with _lock:
         _jobs[job_id] = job
         _prune_memory_terminal_jobs_locked()
-    item = ("memory", job_id, 1, str(job["_database_path"]))
-    if not (_enqueue(item, interactive=True) if interactive else _enqueue(item)):
+    if not _enqueue(("memory", job_id, 1, str(job["_database_path"]))):
         with _state_lock(job):
             job.update({
                 "status": "error",
@@ -862,11 +857,10 @@ def _claim_memory_job(job: dict, path: str) -> bool:
         return True
 
 
-def _worker_loop(interactive: bool = False) -> None:
-    pending = _INTERACTIVE if interactive else _QUEUE
+def _worker_loop() -> None:
     while True:
         try:
-            mode, job_id, attempt, path = pending.get(timeout=0.25)
+            mode, job_id, attempt, path = _QUEUE.get(timeout=0.25)
         except queue.Empty:
             if _shutdown_event.is_set():
                 return
@@ -1037,7 +1031,7 @@ def _worker_loop(interactive: bool = False) -> None:
                 with _lock:
                     _prune_memory_terminal_jobs_locked()
         finally:
-            pending.task_done()
+            _QUEUE.task_done()
 
 
 def cancel_job(job_id: str) -> dict | None:
