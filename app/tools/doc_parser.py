@@ -1437,6 +1437,8 @@ def _parse_html_with_stdlib(html: str, default_title: str) -> tuple[str, str]:
             self.skip_depth = 0
             self.skip_tags = {"script", "style", "nav", "footer", "header", "noscript"}
             self.blocks: list[str] = []
+            self.main_start: int | None = None
+            self.main_ranges: list[tuple[int, int]] = []
             self.buf: list[str] = []
             self.in_pre = False
             self.pre_lang = ""
@@ -1483,6 +1485,10 @@ def _parse_html_with_stdlib(html: str, default_title: str) -> tuple[str, str]:
             if self.skip_depth > 0:
                 return
 
+            if t == "main":
+                self._flush_block()
+                self.main_start = len(self.blocks)
+                return
             if t == "table":
                 self._flush_block()
                 self.in_table = True
@@ -1565,6 +1571,11 @@ def _parse_html_with_stdlib(html: str, default_title: str) -> tuple[str, str]:
             if self.skip_depth > 0:
                 return
 
+            if t == "main" and self.main_start is not None:
+                self._flush_block()
+                self.main_ranges.append((self.main_start, len(self.blocks)))
+                self.main_start = None
+                return
             if t == "a" and self.in_link:
                 self.in_link = False
                 label = re.sub(r"\s+", " ", "".join(self.link_buf)).strip()
@@ -1641,7 +1652,52 @@ def _parse_html_with_stdlib(html: str, default_title: str) -> tuple[str, str]:
     parser.feed(html)
     parser._flush_block()
     parsed_title = re.sub(r"\s+", " ", "".join(parser.title_chunks)).strip() or default_title
+    if len(parser.main_ranges) == 1:
+        start, stop = parser.main_ranges[0]
+        article = "\n\n".join(parser.blocks[start:stop])
+        if len(article) >= 600 and len(re.sub(r"\[[^\]]*\]\([^)]*\)", "", article)) >= 400:
+            return parsed_title, _normalize_whitespace(article)
     return parsed_title, _normalize_whitespace("\n\n".join(parser.blocks))
+
+
+def _restore_numbered_headings(article, full):
+    """Restore missing chapter/section paths at unique, verbatim article anchors."""
+    from collections import Counter
+
+    numbered = re.compile(r"^第[一二三四五六七八九十百零〇0-9]+([章节篇])\s+[^\n*]{1,80}$")
+    anchor = re.compile(r"^\*\*第[一二三四五六七八九十百零〇0-9]+条\*\*", re.M)
+    if not article or not anchor.search(full):
+        return article
+    counts = Counter(m[0] for m in anchor.finditer(full))
+    locations = {}
+    for m in anchor.finditer(article):
+        locations[m[0]] = m.start() if m[0] not in locations else None
+    insertions = {}
+    pending = []
+    for line in full.splitlines():
+        if not line.strip():
+            continue
+        title = line.removeprefix("**").removesuffix("**")
+        if heading := numbered.fullmatch(title):
+            # The last heading at a given depth supersedes a preceding contents list.
+            depth = "篇章节".index(heading[1])
+            pending = [(d, t) for d, t in pending if d < depth]
+            pending.append((depth, title))
+            continue
+        if (pending and (marker := anchor.match(line)) and counts[marker[0]] == 1
+                and (at := locations.get(marker[0])) is not None):
+            # The extractor may have kept just the parent or just the child.
+            for _, title in reversed(pending):
+                before = article[max(0, at-120):at].rstrip()
+                last = before.rsplit("\n", 1)[-1]
+                if last.strip("*") == title:
+                    at = max(0, at-120) + len(before) - len(last)
+                else:
+                    insertions[at] = title + "\n\n" + insertions.get(at, "")
+        pending.clear()
+    for at in sorted(insertions, reverse=True):
+        article = article[:at] + insertions[at] + article[at:]
+    return article
 
 
 def _parse_html(fp: Path) -> dict:
@@ -1667,7 +1723,7 @@ def _parse_html(fp: Path) -> dict:
         trafilatura_md = ""
 
     if trafilatura_md and (len(trafilatura_md) >= max(240, int(len(stdlib_md) * 0.75))):
-        content = trafilatura_md
+        content = _restore_numbered_headings(trafilatura_md, stdlib_md)
     else:
         content = stdlib_md or trafilatura_md
     return {"title": title or fp.stem, "content": content, "file_type": ".html"}

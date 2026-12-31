@@ -8,11 +8,12 @@ import re
 from app.memory.source_structure import explicit_sections
 from app.services.token_budget import BudgetExceeded
 
-REVISION = "block-window-v1"
+REVISION = "block-window-v2"
 _FENCE = re.compile(r"^\s*(\x60{3,}|~{3,})")
 _GRID = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*\|")
 _CAPTION = re.compile(r"^(?:图|表|附表|Table|Fig(?:ure)?\.?)\s*[\d一二三四五六七八九十]", re.I)
-_NOTE = re.compile(r"^(?:注(?:释)?\s*[0-9]*[：:]|说明[：:]|单位[：:]|\[\^[^\]]+\]:|Notes?[.:])", re.I)
+_NOTE = re.compile(r"^(?:注(?:释)?\s*[0-9]*[：:]|说明[：:]|[（(]?单位[：:]|\[\^[^\]]+\]:|Notes?[.:]|"
+                   r"\(?(?:units?\s*[:：]|(?:in )?(?:thousands?|millions?|billions?)\b))", re.I)
 _EXCEPTION = re.compile(r"^(?:但是|但[，、]?|除非|除.{1,32}外|例外|unless\b|except\b|provided that\b)", re.I)
 _ARTICLE = re.compile(r"^第[0-9一二三四五六七八九十百千零〇]+条")
 _SENTENCE = re.compile(r"[。！？；]|[.!?;][ \t]+")
@@ -52,7 +53,7 @@ def _blocks(text, sections):
                     break
         elif "|" in s and j < len(lines) and _GRID.match(lines[j][2]):
             kind = "table"
-            for prev in reversed(lines[max(0, i-4):i]):
+            for prev in reversed(lines[max(0, i-7):i]):
                 if prev[2] and not (_CAPTION.match(prev[2]) or _NOTE.match(prev[2])):
                     break
                 if prev[2]:
@@ -144,6 +145,18 @@ class Structure:
                         if a <= block.start:
                             break
                         if re.match(r"^(?:async\s+)?(?:def|class|function|interface|struct)\s", self.text[a:b]):
+                            refs.add((a, b))
+                            break
+                elif block.kind == "table" and start > block.start:
+                    # A spanning row can scope a series (year, region, category).
+                    # Only carry it when all cells after the first are empty.
+                    idx = bisect_right(self.newlines, start)
+                    for n in range(idx - 1, -1, -1):
+                        a = self.newlines[n-1] if n else 0
+                        b = self.newlines[n]
+                        if a <= block.start:
+                            break
+                        if re.fullmatch(r"\s*\|\s*[^|\s][^|\n]*(?:\|\s*){2,}", self.text[a:b]):
                             refs.add((a, b))
                             break
         rows = []

@@ -4,7 +4,7 @@ import hashlib
 import re
 from collections.abc import Callable, Iterator
 
-STRUCTURE_REVISION = "source-structure-v3"
+STRUCTURE_REVISION = "source-structure-v4"
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _CHAPTER_RE = re.compile(
     r"^(?:第\s*[0-9一二三四五六七八九十百千零〇]+\s*(?:章节|章|节|篇|部分)"
@@ -106,7 +106,8 @@ def chapter_ranges(content: str) -> list[dict]:
             ordinal = heading_index if heading else None
             if heading:
                 heading_index += 1
-            if (heading or _CHAPTER_RE.match(first)) and not _PAGE_RE.fullmatch(title):
+            numeric_row = re.match(r"^\d+(?:\.\d+)?(?:\s+[+-]?\d+(?:\.\d+)?){2,}(?:\s|$)", first)
+            if (heading or (_CHAPTER_RE.match(first) and not numeric_row)) and not _PAGE_RE.fullmatch(title):
                 ordinal_path = re.match(r"^\d+(?:\.\d+)+(?=\s)", title)
                 if heading:
                     level = len(heading.group(1))

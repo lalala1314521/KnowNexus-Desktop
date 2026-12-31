@@ -124,8 +124,14 @@ def overview_sections(source, offsets):
     from app.memory.source_structure import explicit_sections
 
     headings = explicit_sections(source)
+    body_starts = [h["char_start"] for h in headings
+                   if source[h["char_start"]:h["char_end"]].partition("\n")[2].strip()]
     for level in sorted({h["level"] for h in headings}):
         entries = [h for h in headings if h["level"] == level]
+        # A list of headings with no intervening prose is a contents page.
+        # Keep a parent if its subtree contains actual body paragraphs.
+        entries = [h for h in entries if (i := bisect_right(body_starts, h["subtree_end"] - 1))
+                   and body_starts[i-1] >= h["char_start"]]
         starts = [h["char_start"] for h in entries]
         sections = {a: bisect_right(starts, a) for a in offsets}
         if len(entries) > 1:
@@ -155,7 +161,8 @@ def verify_overview(question, points, source, llm, *, support=None):
             if span.get("context_only"):
                 continue
             a, b = span["start"], span["end"]
-            if 0 <= a < b <= len(source) and source[a:b] == span["quote"] and not layout.context_only(a, b):
+            if (0 <= a < b <= len(source) and source[a:b] == span["quote"] and not layout.context_only(a, b)
+                    and not re.fullmatch(r"(?:[-*+]\s*)?!?\[[^]]*\]\([^)]+\)", span["quote"].strip())):
                 evidence[a, b] = span["quote"]
     if len(evidence) < 2:
         return False
@@ -176,8 +183,12 @@ def verify_overview(question, points, source, llm, *, support=None):
             if term in evidence[k] and sections[k] not in seen:
                 matches.append(k)
                 seen.add(sections[k])
+    # Language-preserving matches matter even when the model used a synonym
+    # for the fact label, especially in bilingual documents.
+    literal = {m[0] for m in re.finditer(r"[A-Za-z][A-Za-z0-9_-]{2,}|[一-鿿]{2,}", question)}
+    anchors = sorted(ordered, key=lambda k: -sum(len(t) for t in literal if t in evidence[k]))
     sample = [ordered[i * len(ordered) // 16] for i in range(16)]
-    selected = list(dict.fromkeys(main + sample + matches[:16]))
+    selected = list(dict.fromkeys(main + matches[:12] + anchors[:8] + sample))
     budget = model_budget(llm)
     while len(selected) >= 2:
         quotes = {}

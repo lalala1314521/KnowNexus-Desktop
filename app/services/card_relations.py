@@ -55,6 +55,9 @@ contrast 必须在同一维度形成真实差异，不能用“介绍某物”�
 contains 必须有明确分类、从属或结构证据。某对象的属性、细节、用法和提醒不是组成部分。example 需要具体实例与一般概念。
 supports 要明确解释结论为何成立。不能仅靠两个端点各自为真就认可关系。代词指向不明、缺主语、只在单卡内部成立、需脑补、靠标题推测等均拒绝。
 每项都要做出判断，不设通过比例。只返回 JSON 对象 verdicts 数组，每项为 {"id":条目整数序号,"basis":"一句简短的原文依据或具体缺陷","verdict":"判决"}。
+当 joint 为 true，要分别遮掉 A、B 检查。移除任一端的证据仍足以陈述该关系，或两边只是同一事实的重复，均判 unclear。
+此时 proven 必须另给 left 和 right，分别从 A、B 引文逐字摘录不可缺的命题（各含对应显示名，不能只摘名称），并给出 joint=true。
+核验最终显示名是否真是命题的主语或对象，名称仅被顺带提及、用属性代替被比较的对象、把规定主体当作条文本身时均拒绝。
 verdict 仅取 duplicate（同义重复）、parallel（并列）、wrong_type（类型或方向错误）、unclear（证据不够）或 proven（两卡之间的关系本身明确成立）。"""
 
 
@@ -65,6 +68,7 @@ class Card:
     spans: tuple[dict, ...]
     heading: str
     section: int = -1
+    chapter: int = 0
 
     def subjects(self):
         return grounded_subjects(self.node, self.spans)
@@ -104,7 +108,10 @@ def _cards(source, nodes):
             heading = headings[index]["title"] if index >= 0 else ""
             heading = re.sub(r"^\[#\]\([^)]*\)\s*", "", heading)
             cards[i] = Card(i, node, tuple(spans), heading, index)
-    return cards
+    from dataclasses import replace
+    from app.services.question_grounding import overview_sections
+    chapters, _ = overview_sections(source, [c.spans[0]["start"] for c in cards.values()])
+    return {i: replace(c, chapter=chapters[c.spans[0]["start"]]) for i, c in cards.items()}
 
 
 def _prompt(cards, instruction, pairs=()):
@@ -187,6 +194,18 @@ def _verify(cards, proposal, decision):
         return None
     a, kind, b, quotes = decision
     x, y = cards[a], cards[b]
+    if x.node.get("card_ref") and y.node.get("card_ref"):
+        # A card about a comparison is not one of its operands. Do not use
+        # contextual labels, identical display names or an unrelated quote.
+        if x.node["label"].strip().casefold() == y.node["label"].strip().casefold():
+            return None
+        for card, quote in zip((x, y), quotes):
+            if not isinstance(quote, str) or len(card.subjects()) != 1:
+                return None
+            subject, = card.node["subjects"]
+            if not any(not s.get("context_only") and quote in s["quote"]
+                       and s["start"] <= subject["start"] < subject["end"] <= s["end"] for s in card.spans):
+                return None
     for card, quote in zip((x, y), quotes, strict=True):
         if (not isinstance(quote, str) or not 2 <= len(quote.strip()) <= 60
                 or not any(quote in span["quote"] for span in card.spans if not span.get("context_only"))):
@@ -210,6 +229,28 @@ def _verify(cards, proposal, decision):
             "claim": phrase, "evidence": evidence}
 
 
+def _needs_joint(x, y, edge):
+    return bool(x.node.get("card_ref") and y.node.get("card_ref") and not edge.get("witness")
+                and x.chapter and y.chapter and x.chapter != y.chapter)
+
+
+def _joint_proof(row, x, y):
+    if row.get("joint") is not True:
+        return False
+    for side, other, field in ((x, y, "left"), (y, x, "right")):
+        quote = row.get(field)
+        label = side.node["label"]
+        if not isinstance(quote, str) or len(quote) > 240 or label not in quote:
+            return False
+        if not re.search(r"\w{2}", quote.replace(label, "")):
+            return False
+        if not any(quote in s["quote"] for s in side.spans if not s.get("context_only")):
+            return False
+        if any(quote in s["quote"] for s in other.spans):
+            return False
+    return True
+
+
 def _critic(cards, proposals, llm, budget, issues):
     """A falsification pass, never a fallback. No new edge or edited type is allowed."""
     if not proposals:
@@ -228,13 +269,17 @@ def _critic(cards, proposals, llm, budget, issues):
             row = {"id": index, "type": edge["relation_type"], "A": x.number, "B": y.number}
             if edge.get("witness"):
                 row["witness"] = edge["witness"]["quote"]
+            elif _needs_joint(x, y, edge):
+                row["joint"] = True
             rows.append(row)
         return CRITIQUE + "\n" + json.dumps({"types": TYPES, "facts": [c.row() for c in facts.values()],
                                             "items": rows}, ensure_ascii=False,
                                             separators=(",", ":"))
 
     passed = set()
-    size = max(1, min(16, (budget.output - 128) // 96))
+    # Joint judgements also return two verbatim excerpts.
+    joint = any(_needs_joint(cards[a], cards[b], edge) for (a, b), edge in proposals)
+    size = max(1, min(16, (budget.output - 128) // (384 if joint else 96)))
     for group, rows in _batch_requests(items, size, render, "verdicts", llm, budget, issues):
         decisions = {}
         targets = dict(group)
@@ -244,8 +289,13 @@ def _critic(cards, proposals, llm, budget, issues):
             index = row.get("id")
             if type(index) is not int or index not in targets:
                 continue
+            pair, edge = targets[index]
+            x, y = (cards[i] for i in pair)
+            if str(x.node["id"]) != edge["from"]:
+                x, y = y, x
             decisions[index] = (index not in decisions and row.get("verdict") == "proven"
-                                and isinstance(row.get("basis"), str) and bool(row["basis"].strip()))
+                                and isinstance(row.get("basis"), str) and bool(row["basis"].strip())
+                                and (not _needs_joint(x, y, edge) or _joint_proof(row, x, y)))
         if len(decisions) != len(targets):
             issues.append({"code": "relation_review_incomplete", "path": "relations.verdicts",
                            "message": "部分关系缺少审核判定，已跳过", "severity": "warning"})
@@ -276,6 +326,40 @@ def _comparison_conflicts(cards, candidates, passed):
                 if any(name not in other and other not in name for other in matches.values()):
                     conflicts.add(_key(center, i))
     return conflicts
+
+
+def _shared_terms(cards):
+    """Rare common constraints can identify a candidate even without a direct name mention."""
+    from collections import defaultdict
+    from itertools import combinations
+
+    postings = defaultdict(set)
+    lookup = {c.number: c for c in cards}
+    for c in cards:
+        if not c.node.get("card_ref") or not c.chapter or len(c.subjects()) != 1:
+            continue
+        for span in c.spans:
+            if span.get("context_only"):
+                continue
+            for word in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}|[一-鿿]{3,}", span["quote"][:600]):
+                if word.isascii():
+                    postings[word].add(c.number)
+                else:
+                    for i in range(len(word)-2):
+                        postings[word[i:i+3]].add(c.number)
+    shared = defaultdict(set)
+    for term, hits in postings.items():
+        if 2 <= len(hits) <= 5:
+            for a, b in combinations(sorted(hits), 2):
+                x, y = lookup[a], lookup[b]
+                if (x.chapter != y.chapter and x.subjects() != y.subjects()
+                        and term not in x.node["label"] and term not in y.node["label"]):
+                    shared[a, b].add(term)
+    for pair, terms in shared.items():
+        # Overlapping trigrams of the same phrase are a single clue.
+        if len(terms) >= 2 and any(a.isascii() or b.isascii() or not set(a) & set(b)
+                                   for a, b in combinations(terms, 2)):
+            yield pair, len(terms)
 
 
 def _bridges(cards, local, limit):
@@ -321,10 +405,16 @@ def _bridges(cards, local, limit):
                 if other.section == c.section or key in local:
                     continue
                 common = mentions[c.number] & mentions[other.number]
-                score = (len(common), int(term not in c.subjects()),
-                         abs(c.section - other.section), -len(index[term]))
+                if c.node.get("card_ref") and (len(c.subjects()) != 1 or len(other.subjects()) != 1
+                                               or c.subjects() == other.subjects()):
+                    continue
+                score = (c.chapter != other.chapter, len(common), int(term not in c.subjects()),
+                         -len(index[term]), abs(c.section - other.section))
                 if key not in choices or score > choices[key]:
                     choices[key] = score
+    for key, count in _shared_terms(cards):
+        if key not in local and key not in choices:
+            choices[key] = (True, 1, 0, -5, count)
     used, result = {}, []
     for pair in heapq.nlargest(limit * 6, choices, key=choices.get):
         a, b = pair
