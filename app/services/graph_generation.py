@@ -417,6 +417,7 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
             bind_reading_cards=strict and result.get("long_text_tier") == "M",
         )
         if projection:
+            cards, nodes = fact_cards.separate_proven(cards, nodes, generated)
             generated = fact_cards.project(nodes, generated)
             contract["key_points"] = fact_cards.bind_points(contract["key_points"], cards)
             nodes = cards
@@ -481,6 +482,9 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
     if projection and isinstance(report, dict):
         report["reading_facts"] = sum(len(n["fact_ids"]) for n in relation_nodes)
         report["grouped_cards"] = sum(len(n["fact_ids"]) > 1 for n in relation_nodes)
+        incident = {r[k] for r in contract["relations"] for k in ("from", "to")}
+        report["isolated_cards"] = sum(n["id"] not in incident for n in relation_nodes)
+        report["paired_facts"] = len({f for r in contract["relations"] for pair in r.get("fact_pairs", []) for f in pair})
     if (source_relations or projection) and result.get("graph_mermaid") and not original_relations:
         # Reuse the same evidence-checked candidates in the exported diagram.
         # Use local rendering IDs so provider-supplied IDs cannot become syntax.
@@ -570,13 +574,19 @@ def _generation_pipeline_fingerprint() -> str | None:
             sourced_outline._section_parts,
             sourced_outline._uncovered_sections,
             sourced_outline._missed_ranges,
+            sourced_outline._bibliography,
             sourced_outline._reading_prompt,
             sourced_outline._balanced_window,
             sourced_outline._focus_question,
             sourced_outline._representatives,
             sourced_outline._spread_main,
             sourced_outline._reread,
+            sourced_outline._prose_gaps,
             fact_cards.organize,
+            fact_cards._cards,
+            fact_cards.grounded_focus,
+            fact_cards.distinct_focus,
+            fact_cards.separate_proven,
             fact_cards.project,
             fact_cards.bind_points,
             fact_cards.valid_projection,
@@ -694,6 +704,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             knowledge_contract._normalize_evidence,
             knowledge_contract.has_qualified_cause,
             knowledge_contract.grounded_subjects,
+            knowledge_contract.mention_pattern,
             longtext_service._fallback_mermaid,
             longtext_service._merge_key_points,
             longtext_service.map_reduce,
@@ -711,6 +722,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             card_relations._shared_terms,
             card_relations._witness_exclusions,
             concept_witness.candidates,
+            concept_witness._endpoint,
             concept_witness._parse,
             concept_witness.verify,
             card_relations._cross_section,
@@ -720,12 +732,14 @@ def _generation_pipeline_fingerprint() -> str | None:
             card_relations._key,
             card_relations._batch_requests,
             card_relations._verify,
+            card_relations._internal,
             card_relations._needs_joint,
             card_relations._joint_proof,
             card_relations._critic,
             card_relations._comparison_conflicts,
             card_relations.generate,
             question_grounding.overview_sections,
+            question_grounding._in_text,
             question_grounding.verify_overview,
             question_grounding.reading_guide,
             structure_windows.Structure.context_only,

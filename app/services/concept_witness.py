@@ -6,7 +6,7 @@ import re
 
 from app.services import jobs
 from app.services.evidence_selection import _fenced_ranges
-from app.services.knowledge_contract import has_qualified_cause
+from app.services.knowledge_contract import has_qualified_cause, mention_pattern
 from app.services.sourced_outline import frames
 
 
@@ -20,8 +20,22 @@ CHECK = """独立核对概念关系。rows 每行 [证据序号,甲名称,乙名
 先核实甲乙在三处原文中确实指同一对概念。再只用关系原文判断两者之间有无明示的直接语义关系、类型和方向。
 严禁用甲乙各自正确、同名、只有共同上位类或共同特征来证明关系。并列清单、指代不明、条件缺失、版本不一致或需常识推断时省略。
 对比要求同一维度的具体差异。依赖要求无法缺少，调用示例不够。禁止把甲的一个细节当作乙本身。
+当一个主体有多条事实时，须核实关系原句明确指向所选事项，quote 中保留能区分该事项的原词。
 只返回 JSON 对象，checks 为数组，可为空。通过项含 id（证据序号整数）、type（types 的英文键）、reverse（布尔值，
 甲→乙为 false，乙→甲为 true，无向为 false）、quote（关系原文中同时包含两个名称并表明关系的逐字连续原句，保留限制条件）。"""
+
+
+def _endpoint(members, quote, names):
+    """Resolve a mention to a specific fact, never just the first fact of a card."""
+    from app.services.fact_cards import grounded_focus
+
+    if len(members) == 1:
+        return members[0]
+
+    # Shared words cannot break a tie between different claims about one owner.
+    hits = [c for c in members if (focus := grounded_focus(c.node, c.spans))
+            and focus not in names and re.search(mention_pattern(focus), quote)]
+    return hits[0] if len(hits) == 1 else None
 
 
 def candidates(source, cards, excluded, limit=72):
@@ -33,18 +47,13 @@ def candidates(source, cards, excluded, limit=72):
     index = defaultdict(dict)
     for c in cards:
         if c.section >= 0 and len(names := c.subjects()) == 1:
-            index[names[0]].setdefault(c.node["card_ref"], c)
+            index[names[0]].setdefault(c.node["card_ref"], []).append(c)
     unique = {name: next(iter(owners.values())) for name, owners in index.items() if len(owners) == 1}
     if len(unique) < 2:
         return []
     # Preserve identifier boundaries and prefer the longest non-overlapping mention.
-    patterns = []
-    for t in sorted(unique, key=lambda t: (-len(t), t)):
-        left = r"(?<![a-zA-Z0-9_])" if t[0].isascii() else ""
-        right = r"(?![a-zA-Z0-9_])" if t[-1].isascii() else ""
-        patterns.append(left + re.escape(t) + right)
-    terms = re.compile("|".join(patterns))
-    sections, _ = overview_sections(source, [c.spans[0]["start"] for c in unique.values()])
+    terms = re.compile("|".join(mention_pattern(t) for t in sorted(unique, key=lambda t: (-len(t), t))))
+    sections, _ = overview_sections(source, [c.spans[0]["start"] for c in cards])
     fences = _fenced_ranges(source)
     starts = [a for a, _ in fences]
     structure = Structure(source)
@@ -69,8 +78,11 @@ def candidates(source, cards, excluded, limit=72):
             if not re.search(r"\w", terms.sub("", quote)):
                 continue
             span = dict(span, context=structure.context(span["start"], span["end"]))
+        targets = {name: _endpoint(unique[name], quote, names) for name in names}
         for a, b in combinations(names, 2):
-            x, y = sorted((unique[a], unique[b]), key=lambda c: c.number)
+            if not targets[a] or not targets[b]:
+                continue
+            x, y = sorted((targets[a], targets[b]), key=lambda c: c.number)
             pair = (x.number, y.number)
             if x.section == y.section or pair in excluded or x.node["card_ref"] == y.node["card_ref"]:
                 continue
@@ -91,6 +103,9 @@ def candidates(source, cards, excluded, limit=72):
 
 
 def _parse(rows, group, cards, types, *, check=False):
+    from collections import Counter
+
+    counts = Counter(c.node.get("card_ref") for c in cards.values() if c.section >= 0) if check else {}
     allowed = {i: (pair, span) for i, pair, span in group}
     decisions, seen = {}, set()
     for row in rows:
@@ -107,8 +122,13 @@ def _parse(rows, group, cards, types, *, check=False):
         (a, b), span = allowed[i]
         if check:
             quote = row.get("quote")
-            if not isinstance(quote, str) or quote not in span["quote"] or not all(
-                    cards[n].node["label"] in quote for n in (a, b)):
+            if not isinstance(quote, str) or quote not in span["quote"]:
+                continue
+            # A shortened proof must retain whatever disambiguated its endpoints.
+            if any(not re.search(mention_pattern(cards[n].node["label"]), quote)
+                   or (counts[cards[n].node.get("card_ref")] > 1
+                       and not re.search(mention_pattern((cards[n].node.get("focus") or {}).get("text")), quote))
+                   for n in (a, b)):
                 continue
         if reverse and kind != "contrast":
             a, b = b, a

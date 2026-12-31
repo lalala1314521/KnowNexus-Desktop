@@ -1,10 +1,11 @@
 """Project source-backed reading facts onto reviewable document-local concept cards."""
 
 from collections import defaultdict
+import re
 
 from app.services import jobs
 from app.services.concept_alignment import compare_mentions
-from app.services.knowledge_contract import grounded_subjects
+from app.services.knowledge_contract import grounded_subjects, mention_pattern
 
 
 def _evidence(members):
@@ -16,6 +17,41 @@ def _note(members):
     if len(members) == 1:
         return members[0]["note"]
     return "\n".join(f"• {n['note']}" for n in members)
+
+
+def grounded_focus(point, spans):
+    """A discriminator within one named subject, never an alias or a global concept."""
+    ref = point.get("focus")
+    if not isinstance(ref, dict) or len(grounded_subjects(point, spans)) != 1:
+        return ""
+    a, b, value = ref.get("start"), ref.get("end"), ref.get("text")
+    name = point["label"]
+    if (type(a) is not int or type(b) is not int or not isinstance(value, str)
+            or not 2 <= len(value) <= 32 or not re.search(r"[^\W\d_]", value)
+            or value.casefold() in name.casefold() or name.casefold() in value.casefold()
+            or not re.search(mention_pattern(value), point.get("note") or point.get("text") or "")):
+        return ""
+    owner = point["subjects"][0]
+    for s in spans:
+        if (s.get("valid", True) and not s.get("context_only")
+                and s["start"] <= owner["start"] < owner["end"] <= s["end"]
+                and s["start"] <= a < b <= s["end"]
+                and (b <= owner["start"] or a >= owner["end"])
+                and b - a == len(value)
+                and re.compile(mention_pattern(value)).match(s["quote"], a-s["start"])):
+            return value
+    return ""
+
+
+def distinct_focus(x, y):
+    """Require separately locatable statements, not two names for a single span."""
+    if x["label"] != y["label"] or x["note"].strip() == y["note"].strip():
+        return False
+    left, right = (grounded_focus(n, n["evidence"]).casefold() for n in (x, y))
+    return (left not in right and right not in left
+            and all(a["end"] <= b["start"] or b["end"] <= a["start"]
+                    for a in x["evidence"] if not a.get("context_only")
+                    for b in y["evidence"] if not b.get("context_only")))
 
 
 def organize(nodes, llm):
@@ -46,14 +82,41 @@ def organize(nodes, llm):
                 owner = anchor
         groups.setdefault(owner, []).append(n)
         facts.append(dict(n, card_ref=owner))
+    return _cards(groups, set()), facts
+
+
+def _cards(groups, separated):
     cards = []
     for i, members in enumerate(groups.values()):
         anchor = members[0]
         card = dict(anchor, fact_ids=[n["fact_id"] for n in members],
                     order_index=i, note=_note(members), evidence=_evidence(members))
         card.pop("fact_id")
+        card.pop("card_ref", None)
+        card.pop("focus", None)
+        if anchor["id"] in separated:
+            card["label"] += " · " + grounded_focus(anchor, anchor["evidence"])
+            card["fact_detail"] = True
         cards.append(card)
-    return cards, facts
+    return cards
+
+
+def separate_proven(cards, facts, generated):
+    """Only a proven internal relation may split a card. Rebind every incident fact."""
+    by_id = {n["id"]: n for n in facts}
+    separated = set()
+    for e in generated["relations"]:
+        x, y = by_id[e["from"]], by_id[e["to"]]
+        if (x["card_ref"] == y["card_ref"] and e.get("joint_quotes")
+                and distinct_focus(x, y)):
+            separated.update((x["id"], y["id"]))
+    if not separated:
+        return cards, facts
+    groups = defaultdict(list)
+    for n in facts:
+        groups[(n["card_ref"], n["id"] if n["id"] in separated else None)].append(n)
+    owners = {n["id"]: members[0]["id"] for members in groups.values() for n in members}
+    return _cards(groups, separated), [dict(n, card_ref=owners[n["id"]]) for n in facts]
 
 
 def project(facts, generated):
@@ -90,6 +153,9 @@ def project(facts, generated):
                 endpoints.reverse()
             binding = {"facts": proofs[-1], "claim": edge["claim"],
                        "spans": [[[s["start"], s["end"]] for s in n["evidence"]] for n in endpoints]}
+            if edge.get("joint_quotes"):
+                quotes = edge["joint_quotes"]
+                binding["joint_quotes"] = quotes if a == x else quotes[::-1]
             if edge.get("witness"):
                 w = edge["witness"]
                 binding["witness"] = [w["start"], w["end"]]
@@ -101,6 +167,7 @@ def project(facts, generated):
                   "fact_proofs": bindings,
                   "evidence": _evidence([e for e, _, _ in rows])}
         merged.pop("witness", None)
+        merged.pop("joint_quotes", None)
         merged["witnesses"] = [e["witness"] for e, _, _ in rows if e.get("witness")]
         relations.append(merged)
 
@@ -162,6 +229,14 @@ def valid_projection(contract):
                 return False
             if len(ids) > 1 and grounded_subjects(p, p["evidence"]) != (n["label"],):
                 return False
+            if "focus" in p and not grounded_focus(p, p["evidence"]):
+                return False
+            if n.get("fact_detail"):
+                focus = grounded_focus(p, p["evidence"])
+                if len(ids) != 1 or not focus or n["label"] != p["label"] + " · " + focus:
+                    return False
+            elif p.get("subjects") and n["label"] != p.get("label"):
+                return False
             seen.add(fid)
             members.append(dict(p, note=p["text"]))
         if n["note"] != _note(members) or n["evidence"] != _evidence(members):
@@ -174,7 +249,10 @@ def valid_projection(contract):
     def coordinates(rows):
         return {(s["start"], s["end"], s["quote"]) for s in rows}
 
-    labels = {n["id"]: n["label"] for n in nodes}
+    details = {n["id"] for n in nodes if n.get("fact_detail")}
+    labels = {n["id"]: lookup[n["fact_ids"][0]]["label"] if n["id"] in details else n["label"]
+              for n in nodes}
+    proven_details = set()
     for edge in contract.get("relations", []):
         pairs = edge.get("fact_pairs")
         if not isinstance(pairs, list) or not pairs or edge["from"] == edge["to"]:
@@ -195,6 +273,25 @@ def valid_projection(contract):
                 backed.append(lookup[fid])
             if proof.get("spans") != [[[s["start"], s["end"]] for s in lookup[fid]["evidence"]] for fid in pair]:
                 return False
+            same_owner = labels[edge["from"]] == labels[edge["to"]]
+            if same_owner and "joint_quotes" not in proof:
+                return False
+            if "joint_quotes" in proof:
+                quotes = proof["joint_quotes"]
+                if not isinstance(quotes, list) or len(quotes) != 2:
+                    return False
+                for fid, q in zip(pair, quotes):
+                    p = lookup[fid]
+                    if (not isinstance(q, str) or not q or not re.search(mention_pattern(p.get("label")), q)
+                            or not any(q in s["quote"] for s in p["evidence"] if not s.get("context_only"))):
+                        return False
+                if same_owner:
+                    ends = [dict(lookup[fid], note=lookup[fid]["text"]) for fid in pair]
+                    if (not distinct_focus(*ends)
+                            or any(p["card_id"] not in details or not re.search(mention_pattern(p["focus"]["text"]), q)
+                                   for p, q in zip(ends, quotes))):
+                        return False
+                    proven_details.update(p["card_id"] for p in ends)
             if "witness" in proof:
                 witness = proof["witness"]
                 context = proof.get("context")
@@ -222,4 +319,4 @@ def valid_projection(contract):
             return False
         if coordinates(edge["evidence"]) != required | contexts or any(not s.get("valid", True) for s in edge["evidence"]):
             return False
-    return True
+    return proven_details == details

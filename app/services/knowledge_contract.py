@@ -150,6 +150,15 @@ def normalize_node_payloads(payloads: list[dict[str, Any]]) -> list[dict[str, An
     return cleaned
 
 
+def mention_pattern(term: str) -> str:
+    """Match a literal in prose without taking a substring of an ASCII identifier."""
+    if not term:
+        return r"(?!)"
+    left = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", term[0]) else ""
+    right = r"(?![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", term[-1]) else ""
+    return left + re.escape(term) + right
+
+
 def grounded_subjects(point: dict, spans) -> tuple[str, ...]:
     """Bind every local subject to its own quoted span, including cached contracts."""
     refs = point.get("subjects")
