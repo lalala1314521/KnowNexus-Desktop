@@ -28,6 +28,7 @@ def candidates(source, cards, excluded, limit=72):
     """Names only index original sentences. Never choose between homonymous cards."""
     from bisect import bisect_right
     from app.services.question_grounding import overview_sections
+    from app.services.structure_windows import Structure
 
     index = defaultdict(dict)
     for c in cards:
@@ -46,7 +47,8 @@ def candidates(source, cards, excluded, limit=72):
     sections, _ = overview_sections(source, [c.spans[0]["start"] for c in unique.values()])
     fences = _fenced_ranges(source)
     starts = [a for a, _ in fences]
-    best = {}
+    structure = Structure(source)
+    best = defaultdict(list)
     for span in frames(source):
         quote = span["quote"]
         if not 10 <= len(quote) <= 420 or quote.startswith(("#", "!", "[")) or quote.endswith(("?", "？")):
@@ -57,19 +59,35 @@ def candidates(source, cards, excluded, limit=72):
         names = sorted(set(terms.findall(quote)))
         if not 2 <= len(names) <= 4:
             continue
+        block = structure.blocks[bisect_right(structure.ends, span["start"])]
+        if block.kind in {"heading", "figure", "code"}:
+            continue
+        if block.kind == "table":
+            # Neither headers nor a row that only lists the two names is a claim.
+            if any(a <= span["start"] < b for a, b in block.related):
+                continue
+            if not re.search(r"\w", terms.sub("", quote)):
+                continue
+            span = dict(span, context=structure.context(span["start"], span["end"]))
         for a, b in combinations(names, 2):
             x, y = sorted((unique[a], unique[b]), key=lambda c: c.number)
             pair = (x.number, y.number)
-            if x.section == y.section or pair in excluded:
+            if x.section == y.section or pair in excluded or x.node["card_ref"] == y.node["card_ref"]:
                 continue
             if any(s["start"] < span["end"] and s["end"] > span["start"] for s in (*x.spans, *y.spans)):
                 continue
             major = sections[x.spans[0]["start"]] != sections[y.spans[0]["start"]]
-            score = (major, -len(names), -len(quote))
-            if pair not in best or score > best[pair][0]:
-                best[pair] = (score, span)
-    return [(i, pair, best[pair][1]) for i, pair in enumerate(
-        sorted(best, key=lambda p: best[p][0], reverse=True)[:limit], 1)]
+            score = (major, block.kind != "table", -len(names))
+            pool = best[pair]
+            if any(s["quote"] == quote and s.get("context") == span.get("context") for _, s in pool):
+                continue
+            pool.append((score, span))
+            pool.sort(key=lambda entry: entry[0], reverse=True)
+            del pool[3:]
+    # Spend the existing document budget on one hit per pair before alternate quotes.
+    pairs = sorted(best, key=lambda p: best[p][0][0], reverse=True)
+    hits = [(p, best[p][i][1]) for i in range(3) for p in pairs if len(best[p]) > i]
+    return [(i, pair, span) for i, (pair, span) in enumerate(hits[:limit], 1)]
 
 
 def _parse(rows, group, cards, types, *, check=False):
@@ -116,6 +134,8 @@ def verify(source, cards, excluded, llm, budget, issues):
             row = [i, *(side.node["label"] for side in sides), span["quote"]]
             if check:
                 row.extend([s["quote"] for s in side.spans] for side in sides)
+            if span.get("context"):
+                row.append({"表格上下文，仅消歧": [s["quote"] for s in span["context"]]})
             rows.append(row)
         return (CHECK if check else PROOF) + json.dumps({"types": TYPES, "rows": rows},
                                                        ensure_ascii=False, separators=(",", ":"))
@@ -125,23 +145,32 @@ def verify(source, cards, excluded, llm, budget, issues):
                                        "edges", llm, budget, issues):
         choices.update(_parse(rows, group, cards, TYPES))
     selected = [r for r in items if r[0] in choices]
-    result = []
+    result, contradicted = {}, set()
     for group, rows in _batch_requests(selected, max(1, min(16, budget.output // 300)),
                                        lambda g: render(g, True), "checks", llm, budget, issues):
         votes = _parse(rows, group, cards, TYPES, check=True)
         for i, pair, span in group:
+            result.setdefault(pair, None)
             if votes.get(i) != choices[i]:
-                result.append((pair, None))
+                if i in votes:
+                    contradicted.add(pair)
                 continue
             a, kind, b = choices[i]
             x, y = cards[a], cards[b]
-            evidence = sorted([*x.spans, *y.spans, span], key=lambda s: s["start"])
+            span = dict(span)
+            context = span.pop("context", [])
+            evidence = sorted([*x.spans, *y.spans, span, *context], key=lambda s: s["start"])
             if kind == "cause" and has_qualified_cause(s["quote"] for s in evidence):
-                result.append((pair, None))
+                contradicted.add(pair)
                 continue
             src, dst = x.node["id"], y.node["id"]
-            result.append((pair, {"id": _stable_relation_id(src, dst, kind, span["quote"]),
-                                 "from": src, "to": dst, "relation_type": kind,
-                                 "directed": kind != "contrast", "review_status": "pending",
-                                 "claim": span["quote"], "witness": span, "evidence": evidence}))
-    return result
+            previous = result[pair]
+            if previous:
+                if (previous["from"], previous["relation_type"], previous["to"]) != (src, kind, dst):
+                    contradicted.add(pair)
+                continue
+            result[pair] = {"id": _stable_relation_id(src, dst, kind, span["quote"]),
+                            "from": src, "to": dst, "relation_type": kind,
+                            "directed": kind != "contrast", "review_status": "pending",
+                            "claim": span["quote"], "witness": span, "evidence": evidence}
+    return [(pair, None if pair in contradicted else edge) for pair, edge in result.items()]

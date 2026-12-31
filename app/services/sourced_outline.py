@@ -66,11 +66,20 @@ def card_limit(budget):
     return min(32, max(1, (budget.output - 256) // 144))
 
 
-def _reading_prompt(rows, directives, limit, select_only, atomic):
+def _reading_prompt(rows, directives, limit, select_only, atomic, *, body_count=None):
     numbered = "\n".join(f"[S{i}] {s['quote']}" for i, s in enumerate(rows, 1))
     if atomic and not select_only:
-        headings = [i for i, row in enumerate(rows, 1) if re.match(r"^#{1,6}\s", row["quote"])]
-        ranges = [f"S{a+1}–S{b-1}" for a, b in zip(headings, headings[1:] + [len(rows)+1]) if a+1 < b]
+        from app.memory.source_structure import explicit_sections
+
+        body = rows[:body_count]
+        offsets = {}
+        pos = 0
+        for i, row in enumerate(body, 1):
+            offsets[pos] = i
+            pos += len(row["quote"]) + 1
+        headings = [offsets[h["char_start"]] for h in explicit_sections("\n".join(s["quote"] for s in body))
+                    if h["char_start"] in offsets]
+        ranges = [f"S{a+1}–S{b-1}" for a, b in zip(headings, headings[1:] + [len(body)+1]) if a+1 < b]
         if ranges:
             directives += ("\n正文分节范围（不含标题）：" + "、".join(ranges)
                            + "。第一遍依次写出每段范围的核心答案，保留末节名额，第二遍再补细节。"
@@ -79,8 +88,14 @@ def _reading_prompt(rows, directives, limit, select_only, atomic):
     return f"{instruction.format(limit=limit)}\n{directives}\n原文\n{numbered}"
 
 
-def prompt(body, directives="", *, limit=32, select_only=False, atomic=False):
-    return _reading_prompt(frames(body), directives, limit, select_only, atomic)
+def prompt(body, directives="", *, limit=32, select_only=False, atomic=False, context=()):
+    rows = frames(body)
+    count = len(rows)
+    if context and not select_only:
+        directives += (f"\nS{len(rows)+1} 起为本窗附带的原文上下文，含标题、表头或限定条件。"
+                       "按对应内容引用，涉及条件或单位时一并引证。每项必须引证本窗正文，不单独摘录上下文。")
+        rows.extend(context)
+    return _reading_prompt(rows, directives, limit, select_only, atomic, body_count=count)
 
 
 def _clean(value):
@@ -106,8 +121,10 @@ def distinct(items):
     seen = set()
     for item in items:
         key = re.sub(r"\s+", " ", item["text"]).strip().rstrip("。.!！")
-        if key and key not in seen:
-            seen.add(key)
+        # Deduplicate overlap, not distinct occurrences of the same claim.
+        identity = (key, tuple(sorted((s["start"], s["end"]) for s in item.get("spans", ()))))
+        if key and identity not in seen:
+            seen.add(identity)
             yield item
 
 
@@ -152,9 +169,13 @@ def _subjects(values, spans):
     return refs if len({r["text"] for r in refs}) == len(values) else []
 
 
-def align(data, body, offset=0, *, limit=MAX_OUTLINE_POINTS, atomic=False, source_rows=None):
+def align(data, body, offset=0, *, limit=MAX_OUTLINE_POINTS, atomic=False, source_rows=None, context=()):
     """Validate a window's numbering as a unit. A mixed base must never shift a valid citation."""
     spans = frames(body) if source_rows is None else source_rows
+    core_count = len(spans)
+    if context:
+        spans = [*spans, *(dict(s, start=s["start"]-offset, end=s["end"]-offset, context_only=True)
+                           for s in context)]
     points = data.get("key_points")
     if not isinstance(points, list) or not spans:
         return []
@@ -179,7 +200,7 @@ def align(data, body, offset=0, *, limit=MAX_OUTLINE_POINTS, atomic=False, sourc
                     start = body.index(quote)
                     row.extend(j for j, s in enumerate(spans, 1)
                                if s["end"] > start and s["start"] < start + len(quote))
-        if not row or not all(1 <= n <= len(spans) for n in row):
+        if not row or min(row) > core_count or not all(1 <= n <= len(spans) for n in row):
             continue
         text = _clean(item.get("text"))
         if not text:
@@ -215,16 +236,16 @@ def align(data, body, offset=0, *, limit=MAX_OUTLINE_POINTS, atomic=False, sourc
 def _balanced_window(body, offset, ranked, limit):
     """Keep the main facts, then reserve room for actual model answers from missed sections."""
     from bisect import bisect_right
-    from app.memory.source_structure import chapter_ranges
+    from app.memory.source_structure import explicit_sections
 
-    starts = [h["char_start"] + offset for h in chapter_ranges(body) if h.get("heading_index") is not None]
+    starts = [h["char_start"] + offset for h in explicit_sections(body)]
     if len(starts) < 2:
         return ranked[:limit]
     first = min(limit, MAX_OUTLINE_POINTS)
     selected = set(range(first))
     seen = set()
     for i, p in enumerate(ranked):
-        sections = {bisect_right(starts, s["start"]) for s in p["spans"]}
+        sections = {bisect_right(starts, s["start"]) for s in p["spans"] if not s.get("context_only")}
         if i < first or sections - seen:
             selected.add(i)
             seen.update(sections)
@@ -267,6 +288,9 @@ def protect(source, points, *, atomic=False):
         expanded = []
         protected = False
         for span in point["spans"]:
+            if span.get("context_only"):
+                expanded.append(span)
+                continue
             i = bisect_right(ends, span["start"])
             if i < len(clauses) and clauses[i]["start"] < span["end"]:
                 used.add(i)
@@ -420,7 +444,7 @@ def _focus_question(answers, main, source, budget, invoke):
 
     facts = list(distinct([*main, *answers]))
     sections, titles = question_grounding.overview_sections(source, [p["spans"][0]["start"] for p in facts])
-    if not titles:
+    if not titles or len(set(sections.values()) - {0}) < 2:
         return ""
     rows = [f"{i} {titles[i]}" for i in sorted(titles) if i in sections.values()]
     rows.extend(f"{sections[p['spans'][0]['start']]} {p['text']}" for p in facts)
@@ -512,7 +536,7 @@ def _extract_points(spans, offset):
     return points
 
 
-def _bind_reading(data, body, offset, limit, select_only, *, atomic=False):
+def _bind_reading(data, body, offset, limit, select_only, *, atomic=False, context=()):
     if select_only:
         return _selected_points(data, body, offset, limit), True
     # Never promote empty envelopes, free text or an error into a successful graph.
@@ -523,7 +547,7 @@ def _bind_reading(data, body, offset, limit, select_only, *, atomic=False):
         for p in items
     ):
         return [], False
-    bound = align(data, body, offset, limit=limit, atomic=atomic)
+    bound = align(data, body, offset, limit=limit, atomic=atomic, context=context)
     if bound:
         return bound, False
     return _extract_points(frames(body)[:min(limit, MAX_OUTLINE_POINTS)], offset), True
@@ -532,12 +556,13 @@ def _bind_reading(data, body, offset, limit, select_only, *, atomic=False):
 def _missed_ranges(source, points):
     """Keep the same leaf-section boundaries for a second reading and the verbatim fallback."""
     from bisect import bisect_left
-    from app.memory.source_structure import chapter_ranges
+    from app.memory.source_structure import explicit_sections
 
-    headings = [c for c in chapter_ranges(source) if c.get("heading_index") is not None]
+    headings = explicit_sections(source)
     if len(headings) < 2:
         return []
-    covered = sorted(span["start"] for point in points for span in point["spans"])
+    covered = sorted(span["start"] for point in points for span in point["spans"]
+                     if not span.get("context_only"))
     for i, section in enumerate(headings):
         if i + 1 < len(headings) and section["level"] < headings[i + 1]["level"]:
             continue  # Parent headings can introduce the document rather than a missing answer.
@@ -633,7 +658,9 @@ def generate(source, chunks, directives, budget, invoke, *, single=False, llm=No
             report_job_progress(trace_text=f"{label} · {mode}",
                                 trace_detail=f"{len(body)} 字，最多 {limit} 项")
             try:
-                raw = invoke(prompt(body, directives, limit=limit, select_only=select_only, atomic=atomic))
+                context = chunk.get("context", ())
+                raw = invoke(prompt(body, directives, limit=limit, select_only=select_only, atomic=atomic,
+                                    context=context))
             except OutputTruncated:
                 ensure_job_active()
                 if i not in truncated:
@@ -656,7 +683,8 @@ def generate(source, chunks, directives, budget, invoke, *, single=False, llm=No
                 raw = None
             ensure_job_active()
             data = raw if isinstance(raw, dict) else {}
-            bound, extractive = _bind_reading(data, body, offset, limit, select_only, atomic=atomic)
+            bound, extractive = _bind_reading(data, body, offset, limit, select_only, atomic=atomic,
+                                              context=context)
             if not bound:
                 failed.append(i)
                 break

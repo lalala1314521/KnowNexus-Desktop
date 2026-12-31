@@ -167,7 +167,7 @@ def get_source_document(source_id: str):
 
 
 @router.get("/sources/{source_id}/versions/{version_id}/content")
-def get_source_content(source_id: str, version_id: str):
+def get_source_content(source_id: str, version_id: str, include_layout: bool = False):
     from app.memory.source_structure import source_structure
 
     init_db()
@@ -176,6 +176,10 @@ def get_source_content(source_id: str, version_id: str):
     if not source or not version or version.get("source_id") != source_id:
         raise ApiError("资料版本不存在", status=404)
     version["structure"] = source_structure(version.get("parsed_content") or "", version_id)
+    if include_layout:
+        from app.services.source_layout import version_layout
+
+        version["structure"]["layout"] = version_layout(version)
     original_expected = bool(version.get("object_key") or version.get("original_size"))
     version["original_file_present"] = (
         object_file_present(version.get("object_key") or "") if original_expected else None

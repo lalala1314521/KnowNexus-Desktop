@@ -7,7 +7,7 @@ import json
 import re
 import time
 
-from app.memory.source_structure import chapter_ranges
+from app.memory.source_structure import explicit_sections
 from app.services import jobs
 from app.services.knowledge_contract import grounded_subjects, has_qualified_cause
 from app.services.llm import invoke_structured
@@ -78,7 +78,7 @@ class Card:
 
 
 def _cards(source, nodes):
-    headings = [h for h in chapter_ranges(source) if h.get("heading_index") is not None]
+    headings = explicit_sections(source)
     starts = [h["char_start"] for h in headings]
     cards = {}
     for i, node in enumerate(nodes, 1):
@@ -93,9 +93,10 @@ def _cards(source, nodes):
             if not (type(a) is int and type(b) is int and 0 <= a < b <= len(source)
                     and source[a:b] == span.get("quote") and span["quote"].strip()):
                 break
-            spans.append({"start": a, "end": b, "quote": span["quote"]})
+            spans.append({"start": a, "end": b, "quote": span["quote"],
+                          **({"context_only": True} if span.get("context_only") else {})})
         else:
-            spans.sort(key=lambda s: s["start"])
+            spans.sort(key=lambda s: (s.get("context_only", False), s["start"]))
             index = bisect_right(starts, spans[0]["start"]) - 1
             heading = headings[index]["title"] if index >= 0 else ""
             heading = re.sub(r"^\[#\]\([^)]*\)\s*", "", heading)
@@ -179,7 +180,7 @@ def _verify(cards, proposal, decision):
     x, y = cards[a], cards[b]
     for card, quote in zip((x, y), quotes, strict=True):
         if (not isinstance(quote, str) or not 2 <= len(quote.strip()) <= 60
-                or not any(quote in span["quote"] for span in card.spans)):
+                or not any(quote in span["quote"] for span in card.spans if not span.get("context_only"))):
             return None
     if kind == "contrast":
         left, right = x.subjects(), y.subjects()
@@ -282,6 +283,8 @@ def _bridges(cards, local, limit):
     for c in cards:
         found = set()
         for span in c.spans:
+            if span.get("context_only"):
+                continue
             for hit in terms.finditer(span["quote"]):
                 name = hit.group()
                 if name[0].isascii() and hit.start() and re.match(r"[a-zA-Z0-9_]", span["quote"][hit.start()-1]):
@@ -342,6 +345,12 @@ def _cross_section(cards, local, llm, budget, issues):
         yield from _parse(rows, set(group)).items()
 
 
+def _witness_exclusions(cards, proposals, states):
+    return {pair for pair in proposals
+            if states.get(pair) in {"confirmed", "contradicted"}
+            or cards[pair[0]].node["card_ref"] == cards[pair[1]].node["card_ref"]}
+
+
 def generate(source, nodes, llm):
     budget = model_budget(llm)
     cards = _cards(source, nodes)
@@ -380,6 +389,7 @@ def generate(source, nodes, llm):
             if cards[a].node["card_ref"] == cards[b].node["card_ref"]:
                 proposals[a, b] = None
     pairs = [pair for pair, choice in proposals.items() if choice]
+    states = dict.fromkeys(proposals, "insufficient")
     if pairs:
         jobs.report_job_progress(trace_text="独立核对卡片关系与方向", trace_detail=f"{len(pairs)} 对待核对")
 
@@ -398,13 +408,17 @@ def generate(source, nodes, llm):
             decision = checks.get(pair)
             edge = _verify(cards, choice, decision)
             if edge:
+                states[pair] = "confirmed"
                 candidates.append((pair, edge))
+            elif decision and decision[:3] != choice[:3] and _verify(cards, decision, decision):
+                states[pair] = "contradicted"
     witnessed = set()
     if projected and len(ordered) > size:
         from app.services.concept_witness import verify
 
-        for pair, edge in verify(source, cards, proposals, llm, budget, issues):
-            proposals[pair] = None
+        excluded = _witness_exclusions(cards, proposals, states)
+        for pair, edge in verify(source, cards, excluded, llm, budget, issues):
+            proposals.setdefault(pair, None)
             witnessed.add(pair)
             if edge:
                 candidates.append((pair, edge))
@@ -415,6 +429,7 @@ def generate(source, nodes, llm):
     by_pair = {pair: edge["id"] for pair, edge in candidates}
     for pair in proposals:
         audit.append({"pair": pair, "status": "mapped" if pair in passed else "skipped",
+                      "endpoint_check": states.get(pair, "not_proposed"),
                       "discovery": "witness" if pair in witnessed else "document" if pair in remote else "window",
                       "stage": "mapping" if pair in conflicts else "critique" if pair in by_pair else "agreement",
                       "relation_id": by_pair[pair] if pair in passed else None})

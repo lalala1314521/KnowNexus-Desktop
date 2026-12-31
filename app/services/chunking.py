@@ -4,7 +4,8 @@ from collections.abc import Callable
 
 from app.config import config
 from app.services.token_budget import estimate_text_tokens
-from app.memory.source_structure import chapter_ranges, window_ranges
+from app.memory.source_structure import chapter_ranges
+from app.services.structure_windows import windows
 
 
 def classify_content(content: str) -> str:
@@ -21,6 +22,7 @@ def chunk_content(
     max_chars: int | None = None,
     overlap_ratio: float | None = None,
     *, fit: Callable[[str], int] | None = None,
+    fit_context: Callable[[str, list[dict]], int] | None = None,
 ) -> list[dict]:
     """Slice the original text directly. Overlap consumes part of each window."""
     size = config.SINGLE_LLM_CHUNK_LIMIT if max_chars is None else max_chars
@@ -28,10 +30,14 @@ def chunk_content(
     if size <= 0 or not 0 <= ratio < 1:
         raise ValueError("分块长度必须为正数，重叠比例须在 0 到 1 之间且小于 1")
     overlap = int(size * ratio)
-    return [
-        {"chunk_index": index, "text": content[start:end], "char_start": start, "char_end": end}
-        for index, (start, end) in enumerate(window_ranges(content, size, overlap, fit=fit))
-    ]
+    chunks = []
+    previous = 0
+    for start, end, context in windows(content, size, overlap, fit, fit_context):
+        chunks.append({"chunk_index": len(chunks), "text": content[start:end],
+                       "char_start": start, "char_end": end, "new_start": previous,
+                       "continued": start > 0 and content[start-1] != "\n", "context": context})
+        previous = end
+    return chunks
 
 
 def detect_chapters(content: str, llm=None) -> list[dict]:

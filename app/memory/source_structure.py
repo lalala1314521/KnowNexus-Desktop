@@ -4,11 +4,11 @@ import hashlib
 import re
 from collections.abc import Callable, Iterator
 
-STRUCTURE_REVISION = "source-structure-v2"
+STRUCTURE_REVISION = "source-structure-v3"
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _CHAPTER_RE = re.compile(
     r"^(?:第\s*[0-9一二三四五六七八九十百千零〇]+\s*(?:章节|章|节|篇|部分)"
-    r"|Chapter\s+\d+\b|\d+(?:\.\d+){0,3}[、.]?\s+\S+|[一二三四五六七八九十]+、)",
+    r"|Chapter\s+\d+\b|\d+(?:\.\d+){0,3}\s+\S+|[一二三四五六七八九十]+、)",
     re.IGNORECASE,
 )
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(\x60{3,}|~{3,})")
@@ -107,7 +107,13 @@ def chapter_ranges(content: str) -> list[dict]:
             if heading:
                 heading_index += 1
             if (heading or _CHAPTER_RE.match(first)) and not _PAGE_RE.fullmatch(title):
-                level = len(heading.group(1)) if heading else (2 if re.match(r"^第[^章篇]*节", title) else 1)
+                ordinal_path = re.match(r"^\d+(?:\.\d+)+(?=\s)", title)
+                if heading:
+                    level = len(heading.group(1))
+                elif ordinal_path:
+                    level = 1 + ordinal_path.group().count(".")
+                else:
+                    level = 2 if re.match(r"^第[^章篇]*节", title) else 1
                 if not chapters and content[:cursor].strip():
                     chapters.append(dict(title="前言", char_start=0, subtree_end=cursor, level=1))
                 while stack and stack[-1]["level"] >= level:
@@ -125,6 +131,14 @@ def chapter_ranges(content: str) -> list[dict]:
     for index, chapter in enumerate(chapters):
         chapter["char_end"] = chapters[index + 1]["char_start"] if index + 1 < len(chapters) else len(content)
     return chapters
+
+
+def explicit_sections(content: str) -> list[dict]:
+    """Only authored sections. Plain headings have a null Markdown ordinal.
+
+    Synthetic prefaces and size-based book partitions have no such field.
+    """
+    return [h for h in chapter_ranges(content) if "heading_index" in h]
 
 
 def structure_id(content: str, version_id: str) -> str:

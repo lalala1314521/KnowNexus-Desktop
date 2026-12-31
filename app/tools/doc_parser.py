@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
+from app.tools import structured_text
+
 _CODE_LANG_BY_SUFFIX: dict[str, str] = {
     ".py": "python",
     ".js": "javascript",
@@ -51,7 +53,9 @@ SUPPORTED_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
 def _read_text_with_fallback(fp: Path) -> str:
     """优先按 UTF-8 (含 BOM) 读取，失败时兼容 Windows 中文 GB18030/GBK 编码。"""
     raw = fp.read_bytes()
-    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
@@ -757,6 +761,9 @@ def parse_document(
 
         if suffix in (".txt", ".rst"):
             raw_text = _read_text_with_fallback(fp)
+            if suffix == ".txt" and not structured_text.looks_like_sphinx(raw_text):
+                content = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+                return {"title": title, "content": content, "file_type": suffix}
             normalized = _convert_rst_grid_tables(raw_text)
             normalized = _convert_rst_simple_tables(normalized)
             normalized = _convert_python_doctest_blocks(normalized)
@@ -775,12 +782,12 @@ def parse_document(
             lang = _CODE_LANG_BY_SUFFIX[suffix]
             code = _read_text_with_fallback(fp).replace("\r\n", "\n").rstrip()
             heading_name = effective_display_name or fp.name
-            content = f"# {heading_name}\n\n```{lang}\n{code}\n```"
+            content = f"# {heading_name}\n\n" + structured_text.fenced(code, lang)
             return {"title": title, "content": content, "file_type": suffix}
 
         if suffix in (".srt", ".vtt"):
-            content = clean_subtitle_text(_read_text_with_fallback(fp))
-            return {"title": title, "content": content, "file_type": suffix}
+            content, layout = structured_text.subtitles(_read_text_with_fallback(fp))
+            return {"title": title, "content": content, "file_type": suffix, "layout": layout}
 
         if suffix == ".pdf":
             return _finalize_title(_parse_pdf(fp))
@@ -858,169 +865,18 @@ def _split_inline_bullets(block: str) -> list[str]:
 
 
 def _extract_pdf_page_layout(page) -> str:
-    """利用 PyPDF2 visitor_text 获取文本片段坐标与字号，按真实视觉阅读顺序重建段落、标题与列表。"""
-    fragments: list[dict] = []
+    """Compatibility for callers providing text-only visitor pages without an original."""
+    ordered_lines = []
 
-    def visitor(text: str, cm, tm, _font_dict, font_size: float) -> None:
-        if not text:
-            return
-        cleaned = text.replace("\r", "\n")
-        if not cleaned.strip():
-            return
-        try:
-            x = float(cm[0]) * float(tm[4]) + float(cm[2]) * float(tm[5]) + float(cm[4])
-            y = float(cm[1]) * float(tm[4]) + float(cm[3]) * float(tm[5]) + float(cm[5])
-            scale_y = abs(float(tm[3]) * float(cm[3])) or abs(float(tm[0]) * float(cm[0])) or 1.0
-            eff_size = abs(float(font_size or 0.0)) * scale_y
-            if eff_size <= 0.5 or eff_size > 120:
-                eff_size = abs(float(font_size or 10.5)) or 10.5
-        except Exception:
-            return
+    def visitor(text, _cm, matrix, _font, size):
+        if text.strip():
+            ordered_lines.append({"text": text.strip(), "size": float(size), "y": matrix[5], "x": matrix[4]})
 
-        # 某些 PDF 一次回调里会包含换行，按行拆成独立片段保持顺序
-        sub_lines = cleaned.split("\n")
-        for idx, sub in enumerate(sub_lines):
-            seg = sub.strip("\t")
-            if not seg.strip():
-                continue
-            fragments.append({
-                "x": x,
-                "y": y - idx * max(eff_size * 1.15, 10.0),
-                "size": eff_size,
-                "text": seg,
-            })
-
-    try:
-        page.extract_text(visitor_text=visitor)
-    except Exception:
-        return ""
-
-    if not fragments:
-        return ""
-
-    # 计算页面中位正文字号
-    sizes = sorted(f["size"] for f in fragments if len(f["text"].strip()) >= 2)
-    body_size = sizes[len(sizes) // 2] if sizes else 10.5
-    body_size = max(6.0, min(body_size, 36.0))
-
-    def cluster_into_lines(frags: list[dict]) -> list[dict]:
-        if not frags:
-            return []
-        ordered = sorted(frags, key=lambda item: (-item["y"], item["x"]))
-        lines_out: list[dict] = []
-        for frag in ordered:
-            y_tol = max(2.8, min(frag["size"], body_size) * 0.45)
-            placed = False
-            # 向前回看最近几行以容忍轻微基线偏移（上下标/粗体字体基线差）
-            for existing in reversed(lines_out[-4:]):
-                if abs(existing["y"] - frag["y"]) <= y_tol:
-                    existing["frags"].append(frag)
-                    placed = True
-                    break
-            if not placed:
-                lines_out.append({"y": frag["y"], "frags": [frag]})
-
-        lines_out.sort(key=lambda ln: -ln["y"])
-        result: list[dict] = []
-        for ln in lines_out:
-            ln_frags = sorted(ln["frags"], key=lambda item: item["x"])
-            joined = ""
-            prev_end_x: float | None = None
-            max_size = 0.0
-            total_chars = 0
-            weighted_size = 0.0
-            for f in ln_frags:
-                seg = f["text"].strip()
-                if not seg:
-                    continue
-                char_len = len(seg)
-                max_size = max(max_size, f["size"])
-                total_chars += char_len
-                weighted_size += f["size"] * char_len
-                if not joined:
-                    joined = seg
-                else:
-                    gap = (f["x"] - prev_end_x) if prev_end_x is not None else 0.0
-                    cjk_join = bool(
-                        _CJK_CHAR_RE.match(joined[-1]) and _CJK_CHAR_RE.match(seg[0])
-                    )
-                    if cjk_join and gap < f["size"] * 0.85:
-                        joined += seg
-                    elif (
-                        gap > f["size"] * 0.32
-                        or (
-                            not _CJK_CHAR_RE.match(joined[-1])
-                            and not _CJK_CHAR_RE.match(seg[0])
-                            and joined[-1] not in "([{\"'/-"
-                            and seg[0] not in ")]}\"',.:;!?/"
-                        )
-                    ):
-                        joined += " " + seg
-                    else:
-                        joined += seg
-                # 估算片段右边界，避免中英文粘连或过度加空格
-                est_w = sum(
-                    f["size"] * (0.95 if _CJK_CHAR_RE.match(ch) else 0.52) for ch in seg
-                )
-                prev_end_x = f["x"] + est_w
-
-            joined = re.sub(r"[ \t]{2,}", " ", joined).strip()
-            if not joined:
-                continue
-            avg_size = (weighted_size / total_chars) if total_chars else max_size
-            result.append({
-                "y": ln["y"],
-                "x_min": min(f["x"] for f in ln_frags),
-                "x_max": max(
-                    f["x"] + len(f["text"].strip()) * f["size"] * 0.55 for f in ln_frags
-                ),
-                "size": avg_size,
-                "max_size": max_size,
-                "text": joined,
-            })
-        return result
-
-    # 检测清晰的双栏布局（论文/双栏简历），避免左右栏文字跨栏混拼
-    all_x_min = min(f["x"] for f in fragments)
-    all_x_max = max(f["x"] + len(f["text"]) * f["size"] * 0.5 for f in fragments)
-    page_width = max(1.0, all_x_max - all_x_min)
-    mid_x = all_x_min + page_width * 0.5
-
-    raw_lines = cluster_into_lines(fragments)
-    if len(raw_lines) >= 14 and page_width >= 260:
-        left_frags = [f for f in fragments if f["x"] < mid_x - page_width * 0.04]
-        right_frags = [f for f in fragments if f["x"] >= mid_x + page_width * 0.04]
-        # 计算真正跨过中线的长片段数量
-        spanning = [
-            f
-            for f in fragments
-            if f["x"] < mid_x - 10
-            and (f["x"] + len(f["text"]) * f["size"] * 0.52) > mid_x + 15
-        ]
-        if (
-            len(left_frags) >= 8
-            and len(right_frags) >= 8
-            and len(spanning) <= max(3, int(len(fragments) * 0.08))
-        ):
-            # 区分页眉全宽区与下方双栏区
-            right_top_y = max(f["y"] for f in right_frags)
-            header_frags = [
-                f for f in fragments if f["y"] > right_top_y + body_size * 1.6
-            ]
-            body_left = [f for f in left_frags if f["y"] <= right_top_y + body_size * 1.6]
-            body_right = [f for f in right_frags if f["y"] <= right_top_y + body_size * 1.6]
-            ordered_lines = (
-                cluster_into_lines(header_frags)
-                + cluster_into_lines(body_left)
-                + cluster_into_lines(body_right)
-            )
-        else:
-            ordered_lines = raw_lines
-    else:
-        ordered_lines = raw_lines
-
+    page.extract_text(visitor_text=visitor)
     if not ordered_lines:
         return ""
+    ordered_lines.sort(key=lambda line: (-line["y"], line["x"]))
+    body_size = sorted(line["size"] for line in ordered_lines)[len(ordered_lines)//2]
 
     # 计算相邻行距中位数作为自然行高
     line_gaps = [
@@ -1170,35 +1026,9 @@ def _clean_pdf_page_text(raw: str) -> str:
 
 
 def _parse_pdf(fp: Path) -> dict:
-    try:
-        from PyPDF2 import PdfReader
-    except ImportError:
-        return {"title": fp.stem, "content": "", "file_type": ".pdf", "error": "PyPDF2 未安装"}
+    from .pdf_layout import parse_pdf
 
-    reader = PdfReader(str(fp))
-    title = fp.stem
-    try:
-        meta_title = getattr(reader.metadata, "title", None)
-        if isinstance(meta_title, str) and meta_title.strip() and len(meta_title.strip()) <= 120:
-            title = meta_title.strip()
-    except Exception:
-        pass
-
-    sections: list[str] = []
-    total_pages = len(reader.pages)
-    for idx, page in enumerate(reader.pages, start=1):
-        cleaned = _extract_pdf_page_layout(page)
-        if not cleaned:
-            cleaned = _clean_pdf_page_text(page.extract_text() or "")
-        if not cleaned:
-            continue
-        if total_pages > 1:
-            sections.append(f"## 第 {idx} 页\n\n{cleaned}")
-        else:
-            sections.append(cleaned)
-
-    content = _normalize_whitespace("\n\n".join(sections))
-    return {"title": title, "content": content, "file_type": ".pdf"}
+    return parse_pdf(fp)
 
 
 def _docx_run_text_with_breaks(run_elem) -> str:
@@ -1319,7 +1149,7 @@ def _docx_paragraph_blocks(p, doc) -> tuple[list[str], str]:
 
     detected_title = ""
     out: list[str] = []
-    plain_text = p.text.strip()
+    plain_text = p.text.strip() or _docx_paragraph_to_markdown(p)
     if plain_text:
         style_name = (p.style.name if p.style else "") or ""
         lower_style = style_name.lower().strip()
@@ -1374,6 +1204,15 @@ def _docx_paragraph_blocks(p, doc) -> tuple[list[str], str]:
                     if re.match(rf"^[{_INLINE_BULLET_GLYPHS}·]\s*", seg):
                         seg = "- " + re.sub(rf"^[{_INLINE_BULLET_GLYPHS}·]\s*", "", seg).strip()
                     out.extend(_split_inline_bullets(seg))
+
+    # NUL cannot appear in XML source text. Only an embedded relationship
+    # can create this marker, including inside a table. Never follow external links.
+    for blip in p._p.iter(qn("a:blip")):
+        rid = blip.get(qn("r:embed"))
+        rel = doc.part.rels.get(rid)
+        if (rel and not rel.is_external and rel.target_part.content_type.startswith("image/")
+                and re.fullmatch(r"[\w.-]+", rid)):
+            out.append(f"\0image:{rid}\0")
 
     # 提取段落内嵌文本框（常见于简历顶部信息栏或侧栏）
     textbox_blocks = _docx_extract_textbox_paragraphs(p._p, doc)
@@ -1545,7 +1384,23 @@ def _parse_docx(fp: Path) -> dict:
                 blocks.append(md_table)
 
     content = _normalize_whitespace("\n\n".join(blocks))
-    return {"title": detected_title or fp.stem, "content": content, "file_type": ".docx"}
+    images = []
+    shift = 0
+
+    def replace_image(match):
+        nonlocal shift
+        rid = match[1]
+        part = doc.part.rels[rid].target_part
+        label = f"〔文档插图 {len(images) + 1}〕"
+        start = match.start() + shift
+        images.append(dict(start=start, end=start + len(label), relationship_id=rid,
+                           part_name=str(part.partname), mime=part.content_type))
+        shift += len(label) - len(match[0])
+        return label
+
+    content = re.sub(r"\0image:([\w.-]+)\0", replace_image, content)
+    return {"title": detected_title or fp.stem, "content": content, "file_type": ".docx",
+            "layout": {"images": images}}
 
 
 def _parse_ipynb(fp: Path) -> dict:
@@ -1555,21 +1410,8 @@ def _parse_ipynb(fp: Path) -> dict:
         or raw.get("metadata", {}).get("language_info", {}).get("name")
         or "python"
     )
-    cells = raw.get("cells", [])
-    blocks: list[str] = []
-    for cell in cells:
-        cell_type = cell.get("cell_type", "markdown")
-        source = cell.get("source", [])
-        text = "".join(source) if isinstance(source, list) else str(source)
-        text = text.strip()
-        if not text:
-            continue
-        if cell_type == "code":
-            blocks.append(f"```{lang}\n{text}\n```")
-        else:
-            blocks.append(text)
-    content = _normalize_whitespace("\n\n".join(blocks))
-    return {"title": fp.stem, "content": content, "file_type": ".ipynb"}
+    content, layout = structured_text.notebook(raw, lang)
+    return {"title": fp.stem, "content": content, "file_type": ".ipynb", "layout": layout}
 
 
 def _parse_html_with_stdlib(html: str, default_title: str) -> tuple[str, str]:
@@ -1821,17 +1663,4 @@ def _parse_html(fp: Path) -> dict:
 
 def clean_subtitle_text(text: str) -> str:
     """清理字幕时间轴与元数据，合并为易读段落（供 SRT/VTT 文件与在线字幕复用）。"""
-    lines = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.isdigit():
-            continue
-        if "-->" in stripped:
-            continue
-        if stripped.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")):
-            continue
-        # 去掉 HTML/VTT 内联时间戳与样式标签
-        stripped = re.sub(r"<[^>]+>", "", stripped).strip()
-        if stripped:
-            lines.append(stripped)
-    return "\n".join(lines)
+    return structured_text.subtitles(text)[0]

@@ -250,6 +250,36 @@ class WitnessTests(TestCase):
         ambiguous = links.Card(3, dict(original.node, card_ref="other"), original.spans, "", 0)
         self.assertFalse(self.w.candidates(self.source, [*self.cards.values(), ambiguous], {}))
 
+    def test_table_header_does_not_displace_complementary_sentences(self):
+        source = (self.source + "\n| 砂芯 | 滤芯 |\n|---|---|\n| 砂芯 | 滤芯 |\n\n"
+                  "砂芯属于滤芯，但仅在小型设备内使用。\n砂芯属于滤芯，但仅在小型设备内使用。\n"
+                  "冬季更换滤芯时不一定需要更换砂芯。\n另有一种滤芯完全不含砂芯。")
+        items = self.w.candidates(source, list(self.cards.values()), set())
+        self.assertEqual(len(items), 3)
+        self.assertEqual(len({s["quote"] for _, _, s in items}), 3)
+        for _, pair, s in items:
+            self.assertEqual(pair, (1, 2))
+            self.assertNotIn("|", s["quote"])
+            self.assertEqual(source[s["start"]:s["end"]], s["quote"])
+
+    def test_new_evidence_can_resolve_insufficient_but_not_conflicting_votes(self):
+        source = self.source + "\n砂芯属于滤芯的一种，仅用于原水处理。"
+        second = dict(self.vote, id=2)
+        for reverse in (True, False):
+            checks = [self.check, dict(second, quote=source.splitlines()[-1], reverse=reverse)]
+            with patch.object(links, "invoke_structured", side_effect=[
+                {"edges": [self.vote, second]}, {"checks": checks}
+            ]):
+                result = self.w.verify(source, self.cards, set(), MODEL, model_budget(MODEL), [])
+            self.assertEqual(len(result), 1)
+            self.assertEqual(bool(result[0][1]), reverse)
+
+    def test_missing_proposal_is_not_a_veto_on_independent_originals(self):
+        pair = (1, 2)
+        self.assertFalse(links._witness_exclusions(self.cards, {pair: None}, {}))
+        for status in ("confirmed", "contradicted"):
+            self.assertEqual(links._witness_exclusions(self.cards, {pair: None}, {pair: status}), {pair})
+
     def test_index_rules_invalidate_old_cache(self):
         original = graph._generation_pipeline_fingerprint()
         self.assertTrue(original)

@@ -78,15 +78,13 @@ def outline_topics(question, points, source):
     """Safe fallback for a rejected synthesis: ask only about attested named topics."""
     if not isinstance(question, str) or is_placeholder(question):
         return ""
-    from app.memory.source_structure import chapter_ranges
+    from app.memory.source_structure import explicit_sections
 
     # Repeated heading prefixes with distinct right contexts can identify a
     # topic even when all card labels are full sentences. Still require a
     # verbatim occurrence in a located body quote and in the proposed question.
     prefixes = {}
-    for chapter in chapter_ranges(source):
-        if chapter.get("heading_index") is None:
-            continue
+    for chapter in explicit_sections(source):
         title = re.sub(r"^\[#\]\([^)]*\)\s*", "", chapter["title"]).strip("* ")
         for n in range(3, min(len(title), 18) + 1):
             if title[:n] in question:
@@ -123,14 +121,14 @@ def outline_topics(question, points, source):
 def overview_sections(source, offsets):
     """Use the outermost heading level that splits the actual body into sections."""
     from bisect import bisect_right
-    from app.memory.source_structure import chapter_ranges
+    from app.memory.source_structure import explicit_sections
 
-    headings = [h for h in chapter_ranges(source) if h.get("heading_index") is not None]
+    headings = explicit_sections(source)
     for level in sorted({h["level"] for h in headings}):
         entries = [h for h in headings if h["level"] == level]
         starts = [h["char_start"] for h in entries]
         sections = {a: bisect_right(starts, a) for a in offsets}
-        if len(set(sections.values()) - {0}) > 1:
+        if len(entries) > 1:
             titles = {i: re.sub(r"^\[#\]\([^)]*\)\s*", "", h["title"])[:64]
                       for i, h in enumerate(entries, 1)}
             return sections, titles
@@ -152,6 +150,8 @@ def verify_overview(question, points, source, llm):
     evidence = {}
     for point in points:
         for span in point["spans"]:
+            if span.get("context_only"):
+                continue
             a, b = span["start"], span["end"]
             if 0 <= a < b <= len(source) and source[a:b] == span["quote"]:
                 evidence[a, b] = span["quote"]
@@ -162,6 +162,8 @@ def verify_overview(question, points, source, llm):
     ordered = sorted(evidence)
     main = list(evidence)[:8]
     group, titles = overview_sections(source, [a for a, b in ordered])
+    if titles and len(set(group.values()) - {0}) < 2:
+        return False
     sections = {k: group[k[0]] for k in ordered}
     topics = [p["label"] for p in points if p.get("label") and p["label"] in question]
     topics.extend(r["text"] for p in points for r in p.get("subjects", []) if r["text"] in question)

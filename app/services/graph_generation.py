@@ -552,7 +552,7 @@ def _generation_pipeline_fingerprint() -> str | None:
         from app.services import hierarchical_reduce, knowledge_contract, layered_extraction, native_extraction, token_budget
         from app.services import chunking as chunking_service
         from app.services import llm as llm_service
-        from app.services import longtext as longtext_service
+        from app.services import longtext as longtext_service, structure_windows
         from app.services import relation_claim_pipeline as relation_service
         from app.services import contract_graph_generation as contract_renderer
 
@@ -705,6 +705,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             card_relations.Card.row,
             card_relations.Card.subjects,
             card_relations._bridges,
+            card_relations._witness_exclusions,
             concept_witness.candidates,
             concept_witness._parse,
             concept_witness.verify,
@@ -786,6 +787,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             "code_sha256": code_hashes,
             "chunk_parameters": {
                 "max_content_length": config.MAX_CONTENT_LENGTH,
+                "generation_window_spec": structure_windows.REVISION,
                 "single_llm_chunk_limit": config.SINGLE_LLM_CHUNK_LIMIT,
                 "long_text_threshold": config.LONG_TEXT_THRESHOLD,
                 "dense_min_chars": layered_extraction.MIN_DENSE_CHARS,

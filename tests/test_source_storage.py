@@ -92,6 +92,39 @@ print(json.dumps(vault_importer.import_vault(os.environ["VAULT_PATH"]), ensure_a
         })
         return env
 
+    def test_original_regions_are_opt_in_and_bound_to_one_saved_text(self):
+        from app.services.source_storage import persist_source, object_path
+        from tests.test_pdf_layout import document, mixed_page
+
+        raw = document(mixed_page())
+        saved = persist_source(source_type="PDF", title="版面", source_name="原件.pdf",
+                               original_filename="原件.pdf", raw=raw, content="旧版正文")
+        base = f"/api/v1/sources/{saved['source']['id']}/versions/"
+        old = base + saved["version"]["id"]
+        self.assertNotIn("layout", self.client.get(old + "/content").json()["data"]["version"]["structure"])
+
+        def read(path):
+            result = self.client.get(path + "/content?include_layout=true")
+            self.assertEqual(result.status_code, 200, result.text)
+            version = result.json()["data"]["version"]
+            return version["parsed_content"], version["structure"]["layout"]["original"]
+
+        self.assertEqual(read(old)[1], {"status": "text_mismatch"})
+        parsed = self.client.post(old + "/reparse")
+        self.assertEqual(parsed.status_code, 200, parsed.text)
+        new = base + parsed.json()["data"]["version"]["id"]
+        body, loc = read(new)
+        self.assertEqual(loc["status"], "matched")
+        line = loc["pages"][0]["lines"][0]
+        self.assertEqual(body[line["start"]:line["end"]], line["text"])
+        self.assertEqual(len(line["glyphs"]), len(line["text"]))
+        self.assertEqual(read(old)[0], "旧版正文")
+        path = object_path(saved["version"]["object_key"])
+        path.write_bytes(raw + b"changed")
+        self.assertEqual(read(new)[1], {"status": "hash_mismatch"})
+        path.unlink()
+        self.assertEqual(read(new), (body, {"status": "missing"}))
+
     def test_source_archive_is_reversible_and_preserves_versions_and_graphs(self):
         from app.services.source_storage import persist_source
 
