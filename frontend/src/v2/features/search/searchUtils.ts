@@ -1,4 +1,10 @@
-import type { SearchGroup, SearchItem, SearchResponse, SearchSnippet } from "../../../types";
+import type {
+  SearchGroup,
+  SearchItem,
+  SearchResponse,
+  SearchSnippet,
+  SearchSnippetMatchSource,
+} from "../../../types";
 
 export const SEARCH_PAGE_SIZE = 20;
 export const SEARCH_MAX_OFFSET = 1000;
@@ -46,6 +52,13 @@ export type SearchResultEntry = {
 export type SnippetSegment = {
   text: string;
   highlighted: boolean;
+};
+
+export type SnippetPresentation = {
+  segments: SnippetSegment[];
+  contextLabel: string;
+  matchedIn: SearchSnippetMatchSource | null;
+  showContextBadge: boolean;
 };
 
 export const SEARCH_TYPE_ORDER: readonly SearchType[] = [
@@ -191,6 +204,7 @@ export function sliceSnippetRanges(
 /**
  * Highlight matched terms (extracted from backend highlight ranges or fallback query)
  * inside an already-cleaned plain-text search snippet.
+ * When `matchedIn === "context"`, never force-highlight terms inside the body snippet.
  */
 export function highlightCleanSnippet(
   cleanedText: string,
@@ -198,9 +212,13 @@ export function highlightCleanSnippet(
   ranges: SearchSnippet["ranges"] | undefined,
   fallbackQuery?: string,
   cleanToken?: (raw: string) => string,
+  matchedIn?: SearchSnippet["matched_in"],
 ): SnippetSegment[] {
   const cleaned = cleanedText.trim();
   if (!cleaned) return [];
+  if (matchedIn === "context") {
+    return [{ text: cleaned, highlighted: false }];
+  }
 
   const termSet = new Set<string>();
   for (const seg of sliceSnippetRanges(rawText, ranges)) {
@@ -236,6 +254,55 @@ export function highlightCleanSnippet(
     return [{ text: cleaned, highlighted: false }];
   }
   return sliceSnippetRanges(cleaned, matchedRanges);
+}
+
+export function normalizeSnippetMatchSource(
+  raw: SearchSnippet["matched_in"] | string | null | undefined,
+): SearchSnippetMatchSource | null {
+  if (raw === "body" || raw === "context" || raw === "mixed") return raw;
+  return null;
+}
+
+/**
+ * Resolve clean display segments and optional structure-context badge for a search snippet.
+ * - `matched_in === "context"`: show context badge, NEVER force-highlight body text.
+ * - `matched_in === "mixed"`: show context badge when `context_label` is present, highlight body.
+ * - `matched_in === "body"` or legacy omitted: highlight body without extra context badge.
+ */
+export function resolveSnippetPresentation(
+  snippet: SearchSnippet,
+  fallbackQuery: string,
+  cleanText: (raw: string, maxLen?: number) => string,
+  maxLen = 220,
+): SnippetPresentation {
+  const matchedIn = normalizeSnippetMatchSource(snippet.matched_in);
+  const rawLabel = typeof snippet.context_label === "string" ? snippet.context_label.trim() : "";
+  const cleaned = cleanText(snippet.text, maxLen).trim();
+
+  if (matchedIn === "context") {
+    return {
+      segments: cleaned ? [{ text: cleaned, highlighted: false }] : [],
+      contextLabel: rawLabel || "上下文命中",
+      matchedIn: "context",
+      showContextBadge: true,
+    };
+  }
+
+  const segments = highlightCleanSnippet(
+    cleaned,
+    snippet.text,
+    snippet.ranges,
+    fallbackQuery,
+    (token) => cleanText(token),
+    matchedIn,
+  );
+  const showContextBadge = matchedIn === "mixed" && rawLabel.length > 0;
+  return {
+    segments,
+    contextLabel: showContextBadge ? rawLabel : "",
+    matchedIn,
+    showContextBadge,
+  };
 }
 
 /** Count total items returned across all groups in a single search response page. */

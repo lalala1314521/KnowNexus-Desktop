@@ -44,6 +44,7 @@ import {
   ArrowUpToLine,
   ChevronDown,
   ChevronUp,
+  Copy,
   Eraser,
   Group,
   Highlighter,
@@ -68,7 +69,7 @@ import {
 } from "lucide-react";
 import { api } from "../../../api";
 import type { GraphNode } from "../../../types";
-import { MarkdownImage } from "../../components/markdown/MarkdownView";
+import { MarkdownImage, MarkdownView } from "../../components/markdown/MarkdownView";
 import { Button } from "../../components/ui/Button";
 import { Dialog, DialogContent } from "../../components/ui/Dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/Popover";
@@ -681,6 +682,7 @@ function RelationGraphCanvasInner({
   const [autoLayoutTrigger, setAutoLayoutTrigger] = useState(0);
   const [previewPoster, setPreviewPoster] = useState<RenderedPoster | null>(null);
   const [previewImage, setPreviewImage] = useState<{ url: string; alt: string } | null>(null);
+  const [previewTable, setPreviewTable] = useState<BoardPinnedNote | null>(null);
   const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
   const [drawingActive, setDrawingActive] = useState(false);
   const [drawingTool, setDrawingTool] = useState<DrawingToolMode>("pen");
@@ -1611,6 +1613,7 @@ function RelationGraphCanvasInner({
             onRemove: (noteId) => removePinnedNote(graphId, noteId),
             onJumpToAnchor: onJumpToSourceAnchor,
             onPreviewImage: setPreviewImage,
+            onPreviewTable: setPreviewTable,
             onSelectTag: handleSelectTag,
           } satisfies SpatialCardNodeData,
         };
@@ -4404,6 +4407,61 @@ function RelationGraphCanvasInner({
                   alt={previewImage.alt}
                   className="!my-0 max-h-[70vh] !border-0"
                 />
+              </div>
+            ) : null}
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={Boolean(previewTable)} onOpenChange={(open) => !open && setPreviewTable(null)}>
+          <DialogContent
+            title={previewTable?.title || previewTable?.sourceAnchor?.sourceTitle || "完整表格"}
+            className="max-w-5xl"
+          >
+            {previewTable ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {previewTable.sourceAnchor ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onJumpToSourceAnchor?.(previewTable.sourceAnchor!);
+                          setPreviewTable(null);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--bg-subtle)] text-[var(--accent)] hover:underline max-w-full"
+                      >
+                        <span className="truncate">{previewTable.sourceAnchor.sourceTitle}</span>
+                        {typeof previewTable.sourceAnchor.page === "number" &&
+                        previewTable.sourceAnchor.page > 0 ? (
+                          <span className="shrink-0 tabular-nums">
+                            · 第 {previewTable.sourceAnchor.page} 页
+                          </span>
+                        ) : null}
+                        <ArrowUpRight className="h-3 w-3 shrink-0" />
+                      </button>
+                    ) : null}
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      if (!previewTable.body) return;
+                      void navigator.clipboard
+                        ?.writeText(previewTable.body)
+                        .then(() => pushToast({ kind: "success", title: "已复制原始 Markdown 表格" }))
+                        .catch(() => pushToast({ kind: "error", title: "复制失败，请检查剪贴板权限" }));
+                    }}
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    复制 Markdown
+                  </Button>
+                </div>
+                <div className="v2-board-table-scroll max-h-[72vh] rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3">
+                  <MarkdownView
+                    content={previewTable.body}
+                    className="v2-board-table-md is-expanded"
+                  />
+                </div>
               </div>
             ) : null}
           </DialogContent>

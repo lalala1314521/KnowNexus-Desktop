@@ -223,6 +223,7 @@ type PdfPageCardProps = {
   proseSelecting: boolean;
   annotations: DocumentAnnotation[];
   activeAnnotationId: string | null;
+  focusedRect?: PdfNormRect | null;
   onTextLayerStats: (pageNumber: number, hasText: boolean) => void;
   onPageLayout: (
     pageNumber: number,
@@ -251,6 +252,7 @@ function PdfPageCard({
   proseSelecting,
   annotations,
   activeAnnotationId,
+  focusedRect,
   onTextLayerStats,
   onPageLayout,
   onCreateBoxDraft,
@@ -535,6 +537,22 @@ function PdfPageCard({
                 );
               }),
             )}
+            {focusedRect ? (() => {
+              const display = rotateNormRectForDisplay(focusedRect, effectiveRotation);
+              return (
+                <div
+                  data-pdf-anchor-focus="true"
+                  aria-hidden="true"
+                  className="v2-pdf-anchor-focus"
+                  style={{
+                    left: `${display.x * 100}%`,
+                    top: `${display.y * 100}%`,
+                    width: `${display.w * 100}%`,
+                    height: `${display.h * 100}%`,
+                  }}
+                />
+              );
+            })() : null}
           </div>
           {toolMode === "box" ? (
             <div
@@ -621,7 +639,7 @@ export function PdfOriginalViewer({
   versionId: string;
   filename?: string;
   sourceTitle?: string;
-  jumpToPageSignal?: { page: number; nonce: number } | null;
+  jumpToPageSignal?: { page: number; rect?: PdfNormRect | null; nonce: number } | null;
   onScrolledChange?: (scrolled: boolean) => void;
   onSwitchToMarkdown: () => void;
   onAskSelection?: (selectedText: string, versionId?: string, start?: number | null) => void;
@@ -663,6 +681,10 @@ export function PdfOriginalViewer({
   const [forceIframe, setForceIframe] = useState(false);
 
   const [textLayerStats, setTextLayerStats] = useState<Record<number, boolean>>({});
+  const [focusedAnchorRect, setFocusedAnchorRect] = useState<{
+    page: number;
+    rect: PdfNormRect;
+  } | null>(null);
   const [draft, setDraft] = useState<PendingDraftAnnotation | null>(null);
   const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null);
   const [showAnnDrawer, setShowAnnDrawer] = useState(false);
@@ -945,6 +967,7 @@ export function PdfOriginalViewer({
     setIsSelectingText(false);
     setProseSelecting(false);
     setTextLayerStats({});
+    setFocusedAnchorRect(null);
     setDraft(null);
     setSelectedAnnId(null);
     setPageJumpOpen(false);
@@ -1068,10 +1091,25 @@ export function PdfOriginalViewer({
       max: Math.min(numPages, savedPage + 1),
     });
 
+    const jumpRect =
+      jumpToPageSignal?.rect &&
+      jumpToPageSignal.rect.w > 0 &&
+      jumpToPageSignal.rect.h > 0
+        ? jumpToPageSignal.rect
+        : null;
+    setFocusedAnchorRect(jumpRect ? { page: savedPage, rect: jumpRect } : null);
+
     const alignSavedPage = () => {
       const target = pageElsRef.current.get(savedPage);
       const stage = stageRef.current;
       if (!target || !stage) return;
+      if (jumpRect) {
+        const focusEl = target.querySelector<HTMLElement>('[data-pdf-anchor-focus="true"]');
+        if (focusEl) {
+          focusEl.scrollIntoView({ block: "center", behavior: "auto" });
+          return;
+        }
+      }
       target.scrollIntoView({ block: "start", behavior: "auto" });
     };
 
@@ -1084,11 +1122,19 @@ export function PdfOriginalViewer({
       alignSavedPage();
       restoringPageRef.current = false;
     }, 320);
+    const clearFocusTimer = jumpRect
+      ? window.setTimeout(() => {
+          setFocusedAnchorRect((cur) =>
+            cur && cur.page === savedPage && cur.rect === jumpRect ? null : cur,
+          );
+        }, 6000)
+      : null;
 
     return () => {
       window.cancelAnimationFrame(f1);
       window.cancelAnimationFrame(f2);
       window.clearTimeout(releaseTimer);
+      if (clearFocusTimer !== null) window.clearTimeout(clearFocusTimer);
       restoringPageRef.current = false;
     };
   }, [docKey, sourceId, versionId, numPages, forceIframe, fallbackReason, jumpToPageSignal, loading]);
@@ -1620,6 +1666,11 @@ export function PdfOriginalViewer({
               proseSelecting={proseSelecting}
               annotations={annotationsByPage.get(pageNumber) ?? []}
               activeAnnotationId={selectedAnnId}
+              focusedRect={
+                focusedAnchorRect && focusedAnchorRect.page === pageNumber
+                  ? focusedAnchorRect.rect
+                  : null
+              }
               onTextLayerStats={handleTextLayerStats}
               onPageLayout={handlePageLayout}
               onCreateBoxDraft={handleCreateBoxDraft}

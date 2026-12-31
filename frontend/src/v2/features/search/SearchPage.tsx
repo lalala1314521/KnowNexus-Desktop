@@ -51,20 +51,20 @@ import {
   SEARCH_TYPE_ORDER,
   computeRemainingSearchCount,
   flattenSearchGroups,
-  highlightCleanSnippet,
   parseSearchSpaceParam,
   parseSearchTimeRangeParam,
   parseSearchTitleOnlyParam,
   parseSearchTypeParam,
   recordRecentSearch,
   readRecentSearches,
+  resolveSnippetPresentation,
   searchEntryKey,
   searchItemHref,
   useInfiniteSearchQuery,
   type SearchResultEntry,
   type SearchTimeRange,
   type SearchType,
-  type SnippetSegment,
+  type SnippetPresentation,
 } from "./useSearchQuery";
 
 const PAGE_LIMIT = SEARCH_PAGE_SIZE;
@@ -82,20 +82,39 @@ const FILTER_OPTIONS: ReadonlyArray<{ value: SearchType | "all"; label: string }
   ...SEARCH_TYPE_ORDER.map((type) => ({ value: type, label: SEARCH_TYPE_LABELS[type] })),
 ];
 
-function SnippetLine({ segments }: { segments: SnippetSegment[] }) {
-  if (segments.length === 0) return null;
+function SnippetLine({ presentation }: { presentation: SnippetPresentation }) {
+  const { segments, contextLabel, matchedIn, showContextBadge } = presentation;
+  if (segments.length === 0 && !showContextBadge) return null;
   return (
-    <p className="v2-search-snippet mt-1 text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
-      {segments.map((segment, index) =>
-        segment.highlighted ? (
-          <mark key={index} className="v2-search-mark">
-            {segment.text}
-          </mark>
-        ) : (
-          <span key={index}>{segment.text}</span>
-        ),
-      )}
-    </p>
+    <div className="mt-1 space-y-1">
+      {showContextBadge ? (
+        <span
+          data-match-in={matchedIn ?? undefined}
+          title={
+            matchedIn === "context"
+              ? `命中结构上下文：${contextLabel}`
+              : `上下文与正文共同命中：${contextLabel}`
+          }
+          className="v2-search-context-badge"
+        >
+          {matchedIn === "context" ? "上下文 · " : "位置 · "}
+          {contextLabel}
+        </span>
+      ) : null}
+      {segments.length > 0 ? (
+        <p className="v2-search-snippet text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
+          {segments.map((segment, index) =>
+            segment.highlighted ? (
+              <mark key={index} className="v2-search-mark">
+                {segment.text}
+              </mark>
+            ) : (
+              <span key={index}>{segment.text}</span>
+            ),
+          )}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
@@ -197,13 +216,7 @@ function SearchResultRow({
             snippets.map((snippet, idx) => (
               <SnippetLine
                 key={idx}
-                segments={highlightCleanSnippet(
-                  cleanPlainSummary(snippet.text, 220),
-                  snippet.text,
-                  snippet.ranges,
-                  query,
-                  cleanPlainSummary,
-                )}
+                presentation={resolveSnippetPresentation(snippet, query, cleanPlainSummary, 220)}
               />
             ))
           ) : compactSub ? (

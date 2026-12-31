@@ -133,6 +133,7 @@ export type DocumentLocator = {
   end?: number;
   snippet?: string;
   page?: number | null;
+  rect?: { x: number; y: number; w: number; h: number } | null;
   nonce?: number;
 };
 
@@ -1354,8 +1355,13 @@ export function DocumentPane({
   const position = matchingPosition(restorePoint, sourceId, activeVersionId);
   const restoreRatio = position?.ratio;
   const pdfPage = locator?.page ?? (locator ? undefined : position?.pdfPage);
-  const pageSignal = useMemo(() => pdfPage ? { page: pdfPage, nonce: locator?.nonce ?? 0 } : null,
-    [pdfPage, locator?.nonce]);
+  const pageSignal = useMemo(
+    () =>
+      pdfPage
+        ? { page: pdfPage, rect: locator?.rect ?? null, nonce: locator?.nonce ?? 0 }
+        : null,
+    [pdfPage, locator?.rect, locator?.nonce],
+  );
   const selectedVersion = versionState.activeVersion;
   const historical = versionState.isHistorical;
   const viewing = useRef("");

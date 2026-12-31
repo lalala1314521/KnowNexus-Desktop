@@ -994,6 +994,8 @@ export type ModelProfile = {
 
 export type ModelProfileState = { profiles: ModelProfile[]; active_id: string };
 
+export type SearchSnippetMatchSource = "body" | "context" | "mixed";
+
 export type SearchSnippet = {
   text: string;
   ranges: Array<[number, number]>;
@@ -1003,6 +1005,8 @@ export type SearchSnippet = {
   start?: number;
   end?: number;
   page?: number;
+  context_label?: string | null;
+  matched_in?: SearchSnippetMatchSource | null;
 };
 
 export type SearchItem = {

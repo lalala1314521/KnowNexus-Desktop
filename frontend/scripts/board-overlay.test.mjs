@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   BOARD_SCHEMA_VERSION,
   cardResizePatch,
+  clampCardWidth,
+  cloneOverlay,
   NEXUS_CONCEPT_MIME,
   buildArrowHeadPath,
   buildSmoothCubicSegments,
@@ -19,6 +21,7 @@ import {
   findContainingGroup,
   gaussianSmoothStrokePoints,
   isPointNearStroke,
+  normalizeAnchorRect,
   normalizeBoardOverlay,
   pushBoardHistory,
   rdpSimplifyPoints,
@@ -721,4 +724,177 @@ test("board mentions use unique literal evidence, excluding rejected pairs and p
   assert.deepEqual(edges.map((e) => [e.from, e.to, e.quote]), [["b", "a", nodes[1].evidence]]);
   assert.deepEqual(boardMentions(nodes, [{ from: "a", to: "b" }]), []);
   assert.deepEqual(boardMentions([...nodes, { ...nodes[0], id: "a2" }], []), []);
+});
+
+test("P1 table cards (kind: table, tableVersion: 1) and sourceAnchor.rect survive whitelist normalization, cloning, resizing, and Markdown export without rewriting raw body", () => {
+  const rawTableBody = [
+    "| 身份 | 借阅期限（天） | 续借次数 |",
+    "| --- | ---: | ---: |",
+    "| 教师 | 30 | 2 |",
+    "| 学生 | 30 | 1 |",
+    "",
+    "注：单位为自然日；已被预约图书不可续借。",
+  ].join("\n");
+
+  const rawOverlay = {
+    ...emptyOverlay(),
+    pinnedNotes: [
+      {
+        id: "pnote-table-1",
+        kind: "table",
+        tableVersion: 1,
+        title: "表 2：借阅规则",
+        body: rawTableBody,
+        color: "#1e56a0",
+        x: 120,
+        y: 80,
+        width: 720,
+        height: 460,
+        sourceAnchor: {
+          sourceId: "src-rules",
+          versionId: "ver-2",
+          sourceTitle: "图书馆借阅办法.pdf",
+          page: 4,
+          rect: { x: 0.08, y: 0.22, w: 0.84, h: 0.31 },
+        },
+      },
+      {
+        id: "pnote-img-1",
+        kind: "image",
+        title: "图 3：流程图",
+        body: "跨栏流程图原图",
+        color: "#0f766e",
+        x: 120,
+        y: 580,
+        imageUrl: "/api/v1/workspace/attachments/abc123.png",
+        imageAlt: "图 3 流程图",
+        sourceAnchor: {
+          sourceId: "src-paper",
+          versionId: "ver-1",
+          sourceTitle: "Paper.pdf",
+          page: 3,
+          rect: { x: 0.1, y: 0.3, w: 0.8, h: 0.25 },
+        },
+      },
+      {
+        id: "pnote-legacy-img",
+        kind: "image",
+        title: "旧版图片锚点",
+        body: "",
+        color: "#64748b",
+        x: 500,
+        y: 580,
+        imageUrl: "/api/v1/workspace/attachments/legacy.png",
+        sourceAnchor: {
+          sourceId: "src-old",
+          versionId: "ver-old",
+          sourceTitle: "Legacy.pdf",
+          page: 7,
+          // Malformed rect must be ignored without dropping page / versionId / imageUrl
+          rect: { x: NaN, y: 0, w: 0, h: -1 },
+        },
+      },
+      {
+        id: "pnote-link-1",
+        kind: "link",
+        title: "官方规范",
+        body: "参考链接说明",
+        color: "#1e56a0",
+        x: 500,
+        y: 80,
+        linkUrl: "https://example.org/spec",
+        sourceAnchor: {
+          sourceId: "src-rules",
+          versionId: "ver-2",
+          sourceTitle: "图书馆借阅办法.pdf",
+          page: 5,
+        },
+      },
+    ],
+  };
+
+  const normalized = normalizeBoardOverlay(rawOverlay);
+  const tableCard = normalized.pinnedNotes.find((n) => n.id === "pnote-table-1");
+  const imgCard = normalized.pinnedNotes.find((n) => n.id === "pnote-img-1");
+  const legacyImg = normalized.pinnedNotes.find((n) => n.id === "pnote-legacy-img");
+  const linkCard = normalized.pinnedNotes.find((n) => n.id === "pnote-link-1");
+
+  assert.ok(tableCard);
+  assert.equal(tableCard.kind, "table");
+  assert.equal(tableCard.tableVersion, 1);
+  // Raw body must remain 100% verbatim
+  assert.equal(tableCard.body, rawTableBody);
+  // Table cards allow wider custom widths up to 960px
+  assert.equal(tableCard.width, 720);
+  assert.equal(tableCard.height, 460);
+  assert.deepEqual(tableCard.sourceAnchor?.rect, { x: 0.08, y: 0.22, w: 0.84, h: 0.31 });
+  assert.equal(tableCard.sourceAnchor?.page, 4);
+  assert.equal(tableCard.sourceAnchor?.versionId, "ver-2");
+
+  // Image card keeps imageUrl, imageAlt, page, versionId, and CropBox rect
+  assert.ok(imgCard);
+  assert.equal(imgCard.kind, "image");
+  assert.equal(imgCard.imageUrl, "/api/v1/workspace/attachments/abc123.png");
+  assert.equal(imgCard.imageAlt, "图 3 流程图");
+  assert.equal(imgCard.sourceAnchor?.page, 3);
+  assert.deepEqual(imgCard.sourceAnchor?.rect, { x: 0.1, y: 0.3, w: 0.8, h: 0.25 });
+
+  // Malformed rect is safely dropped while preserving page-level fallback & imageUrl
+  assert.ok(legacyImg);
+  assert.equal(legacyImg.imageUrl, "/api/v1/workspace/attachments/legacy.png");
+  assert.equal(legacyImg.sourceAnchor?.page, 7);
+  assert.equal(legacyImg.sourceAnchor?.versionId, "ver-old");
+  assert.equal(legacyImg.sourceAnchor?.rect, undefined);
+
+  // Link card keeps linkUrl + sourceAnchor
+  assert.ok(linkCard);
+  assert.equal(linkCard.kind, "link");
+  assert.equal(linkCard.linkUrl, "https://example.org/spec");
+  assert.equal(linkCard.sourceAnchor?.page, 5);
+
+  // Width clamping distinguishes table vs regular card limits
+  assert.equal(clampCardWidth(1200, "table"), 960);
+  assert.equal(clampCardWidth(120, "table"), 220);
+  assert.equal(clampCardWidth(800, "note"), 520);
+
+  // normalizeAnchorRect clamps slightly out-of-range coordinates and rejects zero-area
+  assert.deepEqual(normalizeAnchorRect({ x: -0.1, y: 0.9, w: 0.5, h: 0.3 }), {
+    x: 0,
+    y: 0.9,
+    w: 0.5,
+    h: 0.1,
+  });
+  assert.equal(normalizeAnchorRect({ x: 0.2, y: 0.2, w: 0, h: 0.1 }), undefined);
+
+  // cloneOverlay deep-clones sourceAnchor.rect cleanly
+  const cloned = cloneOverlay(normalized);
+  const clonedTable = cloned.pinnedNotes.find((n) => n.id === "pnote-table-1");
+  assert.ok(clonedTable?.sourceAnchor?.rect);
+  clonedTable.sourceAnchor.rect.x = 0.99;
+  assert.equal(tableCard.sourceAnchor?.rect?.x, 0.08);
+
+  // Markdown export preserves raw table Markdown (headers, units, footnotes) without list indentation corruption
+  const md = exportBoardToStructuredMarkdown({
+    title: "测试白板",
+    overlay: normalized,
+  });
+  assert.ok(md.includes("#### 表 2：借阅规则 — 来源：图书馆借阅办法.pdf（第 4 页）"));
+  assert.ok(md.includes(rawTableBody), "exported Markdown must embed raw table body verbatim");
+
+  // Backward compatibility: if an older client strips unknown kind/tableVersion, body still renders intact
+  const legacyClientView = normalizeBoardOverlay({
+    ...emptyOverlay(),
+    pinnedNotes: [
+      {
+        id: "pnote-table-old-client",
+        title: "表 2：借阅规则",
+        body: rawTableBody,
+        color: "#1e56a0",
+        x: 0,
+        y: 0,
+      },
+    ],
+  });
+  assert.equal(legacyClientView.pinnedNotes[0].kind, undefined);
+  assert.equal(legacyClientView.pinnedNotes[0].body, rawTableBody);
 });

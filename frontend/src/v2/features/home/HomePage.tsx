@@ -652,6 +652,11 @@ export default function HomePage() {
                           <p className="text-sm font-semibold text-[var(--ink-primary)] line-clamp-1">
                             {cleanDisplayTitle(entry.item.title, "未命名条目")}
                           </p>
+                          {entry.item.snippets[0]?.matched_in === "context" ? (
+                            <span className="inline-flex items-center self-start max-w-full truncate px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[10px] font-medium text-[var(--accent)]">
+                              上下文 · {entry.item.snippets[0].context_label?.trim() || "上下文命中"}
+                            </span>
+                          ) : null}
                           <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 leading-relaxed">
                             {cleanPlainSummary(
                               entry.item.snippets[0]?.text || entry.item.subtitle,

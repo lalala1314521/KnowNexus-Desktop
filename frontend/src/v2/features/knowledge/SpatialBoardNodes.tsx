@@ -13,12 +13,14 @@ import {
   ArrowUpRight,
   Bookmark,
   BookOpen,
+  Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Cog,
   Compass,
+  Copy,
   Expand,
   ExternalLink,
   EyeOff,
@@ -32,12 +34,13 @@ import {
   Plus,
   Sigma,
   Sparkles,
+  Table2,
   Tag,
   Trash2,
   X,
 } from "lucide-react";
 import type { GraphNode } from "../../../types";
-import { MarkdownImage } from "../../components/markdown/MarkdownView";
+import { MarkdownImage, MarkdownView } from "../../components/markdown/MarkdownView";
 import { SimpleTooltip } from "../../components/ui/Tooltip";
 import {
   cleanKnowledgeNodePreview,
@@ -132,6 +135,7 @@ export type SpatialCardNodeData = {
   onRemove: (noteId: string) => void;
   onJumpToAnchor?: (anchor: BoardSourceAnchor) => void;
   onPreviewImage?: (payload: { url: string; alt: string }) => void;
+  onPreviewTable?: (note: BoardPinnedNote) => void;
   onSelectTag?: (tag: string) => void;
 };
 
@@ -702,17 +706,29 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
     onRemove,
     onJumpToAnchor,
     onPreviewImage,
+    onPreviewTable,
     onSelectTag,
   } = data as SpatialCardNodeData;
 
-  const isImage = note.kind === "image" || Boolean(note.imageUrl);
-  const isLink = !isImage && (note.kind === "link" || Boolean(note.linkUrl));
-  const isExcerpt = !isImage && !isLink && (note.kind === "excerpt" || Boolean(note.sourceAnchor));
+  const isTable = note.kind === "table";
+  const isImage = !isTable && (note.kind === "image" || Boolean(note.imageUrl));
+  const isLink = !isTable && !isImage && (note.kind === "link" || Boolean(note.linkUrl));
+  const isExcerpt = !isTable && !isImage && !isLink && (note.kind === "excerpt" || Boolean(note.sourceAnchor));
   const [editing, setEditing] = useState(autoEdit);
   const [draftTitle, setDraftTitle] = useState(note.title);
   const [draftBody, setDraftBody] = useState(note.body);
   const [resize, setResize] = useState<CardSize>({});
+  const [copiedTable, setCopiedTable] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const bodyRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (autoEdit) {
@@ -735,12 +751,29 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
     }
   }, [editing]);
 
+  const handleCopyRawTableBody = () => {
+    if (!note.body) return;
+    void navigator.clipboard?.writeText(note.body).then(() => {
+      setCopiedTable(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedTable(false);
+      }, 1500);
+    }).catch(() => {
+      // Ignore clipboard permission errors silently.
+    });
+  };
+
   const commitEdits = () => {
     setEditing(false);
     onEditDone(note.id);
     const nextTitle = draftTitle.trim();
-    const nextBody = draftBody.trim();
-    if (!isExcerpt && !isImage && !isLink && !nextTitle && !nextBody) {
+    // Never rewrite raw Markdown table body formatting unless explicitly modified.
+    const nextBody = isTable ? draftBody : draftBody.trim();
+    if (!isTable && !isExcerpt && !isImage && !isLink && !nextTitle && !nextBody) {
       onRemove(note.id);
       return;
     }
@@ -751,17 +784,19 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
 
   // Compact auto-sizing: short single-line thoughts hug their text tightly like real sticky notes!
   const textLen = Math.max(note.title.length, note.body.length);
-  const defaultWidth = isImage
-    ? 288
-    : isExcerpt
-      ? 268
-      : isLink
-        ? 256
-        : editing
-          ? 244
-          : textLen > 0 && textLen <= 16 && !note.body.includes("\n")
-            ? Math.max(152, Math.min(220, 62 + textLen * 11))
-            : 232;
+  const defaultWidth = isTable
+    ? 420
+    : isImage
+      ? 288
+      : isExcerpt
+        ? 268
+        : isLink
+          ? 256
+          : editing
+            ? 244
+            : textLen > 0 && textLen <= 16 && !note.body.includes("\n")
+              ? Math.max(152, Math.min(220, 62 + textLen * 11))
+              : 232;
   const width = resize.width ?? note.width ?? defaultWidth;
   const collapsed = note.collapsed === true && !editing;
   const height = collapsed || editing ? undefined : resize.height ?? note.height;
@@ -772,10 +807,10 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
     : selected
       ? "var(--accent)"
       : surface.border;
-  const cardTags = extractCardTags(`${note.title}\n${note.body}`);
+  const cardTags = isTable ? [] : extractCardTags(`${note.title}\n${note.body}`);
   const bodyLines = note.body ? note.body.split(/\r?\n/) : [];
-  const hasChecklist = bodyLines.some((l) => /^\s*[-*]\s+\[[ xX]\]\s+/.test(l));
-  const isFoldable = !editing && (bodyLines.length > 2 || note.body.length > 72 || isExcerpt || isImage);
+  const hasChecklist = !isTable && bodyLines.some((l) => /^\s*[-*]\s+\[[ xX]\]\s+/.test(l));
+  const isFoldable = !editing && (bodyLines.length > 2 || note.body.length > 72 || isExcerpt || isImage || isTable);
 
   const handleToggleChecklistMode = () => {
     if (!note.body.trim()) {
@@ -801,6 +836,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
         isExcerpt && "v2-excerpt-card",
         isImage && "v2-image-card",
         isLink && "v2-link-card",
+        isTable && "v2-table-card",
         collapsed && "py-1.5",
       )}
       style={{
@@ -827,8 +863,8 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
 
       <CardResizeHandle
         currentWidth={width}
-        minWidth={148}
-        maxWidth={520}
+        minWidth={isTable ? 220 : 148}
+        maxWidth={isTable ? 960 : 520}
         disabled={locked || editing}
         collapsed={collapsed}
         onPreview={setResize}
@@ -866,7 +902,7 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
           >
             <Plus className="h-3 w-3" />
           </button>
-          {!isImage ? (
+          {!isImage && !isTable ? (
             <button
               type="button"
               title="转为可勾选待办清单"
@@ -913,10 +949,72 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
         </div>
       ) : null}
 
-      <div className={height ? "v2-sized-card-content nowheel" : undefined}>
+      <div className={cn(height ? "v2-sized-card-content nowheel" : undefined, isTable && Boolean(height) && "flex flex-col")}>
+        {/* Structured Markdown Table Card Header */}
+        {isTable ? (
+          <div className="mb-1.5 flex items-center justify-between gap-1.5 min-w-0 shrink-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Table2 className="h-3.5 w-3.5 shrink-0" style={{ color: surface.accent }} />
+              <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
+                {note.title || "表格"}
+              </span>
+              {note.sourceAnchor ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onJumpToAnchor?.(note.sourceAnchor!);
+                  }}
+                  title="点击回跳原文表格来源"
+                  className="nodrag nopan inline-flex items-center gap-1 max-w-36 px-1.5 py-0.5 rounded-full text-[11px] font-medium transition-opacity hover:opacity-90 bg-[var(--bg-surface)]/75 shrink-0"
+                  style={{ color: surface.accent }}
+                >
+                  <span className="truncate">{note.sourceAnchor.sourceTitle}</span>
+                  {typeof note.sourceAnchor.page === "number" && note.sourceAnchor.page > 0 ? (
+                    <span className="shrink-0 tabular-nums opacity-85">· P.{note.sourceAnchor.page}</span>
+                  ) : null}
+                  <ArrowUpRight className="h-2.5 w-2.5 shrink-0 opacity-75" />
+                </button>
+              ) : null}
+            </div>
+            <div className="nodrag nopan flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                title={copiedTable ? "已复制原始 Markdown 表格" : "复制原始 Markdown 表格"}
+                aria-label="复制表格 Markdown"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCopyRawTableBody();
+                }}
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-surface)]/75"
+              >
+                {copiedTable ? (
+                  <Check className="h-3 w-3 text-[var(--accent)]" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+              </button>
+              {onPreviewTable ? (
+                <button
+                  type="button"
+                  title="放大展开完整表格"
+                  aria-label="展开查看完整表格"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPreviewTable(note);
+                  }}
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-md text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-surface)]/75"
+                >
+                  <Expand className="h-3 w-3" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
         {/* URL Link Card Header */}
         {isLink && note.linkUrl ? (
-          <div className="mb-1.5 flex items-center justify-between gap-2">
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
             <a
               href={note.linkUrl}
               target="_blank"
@@ -928,6 +1026,25 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
               <span className="truncate">{formatLinkHost(note.linkUrl)}</span>
               <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-75" />
             </a>
+            {note.sourceAnchor ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onJumpToAnchor?.(note.sourceAnchor!);
+                }}
+                title="点击回跳原文来源"
+                className="nodrag nopan inline-flex items-center gap-1 max-w-44 px-2 py-0.5 rounded-full text-[11px] font-medium transition-opacity hover:opacity-90 bg-[var(--bg-surface)]/75"
+                style={{ color: surface.accent }}
+              >
+                <FileText className="h-3 w-3 shrink-0" />
+                <span className="truncate">{note.sourceAnchor.sourceTitle}</span>
+                {typeof note.sourceAnchor.page === "number" && note.sourceAnchor.page > 0 ? (
+                  <span className="shrink-0 tabular-nums opacity-85">· P.{note.sourceAnchor.page}</span>
+                ) : null}
+                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -947,6 +1064,9 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
               >
                 <ImageIcon className="h-3 w-3 shrink-0" />
                 <span className="truncate max-w-40">{note.sourceAnchor.sourceTitle}</span>
+                {typeof note.sourceAnchor.page === "number" && note.sourceAnchor.page > 0 ? (
+                  <span className="shrink-0 tabular-nums opacity-85">· P.{note.sourceAnchor.page}</span>
+                ) : null}
                 <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
               </button>
             ) : null}
@@ -1039,19 +1159,21 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
             ) : null}
             <textarea
               ref={bodyRef}
-              rows={3}
+              rows={isTable ? 8 : 3}
               value={draftBody}
               onChange={(e) => setDraftBody(e.target.value)}
               placeholder={
-                isImage
-                  ? "为这张图片补充说明或 #标签…"
-                  : isExcerpt
-                    ? "写下你的批注、#标签 或延伸想法…"
-                    : "输入想法、#标签 或 - [ ] 待办…（Shift+Enter 生成关联子卡）"
+                isTable
+                  ? "编辑原始 Markdown 表格（表头、单位、脚注）…"
+                  : isImage
+                    ? "为这张图片补充说明或 #标签…"
+                    : isExcerpt
+                      ? "写下你的批注、#标签 或延伸想法…"
+                      : "输入想法、#标签 或 - [ ] 待办…（Shift+Enter 生成关联子卡）"
               }
               onKeyDown={(e) => {
                 e.stopPropagation();
-                if (e.key === "Enter" && e.shiftKey) {
+                if (e.key === "Enter" && e.shiftKey && !isTable) {
                   e.preventDefault();
                   const trimmedTitle = draftTitle.trim();
                   const trimmedBody = draftBody.trim();
@@ -1067,7 +1189,10 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
                   commitEdits();
                 }
               }}
-              className="w-full resize-none bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] leading-relaxed focus:outline-none"
+              className={cn(
+                "w-full resize-none bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] leading-relaxed focus:outline-none",
+                isTable && "font-mono",
+              )}
             />
             <div className="flex items-center justify-between text-[10px] text-[var(--ink-muted)] pt-0.5">
               <span>Shift+Enter 子卡 · #标签 · Esc 完成</span>
@@ -1082,8 +1207,8 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
             </div>
           </div>
         ) : (
-          <div className="space-y-1">
-            {note.title && !isExcerpt ? (
+          <div className={cn("space-y-1", isTable && Boolean(height) && "flex-1 min-h-0 flex flex-col")}>
+            {note.title && !isExcerpt && !isTable ? (
               <div className="flex items-center gap-1.5">
                 <span
                   className={cn(
@@ -1103,10 +1228,26 @@ export const SpatialCardNode = memo(function SpatialCardNode({ data, selected }:
 
             {collapsed ? (
               <p className="text-xs text-[var(--ink-secondary)] truncate">
-                {isImage
-                  ? `[图片] ${note.imageAlt || note.title || "已折叠"}`
-                  : note.sourceAnchor?.quote || note.body || note.linkUrl || "已折叠内容"}
+                {isTable
+                  ? `[表格] ${note.title || note.sourceAnchor?.sourceTitle || "已折叠"}`
+                  : isImage
+                    ? `[图片] ${note.imageAlt || note.title || "已折叠"}`
+                    : note.sourceAnchor?.quote || note.body || note.linkUrl || "已折叠内容"}
               </p>
+            ) : isTable ? (
+              note.body ? (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={cn(
+                    "nodrag nopan nowheel v2-board-table-scroll rounded-lg border border-black/10 bg-[var(--bg-surface)]/85 px-2 py-1.5",
+                    height ? "flex-1 min-h-0" : "max-h-72",
+                  )}
+                >
+                  <MarkdownView content={note.body} className="v2-board-table-md" />
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--ink-muted)] italic">空表格卡片</p>
+              )
             ) : note.body ? (
               hasChecklist ? (
                 <div className="space-y-1">
@@ -1406,7 +1547,9 @@ export const BoardStackNode = memo(function BoardStackNode({ data, selected }: N
                   </div>
                 </div>
                 <p className="text-xs text-[var(--ink-secondary)] leading-relaxed line-clamp-3">
-                  {item.sourceAnchor?.quote || item.body || item.title}
+                  {item.kind === "table"
+                    ? `[表格] ${item.title || item.sourceAnchor?.sourceTitle || "Markdown 表格"}`
+                    : item.sourceAnchor?.quote || item.body || item.title}
                 </p>
               </div>
             ))

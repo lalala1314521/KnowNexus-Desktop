@@ -59,6 +59,13 @@ export type BoardCustomEdge = {
   animated?: boolean;
 };
 
+export type BoardAnchorRect = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
 export type BoardSourceAnchor = {
   sourceId: string;
   versionId?: string;
@@ -68,7 +75,11 @@ export type BoardSourceAnchor = {
   charStart?: number | null;
   charEnd?: number | null;
   annotationId?: string;
+  /** Optional canonical unrotated CropBox normalized rect [0,1]^2 (top-left origin). */
+  rect?: BoardAnchorRect;
 };
+
+export type BoardPinnedNoteKind = "note" | "excerpt" | "image" | "link" | "table";
 
 export type BoardPinnedNote = {
   id: string;
@@ -80,7 +91,8 @@ export type BoardPinnedNote = {
   width?: number;
   height?: number;
   collapsed?: boolean;
-  kind?: "note" | "excerpt" | "image" | "link";
+  kind?: BoardPinnedNoteKind;
+  tableVersion?: number;
   heading?: "normal" | "h1" | "h2";
   stackId?: string | null;
   imageUrl?: string;
@@ -268,6 +280,51 @@ function finiteNumber(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+function round6(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+/**
+ * Validate and clamp a canonical unrotated CropBox normalized rect {x,y,w,h} in [0,1]^2.
+ */
+export function normalizeAnchorRect(raw: unknown): BoardAnchorRect | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const rx = rec.x;
+  const ry = rec.y;
+  const rw = rec.w;
+  const rh = rec.h;
+  if (
+    typeof rx !== "number" ||
+    !Number.isFinite(rx) ||
+    typeof ry !== "number" ||
+    !Number.isFinite(ry) ||
+    typeof rw !== "number" ||
+    !Number.isFinite(rw) ||
+    typeof rh !== "number" ||
+    !Number.isFinite(rh)
+  ) {
+    return undefined;
+  }
+  const x = Math.min(1, Math.max(0, rx));
+  const y = Math.min(1, Math.max(0, ry));
+  const w = Math.min(1 - x, Math.max(0, rw));
+  const h = Math.min(1 - y, Math.max(0, rh));
+  if (w <= 0 || h <= 0) return undefined;
+  return {
+    x: round6(x),
+    y: round6(y),
+    w: round6(w),
+    h: round6(h),
+  };
+}
+
+export function clampCardWidth(width: number, kind?: BoardPinnedNoteKind): number {
+  const minWidth = kind === "table" ? 220 : 148;
+  const maxWidth = kind === "table" ? 960 : 520;
+  return Math.max(minWidth, Math.min(maxWidth, Math.round(width)));
+}
+
 export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return emptyOverlay();
   const obj = raw as Record<string, unknown>;
@@ -361,22 +418,32 @@ export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
         x: Math.round(finiteNumber(rec.x, 80)),
         y: Math.round(finiteNumber(rec.y, 80)),
       };
-      if (typeof rec.height === "number" && Number.isFinite(rec.height)) {
-        note.height = clampCardHeight(rec.height);
-      }
-      if (typeof rec.width === "number" && Number.isFinite(rec.width)) {
-        note.width = Math.max(148, Math.min(520, Math.round(rec.width)));
-      }
-      if (rec.collapsed === true) {
-        note.collapsed = true;
-      }
       if (
         rec.kind === "note" ||
         rec.kind === "excerpt" ||
         rec.kind === "image" ||
-        rec.kind === "link"
+        rec.kind === "link" ||
+        rec.kind === "table"
       ) {
         note.kind = rec.kind;
+      }
+      if (
+        typeof rec.tableVersion === "number" &&
+        Number.isInteger(rec.tableVersion) &&
+        rec.tableVersion >= 1
+      ) {
+        note.tableVersion = rec.tableVersion;
+      } else if (note.kind === "table") {
+        note.tableVersion = 1;
+      }
+      if (typeof rec.height === "number" && Number.isFinite(rec.height)) {
+        note.height = clampCardHeight(rec.height);
+      }
+      if (typeof rec.width === "number" && Number.isFinite(rec.width)) {
+        note.width = clampCardWidth(rec.width, note.kind);
+      }
+      if (rec.collapsed === true) {
+        note.collapsed = true;
       }
       if (typeof rec.imageUrl === "string" && rec.imageUrl.trim()) {
         note.imageUrl = rec.imageUrl.trim();
@@ -396,6 +463,7 @@ export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
       if (rec.sourceAnchor && typeof rec.sourceAnchor === "object" && !Array.isArray(rec.sourceAnchor)) {
         const anc = rec.sourceAnchor as Record<string, unknown>;
         if (typeof anc.sourceId === "string" && anc.sourceId) {
+          const normRect = normalizeAnchorRect(anc.rect);
           note.sourceAnchor = {
             sourceId: anc.sourceId,
             versionId: typeof anc.versionId === "string" && anc.versionId ? anc.versionId : undefined,
@@ -412,6 +480,7 @@ export function normalizeBoardOverlay(raw: unknown): GraphBoardOverlay {
                 : null,
             annotationId:
               typeof anc.annotationId === "string" && anc.annotationId ? anc.annotationId : undefined,
+            ...(normRect ? { rect: normRect } : {}),
           };
         }
       }
@@ -607,7 +676,12 @@ export function cloneOverlay(overlay: GraphBoardOverlay): GraphBoardOverlay {
     customEdges: overlay.customEdges.map((e) => ({ ...e })),
     pinnedNotes: overlay.pinnedNotes.map((n) => ({
       ...n,
-      sourceAnchor: n.sourceAnchor ? { ...n.sourceAnchor } : undefined,
+      sourceAnchor: n.sourceAnchor
+        ? {
+            ...n.sourceAnchor,
+            ...(n.sourceAnchor.rect ? { rect: { ...n.sourceAnchor.rect } } : {}),
+          }
+        : undefined,
     })),
     groups: overlay.groups.map((g) => ({ ...g })),
     stacks: overlay.stacks.map((st) => ({ ...st, itemIds: [...st.itemIds] })),
@@ -1350,6 +1424,25 @@ function formatPinnedNoteMarkdown(note: BoardPinnedNote, numberedPrefix?: string
   const title = note.title.trim();
   const body = note.body.replace(/\r\n/g, "\n").trim();
 
+  if (note.kind === "table") {
+    const heading = title || note.sourceAnchor?.sourceTitle || "结构化表格";
+    const pageTag =
+      typeof note.sourceAnchor?.page === "number" && Number.isFinite(note.sourceAnchor.page)
+        ? `（第 ${note.sourceAnchor.page} 页）`
+        : "";
+    const sourceSuffix =
+      title && note.sourceAnchor?.sourceTitle && note.sourceAnchor.sourceTitle !== title
+        ? ` — 来源：${note.sourceAnchor.sourceTitle}${pageTag}`
+        : pageTag;
+    lines.push(`#### ${heading}${sourceSuffix}`);
+    // Preserve raw Markdown table body verbatim (headers, units, rows, footnotes).
+    const rawTableBody = note.body.replace(/\r\n/g, "\n");
+    if (rawTableBody.trim()) {
+      lines.push("", rawTableBody);
+    }
+    return lines;
+  }
+
   if (note.kind === "image" && note.imageUrl) {
     const alt = (note.imageAlt || title || "白板图片").replace(/[[\]]/g, "");
     lines.push(`![${alt}](${note.imageUrl})`);
@@ -1538,7 +1631,11 @@ export function exportBoardToStructuredMarkdown(input: BoardMarkdownExportInput)
     for (const entry of sorted) {
       const lines = renderEntryLines(entry);
       if (lines.length === 0) continue;
-      if (entry.kind === "group" || entry.kind === "stack") {
+      if (
+        entry.kind === "group" ||
+        entry.kind === "stack" ||
+        (entry.kind === "note" && entry.note.kind === "table")
+      ) {
         if (out[out.length - 1] !== "") out.push("");
         out.push(...lines, "");
       } else {

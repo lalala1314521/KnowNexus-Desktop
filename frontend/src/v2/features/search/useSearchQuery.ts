@@ -24,10 +24,12 @@ export {
   isSearchType,
   mergeSearchPages,
   normalizeSearchTypes,
+  normalizeSnippetMatchSource,
   parseSearchSpaceParam,
   parseSearchTimeRangeParam,
   parseSearchTitleOnlyParam,
   parseSearchTypeParam,
+  resolveSnippetPresentation,
   searchEntryKey,
   searchItemHref,
   serializeSearchTypes,
@@ -36,6 +38,7 @@ export {
   type SearchResultEntry,
   type SearchTimeRange,
   type SearchType,
+  type SnippetPresentation,
   type SnippetSegment,
 } from "./searchUtils";
 

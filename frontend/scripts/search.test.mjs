@@ -7,6 +7,7 @@ import {
   highlightCleanSnippet,
   mergeSearchPages,
   normalizeSearchTypes,
+  resolveSnippetPresentation,
   searchItemHref,
   sliceSnippetRanges,
 } from "../src/v2/features/search/searchUtils.ts";
@@ -205,4 +206,86 @@ test("search pagination helpers compute next offsets, remaining counts, and dedu
     ],
   );
   assert.equal(computeRemainingSearchCount(merged.total, countSearchResponseItems(merged)), 0);
+});
+
+test("resolveSnippetPresentation shows context badge without forcing body highlights on context-only hits", () => {
+  // Context-only hit (e.g., query matched table header/section path, not body row text)
+  const contextHit = resolveSnippetPresentation(
+    {
+      text: "教师 | 30 天 | 2 次",
+      ranges: [],
+      context_label: "表 2 · 借阅期限 / 续借次数",
+      matched_in: "context",
+    },
+    "教师 借阅期限",
+    cleanPlainSummary,
+  );
+  assert.equal(contextHit.matchedIn, "context");
+  assert.equal(contextHit.showContextBadge, true);
+  assert.equal(contextHit.contextLabel, "表 2 · 借阅期限 / 续借次数");
+  // Even though "教师" appears in the body row, context-only hit MUST NOT force-highlight body
+  assert.equal(
+    contextHit.segments.some((s) => s.highlighted),
+    false,
+    "context-only hit must not force body highlight",
+  );
+  assert.ok(contextHit.segments.map((s) => s.text).join("").includes("30 天"));
+
+  // Context-only hit with omitted/blank context_label still renders fallback badge & no body marks
+  const fallbackContext = resolveSnippetPresentation(
+    {
+      text: "上述情形按第二款执行。",
+      ranges: [],
+      context_label: "   ",
+      matched_in: "context",
+    },
+    "借阅期限",
+    cleanPlainSummary,
+  );
+  assert.equal(fallbackContext.showContextBadge, true);
+  assert.equal(fallbackContext.contextLabel, "上下文命中");
+  assert.equal(fallbackContext.segments.some((s) => s.highlighted), false);
+
+  // Mixed hit shows context badge AND highlights body matches
+  const mixedHit = resolveSnippetPresentation(
+    {
+      text: "教师可借阅 30 天并续借 2 次。",
+      ranges: [[0, 2]],
+      context_label: "借阅规则 / 借阅期限",
+      matched_in: "mixed",
+    },
+    "教师 借阅期限",
+    cleanPlainSummary,
+  );
+  assert.equal(mixedHit.matchedIn, "mixed");
+  assert.equal(mixedHit.showContextBadge, true);
+  assert.equal(mixedHit.contextLabel, "借阅规则 / 借阅期限");
+  assert.ok(mixedHit.segments.some((s) => s.highlighted && s.text === "教师"));
+
+  // Body-only hit (or legacy without matched_in) suppresses context badge and keeps body highlight
+  const bodyHit = resolveSnippetPresentation(
+    {
+      text: "教师可借阅 30 天。",
+      ranges: [[0, 2]],
+      context_label: "借阅规则",
+      matched_in: "body",
+    },
+    "教师",
+    cleanPlainSummary,
+  );
+  assert.equal(bodyHit.matchedIn, "body");
+  assert.equal(bodyHit.showContextBadge, false);
+  assert.equal(bodyHit.contextLabel, "");
+  assert.ok(bodyHit.segments.some((s) => s.highlighted && s.text === "教师"));
+
+  // Direct highlightCleanSnippet guard when matchedIn === "context"
+  const directGuard = highlightCleanSnippet(
+    "教师 30 天",
+    "教师 30 天",
+    [[0, 2]],
+    "教师",
+    cleanPlainSummary,
+    "context",
+  );
+  assert.deepEqual(directGuard, [{ text: "教师 30 天", highlighted: false }]);
 });

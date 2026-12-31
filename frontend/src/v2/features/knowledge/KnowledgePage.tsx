@@ -633,6 +633,7 @@ export default function KnowledgePage() {
       end: anchor.charEnd ?? undefined,
       snippet: anchor.quote,
       page: anchor.page ?? null,
+      rect: anchor.rect ?? null,
       nonce: Date.now(),
     });
   }, []);

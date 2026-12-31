@@ -635,6 +635,7 @@ export default function WorkspacePage({ mode }: { mode: "source" | "ask" }) {
         end: anchor.charEnd ?? undefined,
         snippet: anchor.quote,
         page: anchor.page ?? null,
+        rect: anchor.rect ?? null,
         nonce: ++citeNonceRef.current,
       };
       setDocTarget({

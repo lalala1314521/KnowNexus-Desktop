@@ -947,6 +947,69 @@
     left: 2px;
   }
 
+  /* Structured Markdown Table Cards on Spatial Board */
+  .v2-board-table-scroll {
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+
+  .v2-board-table-md {
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .v2-board-table-md > :first-child {
+    margin-top: 0;
+  }
+
+  .v2-board-table-md > :last-child {
+    margin-bottom: 0;
+  }
+
+  .v2-board-table-md table {
+    width: max-content;
+    min-width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .v2-board-table-md th,
+  .v2-board-table-md td {
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border-default);
+    text-align: left;
+    vertical-align: top;
+    white-space: nowrap;
+  }
+
+  .v2-board-table-md thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background-color: var(--bg-subtle);
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .v2-board-table-md p {
+    margin: 6px 0 0;
+    font-size: 11px;
+    color: var(--ink-secondary);
+    line-height: 1.45;
+  }
+
+  .v2-board-table-md.is-expanded table {
+    font-size: 13px;
+  }
+
+  .v2-board-table-md.is-expanded th,
+  .v2-board-table-md.is-expanded td {
+    padding: 7px 12px;
+    white-space: normal;
+  }
+
   [data-reduced-motion="true"] .v2-spatial-card .v2-spatial-connector,
   [data-reduced-motion="true"] .v2-board-stack .v2-spatial-connector {
     transition: none;

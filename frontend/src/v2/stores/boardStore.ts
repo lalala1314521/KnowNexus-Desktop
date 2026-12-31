@@ -9,9 +9,12 @@ import {
   EMPTY_BOARD_OVERLAY,
   NEXUS_IMAGE_MIME,
   STAGE_COLORS,
+  clampCardHeight,
+  clampCardWidth,
   computeAlignedPositions,
   computeGroupBoundsFromItems,
   emptyOverlay,
+  normalizeAnchorRect,
   normalizeBoardOverlay,
   pushBoardHistory,
   redoBoardHistory,
@@ -21,6 +24,7 @@ import {
   toAbsolutePoint,
   undoBoardHistory,
   type AlignKind,
+  type BoardAnchorRect,
   type BoardCanvasBg,
   type BoardCanvasTint,
   type BoardCustomEdge,
@@ -29,6 +33,7 @@ import {
   type BoardHistory,
   type BoardNodeMeta,
   type BoardPinnedNote,
+  type BoardPinnedNoteKind,
   type BoardPoint,
   type BoardSourceAnchor,
   type BoardStack,
@@ -52,10 +57,14 @@ export {
   EMPTY_BOARD_OVERLAY,
   NEXUS_IMAGE_MIME,
   STAGE_COLORS,
+  clampCardHeight,
+  clampCardWidth,
   emptyOverlay,
+  normalizeAnchorRect,
   normalizeBoardOverlay,
   resolveStickyCardSurface,
   type AlignKind,
+  type BoardAnchorRect,
   type BoardCanvasBg,
   type BoardCanvasTint,
   type BoardCustomEdge,
@@ -63,6 +72,7 @@ export {
   type BoardGroup,
   type BoardNodeMeta,
   type BoardPinnedNote,
+  type BoardPinnedNoteKind,
   type BoardPoint,
   type BoardSourceAnchor,
   type BoardStack,
@@ -212,8 +222,10 @@ type BoardStoreState = {
       x?: number;
       y?: number;
       width?: number;
+      height?: number;
       collapsed?: boolean;
-      kind?: "note" | "excerpt" | "image" | "link";
+      kind?: BoardPinnedNoteKind;
+      tableVersion?: number;
       heading?: "normal" | "h1" | "h2";
       stackId?: string | null;
       imageUrl?: string;
@@ -256,6 +268,7 @@ type BoardStoreState = {
         | "height"
         | "collapsed"
         | "kind"
+        | "tableVersion"
         | "heading"
         | "imageUrl"
         | "imageAlt"
@@ -1004,8 +1017,10 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
         x,
         y,
         width,
+        height,
         collapsed,
         kind,
+        tableVersion,
         heading,
         stackId,
         imageUrl,
@@ -1023,13 +1038,24 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
       const note: BoardPinnedNote = {
         id: `pnote-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         title: title.trim(),
-        body: body.trim(),
+        body: kind === "table" ? body : body.trim(),
         color: resolvedColor,
         x: snap ? snapToGridValue(posX) : Math.round(posX),
         y: snap ? snapToGridValue(posY) : Math.round(posY),
-        ...(width ? { width: Math.max(148, Math.min(520, Math.round(width))) } : {}),
+        ...(width ? { width: clampCardWidth(width, kind) } : {}),
+        ...(height !== undefined ? { height: clampCardHeight(height) } : {}),
         ...(collapsed ? { collapsed: true } : {}),
         ...(kind ? { kind } : {}),
+        ...(kind === "table"
+          ? {
+              tableVersion:
+                typeof tableVersion === "number" && Number.isInteger(tableVersion) && tableVersion >= 1
+                  ? tableVersion
+                  : 1,
+            }
+          : tableVersion !== undefined
+            ? { tableVersion }
+            : {}),
         ...(heading ? { heading } : {}),
         ...(stackId ? { stackId } : {}),
         ...(imageUrl?.trim() ? { imageUrl: imageUrl.trim() } : {}),
@@ -1093,15 +1119,20 @@ export const useBoardStore = create<BoardStoreState>((set, get) => {
 
     updatePinnedNote: (graphId, noteId, patch) => {
       if (!graphId || !noteId) return;
-      const nextPatch = {
-        ...patch,
-        ...(patch.width !== undefined
-          ? { width: Math.max(148, Math.min(520, Math.round(patch.width))) }
-          : {}),
-      };
       patchGraph(graphId, (cur) => ({
         ...cur,
-        pinnedNotes: cur.pinnedNotes.map((n) => (n.id === noteId ? { ...n, ...nextPatch } : n)),
+        pinnedNotes: cur.pinnedNotes.map((n) => {
+          if (n.id !== noteId) return n;
+          const resolvedKind = patch.kind ?? n.kind;
+          const nextPatch = {
+            ...patch,
+            ...(patch.width !== undefined
+              ? { width: clampCardWidth(patch.width, resolvedKind) }
+              : {}),
+            ...(patch.height !== undefined ? { height: clampCardHeight(patch.height) } : {}),
+          };
+          return { ...n, ...nextPatch };
+        }),
       }));
     },
 
