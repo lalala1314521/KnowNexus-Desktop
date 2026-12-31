@@ -867,6 +867,8 @@ def build_knowledge_context_detailed(
         add_context(ann_source, excerpt_text, per_source_budget=ann_budget - ann_used)
         ann_used += max(0, context_chars - before)
 
+    from app.services.retrieval_context import EvidenceExpansion
+    expansion = EvidenceExpansion()
     for candidate in fused_candidates:
         chunk = candidate["item"]
         raw_chunk = str(chunk.get("text") or "")
@@ -961,7 +963,26 @@ def build_knowledge_context_detailed(
                     "char_end": chunk.get("snapshot_end"),
                 })
             excerpt = f"[原文分块 · {title} #{chunk.get('chunk_index')}]\n{raw_chunk}"
+        before = len(sources)
         add_context(source, excerpt, per_source_budget=1600)
+        if (len(sources) == before or candidate["kind"] != "source_index" or not exact_raw_locator
+                or sources[-1]["context_excerpt"] != excerpt):
+            continue
+        # Context is not part of the indexed body. Give it separate exact
+        # coordinates and only cite complete passages actually sent.
+        remaining = min(640, 1600-len(excerpt))
+        for ref in expansion.refs(source["source_version_id"], chunk["char_start"], raw_chunk):
+            a, b = ref["start"], ref["end"]
+            header = f"[结构上下文 · {title}{version_label}]\n"
+            extra = header + ref["quote"]
+            if len(extra) > min(remaining, context_budget-context_chars-2):
+                continue
+            if any(left < b and right > a for left, right in delivered_ranges.get(source["source_version_id"], ())):
+                continue
+            part = {**source, "type": "chunk", "id": f"{source['source_version_id']}:{a}:{b}",
+                    "locator": dict(kind="source_version_chunk", locator_status="exact", char_start=a, char_end=b)}
+            add_context(part, extra, per_source_budget=len(extra))
+            remaining -= len(extra)
 
     graph_hits = repository.search_graphs(
         query, limit=5, source_version_ids=source_version_ids, source_scope_id=source_scope_id

@@ -73,6 +73,12 @@ class NewCard(Edit):
     body: str = Field(max_length=8000)
 
 
+class AssetCard(Edit):
+    op: Literal["add_asset"]
+    graph_id: Id
+    asset_id: Id = Field(description="仅限本轮 read_source(view=assets) 返回的编号。")
+
+
 class PatchCard(Patch):
     op: Literal["patch_card"]
     graph_id: Id
@@ -80,7 +86,7 @@ class PatchCard(Patch):
     field: Literal["title", "body"]
 
 
-Operation = Annotated[NewNote | PatchNote | OrganizeNote | NewSpace | Member | NewCard | PatchCard | Attach,
+Operation = Annotated[NewNote | PatchNote | OrganizeNote | NewSpace | Member | NewCard | AssetCard | PatchCard | Attach,
                       Field(discriminator="op")]
 
 
@@ -186,8 +192,9 @@ def inverse_delta(old, new):
 
 
 class Batch:
-    def __init__(self, conn, workspace):
+    def __init__(self, conn, workspace, materials=None):
         self.conn = conn
+        self.materials = materials or {}
         self.workspace = workspace
         self.effects = []
         self.ids = {}
@@ -320,15 +327,19 @@ class Batch:
             raise ActionConflict("白板已更新，请先核对最新画布。")
         cards = history.board_notes(payload)
         effect = dict(op=change.op, graph_id=gid, source_id=source, source_version_id=version)
-        if isinstance(change, NewCard):
+        if isinstance(change, (NewCard, AssetCard)):
             title = history.check_source(self.conn, source, version)["title"]
             right = max((int(c.get("x", 0)) + int(c.get("width", 280)) for c in cards), default=0)
             if right > 999_900:
                 raise ActionConflict("白板边缘没有放置空间。")
             key = "pnote-" + secrets.token_hex(8)
-            card = dict(id=key, kind="note", title=change.title, body=change.body, x=right+48, y=80,
-                        color="#fef3c7", width=280, heading="h2",
-                        sourceAnchor={"sourceId": source, "versionId": version, "sourceTitle": title})
+            card = dict(id=key, x=right+48, y=80, color="#fef3c7", width=280, heading="h2")
+            if isinstance(change, AssetCard):
+                card.update(self.materials[change.asset_id])
+                effect["op"] = "add_card"
+            else:
+                card.update(kind="note", title=change.title, body=change.body,
+                            sourceAnchor={"sourceId": source, "versionId": version, "sourceTitle": title})
             cards.append(card)
             effect.update(card_id=key, after=legacy.board_part_hash(card))
         else:
@@ -439,7 +450,7 @@ class Batch:
             require(rev == self.changed_boards.get(gid, self.workspace.boards[gid][2]))
             cards = history.board_notes(payload)
             for key, expected in expected_cards.items():
-                require(legacy.board_part_hash(history.card_by_id(cards, key)) == expected)
+                require(legacy.board_part_hash(history.card_by_id(cards, key, text_only=False)) == expected)
 
         # Only echo a short, already disclosed note, once per final version.
         remaining = 600 if preview else 0
@@ -462,7 +473,7 @@ class Batch:
         return {"changed": len(self.ids) - len(self.unchanged), "unchanged": self.unchanged}
 
 
-_LABELS = {"create_note": "新建笔记", "patch_note": "编辑笔记", "add_card": "新增卡片",
+_LABELS = {"create_note": "新建笔记", "patch_note": "编辑笔记", "add_card": "新增卡片", "add_asset": "添加资料素材",
            "patch_card": "修改卡片", "create_space": "新建专题", "add_member": "加入专题",
            "remove_member": "移出专题", "attach_source": "关联原文", "organize_note": "整理笔记"}
 
@@ -476,19 +487,20 @@ def _written_field(effect):
 
 
 def apply(workspace, args):
+    from app.services.board_images import card_transaction
     task = workspace.task
-    with task.transaction() as conn:
+    with card_transaction(workspace, args.changes) as (conn, materials):
         # Creation slots belong to a logical task, independent of model call IDs,
         # wording or revisions. Multiple same-kind outputs travel together.
         prior = conn.execute("SELECT id,payload_hash,slot FROM agent_action_receipts WHERE task_id=?",
                              (task.id,)).fetchall()
         signature = fingerprint([c.model_dump() for c in args.changes])
-        creating = {c.op for c in args.changes if isinstance(c, (NewNote, NewSpace, NewCard))}
+        creating = {c.op for c in args.changes if isinstance(c, (NewNote, NewSpace, NewCard, AssetCard))}
         for row in prior:
             if row["payload_hash"] == signature or creating.intersection(row["slot"].split("/")):
                 raise ActionConflict("本任务已提交对应操作，请查回执，不能重复创建。")
         slot = "/".join([str(len(prior)), *sorted(creating)])
-        batch = Batch(conn, workspace)
+        batch = Batch(conn, workspace, materials)
         batch.execute(args.changes)
         if task.resume:
             # Check resolved targets inside the same transaction, including aliases.

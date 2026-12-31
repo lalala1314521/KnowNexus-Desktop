@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -50,11 +50,16 @@ class Read(Arguments):
     length: int = Field(2400, ge=1, le=4800)
 
 
-class ReadSource(Read):
+class SourcePage(Read):
+    view: Literal["body", "assets"] = "body"
+    asset_cursor: Term = ""
+
+
+class ReadSource(SourcePage):
     source_version_id: Id
 
 
-class CurrentSource(Read):
+class CurrentSource(SourcePage):
     source_version_id: Term = ""
 
 
@@ -106,6 +111,7 @@ class Library:
         self.sources = []
         self.queries = []
         self.cursors = {}
+        self.materials, self.asset_pages = {}, {}
         self.tools = {}
         self.focus = None
         self.note_versions = {}
@@ -131,6 +137,9 @@ class Library:
                 self.tools.update(_WORKSPACE)
         if web:
             self.tools["search_web"] = (Search, "按用户明确要求搜索公开网页。禁止发送资料内容或个人信息。")
+        if "read_source" in self.tools:
+            schema, desc = self.tools["read_source"]
+            self.tools["read_source"] = (schema, desc + "view=assets 列原图、表格、链接，asset_cursor 翻页。")
 
     def _freeze(self):
         if self.ids is None and self.scope_id is None:
@@ -269,6 +278,9 @@ class Library:
         return page
 
     def _source(self, conn, name, args):
+        if name == "read_source" and args.view == "assets":
+            from app.services.agent_assets import catalog
+            return catalog(conn, self, args)
         predicate, params = scopes.scope_sql(conn, source_version_ids=self.ids, source_scope_id=self.scope_id)
         visible = f"""FROM source_versions v JOIN source_documents d ON d.id=v.source_id
                       WHERE d.deleted_at IS NULL AND v.parse_status='ready' AND ({predicate})"""

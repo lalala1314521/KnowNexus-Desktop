@@ -211,7 +211,11 @@ def align(data, body, offset=0, *, limit=MAX_OUTLINE_POINTS, atomic=False, sourc
         kind = item.get("kind")
         if not isinstance(kind, str) or kind not in KEY_POINT_TYPES:
             kind = "conclusion"
-        if claim_risk(text, quote):
+        # A literal suffix can be verbatim while dropping the premise. Keep
+        # the full clause instead of granting it the scope of a general rule.
+        premise = r"(?:仅(?:在|限)|除非|除外|前提是|才(?:可|能)|可能|未必|不一定|\bonly if\b|\bunless\b|\bmight\b)"
+        if (claim_risk(text, quote) or (re.search(premise, quote, re.I)
+                                      and not re.search(premise, text, re.I))):
             aligned[i] = _point(quote, evidence, "evidence", "extract")
         else:
             aligned[i] = _point(text, evidence, kind)
@@ -324,7 +328,7 @@ def _plain(text):
     return re.sub(r"([\\\[\]*_`#|])", r"\\\1", html.escape(" ".join(text.split()), quote=False))
 
 
-def render(source, title, question, points, main_count, *, card_count=None, question_origin=None):
+def render(source, title, question, points, main_count, *, card_count=None, question_origin=None, support=()):
     """No order edges. Only the separate pending relation pass can propose an edge."""
     title = _clean(title) or _label(points[0]["spans"][0]["quote"])
     nodes, payloads, lines = [], [], ["graph TD"]
@@ -355,14 +359,22 @@ def render(source, title, question, points, main_count, *, card_count=None, ques
         contract = question_grounding.check_single(contract, source)
     contract, issues = validate_knowledge_contract(contract, source)
     contract["quality_issues"] = issues
+    guide = question_grounding.reading_guide(source, contract, support)
+    contract["question_guide"] = guide
     md = [f"# {_plain(title)}"]
     if contract["main_question"]:
         md.append(_plain(contract["main_question"]))
+    if guide["answers"]:
+        refs = [f"{_plain(r['section'] or r['term'])}（要点 {r['fact_id'][3:]}）" for r in guide["answers"]]
+        md.append("答案见 " + "、".join(dict.fromkeys(refs)))
+    if guide["followups"]:
+        md.append("## 分题阅读")
+        md.extend(f"- {_plain(r['question'])}（要点 {r['fact_id'][3:]}）" for r in guide["followups"])
     md.append("## 主线要点")
     for i, point in enumerate(points):
         if i == main_count:
             md.append("## 补充依据")
-        prefix = f"{i + 1}. " if i < main_count else "- "
+        prefix = f"{i + 1}. " if i < main_count else (f"- 要点 {i+1}　" if guide["answers"] or guide["followups"] else "- ")
         md.append(prefix + _plain(point["text"]))
     return {"title": title, "markdown": "\n\n".join(md), "mermaid": "\n".join(lines),
             "concepts": nodes, "node_payloads": payloads, "knowledge_contract": contract, "relations": []}
@@ -465,7 +477,7 @@ def _focus_question(answers, main, source, budget, invoke):
 def _reduce(points, budget, invoke, directives, source=""):
     """Bound every merge by the real prompt budget and stop if a round can't shrink."""
     calls = 0
-    overview = _overview_prompt(points, source, directives) if source and len(points) > 64 else ""
+    overview = _overview_prompt(points, source, directives) if source else ""
     if overview and budget.fits(overview):
         ensure_job_active()
         calls += 1
@@ -473,7 +485,7 @@ def _reduce(points, budget, invoke, directives, source=""):
             data = invoke(overview)
         except OutputTruncated:
             data = None
-        if isinstance(data, dict) and _clean(data.get("main_question")):
+        if isinstance(data, dict) and (_clean(data.get("main_question")) or data.get("outline_order")):
             return _ordered(points, data.get("outline_order"))[:MAX_OUTLINE_POINTS], _answered(data, points), calls
     while points:
         groups, group = [], []
@@ -726,7 +738,9 @@ def generate(source, chunks, directives, budget, invoke, *, single=False, llm=No
         main, rebalanced = _spread_main(main, points, source)
         if not rebalanced:
             title = _clean(merged.get("title")) or title
-        question = _clean(merged.get("main_question")) or question
+        # A first-window question has local scope. Do not promote it, or pay
+        # for another review, if the merge only selected a reading order.
+        question = _clean(merged.get("main_question"))
     ordered = list(distinct([*main, *points]))
     protected, extra = protect(source, ordered, atomic=atomic)
     main_count = len(list(distinct(protected[:len(main)])))
@@ -747,27 +761,34 @@ def generate(source, chunks, directives, budget, invoke, *, single=False, llm=No
     # Keep all aligned reading cards. Extra raw clauses and program coverage
     # remain in the evidence appendix; they are not extra concept identities.
     question_origin = None
-    if len(chunks) > 1 and _clean(merged.get("main_question")):
+    support = []
+    if len(chunks) > 1:
         wanted = {s["start"] for p in merged.get("answers", []) for s in p["spans"]}
         ranked = sorted(protected, key=lambda p: not any(s["start"] in wanted for s in p["spans"]))
         for candidate in dict.fromkeys((question, _clean(merged.get("alternative_question")))):
-            if candidate and question_grounding.verify_overview(candidate, ranked, source, llm):
+            if candidate and question_grounding.verify_overview(candidate, ranked, source, llm, support=support):
                 question_origin = "model" if candidate == question else "model_alternative"
                 question = candidate
                 break
         if not question_origin and len(points) > 64 and (rebalanced or merged.get("answers")):
             focused = _focus_question(merged.get("answers", []), main, source, budget, invoke)
-            if focused and question_grounding.verify_overview(focused, ranked, source, llm):
+            if focused and question_grounding.verify_overview(focused, ranked, source, llm, support=support):
                 question, question_origin = focused, "model_refocused"
         if not question_origin:
-            terms = [p["label"] for p in _representatives(protected, source)]
+            reps = _representatives(protected, source)[:3]
+            terms = [p["label"] for p in reps]
             if len(terms) >= 2:
-                question = "、".join(f"“{t}”" for t in terms[:3]) + "分别解决什么问题，有哪些使用边界？"
+                question = "各节分别怎样说明" + "、".join(f"“{t}”" for t in terms) + "？"
                 question_origin = "source_sections"
+                for p in reps:
+                    for s in p["spans"]:
+                        if not s.get("context_only") and p["label"] in s["quote"]:
+                            support.append((s["start"], s["end"], p["label"]))
+                            break
         if not question_origin and (topics := question_grounding.outline_topics(question, protected, source)):
             question, question_origin = topics, "source_topic"
     output = render(source, title, question, final, main_count, card_count=len(protected),
-                    question_origin=question_origin)
+                    question_origin=question_origin, support=support)
     output["report"] = {
         "tier": "S" if single else "M", "chunks": len(chunks), "source_chars": len(source),
         "question_origin": output["knowledge_contract"].get("question_origin"),

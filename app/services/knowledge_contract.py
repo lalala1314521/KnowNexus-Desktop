@@ -321,7 +321,8 @@ def _normalize_evidence(value: Any, source_text: str, issues: list[dict[str, str
             _append_issue(issues, "evidence_outside_source", item_path, "证据摘录不在指定原文范围内")
             normalized.append({"quote": quote, "start": None, "end": None, "valid": False})
         else:
-            normalized.append({"quote": quote, "start": start, "end": end, "valid": True})
+            normalized.append({"quote": quote, "start": start, "end": end, "valid": True,
+                               **({"context_only": True} if item.get("context_only") is True else {})})
     return normalized
 
 

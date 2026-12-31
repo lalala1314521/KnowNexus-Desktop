@@ -517,10 +517,51 @@ def _search_sources(
                 ]
                 used_multi_term = bool(matched)
 
-            if matched:
-                verified = _verify_source_rows(matched)
-                for row in verified:
-                    grouped.setdefault(row["source_id"], []).append(row)
+            # A table header or section title may live many chunks before its
+            # body. Probe each term separately, but only admit verified pairs.
+            candidates = {r["id"]: r for r in matched}
+            direct = set(candidates)
+            if 2 <= len(body_terms) <= 4:
+                for term in body_terms:
+                    parts = source_index._lexical_tokens(term)
+                    if not parts:
+                        continue
+                    extra = None
+                    if not degraded and not _is_short_query(term):
+                        try:
+                            extra = source_index_repo.search_fts(
+                                _fts_and_query(parts), source_index.CHUNK_SPEC,
+                                FTS_CANDIDATE_LIMIT // len(body_terms), allowed_version_ids)
+                        except Exception:
+                            degraded = True
+                    if extra is None:
+                        extra = _scan_active_chunks(term, allowed_version_ids=allowed_version_ids)
+                    for r in extra:
+                        if term in _normalize_text(r["text"]):
+                            candidates.setdefault(r["id"], r)
+            from app.services.retrieval_context import Passage
+            # Verify in bulk, then release each version's structure before
+            # moving on to the next document in a large result set.
+            current_version = None
+            passage = None
+            seen = set()
+            for row in sorted(_verify_source_rows(list(candidates.values())), key=lambda r: r["source_version_id"]):
+                key = row["source_version_id"]
+                content = row.pop("_content")
+                if key != current_version:
+                    current_version = key
+                    passage = Passage(content) if "\n" in content else None
+                result = passage and passage.contextual_hit(
+                    row["char_start"], row["char_end"], body_terms, _normalize_text)
+                if result:
+                    mark = (key, result["context_label"], result["matched_in"])
+                    if mark in seen:
+                        continue
+                    seen.add(mark)
+                    row["_match"] = result
+                elif row["id"] not in direct:
+                    continue
+                grouped.setdefault(row["source_id"], []).append(row)
 
     all_source_ids = set(grouped.keys()) | set(meta_hits.keys())
     if not all_source_ids:
@@ -535,6 +576,7 @@ def _search_sources(
         if chunks:
             chunks.sort(
                 key=lambda row: (
+                    {"mixed": 0, "context": 2}.get(row.get("_match", {}).get("matched_in"), 1),
                     -_occurrence_count(row.get("text") or "", normalized_query),
                     int(row.get("chunk_index") or 0),
                     str(row.get("id") or ""),
@@ -544,11 +586,19 @@ def _search_sources(
                 remaining = MAX_SNIPPETS_PER_ITEM - len(snippets)
                 if remaining <= 0:
                     break
-                if used_multi_term:
+                if "_match" in chunk:
+                    hit = chunk["_match"]
+                    ranges = _merge_ranges([r for t in body_terms for r in _find_occurrences(hit["text"], t, 4)])
+                    snippets.append(dict(hit, ranges=ranges[:MAX_RANGES_PER_SNIPPET],
+                                         source_id=source_id, version_id=chunk["source_version_id"], chunk_id=chunk["id"]))
+                elif used_multi_term:
                     snippets.extend(_chunk_multi_term_snippets(chunk, body_terms, remaining))
                 else:
                     snippets.extend(_chunk_snippets(chunk, normalized_query, remaining))
 
+        for snippet in snippets:
+            snippet.setdefault("matched_in", "body")
+            snippet.setdefault("context_label", "")
         if meta and not snippets:
             snippets = meta["snippets"]
         if not snippets:
@@ -1006,7 +1056,7 @@ def _verify_source_rows(rows: list[dict]) -> list[dict]:
             continue
         if content[char_start:char_end] != (row.get("text") or ""):
             continue
-        verified.append({**row, "source_updated_at": info["source_updated_at"]})
+        verified.append({**row, "source_updated_at": info["source_updated_at"], "_content": content})
     return verified
 
 

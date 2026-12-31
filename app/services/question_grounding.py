@@ -135,7 +135,7 @@ def overview_sections(source, offsets):
     return dict.fromkeys(offsets, 0), {}
 
 
-def verify_overview(question, points, source, llm):
+def verify_overview(question, points, source, llm, *, support=None):
     """Verify a synthesis against numbered evidence across the document, before the topic fallback."""
     from difflib import SequenceMatcher
     import json
@@ -147,13 +147,15 @@ def verify_overview(question, points, source, llm):
     if (not callable(getattr(llm, "invoke", None)) or not isinstance(question, str)
             or is_placeholder(question) or not re.fullmatch(r"[^。！？!?\n]{5,109}[？?]", question)):
         return False
+    from app.services.structure_windows import Structure
+    layout = Structure(source)
     evidence = {}
     for point in points:
         for span in point["spans"]:
             if span.get("context_only"):
                 continue
             a, b = span["start"], span["end"]
-            if 0 <= a < b <= len(source) and source[a:b] == span["quote"]:
+            if 0 <= a < b <= len(source) and source[a:b] == span["quote"] and not layout.context_only(a, b):
                 evidence[a, b] = span["quote"]
     if len(evidence) < 2:
         return False
@@ -217,9 +219,51 @@ def verify_overview(question, points, source, llm):
             return False
         answers.append((topic.strip().casefold(), quotes[number]["section"], quotes[number]["text"]))
     # A repeated word in another chapter cannot witness an additional topic.
-    return any(a not in b and b not in a and x != y
-               and (not titles or (i and j and i != j))
-               for a, i, x in answers for b, j, y in answers)
+    passed = any(a not in b and b not in a and x != y
+                 and (not titles or (i and j and i != j))
+                 for a, i, x in answers for b, j, y in answers)
+    if passed and support is not None:
+        ordered_ids = sorted(selected)
+        for item in rows:
+            a, b = ordered_ids[item["id"]-1]
+            support.append((a, b, item["term"]))
+    return passed
+
+
+def reading_guide(source, contract, support):
+    """Bind the actual answers to surviving facts, never to an earlier model order."""
+    points = contract["key_points"]
+    refs = {}
+    for p in points:
+        for s in p["evidence"]:
+            if s.get("valid") and not s.get("context_only"):
+                refs.setdefault((s["start"], s["end"]), p)
+    groups, titles = overview_sections(source, [a for a, _ in refs])
+    answers, followups = [], []
+    seen = set()
+    for a, b, term in support:
+        p = refs.get((a, b))
+        if not p or (a, b) in seen or term not in source[a:b]:
+            continue
+        answers.append(dict(fact_id=p["id"], start=a, end=b, term=term, section=titles.get(groups[a], "")))
+        seen.add((a, b))
+    # A collection already supplies specific questions. Keep their exact wording
+    # and link each only to a subsequent answer within the same section.
+    prompts = {n: t for n, t in titles.items() if t.endswith(("？", "?")) and not is_placeholder(t)}
+    if len(prompts) >= 2:
+        for n, title in prompts.items():
+            for (a, b), p in sorted(refs.items()):
+                quote = source[a:b].strip()
+                if groups[a] != n or quote.endswith(("?", "？")) or quote.startswith("#") or len(quote) < 4:
+                    continue
+                followups.append(dict(question=title, origin="source_heading", fact_id=p["id"], start=a, end=b))
+                break
+            if len(followups) == 4:
+                break
+    verified = contract.get("question_origin") in {"model", "model_refocused", "model_alternative"}
+    scope = "document" if verified and len({groups[r["start"]] for r in answers} - {0}) >= 2 else (
+        "guide" if len(answers) > 1 or len(followups) >= 2 else "topic")
+    return dict(scope=scope, origin=contract.get("question_origin"), answers=answers, followups=followups)
 
 
 def verify_answer(question, evidence, llm):
@@ -265,7 +309,7 @@ def ground(question, title, source, spans, *, llm=None, audit=None):
     """Require verified source offsets. Never promote a guessed event into the question."""
     evidence = []
     for span in spans:
-        if not isinstance(span, dict) or not span.get("valid", True):
+        if not isinstance(span, dict) or not span.get("valid", True) or span.get("context_only"):
             continue
         a, b = span.get("start"), span.get("end")
         if type(a) is int and type(b) is int and 0 <= a < b <= len(source) and source[a:b] == span.get("quote"):

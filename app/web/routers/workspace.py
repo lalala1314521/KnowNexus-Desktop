@@ -12,7 +12,8 @@ from fastapi.responses import FileResponse
 
 from app.config import config
 from app.memory import repository
-from app.memory.database import init_db
+from app.memory.database import init_db, storage_lock
+from app.services.board_images import MAX_BYTES as _ATTACHMENT_MAX_BYTES, image_extension
 from app.memory.repos.workspace_repo import (
     BoardVersionConflictError,
     NoteFieldConflictError,
@@ -393,7 +394,6 @@ def workspace_delete_watched_vault(vault_id: str):
 # ---------------------------------------------------------------------------
 
 _ATTACHMENT_ID_RE = re.compile(r"^[0-9a-f]{64}\.(png|jpg|jpeg|webp|gif)$")
-_ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024
 _IMAGE_MIME_BY_EXT = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -404,14 +404,8 @@ _IMAGE_MIME_BY_EXT = {
 
 
 def _detect_image_ext(raw: bytes, filename: str, content_type: str) -> str | None:
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        return ".png"
-    if raw.startswith(b"\xff\xd8\xff"):
-        return ".jpg"
-    if raw.startswith((b"GIF87a", b"GIF89a")):
-        return ".gif"
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return ".webp"
+    if detected := image_extension(raw):
+        return detected
     ext = Path(filename or "").suffix.lower()
     if ext in _IMAGE_MIME_BY_EXT and (content_type or "").lower().startswith("image/"):
         return ".jpg" if ext == ".jpeg" else ext
@@ -437,12 +431,13 @@ def _store_image_attachment(raw: bytes, filename: str = "", content_type: str = 
         raise ApiError("仅支持 PNG / JPG / WebP / GIF 格式图片", status=400)
     digest = hashlib.sha256(raw).hexdigest()
     attachment_id = f"{digest}{ext}"
-    root = _attachments_dir(create=True)
-    target = (root / attachment_id).resolve()
-    if target.parent != root.resolve() or target.is_symlink():
-        raise ApiError("附件路径校验失败", status=400)
-    if not target.exists():
-        target.write_bytes(raw)
+    with storage_lock:
+        root = _attachments_dir(create=True)
+        target = root / attachment_id
+        if root.is_junction() or target.is_symlink() or target.resolve().parent != root.resolve():
+            raise ApiError("附件路径校验失败", status=400)
+        if not target.exists():
+            target.write_bytes(raw)
     return {
         "id": attachment_id,
         "filename": filename or attachment_id,

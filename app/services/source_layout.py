@@ -11,9 +11,12 @@ from app.services.source_storage import object_matches_hash, object_path
 from app.tools.pdf_layout import REVISION as PDF_REVISION
 
 _LINK = re.compile(r"(!?)\[([^\]\n]*)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)")
+_DEFINITION = re.compile(r"^ {0,3}\[([^\]\n]+)\]:[ \t]*<?([^\s<>]+)>?", re.M)
+_REFERENCE = re.compile(r"(!?)\[([^\]\n]+)\]\[([^\]\n]*)\]")
+_BARE_URL = re.compile(r"(?<![\w/])https?://[^\s<>\x00-\x1f\"'，。；、]+", re.I)
 
 
-def _original(version, content):
+def _original(version, content, *, glyphs=True):
     key = version.get("object_key") or ""
     if not key:
         return {"status": "text_only"}
@@ -30,7 +33,7 @@ def _original(version, content):
         from app.tools.pdf_layout import parse_pdf
 
         try:
-            parsed = parse_pdf(path, glyphs=True)
+            parsed = parse_pdf(path, glyphs=glyphs)
         except (OSError, ValueError, RuntimeError):
             return {"status": "unreadable"}
     else:
@@ -42,16 +45,21 @@ def _original(version, content):
     return {"status": "matched", **parsed.get("layout", {})}
 
 
-def version_layout(version):
+def version_layout(version, *, glyphs=True):
     """Offsets are Unicode code points in parsed_content. Glyphs are local to each line."""
     content = version.get("parsed_content") or ""
-    original = _original(version, content)
+    original = _original(version, content, glyphs=glyphs)
     tree = Structure(content)
     seed = "\0".join((structure_id(content, version["id"]), version.get("original_content_hash") or "",
                       REVISION, PDF_REVISION))
     identity = hashlib.sha256(seed.encode()).hexdigest()
     blocks = []
     assets = []
+    definitions = {}
+    for block in tree.blocks:
+        if block.kind != "code":
+            for m in _DEFINITION.finditer(content, block.start, block.end):
+                definitions.setdefault(m[1].strip().casefold(), m.span(2))
     for block in tree.blocks:
         if block.kind == "blank":
             continue
@@ -64,8 +72,28 @@ def version_layout(version):
             row["line_start"] = bisect_right(tree.newlines, block.start) + 1
             row["line_end"] = bisect_right(tree.newlines, block.end - 1) + 1
         else:
-            for m in _LINK.finditer(content, block.start, block.end):
-                assets.append(dict(id=f"{bid}:{m.start()}", kind="image" if m[1] else "link",
-                                   start=m.start(), end=m.end(), label=m.span(2), target=m.span(3)))
+            occupied = [m.span() for m in _DEFINITION.finditer(content, block.start, block.end)]
+            for pattern in (_LINK, _REFERENCE, _BARE_URL):
+                for m in pattern.finditer(content, block.start, block.end):
+                    if any(a <= m.start() < b for a, b in occupied):
+                        continue
+                    kind = "link"
+                    if pattern is _BARE_URL:
+                        label = target = (m.start(), m.start()+len(m[0].rstrip(".,;:!?)]）")))
+                    else:
+                        label = m.span(2)
+                        kind = "image" if m[1] else "link"
+                        if pattern is _REFERENCE:
+                            target = definitions.get((m[3] or m[2]).strip().casefold())
+                            if not target:
+                                continue
+                        else:
+                            a, b = m.span(3)
+                            dest = re.fullmatch(r'\s*<?([^\s<>]+)>?(?:\s+"[^"]*")?\s*', m[3])
+                            target = (a+dest.start(1), a+dest.end(1)) if dest else (a, b)
+                    assets.append(dict(id=f"{bid}:{m.start()}", kind=kind, start=m.start(), end=m.end(),
+                                       label=label, target=target))
+                    occupied.append(m.span())
         blocks.append(row)
-    return dict(id=identity, version_id=version["id"], blocks=blocks, assets=assets, original=original)
+    return dict(id=identity, version_id=version["id"], blocks=blocks,
+                assets=sorted(assets, key=lambda item: item["start"]), original=original)

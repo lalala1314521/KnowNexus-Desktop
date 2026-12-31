@@ -80,12 +80,25 @@ def project(facts, generated):
         if kind == "contrast":
             x, y = lo, hi
         key = _stable_relation_id(x, y, kind, first["claim"])
-        proofs = []
+        proofs, bindings = [], []
         for edge, a, _ in rows:
             mapped[edge["id"]] = key
             pair = [by_id[edge[k]]["fact_id"] for k in ("from", "to")]
             proofs.append(pair if a == x else pair[::-1])
+            endpoints = [by_id[edge[k]] for k in ("from", "to")]
+            if a != x:
+                endpoints.reverse()
+            binding = {"facts": proofs[-1], "claim": edge["claim"],
+                       "spans": [[[s["start"], s["end"]] for s in n["evidence"]] for n in endpoints]}
+            if edge.get("witness"):
+                w = edge["witness"]
+                binding["witness"] = [w["start"], w["end"]]
+                binding["context"] = [[s["start"], s["end"]] for s in edge["evidence"]
+                                      if s.get("context_only") and s not in (*endpoints[0]["evidence"],
+                                                                           *endpoints[1]["evidence"])]
+            bindings.append(binding)
         merged = {**first, "id": key, "from": x, "to": y, "fact_pairs": proofs,
+                  "fact_proofs": bindings,
                   "evidence": _evidence([e for e, _, _ in rows])}
         merged.pop("witness", None)
         merged["witnesses"] = [e["witness"] for e, _, _ in rows if e.get("witness")]
@@ -107,6 +120,22 @@ def bind_points(points, cards):
     """Record membership in the existing fact JSON. Appendix quotes have no card."""
     owners = {fid: card["id"] for card in cards for fid in card["fact_ids"]}
     return [dict(p, card_id=owners[p["id"]]) if p["id"] in owners else p for p in points]
+
+
+def relation_evidence(edge):
+    """Keep each fact pair and its evidence roles in the existing relation JSON."""
+    evidence = edge.get("evidence") or []
+    if not edge.get("fact_proofs"):
+        return evidence
+    by_position = {(s["start"], s["end"]): dict(s) for s in evidence}
+    for proof in edge["fact_proofs"]:
+        left, right = proof["spans"]
+        witness = [proof["witness"]] if "witness" in proof else []
+        for role, ranges in (("from", left), ("to", right), ("witness", witness), ("context", proof.get("context", []))):
+            for pair in ranges:
+                span = by_position[tuple(pair)]
+                span.setdefault("fact_refs", []).append(dict(facts=proof["facts"], role=role))
+    return list(by_position.values())
 
 
 def valid_projection(contract):
@@ -151,13 +180,30 @@ def valid_projection(contract):
         if not isinstance(pairs, list) or not pairs or edge["from"] == edge["to"]:
             return False
         backed = []
-        for pair in pairs:
+        proofs = edge.get("fact_proofs")
+        if not isinstance(proofs, list) or len(proofs) != len(pairs):
+            return False
+        extra, bound_witnesses = set(), set()
+        for pair, proof in zip(pairs, proofs):
             if not isinstance(pair, list) or len(pair) != 2:
+                return False
+            if not isinstance(proof, dict) or proof.get("facts") != pair:
                 return False
             for fid, side in zip(pair, ("from", "to")):
                 if not isinstance(fid, str) or fid not in seen or lookup[fid]["card_id"] != edge[side]:
                     return False
                 backed.append(lookup[fid])
+            if proof.get("spans") != [[[s["start"], s["end"]] for s in lookup[fid]["evidence"]] for fid in pair]:
+                return False
+            if "witness" in proof:
+                witness = proof["witness"]
+                context = proof.get("context")
+                if not isinstance(context, list) or not all(
+                        isinstance(r, list) and len(r) == 2 and all(type(n) is int for n in r)
+                        for r in [witness, *context]):
+                    return False
+                bound_witnesses.add(tuple(witness))
+                extra.update(tuple(r) for r in context)
         witnesses = edge.get("witnesses", [])
         if not isinstance(witnesses, list):
             return False
@@ -168,6 +214,12 @@ def valid_projection(contract):
                     or not all(labels.get(edge[k]) and labels[edge[k]] in w["quote"] for k in ("from", "to"))):
                 return False
             required.update(coordinates([w]))
-        if coordinates(edge["evidence"]) != required or any(not s.get("valid", True) for s in edge["evidence"]):
+        if bound_witnesses != {(w["start"], w["end"]) for w in witnesses}:
+            return False
+        contexts = {(s["start"], s["end"], s["quote"]) for s in edge["evidence"]
+                    if s.get("context_only") and (s["start"], s["end"]) in extra}
+        if {(a, b) for a, b, _ in contexts} != extra:
+            return False
+        if coordinates(edge["evidence"]) != required | contexts or any(not s.get("valid", True) for s in edge["evidence"]):
             return False
     return True

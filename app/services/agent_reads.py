@@ -60,7 +60,7 @@ class ReadWindow:
             yield self.library.read_key(name, {"note_id": nid, "length": args["length"]})
             if result["next_start"] is None:
                 yield (name, nid, 0)
-        elif name in ("read_source", "read_note") and result.get("next_start") is None:
+        elif name in ("read_source", "read_note") and args.get("view") != "assets" and result.get("next_start") is None:
             # A terminal read is identical for every limit covering its whole tail.
             yield (name, args.get("note_id") or args.get("source_version_id"), args["start"])
 
@@ -105,7 +105,7 @@ class ReadWindow:
         hit = self.results.get(key)
         if not hit and key[0] in ("read_note", "read_source"):
             args = json.loads(key[1])
-            if args.get("title"):
+            if args.get("title") or args.get("view") == "assets":
                 return False
             hit = self.results.get((key[0], args.get("note_id") or args.get("source_version_id"), args["start"]))
             if hit and args["length"] < hit[2]:

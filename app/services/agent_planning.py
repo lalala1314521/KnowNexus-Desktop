@@ -50,7 +50,7 @@ def effect_areas(effects):
             areas.append("笔记")
         if op in ("create_space", "add_member", "remove_member"):
             areas.append("专题")
-        if op in ("add_card", "patch_card"):
+        if op in ("add_card", "add_asset", "patch_card"):
             areas.append("白板")
         if op == "attach_source" or effect.get("kind") == "source":
             areas.append("资料库")

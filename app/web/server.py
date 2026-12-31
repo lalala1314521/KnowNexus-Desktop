@@ -162,6 +162,11 @@ def create_app() -> FastAPI:
         apply_web_storage_overrides_if_present()
         init_db()
         try:
+            from app.services.board_images import recover
+            recover()
+        except Exception:
+            logger.exception("启动时核对白板暂存图片失败，保留文件供下次核对")
+        try:
             from app.services.jobs import recover_interrupted_jobs
 
             recovered = recover_interrupted_jobs()

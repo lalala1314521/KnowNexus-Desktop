@@ -991,6 +991,13 @@ def update_graph_content_contract(graph_id: str, payload: GraphContentContractUp
     }
     changes = payload.model_dump(exclude_unset=True)
     contract.update({key: value for key, value in changes.items() if key != "review_status"})
+    for source in contract["sources"]:
+        if not isinstance(source, dict):
+            continue
+        if any(contract[k] != existing.get(k) for k in ("main_question", "key_points")):
+            source.pop("question_guide", None)
+        if contract["key_points"] != existing.get("key_points"):
+            source.pop("relation_conflicts", None)
     validated, issues = validate_knowledge_contract(contract, graph.get("raw_content") or "")
     hard_errors = [issue for issue in issues if issue.get("severity") == "error"]
     review_status = changes.get("review_status", contract["review_status"])

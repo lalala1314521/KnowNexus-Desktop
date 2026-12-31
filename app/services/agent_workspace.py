@@ -219,7 +219,7 @@ class Workspace(Library):
                 if space:
                     args = (space, kind, key)
                     self.members[args] = agent_history.membership(conn, *args)
-                if name == "read_source" and item["char_start"] == 0:
+                if name == "read_source" and item.get("char_start") == 0:
                     self._observe_spaces(conn, kind, key, item)
 
     @staticmethod
@@ -385,6 +385,7 @@ class Workspace(Library):
         end = args.start + 10
         limit = 8000 if args.titles and len(cards) == 1 else 480
         page = [{"card_id": c.get("id"), "title": str(c.get("title", ""))[:200],
+                 **({"kind": c["kind"]} if c.get("kind") in ("table", "image", "link") else {}),
                  "body": str(c.get("body", ""))[:limit],
                  **({"body_truncated": True} if len(str(c.get("body", ""))) > limit else {})}
                 for c in cards[args.start:end]]

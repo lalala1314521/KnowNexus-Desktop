@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 from app.config import config
@@ -19,6 +20,34 @@ logger = get_logger("services.llm")
 
 _llm_semaphore = threading.Semaphore(config.LLM_MAX_CONCURRENCY)
 _last_llm_error_local = threading.local()
+_generation_stop = ContextVar("generation_stop", default=None)
+
+
+@contextmanager
+def generation_requests():
+    """A terminal provider rejection stops this generation, never unrelated requests."""
+    token = _generation_stop.set({})
+    try:
+        yield
+    finally:
+        _generation_stop.reset(token)
+
+
+def generation_stop_reason():
+    return (_generation_stop.get() or {}).get("reason", "")
+
+
+def record_provider_rejection(exc):
+    import re
+    state = _generation_stop.get()
+    if state is None:
+        return
+    code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    reason = str(exc).casefold()
+    if code == 402 or re.search(r"\b(?:http|code)\s*[:=]?\s*402\b|insufficient[_ ](?:balance|quota)|余额不足", reason):
+        state["reason"] = "模型额度不足，请补充额度后重试。"
+    elif code in (401, 403) or re.search(r"\b(?:http|code)\s*[:=]?\s*(401|403)\b|invalid[_ ]api[_ ]key", reason):
+        state["reason"] = "模型鉴权失败，请检查密钥及访问权限后重试。"
 _GENERATION_CONTEXTS = frozenset({
     "structured", "graph_gen", "graph_generation", "contract_graph", "react_agent",
     "relation_claims", "relation_audit", "g02_frozen_eval", "knowledge_path",
@@ -309,6 +338,9 @@ def invoke_safe(llm, messages, *, context: str = ""):
     """在并发闸门内调用 LLM 并打日志。返回 AIMessage 对象。"""
     from app.services.jobs import current_job, ensure_job_active, report_job_progress
 
+    if reason := generation_stop_reason():
+        raise RuntimeError(reason)
+
     _ctx_labels = {
         "graph_gen": "正在生成知识脉络结构…",
         "structured": "正在提取概念与结构化要点…",
@@ -352,6 +384,7 @@ def invoke_safe(llm, messages, *, context: str = ""):
         except BaseException as exc:
             error = exc
             if isinstance(exc, Exception):
+                record_provider_rejection(exc)
                 record_last_llm_error(f"{type(exc).__name__}: {exc}")
             raise
         finally:
@@ -511,6 +544,8 @@ def invoke_structured(
 
     current = llm
     for _ in range(max(1, retries)):
+        if generation_stop_reason():
+            return None
         if current is None:
             current = get_llm()
         try:
@@ -522,6 +557,10 @@ def invoke_structured(
         except (JobCancelled, JobTimeout, BudgetExceeded):
             raise
         except Exception as exc:
+            record_provider_rejection(exc)
+            if reason := generation_stop_reason():
+                record_last_llm_error(reason)
+                return None
             record_last_llm_error(f"{type(exc).__name__}: {exc}")
             logger.warning("invoke_structured failed (attempt %d): %s", _, exc)
             continue

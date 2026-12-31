@@ -1371,6 +1371,7 @@ def _parse_docx(fp: Path) -> dict:
     doc = Document(str(fp))
     blocks: list[str] = []
     detected_title = ""
+    merged_tables = []
 
     for child in doc.element.body.iterchildren():
         if isinstance(child, CT_P):
@@ -1382,8 +1383,14 @@ def _parse_docx(fp: Path) -> dict:
             md_table = _docx_table_to_markdown(Table(child, doc), doc)
             if md_table:
                 blocks.append(md_table)
+                if child.xpath(".//w:vMerge | .//w:hMerge | .//w:gridSpan[@w:val!='1']"):
+                    merged_tables.append(_normalize_whitespace(md_table))
 
     content = _normalize_whitespace("\n\n".join(blocks))
+    # Positions are in the same normalized text. Repeated indistinguishable
+    # tables are all kept as source references, never guessed cell layouts.
+    uncertain = [[m.start(), m.end()] for table in set(merged_tables) if table
+                 for m in re.finditer(re.escape(table), content)]
     images = []
     shift = 0
 
@@ -1395,12 +1402,17 @@ def _parse_docx(fp: Path) -> dict:
         start = match.start() + shift
         images.append(dict(start=start, end=start + len(label), relationship_id=rid,
                            part_name=str(part.partname), mime=part.content_type))
-        shift += len(label) - len(match[0])
+        delta = len(label) - len(match[0])
+        for bounds in uncertain:
+            for i in range(2):
+                if bounds[i] > start:
+                    bounds[i] += delta
+        shift += delta
         return label
 
     content = re.sub(r"\0image:([\w.-]+)\0", replace_image, content)
     return {"title": detected_title or fp.stem, "content": content, "file_type": ".docx",
-            "layout": {"images": images}}
+            "layout": {"images": images, "merged_tables": sorted(uncertain)}}
 
 
 def _parse_ipynb(fp: Path) -> dict:

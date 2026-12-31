@@ -116,6 +116,15 @@ class Structure:
         self.breaks = [b.end for b in self.blocks if b.kind != "heading"]
         self.newlines = [m.end() for m in re.finditer("\n", text)]
 
+    def context_only(self, start, end):
+        """A title or a table header identifies evidence but cannot stand in for it."""
+        i = bisect_right(self.ends, start)
+        if i >= len(self.blocks):
+            return False
+        block = self.blocks[i]
+        return (block.kind == "heading" and end <= block.end) or (
+            block.kind == "table" and any(a == block.start and a <= start < end <= b for a, b in block.related))
+
     def context(self, start, end):
         refs = set()
         section = bisect_right(self.starts, start)-1

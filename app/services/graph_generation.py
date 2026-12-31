@@ -31,6 +31,8 @@ from app.services import evidence_context, evidence_selection, generation_cache,
 from app.services.chunking import chunk_content, classify_content
 from app.services.llm import (
     clear_last_llm_error,
+    generation_requests,
+    generation_stop_reason,
     estimate_tokens,
     get_fast_llm,
     get_last_llm_error,
@@ -721,6 +723,8 @@ def _generation_pipeline_fingerprint() -> str | None:
             card_relations.generate,
             question_grounding.overview_sections,
             question_grounding.verify_overview,
+            question_grounding.reading_guide,
+            structure_windows.Structure.context_only,
             question_grounding.outline_topics,
             relation_service._comparison_tables,
             relation_service._claim_prompt,
@@ -1056,6 +1060,7 @@ def _directives(learning_goal, generation_depth, supplementary_info):
     return "；".join(directives)
 
 
+@generation_requests()
 def _generate_graph_fields_impl(
     content: str,
     output_format: str = "both",
@@ -1165,6 +1170,8 @@ def _generate_graph_fields_impl(
             "chapter_payloads": [],
         })
     if result.get("error"):
+        if reason := generation_stop_reason():
+            result["error"] = reason
         return result
     report = result["long_text_report"]
     recovery = report.get("extraction_recovery") or {}
@@ -1182,8 +1189,16 @@ def _generate_graph_fields_impl(
         report_job_progress("正在抽取并核验原文关系证据…", progress=76, trace_text="开始抽取原文关系证据")
         _generate_source_bound_relation_candidates(result, content, fast_current)
         relation_info = result["knowledge_contract"].get("relation_generation") or {}
+        if reason := generation_stop_reason():
+            relation_info.update(status="partial", reason=reason)
+            result["knowledge_contract"]["relation_generation"] = relation_info
+            result["knowledge_contract"].setdefault("quality_issues", []).append(
+                dict(code="provider_rejected", path="relations", message=reason, severity="warning"))
+            result.setdefault("long_text_report", {})["relation_status"] = "partial"
         if relation_info.get("status") in {"partial", "failed", "skipped_budget"}:
             message = f"关系核验未完成，已保留 {relation_info.get('candidate_count', 0)} 条待审核关系"
+            if relation_info.get("reason"):
+                message += "。" + relation_info["reason"]
             report_job_progress(trace_text="部分关系未能完整提取", trace_detail=message)
             job = current_job()
             if job is not None:
@@ -1496,6 +1511,16 @@ def save_generated_graph(
         if not valid_projection(validated_contract):
             return {"current_graph_id": "", "long_text_chapter_graph_ids": [],
                     "error": "正文事实与概念卡片的引用不一致，未保存脉络"}
+    # The DB stores sources and relation evidence, not the whole generation
+    # envelope. Keep provenance beside the version and the spans it belongs to.
+    guide = validated_contract.get("question_guide")
+    if isinstance(guide, dict) and (guide.get("answers") or guide.get("followups")):
+        validated_contract["sources"][0]["question_guide"] = guide
+    conflicts = [dict(facts=r["facts"], proposed=r.get("proposed"), reviewed=r.get("reviewed"))
+                 for r in (validated_contract.get("relation_generation") or {}).get("claim_audit", [])
+                 if r.get("facts") and (r.get("endpoint_check") == "contradicted" or r.get("stage") == "direction_conflict")]
+    if conflicts:
+        validated_contract["sources"][0]["relation_conflicts"] = conflicts
     duplicate_node_ids = set()
     seen_node_ids = set()
     for node in raw_payloads:
@@ -1607,6 +1632,9 @@ def save_generated_graph(
                 continue
             if any(not item.get("valid") for item in evidence):
                 continue
+            if projected:
+                from app.services.fact_cards import relation_evidence
+                evidence = relation_evidence(relation)
             stored_relations.append({
                 "from_node_id": source_node,
                 "to_node_id": target_node,

@@ -62,9 +62,11 @@ def check_graph(conn, key, source, version):
         raise ActionConflict("白板已不可用或更换版本。")
 
 
-def card_by_id(cards, key):
+def card_by_id(cards, key, *, text_only=True):
     match = [c for c in cards if c.get("id") == key]
-    if len(match) != 1 or match[0].get("kind", "note") != "note":
+    if len(match) != 1:
+        raise ActionConflict("找不到唯一的卡片。")
+    if text_only and match[0].get("kind", "note") != "note":
         raise ActionConflict("找不到唯一的文字卡片。")
     return match[0]
 
@@ -115,7 +117,7 @@ def _undo_card(conn, effect):
     check_graph(conn, key, effect["source_id"], effect["source_version_id"])
     payload, version = legacy.read_board(conn, key)
     cards = board_notes(payload)
-    card = card_by_id(cards, effect["card_id"])
+    card = card_by_id(cards, effect["card_id"], text_only=effect["op"] != "add_card")
     if effect["op"] == "add_card":
         if legacy.board_part_hash(card) != effect["after"]:
             raise ActionConflict(CONFLICT)
