@@ -187,7 +187,23 @@ export type SourceIndexStatus = {
   semantic_error?: string | null;
 };
 
+export type PdfLayoutBox = [number, number, number, number];
+export type PdfLayoutLine = {
+  start: number;
+  end: number;
+  text: string;
+  rect: PdfLayoutBox;
+  glyphs?: (PdfLayoutBox | null)[];
+};
+
 export type SourceStructure = {
+  layout?: {
+    version_id: string;
+    original: {
+      status: string;
+      pages?: { page: number; lines: PdfLayoutLine[] }[];
+    };
+  };
   id: string;
   chapters: {
     title: string;

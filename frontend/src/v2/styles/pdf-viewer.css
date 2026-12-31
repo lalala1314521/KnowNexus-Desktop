@@ -33,14 +33,37 @@
   }
 
   .v2-pdf-text-layer {
+    color-scheme: only light;
     position: absolute;
+    text-align: initial;
     inset: 0;
-    overflow: hidden;
+    overflow: clip;
+    opacity: 1;
     line-height: 1;
+    letter-spacing: normal;
+    word-spacing: normal;
+    -webkit-text-size-adjust: none;
     text-size-adjust: none;
     forced-color-adjust: none;
     transform-origin: 0 0;
+    caret-color: CanvasText;
     z-index: 2;
+    --min-font-size: 1;
+    --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+    --min-font-size-inv: calc(1 / var(--min-font-size));
+  }
+
+  /* Match pdfjs-dist@6.5.438 setLayerDimensions() rotation transforms */
+  .v2-pdf-text-layer[data-main-rotation="90"] {
+    transform: rotate(90deg) translateY(-100%);
+  }
+
+  .v2-pdf-text-layer[data-main-rotation="180"] {
+    transform: rotate(180deg) translate(-100%, -100%);
+  }
+
+  .v2-pdf-text-layer[data-main-rotation="270"] {
+    transform: rotate(270deg) translateX(-100%);
   }
 
   .v2-pdf-text-layer span,
@@ -50,10 +73,63 @@
     white-space: pre;
     cursor: text;
     transform-origin: 0% 0%;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  /* Match pdfjs-dist@6.5.438 TextLayer CSS custom-property font sizing & horizontal scaling */
+  .v2-pdf-text-layer > :not(.markedContent):not(.endOfContent),
+  .v2-pdf-text-layer .markedContent span:not(.markedContent) {
+    z-index: 1;
+    --font-height: 0;
+    font-size: calc(var(--text-scale-factor) * var(--font-height));
+    --scale-x: 1;
+    --rotate: 0deg;
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+  }
+
+  .v2-pdf-text-layer .markedContent {
+    display: contents;
+  }
+
+  .v2-pdf-text-layer span[role="img"] {
+    -webkit-user-select: none;
+    user-select: none;
+    cursor: default;
+  }
+
+  /* Visual hint while dragging prose across spanning diagrams (backed by JS post-selection filter) */
+  .v2-pdf-text-layer[data-prose-selecting="true"] span[data-pdf-kind="figure"] {
+    -webkit-user-select: none;
+    user-select: none;
+    pointer-events: none;
+  }
+
+  .v2-pdf-text-layer .endOfContent {
+    display: block;
+    position: absolute;
+    inset: 100% 0 0;
+    z-index: 0;
+    cursor: default;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .v2-pdf-text-layer.is-selecting .endOfContent {
+    top: 0;
   }
 
   .v2-pdf-text-layer ::selection {
     background: color-mix(in srgb, var(--accent) 28%, transparent);
+    color: transparent;
+  }
+
+  /* Chromium paints the entire DOM range after pointerup, including labels
+     omitted from the corrected quote. Keep the visual and copied ranges aligned. */
+  .v2-pdf-stage[data-skip-figure] .v2-pdf-text-layer span[data-pdf-kind="figure"]::selection,
+  .v2-pdf-stage[data-skip-caption] .v2-pdf-text-layer span[data-pdf-kind="caption"]::selection,
+  .v2-pdf-text-layer br::selection {
+    background: transparent;
   }
 
   .v2-pdf-highlights-layer {
@@ -93,6 +169,8 @@
 
   .v2-pdf-page-badge {
     position: absolute;
+    -webkit-user-select: none;
+    user-select: none;
     bottom: 6px;
     right: 8px;
     z-index: 5;

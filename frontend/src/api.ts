@@ -668,7 +668,11 @@ export const api = {
     `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/chunks?limit=${Math.max(1, Math.min(limit, 500))}${afterId ? `&after_id=${encodeURIComponent(afterId)}` : ""}`,
     { signal },
   ),
-  sourceContent: (sourceId: string, versionId: string, signal?: AbortSignal) => request<{ source: SourceSummary; version: SourceDetail["versions"][number] }>(`/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/content`, { signal }),
+  sourceContent: (sourceId: string, versionId: string, signal?: AbortSignal, includeLayout = false) =>
+    request<{ source: SourceSummary; version: SourceDetail["versions"][number] }>(
+      `/sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/content${includeLayout ? "?include_layout=true" : ""}`,
+      { signal },
+    ),
   updateSource: (sourceId: string, payload: { title: string }) =>
     request<{ id: string; title: string; updated_at: string }>(
       `/sources/${encodeURIComponent(sourceId)}`,

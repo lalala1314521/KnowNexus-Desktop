@@ -3468,6 +3468,7 @@ export function DocumentPane({
               jumpToPageSignal={pageSignal}
               onScrolledChange={setHeaderScrolled}
               onSwitchToMarkdown={() => setPdfMode(false)}
+              onAskSelection={onAskSelection}
               onSendExcerptToBoard={onSendExcerptToBoard}
             />
           </Suspense>

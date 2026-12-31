@@ -4,12 +4,15 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
   AlertCircle,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   FileText,
   Highlighter,
@@ -20,6 +23,7 @@ import {
   MoveHorizontal,
   Plus,
   RotateCw,
+  Sparkles,
   SquareDashedMousePointer,
   Trash2,
   X,
@@ -49,13 +53,30 @@ import { registerPendingFlush } from "../../lib/flushRegistry";
 import { errorMessage } from "../../lib/format";
 import { scrollIntoViewSafe } from "../../lib/motion";
 import {
-  clientRectsToCanonicalNormRects,
+  effectivePageRotation,
   normalizeRotation,
+  pdfRunEdge,
+  resolvePdfFocus,
   rotateNormRectForDisplay,
   unrotateNormRectFromDisplay,
+  type PdfFocusSegment,
   type PdfNormRect,
   type PdfRotation,
 } from "../../lib/pdfAnnotationUtils";
+import {
+  extractBoxSelectionInfo,
+  extractPdfGraphicBoxesFromOperatorList,
+  layoutPdfTextItems,
+  resolveCorrectedPdfSelection,
+  resolveNearestItemInCanonicalSpace,
+  type CorrectedPdfSelection,
+  type PdfBoxSelectionResult,
+  type PdfGraphicBox,
+  type PdfLaidOutItem,
+  type PdfPageSelectionSegment,
+  type PdfRawTextContent,
+  type PdfSelectionEndpoint,
+} from "../../lib/pdfTextLayout";
 import { deleteAnnotationWithUndo } from "../../lib/trashActions";
 import {
   HIGHLIGHT_COLORS,
@@ -69,6 +90,7 @@ import "../../styles/pdf-viewer.css";
 
 type PdfjsModule = typeof import("pdfjs-dist");
 type PdfTextLayerCtor = PdfjsModule["TextLayer"];
+type PdfjsOpsMap = PdfjsModule["OPS"];
 
 let pdfjsModulePromise: Promise<PdfjsModule> | null = null;
 
@@ -174,25 +196,44 @@ const HIGHLIGHT_STROKE: Record<HighlightColor, string> = {
 };
 
 type PendingDraftAnnotation = {
-  page: number;
+  mode: "text" | "box";
+  pages: PdfPageSelectionSegment[];
   quote: string;
-  rects: PdfNormRect[];
   note: string;
   color: HighlightColor;
+  anchor?: PdfSelectionEndpoint;
+  focus?: PdfSelectionEndpoint;
+  includesFigureLabels?: boolean;
+  excludedFigureItems?: number;
+  excludedCaptionItems?: number;
+  boxKind?: PdfBoxSelectionResult["kind"];
+  boxCaption?: string;
 };
 
 type PdfPageCardProps = {
   pdfDoc: PDFDocumentProxy;
   textLayerCtor: PdfTextLayerCtor | null;
+  pdfOps: PdfjsOpsMap | null;
   pageNumber: number;
   scale: number;
   rotation: PdfRotation;
   shouldRender: boolean;
   toolMode: "text" | "box";
+  isSelectingText: boolean;
+  proseSelecting: boolean;
   annotations: DocumentAnnotation[];
   activeAnnotationId: string | null;
   onTextLayerStats: (pageNumber: number, hasText: boolean) => void;
-  onCreateDraft: (draft: { page: number; quote: string; rects: PdfNormRect[] }) => void;
+  onPageLayout: (
+    pageNumber: number,
+    items: PdfLaidOutItem[],
+    inherentRotate: PdfRotation,
+  ) => void;
+  onCreateBoxDraft: (draft: {
+    page: number;
+    rect: PdfNormRect;
+    boxInfo: PdfBoxSelectionResult;
+  }) => void;
   onSelectAnnotation: (ann: DocumentAnnotation) => void;
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
 };
@@ -200,15 +241,19 @@ type PdfPageCardProps = {
 function PdfPageCard({
   pdfDoc,
   textLayerCtor,
+  pdfOps,
   pageNumber,
   scale,
   rotation,
   shouldRender,
   toolMode,
+  isSelectingText,
+  proseSelecting,
   annotations,
   activeAnnotationId,
   onTextLayerStats,
-  onCreateDraft,
+  onPageLayout,
+  onCreateBoxDraft,
   onSelectAnnotation,
   registerPageEl,
 }: PdfPageCardProps) {
@@ -216,10 +261,13 @@ function PdfPageCard({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const baseDimsRef = useRef<{ width: number; height: number }>({ width: 595, height: 842 });
-  const isRotatedQuarter = rotation === 90 || rotation === 270;
+  const laidOutItemsRef = useRef<PdfLaidOutItem[]>([]);
+  const [inherentRotate, setInherentRotate] = useState<PdfRotation>(0);
+  const effectiveRotation = effectivePageRotation(inherentRotate, rotation);
+  const isRotatedQuarter = effectiveRotation === 90 || effectiveRotation === 270;
   const [size, setSize] = useState<{ width: number; height: number }>(() => ({
-    width: (isRotatedQuarter ? 842 : 595) * scale,
-    height: (isRotatedQuarter ? 595 : 842) * scale,
+    width: Math.max(1, Math.floor((isRotatedQuarter ? 842 : 595) * scale)),
+    height: Math.max(1, Math.floor((isRotatedQuarter ? 595 : 842) * scale)),
   }));
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
@@ -228,8 +276,8 @@ function PdfPageCard({
   useEffect(() => {
     if (shouldRender) return;
     const base = baseDimsRef.current;
-    const w = (isRotatedQuarter ? base.height : base.width) * scale;
-    const h = (isRotatedQuarter ? base.width : base.height) * scale;
+    const w = Math.max(1, Math.floor((isRotatedQuarter ? base.height : base.width) * scale));
+    const h = Math.max(1, Math.floor((isRotatedQuarter ? base.width : base.height) * scale));
     setSize((cur) =>
       Math.abs(cur.width - w) < 0.5 && Math.abs(cur.height - h) < 0.5 ? cur : { width: w, height: h },
     );
@@ -253,12 +301,16 @@ function PdfPageCard({
       .getPage(pageNumber)
       .then(async (page) => {
         if (cancelled) return;
+        const pageRotate = normalizeRotation(page.rotate ?? 0);
+        setInherentRotate((prev) => (prev === pageRotate ? prev : pageRotate));
+        const effectiveRot = effectivePageRotation(pageRotate, rotation);
+
         const baseVp = page.getViewport({ scale: 1, rotation: 0 });
         baseDimsRef.current = { width: baseVp.width, height: baseVp.height };
 
-        const viewport = page.getViewport({ scale, rotation });
-        const exactWidth = Math.max(1, viewport.width);
-        const exactHeight = Math.max(1, viewport.height);
+        const viewport = page.getViewport({ scale, rotation: effectiveRot });
+        const exactWidth = Math.max(1, Math.floor(viewport.width));
+        const exactHeight = Math.max(1, Math.floor(viewport.height));
         setSize({ width: exactWidth, height: exactHeight });
 
         const canvas = canvasRef.current;
@@ -290,8 +342,7 @@ function PdfPageCard({
         const textContainer = textLayerRef.current;
         if (textContainer) {
           textContainer.replaceChildren();
-          textContainer.style.width = `${exactWidth}px`;
-          textContainer.style.height = `${exactHeight}px`;
+          textContainer.removeAttribute("data-main-rotation");
           textContainer.style.transformOrigin = "0 0";
           const exactScaleStr = String(viewport.scale);
           textContainer.style.setProperty("--scale-factor", exactScaleStr);
@@ -299,20 +350,62 @@ function PdfPageCard({
           textContainer.style.setProperty("--user-unit", "1");
           textContainer.style.setProperty("--scale-round-x", "1px");
           textContainer.style.setProperty("--scale-round-y", "1px");
+
+          const [vbX0 = 0, vbY0 = 0, vbX1 = baseVp.width, vbY1 = baseVp.height] = viewport.viewBox;
+          const rawDims = {
+            pageX: vbX0,
+            pageY: vbY0,
+            pageWidth: Math.max(1, vbX1 - vbX0),
+            pageHeight: Math.max(1, vbY1 - vbY0),
+          };
+
           const textContent = await page.getTextContent();
           if (cancelled) return;
-          const totalChars = textContent.items.reduce((acc, item) => {
-            const str = "str" in item && typeof item.str === "string" ? item.str.trim() : "";
-            return acc + str.length;
-          }, 0);
-          onTextLayerStats(pageNumber, totalChars > 0);
-          if (totalChars > 0 && textLayerCtor) {
+
+          let graphicBoxes: PdfGraphicBox[] = [];
+          if (pdfOps) {
+            try {
+              const opList = await page.getOperatorList();
+              if (!cancelled) {
+                graphicBoxes = extractPdfGraphicBoxesFromOperatorList(opList, pdfOps, rawDims);
+              }
+            } catch {
+              graphicBoxes = [];
+            }
+          }
+          if (cancelled) return;
+
+          const layout = layoutPdfTextItems(
+            textContent as unknown as PdfRawTextContent,
+            rawDims,
+            graphicBoxes,
+          );
+          laidOutItemsRef.current = layout.items;
+          onPageLayout(pageNumber, layout.items, pageRotate);
+          onTextLayerStats(pageNumber, layout.items.length > 0);
+
+          if (layout.items.length > 0 && textLayerCtor) {
             textLayerInstance = new textLayerCtor({
-              textContentSource: textContent,
+              textContentSource:
+                layout.textContent as unknown as ConstructorParameters<PdfTextLayerCtor>[0]["textContentSource"],
               container: textContainer,
               viewport,
             });
             await textLayerInstance.render();
+            if (cancelled) return;
+
+            const divs = textLayerInstance.textDivs;
+            for (let i = 0; i < divs.length && i < layout.items.length; i += 1) {
+              const span = divs[i];
+              const meta = layout.items[i];
+              span.dataset.pdfPage = String(pageNumber);
+              span.dataset.pdfItemIdx = String(meta.readingIndex);
+              span.dataset.pdfRegion = String(meta.regionId);
+              span.dataset.pdfKind = meta.blockKind;
+            }
+            const endOfContent = document.createElement("div");
+            endOfContent.className = "endOfContent";
+            textContainer.append(endOfContent);
           }
         }
       })
@@ -325,31 +418,17 @@ function PdfPageCard({
       renderTask?.cancel();
       textLayerInstance?.cancel();
     };
-  }, [pdfDoc, textLayerCtor, pageNumber, scale, rotation, shouldRender, onTextLayerStats]);
-
-  const handleTextMouseUp = () => {
-    if (toolMode !== "text") return;
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
-    const text = sel.toString().trim();
-    if (!text) return;
-    const container = textLayerRef.current;
-    const shell = shellRef.current;
-    if (!container || !shell) return;
-    const range = sel.getRangeAt(0);
-    if (!container.contains(range.commonAncestorContainer)) return;
-
-    const pageBox = shell.getBoundingClientRect();
-    const rawRects = Array.from(range.getClientRects()).map((r) => ({
-      left: r.left,
-      top: r.top,
-      width: r.width,
-      height: r.height,
-    }));
-    const normRects = clientRectsToCanonicalNormRects(rawRects, pageBox, rotation);
-    if (normRects.length === 0) return;
-    onCreateDraft({ page: pageNumber, quote: text, rects: normRects });
-  };
+  }, [
+    pdfDoc,
+    textLayerCtor,
+    pdfOps,
+    pageNumber,
+    scale,
+    rotation,
+    shouldRender,
+    onTextLayerStats,
+    onPageLayout,
+  ]);
 
   const handleBoxPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (toolMode !== "box" || e.button !== 0) return;
@@ -393,11 +472,12 @@ function PdfPageCard({
       w: w / size.width,
       h: h / size.height,
     };
-    const canonical = unrotateNormRectFromDisplay(displayNorm, rotation);
-    onCreateDraft({
+    const canonical = unrotateNormRectFromDisplay(displayNorm, effectiveRotation);
+    const boxInfo = extractBoxSelectionInfo(laidOutItemsRef.current, canonical);
+    onCreateBoxDraft({
       page: pageNumber,
-      quote: "",
-      rects: [canonical],
+      rect: canonical,
+      boxInfo,
     });
   };
 
@@ -415,18 +495,22 @@ function PdfPageCard({
     <div
       ref={setRefs}
       data-pdf-page={pageNumber}
+      data-pdf-effective-rotation={effectiveRotation}
       className="v2-pdf-page-shell"
       style={{ width: size.width, height: size.height }}
-      onMouseUp={handleTextMouseUp}
     >
       {shouldRender ? (
         <>
           <canvas ref={canvasRef} className="v2-pdf-canvas" />
-          <div ref={textLayerRef} className="v2-pdf-text-layer" />
+          <div
+            ref={textLayerRef}
+            data-prose-selecting={proseSelecting ? "true" : undefined}
+            className={cn("v2-pdf-text-layer", isSelectingText && "is-selecting")}
+          />
           <div className="v2-pdf-highlights-layer">
             {annotations.map((ann) =>
               (ann.rects ?? []).map((rect, idx) => {
-                const display = rotateNormRectForDisplay(rect, rotation);
+                const display = rotateNormRectForDisplay(rect, effectiveRotation);
                 return (
                   <button
                     key={`${ann.id}-${idx}`}
@@ -473,10 +557,54 @@ function PdfPageCard({
   );
 }
 
+function edgeCaret(target: Element | null, x: number, y: number) {
+  const span = target?.closest<HTMLElement>("span[data-pdf-item-idx]");
+  const node = span?.firstChild;
+  if (!span || !(node instanceof Text) || span.dir === "rtl") return null;
+  const page = span.closest<HTMLElement>("[data-pdf-effective-rotation]");
+  const rotation = normalizeRotation(Number(page?.dataset.pdfEffectiveRotation));
+  const edge = pdfRunEdge(span.getBoundingClientRect(), { x, y }, rotation);
+  return edge ? { node, offset: edge === "end" ? node.length : 0 } : null;
+}
+
+function resolveSpanEndpointFromNode(
+  node: Node | null,
+  offset: number,
+  stageEl: HTMLElement | null,
+): PdfSelectionEndpoint | null {
+  if (!node || !stageEl || !stageEl.contains(node)) return null;
+  const el = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+  const span = el?.closest<HTMLElement>("span[data-pdf-item-idx][data-pdf-page]") ?? null;
+  if (!span || !stageEl.contains(span)) return null;
+  const pageNumber = Number(span.dataset.pdfPage);
+  const readingIndex = Number(span.dataset.pdfItemIdx);
+  if (!Number.isInteger(pageNumber) || !Number.isInteger(readingIndex)) return null;
+
+  const fullText = span.textContent ?? "";
+  let charOffset = 0;
+  if (node === span) {
+    charOffset = offset <= 0 ? 0 : fullText.length;
+  } else {
+    try {
+      const r = document.createRange();
+      r.selectNodeContents(span);
+      r.setEnd(node, Math.max(0, offset));
+      charOffset = r.toString().length;
+    } catch {
+      charOffset = Math.max(0, Math.min(fullText.length, offset));
+    }
+  }
+  return {
+    pageNumber,
+    readingIndex,
+    charOffset: Math.max(0, Math.min(fullText.length, charOffset)),
+  };
+}
+
 /**
- * Lazy-loaded PDF.js original viewer with virtualized pagination, TextLayer selection,
- * scanned-PDF marquee box annotations, normalized highlight overlays, and automatic
- * iframe fallback for encrypted or unsupported PDFs.
+ * Lazy-loaded PDF.js original viewer with virtualized pagination, XY-Cut reading-order
+ * TextLayer selection, cross-page & reverse-drag correction, scanned-PDF marquee box
+ * annotations, canonical unrotated highlight overlays, and automatic iframe fallback.
  */
 export function PdfOriginalViewer({
   sourceId,
@@ -486,6 +614,7 @@ export function PdfOriginalViewer({
   jumpToPageSignal,
   onScrolledChange,
   onSwitchToMarkdown,
+  onAskSelection,
   onSendExcerptToBoard,
 }: {
   sourceId: string;
@@ -495,6 +624,7 @@ export function PdfOriginalViewer({
   jumpToPageSignal?: { page: number; nonce: number } | null;
   onScrolledChange?: (scrolled: boolean) => void;
   onSwitchToMarkdown: () => void;
+  onAskSelection?: (selectedText: string, versionId?: string, start?: number | null) => void;
   onSendExcerptToBoard?: (anchor: {
     sourceId: string;
     versionId?: string;
@@ -513,9 +643,16 @@ export function PdfOriginalViewer({
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [textLayerCtor, setTextLayerCtor] = useState<PdfTextLayerCtor | null>(null);
+  const [pdfOps, setPdfOps] = useState<PdfjsOpsMap | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [visibleRange, setVisibleRange] = useState<{ min: number; max: number }>({ min: 1, max: 3 });
+  const [selectionPinnedRange, setSelectionPinnedRange] = useState<{
+    min: number;
+    max: number;
+  } | null>(null);
+  const [isSelectingText, setIsSelectingText] = useState(false);
+  const [proseSelecting, setProseSelecting] = useState(false);
   const [scale, setScale] = useState<number>(PDF_DEFAULT_SCALE);
   const [rotation, setRotation] = useState<PdfRotation>(0);
   const [toolMode, setToolMode] = useState<"text" | "box">("text");
@@ -536,7 +673,12 @@ export function PdfOriginalViewer({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const stageScrolledRef = useRef(false);
   const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const pageLayoutsRef = useRef<Map<number, PdfLaidOutItem[]>>(new Map());
+  const pageRotatesRef = useRef<Map<number, PdfRotation>>(new Map());
   const visiblePagesRef = useRef<Set<number>>(new Set([1]));
+  const isDraggingTextRef = useRef(false);
+  const dragAnchorRef = useRef<PdfSelectionEndpoint | null>(null);
+  const dragEdgeRef = useRef<ReturnType<typeof edgeCaret>>(null);
   const docKey = pdfPageStorageKey(sourceId, versionId);
   const restoredPageKeyRef = useRef("");
   const restoringPageRef = useRef(false);
@@ -728,6 +870,50 @@ export function PdfOriginalViewer({
     [docAnnotations, selectedAnnId],
   );
 
+  const focusRequest = useRef<AbortController | null>(null);
+  const [locating, setLocating] = useState(false);
+  useEffect(() => {
+    setLocating(false);
+    return () => {
+      focusRequest.current?.abort();
+      focusRequest.current = null;
+    };
+  }, [sourceId, versionId, draft, selectedAnnId]);
+
+  const askPdfSelection = async (segments: readonly PdfFocusSegment[]) => {
+    if (!onAskSelection || focusRequest.current) return;
+    const controller = new AbortController();
+    focusRequest.current = controller;
+    setLocating(true);
+    try {
+      const { version } = await api.sourceContent(sourceId, versionId, controller.signal, true);
+      if (controller.signal.aborted) return;
+      if (version.id !== versionId || version.source_id !== sourceId ||
+          version.structure?.layout?.original.status !== "matched") {
+        pushToast({ kind: "error", title: "无法核对当前 PDF 版本，请在排版视图中选取原文" });
+        return;
+      }
+      const focus = resolvePdfFocus(version, segments);
+      if (!focus) {
+        pushToast({ kind: "error", title: "无法唯一定位连续原文，请分段选取或补选前后文" });
+        return;
+      }
+      onAskSelection(focus.quote, versionId, focus.start);
+      setDraft(null);
+      setSelectedAnnId(null);
+      window.getSelection()?.removeAllRanges();
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        pushToast({ kind: "error", title: "核对 PDF 原文失败", description: errorMessage(err) });
+      }
+    } finally {
+      if (focusRequest.current === controller) {
+        focusRequest.current = null;
+        setLocating(false);
+      }
+    }
+  };
+
   const isLikelyScanned = useMemo(() => {
     const entries = Object.values(textLayerStats);
     return entries.length > 0 && entries.every((hasText) => !hasText);
@@ -739,6 +925,10 @@ export function PdfOriginalViewer({
     let loadingTask: PDFDocumentLoadingTask | null = null;
 
     flushSavedPdfPage();
+    pageLayoutsRef.current.clear();
+    pageRotatesRef.current.clear();
+    isDraggingTextRef.current = false;
+    dragAnchorRef.current = null;
     restoredPageKeyRef.current = "";
     restoringPageRef.current = false;
     setLoading(true);
@@ -747,9 +937,13 @@ export function PdfOriginalViewer({
     setForceIframe(false);
     setBlobUrl(null);
     setPdfDoc(null);
+    setPdfOps(null);
     setNumPages(0);
     setCurrentPage(1);
     setVisibleRange({ min: 1, max: 3 });
+    setSelectionPinnedRange(null);
+    setIsSelectingText(false);
+    setProseSelecting(false);
     setTextLayerStats({});
     setDraft(null);
     setSelectedAnnId(null);
@@ -784,6 +978,7 @@ export function PdfOriginalViewer({
           const initialPage =
             savedPage && savedPage >= 1 && savedPage <= loadedDoc.numPages ? savedPage : 1;
           setTextLayerCtor(() => pdfjs.TextLayer);
+          setPdfOps(() => pdfjs.OPS);
           setPdfDoc(loadedDoc);
           setNumPages(loadedDoc.numPages);
           setCurrentPage(initialPage);
@@ -836,10 +1031,16 @@ export function PdfOriginalViewer({
           const minVis = pages[0];
           const maxVis = pages[pages.length - 1];
           syncReadingPage();
-          setVisibleRange({
-            min: Math.max(1, minVis - 1),
-            max: Math.min(numPages, maxVis + 1),
-          });
+          const nextMin = Math.max(1, minVis - 1);
+          const nextMax = Math.min(numPages, maxVis + 1);
+          setVisibleRange({ min: nextMin, max: nextMax });
+          if (isDraggingTextRef.current) {
+            setSelectionPinnedRange((prev) =>
+              prev
+                ? { min: Math.min(prev.min, nextMin), max: Math.max(prev.max, nextMax) }
+                : { min: nextMin, max: nextMax },
+            );
+          }
         }
       },
       { root, rootMargin: "200px 0px", threshold: 0.05 },
@@ -918,9 +1119,249 @@ export function PdfOriginalViewer({
     else pageElsRef.current.delete(pageNumber);
   }, []);
 
+  const handlePageLayout = useCallback(
+    (pageNumber: number, items: PdfLaidOutItem[], inherentRotate: PdfRotation) => {
+      pageLayoutsRef.current.set(pageNumber, items);
+      pageRotatesRef.current.set(pageNumber, inherentRotate);
+    },
+    [],
+  );
+
   const handleTextLayerStats = useCallback((pageNumber: number, hasText: boolean) => {
     setTextLayerStats((prev) => (prev[pageNumber] === hasText ? prev : { ...prev, [pageNumber]: hasText }));
   }, []);
+
+  // Safely cancel any active drag / pinned pages when zoom, rotation, or tool mode changes.
+  useEffect(() => {
+    isDraggingTextRef.current = false;
+    dragAnchorRef.current = null;
+    setIsSelectingText(false);
+    setProseSelecting(false);
+    setSelectionPinnedRange(null);
+  }, [scale, rotation, toolMode, sourceId, versionId]);
+
+  const resolvePointerFallbackEndpoint = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      anchor?: PdfSelectionEndpoint | null,
+    ): PdfSelectionEndpoint | null => {
+      let targetPage = 0;
+      let bestDist = Infinity;
+      let targetBox: DOMRect | null = null;
+      for (const [page, el] of pageElsRef.current.entries()) {
+        const box = el.getBoundingClientRect();
+        if (box.width <= 0 || box.height <= 0) continue;
+        const dy = clientY < box.top ? box.top - clientY : clientY > box.bottom ? clientY - box.bottom : 0;
+        if (dy < bestDist) {
+          bestDist = dy;
+          targetPage = page;
+          targetBox = box;
+        }
+      }
+      if (!targetPage || !targetBox) return null;
+      const items = pageLayoutsRef.current.get(targetPage);
+      if (!items?.length) return null;
+      const displayX = Math.max(0, Math.min(1, (clientX - targetBox.left) / targetBox.width));
+      const displayY = Math.max(0, Math.min(1, (clientY - targetBox.top) / targetBox.height));
+      const effectiveRot = effectivePageRotation(pageRotatesRef.current.get(targetPage), rotation);
+      const canonical = unrotateNormRectFromDisplay(
+        { x: displayX, y: displayY, w: 0, h: 0 },
+        effectiveRot,
+      );
+      const anchorItem =
+        anchor && anchor.pageNumber === targetPage
+          ? pageLayoutsRef.current.get(anchor.pageNumber)?.[anchor.readingIndex] ?? null
+          : null;
+      const resolved = resolveNearestItemInCanonicalSpace(
+        items,
+        { x: canonical.x, y: canonical.y },
+        anchorItem,
+      );
+      if (!resolved) return null;
+      return {
+        pageNumber: targetPage,
+        readingIndex: resolved.readingIndex,
+        charOffset: resolved.charOffset,
+      };
+    },
+    [rotation],
+  );
+
+  const resolveActivePdfSelection = useCallback(
+    (
+      pointerClient?: { x: number; y: number },
+      includeFiguresOverride?: boolean,
+    ): {
+      corrected: CorrectedPdfSelection;
+      anchor: PdfSelectionEndpoint;
+      focus: PdfSelectionEndpoint;
+    } | null => {
+      const stage = stageRef.current;
+      const sel = window.getSelection();
+      if (!stage || !sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+      const range = sel.getRangeAt(0);
+      if (
+        !stage.contains(range.startContainer) &&
+        !stage.contains(range.endContainer) &&
+        !stage.contains(sel.anchorNode)
+      ) {
+        return null;
+      }
+
+      const anchor =
+        resolveSpanEndpointFromNode(sel.anchorNode, sel.anchorOffset, stage) ??
+        dragAnchorRef.current ??
+        resolveSpanEndpointFromNode(range.startContainer, range.startOffset, stage);
+      if (!anchor) return null;
+
+      let focus = resolveSpanEndpointFromNode(sel.focusNode, sel.focusOffset, stage);
+      if (!focus && pointerClient) {
+        focus = resolvePointerFallbackEndpoint(pointerClient.x, pointerClient.y, anchor);
+      }
+      if (!focus) {
+        focus = resolveSpanEndpointFromNode(range.endContainer, range.endOffset, stage);
+      }
+      if (!focus) return null;
+
+      const corrected = resolveCorrectedPdfSelection(
+        anchor,
+        focus,
+        pageLayoutsRef.current,
+        includeFiguresOverride !== undefined ? { includeFigures: includeFiguresOverride } : undefined,
+      );
+      if (!corrected) return null;
+      return { corrected, anchor, focus };
+    },
+    [resolvePointerFallbackEndpoint],
+  );
+
+  const openTextSelectionDraft = useCallback(
+    (pointerClient?: { x: number; y: number }) => {
+      if (toolMode !== "text") return;
+      const resolved = resolveActivePdfSelection(pointerClient);
+      if (!resolved) return;
+      const { corrected, anchor, focus } = resolved;
+      setSelectedAnnId(null);
+      setDraft({
+        mode: "text",
+        pages: corrected.pages,
+        quote: corrected.text,
+        note: "",
+        color: activeColor,
+        anchor,
+        focus,
+        includesFigureLabels: corrected.includesFigureLabels,
+        excludedFigureItems: corrected.excludedFigureItems,
+        excludedCaptionItems: corrected.excludedCaptionItems,
+      });
+    },
+    [toolMode, resolveActivePdfSelection, activeColor],
+  );
+
+  const handleStagePointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (toolMode !== "text" || e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      const shell = target?.closest<HTMLElement>("[data-pdf-page]") ?? null;
+      if (!shell) return;
+      const pageNum = Number(shell.dataset.pdfPage);
+      if (!Number.isInteger(pageNum) || pageNum < 1) return;
+
+      const span = target?.closest<HTMLElement>("span[data-pdf-item-idx][data-pdf-page]") ?? null;
+      const startedOnFigure = span?.dataset.pdfKind === "figure";
+
+      isDraggingTextRef.current = true;
+      dragEdgeRef.current = edgeCaret(span, e.clientX, e.clientY);
+      setIsSelectingText(true);
+      setProseSelecting(!startedOnFigure);
+      setSelectionPinnedRange({
+        min: Math.max(1, pageNum - 1),
+        max: Math.min(Math.max(1, numPages), pageNum + 1),
+      });
+
+      if (span) {
+        const idx = Number(span.dataset.pdfItemIdx);
+        dragAnchorRef.current = Number.isInteger(idx)
+          ? { pageNumber: pageNum, readingIndex: idx, charOffset: 0 }
+          : null;
+      } else {
+        dragAnchorRef.current = null;
+      }
+    },
+    [toolMode, numPages],
+  );
+
+  useEffect(() => {
+    const finishDrag = (ev: PointerEvent) => {
+      if (!isDraggingTextRef.current) return;
+      isDraggingTextRef.current = false;
+      setIsSelectingText(false);
+      setProseSelecting(false);
+      const client = { x: ev.clientX, y: ev.clientY };
+      const start = dragEdgeRef.current;
+      dragEdgeRef.current = null;
+      const end = edgeCaret(document.elementFromPoint(client.x, client.y), client.x, client.y);
+      // Let Blink finalize the selection. Correct only a one-character rounding
+      // error within the very same span, preserving reverse drags and Ctrl+C.
+      window.setTimeout(() => {
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
+          const a = start?.node === sel.anchorNode && Math.abs(start.offset - sel.anchorOffset) === 1
+            ? start.offset : sel.anchorOffset;
+          const b = end?.node === sel.focusNode && Math.abs(end.offset - sel.focusOffset) === 1
+            ? end.offset : sel.focusOffset;
+          if (a !== sel.anchorOffset || b !== sel.focusOffset) {
+            sel.setBaseAndExtent(sel.anchorNode, a, sel.focusNode, b);
+          }
+        }
+        openTextSelectionDraft(client);
+        dragAnchorRef.current = null;
+        setSelectionPinnedRange(null);
+      }, 0);
+    };
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", finishDrag);
+    return () => {
+      window.removeEventListener("pointerup", finishDrag);
+      window.removeEventListener("pointercancel", finishDrag);
+    };
+  }, [openTextSelectionDraft]);
+
+  const handleStageDoubleClick = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (toolMode !== "text") return;
+      openTextSelectionDraft({ x: e.clientX, y: e.clientY });
+    },
+    [toolMode, openTextSelectionDraft],
+  );
+
+  const handleStageCopy = useCallback(
+    (e: ReactClipboardEvent<HTMLDivElement>) => {
+      if (toolMode !== "text") return;
+      const includeOverride =
+        draft?.mode === "text" && draft.includesFigureLabels ? true : undefined;
+      const resolved = resolveActivePdfSelection(undefined, includeOverride);
+      if (!resolved) return;
+      e.preventDefault();
+      e.clipboardData.setData("text/plain", resolved.corrected.text);
+    },
+    [toolMode, draft, resolveActivePdfSelection],
+  );
+
+  const copyQuoteText = useCallback(
+    async (text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      try {
+        await navigator.clipboard.writeText(cleaned);
+        pushToast({ kind: "success", title: "已复制校正后的原文" });
+      } catch {
+        pushToast({ kind: "error", title: "复制失败，请检查剪贴板权限" });
+      }
+    },
+    [pushToast],
+  );
 
   const scrollToPage = useCallback(
     (pageNumber: number) => {
@@ -944,7 +1385,8 @@ export function PdfOriginalViewer({
     void pdfDoc
       .getPage(targetPage)
       .then((page) => {
-        const baseVp = page.getViewport({ scale: 1, rotation });
+        const effectiveRot = effectivePageRotation(page.rotate, rotation);
+        const baseVp = page.getViewport({ scale: 1, rotation: effectiveRot });
         if (baseVp.width <= 0) return;
         const availWidth = Math.max(240, stage.clientWidth - 48);
         const nextScale = Math.round((availWidth / baseVp.width) * 100) / 100;
@@ -981,34 +1423,91 @@ export function PdfOriginalViewer({
   const activeColorMeta =
     HIGHLIGHT_COLORS.find((c) => c.id === activeColor) ?? HIGHLIGHT_COLORS[0];
 
-  const handleCreateDraft = useCallback(
-    (payload: { page: number; quote: string; rects: PdfNormRect[] }) => {
+  const handleCreateBoxDraft = useCallback(
+    (payload: { page: number; rect: PdfNormRect; boxInfo: PdfBoxSelectionResult }) => {
       setSelectedAnnId(null);
+      const quote = payload.boxInfo.text || payload.boxInfo.caption || "";
       setDraft({
-        page: payload.page,
-        quote: payload.quote,
-        rects: payload.rects,
+        mode: "box",
+        pages: [
+          {
+            page: payload.page,
+            text: quote,
+            rects: [payload.rect],
+            startReadingIndex: 0,
+            endReadingIndex: 0,
+          },
+        ],
+        quote,
         note: "",
         color: activeColor,
+        boxKind: payload.boxInfo.kind,
+        boxCaption: payload.boxInfo.caption,
       });
     },
     [activeColor],
   );
 
+  const toggleDraftIncludeFigures = useCallback(() => {
+    setDraft((cur) => {
+      if (!cur || cur.mode !== "text" || !cur.anchor || !cur.focus) return cur;
+      const nextInclude = !cur.includesFigureLabels;
+      const next = resolveCorrectedPdfSelection(cur.anchor, cur.focus, pageLayoutsRef.current, {
+        includeFigures: nextInclude,
+      });
+      if (!next) return cur;
+      return {
+        ...cur,
+        pages: next.pages,
+        quote: next.text,
+        includesFigureLabels: next.includesFigureLabels,
+        excludedFigureItems: next.excludedFigureItems,
+        excludedCaptionItems: next.excludedCaptionItems,
+      };
+    });
+  }, []);
+
   const handleConfirmDraft = () => {
-    if (!draft) return;
-    addAnnotation({
-      sourceId,
-      versionId,
-      quote: draft.quote,
-      note: draft.note,
-      color: draft.color,
-      page: draft.page,
-      rects: draft.rects,
+    if (!draft || draft.pages.length === 0) return;
+    if (draft.pages.length === 1) {
+      const seg = draft.pages[0];
+      addAnnotation({
+        sourceId,
+        versionId,
+        quote: draft.quote,
+        note: draft.note,
+        color: draft.color,
+        page: seg.page,
+        rects: seg.rects,
+      });
+      window.getSelection()?.removeAllRanges();
+      setDraft(null);
+      pushToast({ kind: "success", title: `已在第 ${seg.page} 页保存划线批注` });
+      return;
+    }
+
+    const startPage = draft.pages[0].page;
+    const endPage = draft.pages[draft.pages.length - 1].page;
+    const total = draft.pages.length;
+    draft.pages.forEach((seg, idx) => {
+      const prefix = `[跨页第 ${idx + 1}/${total} 段 · P${startPage}-P${endPage}]`;
+      const combinedNote = draft.note.trim() ? `${prefix} ${draft.note.trim()}` : prefix;
+      addAnnotation({
+        sourceId,
+        versionId,
+        quote: seg.text,
+        note: combinedNote,
+        color: draft.color,
+        page: seg.page,
+        rects: seg.rects,
+      });
     });
     window.getSelection()?.removeAllRanges();
     setDraft(null);
-    pushToast({ kind: "success", title: `已在第 ${draft.page} 页保存划线批注` });
+    pushToast({
+      kind: "success",
+      title: `已按页保存跨页划线批注（P${startPage}–P${endPage}，共 ${total} 页）`,
+    });
   };
 
   if (loading) {
@@ -1088,24 +1587,42 @@ export function PdfOriginalViewer({
       ) : null}
 
       {/* Main Scrollable Virtualized Pages Stage (Full Viewport Returned to PDF Original) */}
-      <div ref={stageRef} onScroll={handleStageScroll} className="v2-pdf-stage">
+      <div
+        ref={stageRef}
+        onScroll={handleStageScroll}
+        onPointerDown={handleStagePointerDown}
+        onDoubleClick={handleStageDoubleClick}
+        onCopy={handleStageCopy}
+        data-skip-figure={draft?.excludedFigureItems || undefined}
+        data-skip-caption={draft?.excludedCaptionItems || undefined}
+        className="v2-pdf-stage"
+      >
         {Array.from({ length: numPages }, (_, idx) => {
           const pageNumber = idx + 1;
-          const shouldRender = pageNumber >= visibleRange.min && pageNumber <= visibleRange.max;
+          const inVisible = pageNumber >= visibleRange.min && pageNumber <= visibleRange.max;
+          const inPinned =
+            selectionPinnedRange !== null &&
+            pageNumber >= selectionPinnedRange.min &&
+            pageNumber <= selectionPinnedRange.max;
+          const shouldRender = inVisible || inPinned;
           return (
             <PdfPageCard
               key={pageNumber}
               pdfDoc={pdfDoc}
               textLayerCtor={textLayerCtor}
+              pdfOps={pdfOps}
               pageNumber={pageNumber}
               scale={scale}
               rotation={rotation}
               shouldRender={shouldRender}
               toolMode={toolMode}
+              isSelectingText={isSelectingText}
+              proseSelecting={proseSelecting}
               annotations={annotationsByPage.get(pageNumber) ?? []}
               activeAnnotationId={selectedAnnId}
               onTextLayerStats={handleTextLayerStats}
-              onCreateDraft={handleCreateDraft}
+              onPageLayout={handlePageLayout}
+              onCreateBoxDraft={handleCreateBoxDraft}
               onSelectAnnotation={(ann) => {
                 setDraft(null);
                 setSelectedAnnId(ann.id);
@@ -1375,24 +1892,59 @@ export function PdfOriginalViewer({
           >
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[var(--ink-primary)]">
-                第 {draft.page} 页 · {draft.quote ? "文本划线" : "区域框选划线"}
+                {draft.pages.length > 1
+                  ? `第 ${draft.pages[0].page}–${draft.pages[draft.pages.length - 1].page} 页 · 跨页文本划线`
+                  : draft.mode === "box"
+                    ? `第 ${draft.pages[0]?.page ?? 1} 页 · ${
+                        draft.boxKind === "figure_with_text"
+                          ? "图表区域框选（含图注/文字）"
+                          : draft.boxKind === "text_excerpt"
+                            ? "区域框选摘录"
+                            : "图像区域框选"
+                      }`
+                    : `第 ${draft.pages[0]?.page ?? 1} 页 · 文本划线`}
               </span>
-              <button
-                type="button"
-                aria-label="取消划线"
-                onClick={() => setDraft(null)}
-                className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex items-center gap-1">
+                {draft.mode === "text" &&
+                draft.anchor &&
+                draft.focus &&
+                ((draft.excludedFigureItems ?? 0) + (draft.excludedCaptionItems ?? 0) > 0 || draft.includesFigureLabels) ? (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={toggleDraftIncludeFigures}
+                    className="v2-pressable px-2 py-0.5 rounded-full text-[11px] bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    title="切换是否包含被划过的图内文字和图注"
+                  >
+                    {draft.includesFigureLabels
+                      ? "排除图中文字和图注"
+                      : "包含图中文字和图注"}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label="取消划线"
+                  onClick={() => {
+                    window.getSelection()?.removeAllRanges();
+                    setDraft(null);
+                  }}
+                  className="v2-pressable p-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
             {draft.quote ? (
-              <p className="text-xs text-[var(--ink-secondary)] line-clamp-2 pl-2.5 border-l-2 border-[var(--accent)]">
+              <p className="text-xs text-[var(--ink-secondary)] line-clamp-3 pl-2.5 border-l-2 border-[var(--accent)]">
                 {draft.quote}
               </p>
-            ) : null}
+            ) : (
+              <p className="text-xs text-[var(--ink-muted)]">
+                已捕获区域坐标（纯图像区域，无可选文本层）。
+              </p>
+            )}
             <input
-              autoFocus
+              autoFocus={draft.mode === "box"}
               value={draft.note}
               onChange={(e) => setDraft({ ...draft, note: e.target.value })}
               onKeyDown={(e) => {
@@ -1404,7 +1956,7 @@ export function PdfOriginalViewer({
               placeholder="补充一条批注（可选，回车直接保存）…"
               className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 {HIGHLIGHT_COLORS.map((c) => (
                   <button
@@ -1420,19 +1972,44 @@ export function PdfOriginalViewer({
                   />
                 ))}
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {draft.quote ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      void copyQuoteText(draft.quote);
+                    }}
+                  >
+                    <Copy className="h-3 w-3" />
+                    复制
+                  </Button>
+                ) : null}
+                {onAskSelection && draft.quote ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={locating}
+                    onClick={() => void askPdfSelection(draft.pages)}
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    {locating ? "定位中…" : "问 AI"}
+                  </Button>
+                ) : null}
                 {onSendExcerptToBoard ? (
                   <Button
                     size="sm"
                     variant="outline"
                     onClick={() => {
-                      const quote = (draft.quote || draft.note).trim() || `第 ${draft.page} 页框选摘录`;
+                      const firstPage = draft.pages[0]?.page ?? 1;
+                      const quote =
+                        (draft.quote || draft.note).trim() || `第 ${firstPage} 页框选摘录`;
                       onSendExcerptToBoard({
                         sourceId,
                         versionId,
                         sourceTitle: sourceTitle || filename || "PDF 资料",
                         quote,
-                        page: draft.page,
+                        page: firstPage,
                       });
                       setDraft(null);
                     }}
@@ -1440,9 +2017,6 @@ export function PdfOriginalViewer({
                     摘录到白板
                   </Button>
                 ) : null}
-                <Button size="sm" variant="ghost" onClick={() => setDraft(null)}>
-                  取消
-                </Button>
                 <Button size="sm" variant="primary" onClick={handleConfirmDraft}>
                   保存批注
                 </Button>
@@ -1502,7 +2076,7 @@ export function PdfOriginalViewer({
               placeholder="编辑批注内容…"
               className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-default)] text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 {HIGHLIGHT_COLORS.map((c) => (
                   <button
@@ -1518,25 +2092,52 @@ export function PdfOriginalViewer({
                   />
                 ))}
               </div>
-              {onSendExcerptToBoard ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    onSendExcerptToBoard({
-                      sourceId,
-                      versionId,
-                      sourceTitle: sourceTitle || filename || "PDF 资料",
-                      quote: selectedAnn.quote || selectedAnn.note || `第 ${selectedAnn.page ?? 1} 页摘录`,
-                      page: selectedAnn.page ?? null,
-                      annotationId: selectedAnn.id,
-                    });
-                    setSelectedAnnId(null);
-                  }}
-                >
-                  摘录到白板
-                </Button>
-              ) : null}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedAnn.quote ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      void copyQuoteText(selectedAnn.quote);
+                    }}
+                  >
+                    <Copy className="h-3 w-3" />
+                    复制
+                  </Button>
+                ) : null}
+                {onAskSelection && selectedAnn.quote ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={locating}
+                    onClick={() => void askPdfSelection([{
+                      text: selectedAnn.quote, page: selectedAnn.page ?? 0, rects: selectedAnn.rects ?? [],
+                    }])}
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    {locating ? "定位中…" : "问 AI"}
+                  </Button>
+                ) : null}
+                {onSendExcerptToBoard ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      onSendExcerptToBoard({
+                        sourceId,
+                        versionId,
+                        sourceTitle: sourceTitle || filename || "PDF 资料",
+                        quote: selectedAnn.quote || selectedAnn.note || `第 ${selectedAnn.page ?? 1} 页摘录`,
+                        page: selectedAnn.page ?? null,
+                        annotationId: selectedAnn.id,
+                      });
+                      setSelectedAnnId(null);
+                    }}
+                  >
+                    摘录到白板
+                  </Button>
+                ) : null}
+              </div>
             </div>
           </div>
         </div>
