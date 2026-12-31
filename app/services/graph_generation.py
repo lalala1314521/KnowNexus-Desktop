@@ -398,7 +398,13 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
             return
 
     try:
+        from app.services import fact_cards
+
         strict = model_tier(llm) == "standard"
+        projection = (strict and result.get("long_text_tier") == "M" and not original_relations
+                      and nodes and all(n.get("fact_id") for n in nodes))
+        if projection:
+            cards, nodes = fact_cards.organize(nodes, llm)
         generated = generate_source_first_relations(
             content,
             nodes,
@@ -408,6 +414,10 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
             strict_direction=strict,
             bind_reading_cards=strict and result.get("long_text_tier") == "M",
         )
+        if projection:
+            generated = fact_cards.project(nodes, generated)
+            contract["key_points"] = fact_cards.bind_points(contract["key_points"], cards)
+            nodes = cards
     except JobCancelled:
         raise
     except Exception as exc:
@@ -466,7 +476,10 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
     if isinstance(report, dict):
         report.update(concepts=len(relation_nodes), relations=len(contract["relations"]),
                       relation_status=contract["relation_generation"]["status"])
-    if source_relations and result.get("graph_mermaid") and not original_relations:
+    if projection and isinstance(report, dict):
+        report["reading_facts"] = sum(len(n["fact_ids"]) for n in relation_nodes)
+        report["grouped_cards"] = sum(len(n["fact_ids"]) > 1 for n in relation_nodes)
+    if (source_relations or projection) and result.get("graph_mermaid") and not original_relations:
         # Reuse the same evidence-checked candidates in the exported diagram.
         # Use local rendering IDs so provider-supplied IDs cannot become syntax.
         from app.services.contract_graph_generation import render_contract_graph
@@ -478,7 +491,7 @@ def _generate_source_bound_relation_candidates(result: dict, content: str, llm) 
                 for r in source_relations if r.get("from") in aliases and r.get("to") in aliases
             ],
         }
-        if diagram["relations"]:
+        if diagram["relations"] or projection:
             result["graph_mermaid"] = render_contract_graph(diagram)[0]
 
 
@@ -534,7 +547,7 @@ def _generation_pipeline_fingerprint() -> str | None:
     try:
         from app.graph import mermaid_parser
         from app.prompts import relation_claims
-        from app.services import card_relations, question_grounding
+        from app.services import card_relations, concept_alignment, concept_witness, fact_cards, question_grounding
         from app.memory import source_structure
         from app.services import hierarchical_reduce, knowledge_contract, layered_extraction, native_extraction, token_budget
         from app.services import chunking as chunking_service
@@ -553,6 +566,20 @@ def _generation_pipeline_fingerprint() -> str | None:
             sourced_outline.card_limit,
             sourced_outline._reading_parts,
             sourced_outline._uncovered_sections,
+            sourced_outline._missed_ranges,
+            sourced_outline._reading_prompt,
+            sourced_outline._balanced_window,
+            sourced_outline._focus_question,
+            sourced_outline._representatives,
+            sourced_outline._spread_main,
+            sourced_outline._reread,
+            fact_cards.organize,
+            fact_cards.project,
+            fact_cards.bind_points,
+            fact_cards.valid_projection,
+            fact_cards._note,
+            fact_cards._evidence,
+            concept_alignment.compare_mentions,
             sourced_outline._bind_reading,
             sourced_outline._selected_points,
             sourced_outline._extract_points,
@@ -678,6 +705,9 @@ def _generation_pipeline_fingerprint() -> str | None:
             card_relations.Card.row,
             card_relations.Card.subjects,
             card_relations._bridges,
+            concept_witness.candidates,
+            concept_witness._parse,
+            concept_witness.verify,
             card_relations._cross_section,
             card_relations._cards,
             card_relations._prompt,
@@ -715,6 +745,7 @@ def _generation_pipeline_fingerprint() -> str | None:
             ).hexdigest()
         policy = {
             "schema_version": "graph-generation-pipeline/v2",
+            "document_disambiguation": config.CONCEPT_LLM_DISAMBIGUATION,
             "source_structure_revision": source_structure.STRUCTURE_REVISION,
             "knowledge_contract_version": KNOWLEDGE_CONTRACT_VERSION,
             "layered_extraction": [layered_extraction.PROMPT, layered_extraction.REDUCE,
@@ -747,7 +778,7 @@ def _generation_pipeline_fingerprint() -> str | None:
                 "relation_claim_extraction": relation_claims.RELATION_CLAIM_EXTRACTION_PROMPT,
                 "card_semantics": [
                     card_relations.TYPES, card_relations.RULES, card_relations.DISCOVER,
-                    card_relations.REVIEW, card_relations.INDEX, card_relations.CRITIQUE, question_grounding.OVERVIEW_CHECK,
+                    card_relations.REVIEW, card_relations.INDEX, concept_witness.PROOF, concept_witness.CHECK, card_relations.CRITIQUE, question_grounding.OVERVIEW_CHECK,
                 ],
                 "strict_relation_extraction": relation_claims.STRICT_RELATION_CLAIMS,
                 "relation_claim_alignment": relation_claims.RELATION_CLAIM_ALIGNMENT_PROMPT,
@@ -830,8 +861,10 @@ def _cache_contract(
         return None, "contract_quality_issue_shape_invalid"
     if require_clean and existing_issues:
         return None, "contract_has_quality_issues"
+    from app.services.fact_cards import valid_projection
+
     normalized, issues = validate_knowledge_contract(contract, source_text)
-    if issues:
+    if issues or not valid_projection(normalized):
         return None, "contract_validation_failed"
     if require_clean and normalized.get("quality_issues"):
         return None, "contract_has_quality_issues"
@@ -1147,9 +1180,12 @@ def _generate_graph_fields_impl(
         report_job_progress("正在抽取并核验原文关系证据…", progress=76, trace_text="开始抽取原文关系证据")
         _generate_source_bound_relation_candidates(result, content, fast_current)
         relation_info = result["knowledge_contract"].get("relation_generation") or {}
-        if relation_info.get("status") == "partial":
-            report_job_progress(trace_text="部分关系未能完整提取",
-                                trace_detail=f"已保留 {relation_info.get('candidate_count', 0)} 条待审核关系")
+        if relation_info.get("status") in {"partial", "failed", "skipped_budget"}:
+            message = f"关系核验未完成，已保留 {relation_info.get('candidate_count', 0)} 条待审核关系"
+            report_job_progress(trace_text="部分关系未能完整提取", trace_detail=message)
+            job = current_job()
+            if job is not None:
+                job.setdefault("_postprocess_warnings", []).append(message)
     else:
         # The book outline has no semantic nodes. Never send unselected text
         # to a second pass. Review decisions belong to the user in every mode.
@@ -1451,6 +1487,13 @@ def save_generated_graph(
         {"source_id": source_id, "source_version_id": source_version_id},
     ]
     validated_contract, contract_issues = validate_knowledge_contract(candidate_contract, content)
+    projected = any(n.get("fact_ids") for n in validated_contract.get("nodes", []))
+    if projected:
+        from app.services.fact_cards import valid_projection
+
+        if not valid_projection(validated_contract):
+            return {"current_graph_id": "", "long_text_chapter_graph_ids": [],
+                    "error": "正文事实与概念卡片的引用不一致，未保存脉络"}
     duplicate_node_ids = set()
     seen_node_ids = set()
     for node in raw_payloads:
@@ -1581,6 +1624,10 @@ def save_generated_graph(
             adjacency.setdefault(target_node, set()).add(source_node)
         for node in stored_nodes:
             node["related_nodes"] = sorted(adjacency.get(node["id"], set()))
+        if projected:
+            for point in validated_contract["key_points"]:
+                if "card_id" in point:
+                    point["card_id"] = id_map[point["card_id"]]
         repository.save_graph_structure(graph_id, stored_nodes, stored_relations, validated_contract)
     except Exception as exc:
         logger.exception("保存节点失败: %s", exc)
