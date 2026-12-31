@@ -488,7 +488,7 @@ def extraction_chunks(content: str, llm=None, directives: str = "") -> list[dict
     budget = model_budget(llm)
     if model_tier(llm) == "standard":
         return chunk_content(content, fit=lambda text: budget.window_size(
-            lambda body: sourced_outline.prompt(body, directives, limit=sourced_outline.card_limit(budget)),
+            lambda body: sourced_outline.prompt(body, directives, limit=sourced_outline.card_limit(budget), atomic=True),
             text, config.SINGLE_LLM_CHUNK_LIMIT,
         ))
     conservative = budget.conservative()

@@ -150,6 +150,33 @@ def normalize_node_payloads(payloads: list[dict[str, Any]]) -> list[dict[str, An
     return cleaned
 
 
+def grounded_subjects(point: dict, spans) -> tuple[str, ...]:
+    """Bind every local subject to its own quoted span, including cached contracts."""
+    refs = point.get("subjects")
+    if not isinstance(refs, list) or not 1 <= len(refs) <= 2 or not isinstance(spans, (list, tuple)):
+        return ()
+    names = []
+    for ref in refs:
+        if not isinstance(ref, dict):
+            return ()
+        a, b, name = ref.get("start"), ref.get("end"), ref.get("text")
+        if not (type(a) is int and type(b) is int and isinstance(name, str)
+                and 2 <= len(name) <= 32 and name not in names):
+            return ()
+        for span in spans:
+            if not isinstance(span, dict) or not span.get("valid", True):
+                continue
+            start, end, quote = span.get("start"), span.get("end"), span.get("quote")
+            if (type(start) is int and type(end) is int and isinstance(quote, str)
+                    and 0 <= start <= a < b <= end and end - start == len(quote)
+                    and quote[a-start:b-start] == name):
+                names.append(name)
+                break
+        else:
+            return ()
+    return tuple(names) if " 与 ".join(names) == point.get("label") else ()
+
+
 def canonical_graph_view(
     graph: dict,
     nodes: list[dict],

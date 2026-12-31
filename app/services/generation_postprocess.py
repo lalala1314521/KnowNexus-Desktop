@@ -291,10 +291,12 @@ def _embedding_identity() -> dict[str, Any]:
 
 
 def _alignment_runtime() -> tuple[dict[str, Any], Any]:
+    from app.services.knowledge_contract import grounded_subjects
     from app.services.concept_alignment import (
         ALIGNMENT_POLICY_VERSION,
         CONCEPT_LINK_CANDIDATE_POLICY,
         _disambiguate_with_llm,
+        _document_senses,
         _load_concept_candidate_snapshot,
         _match_concept,
         _mention_vector,
@@ -354,6 +356,8 @@ def _alignment_runtime() -> tuple[dict[str, Any], Any]:
         _match_concept,
         _top_candidates,
         _disambiguate_with_llm,
+        _document_senses,
+        grounded_subjects,
         ConceptVector,
         encode_concept_representations,
         encode_concept_representation,
