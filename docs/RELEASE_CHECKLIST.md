@@ -1,5 +1,7 @@
 # KnowNexus Desktop 发布检查单（Release Checklist）
 
+> **v0.7.2 全格式结构化解析、PDF 划词与白板素材升级**　引入 PDFium 多栏/多级表格解析与 27 种格式结构分窗，修复 PDF.js 旋转、跨页与避图划词，支持检索上下文命中角标、白板 Markdown 表格卡、原件区域裁剪回跳及长文重点覆盖提升（三篇对照最终覆盖率 80.0%，2,575 处坐标全部精确匹配）。跨章低孤立率关系与通用主问题综合能力留待 `v0.7.3` 做减法重构，正式 `v0.7.2` 安装包与校验值以 [GitHub Release](https://github.com/lalala1314521/KnowNexus-Desktop/releases/tag/v0.7.2) 为准。
+
 > **v0.7.1 长文脉络修复**　[长文截断与漏节验收](GENERATION_0_7_0_JAVA_ACCEPTANCE.md) · [正文关系与主问题验收](GENERATION_0_7_0_SEMANTIC_ACCEPTANCE.md)。两份记录中的本地试验包沿用 0.7.0，正式 0.7.1 安装包和校验值以 [GitHub Release](https://github.com/lalala1314521/KnowNexus-Desktop/releases/tag/v0.7.1) 为准。升级后已有脉络保持不变，重新生成时应用新逻辑。
 
 ### v0.7.1 后续跟踪

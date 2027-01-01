@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.7.1)"
+        description: "Release tag (e.g. v0.7.2)"
         required: false
-        default: "v0.7.1"
+        default: "v0.7.2"
 
 permissions:
   contents: write
@@ -168,18 +168,18 @@ jobs:
 
           ### 简体中文更新亮点
 
-          - **长文提取**。响应触及输出上限时，缩小受影响的窗口并重试，保留已完成的内容。对遗漏的小节补取原文，区分主线要点和全文卡片。
-          - **正文卡片关系**。标准模型处理 M 级长文时，直接在正文卡片之间提取关系，独立核对方向、两端引文和比较对象。关系保留为待审核，证据不足的卡片可能保持孤立。
-          - **全文主问题**。跨小节核对问题前提，核验未通过时优先从原文提取多个具体主题。已有脉络保持不变，请重新生成以查看改进。
+          - **全格式结构化解析与 PDF 阅读体验**。底层切换为 PDFium 版面分析与多级表格还原，支持全部 27 种格式的结构化分窗；前端升级 PDF.js 文本层与内置旋转适配，修复双栏串行、跨页选区与图内文字干扰，精准定位重复原文。
+          - **结构检索与白板素材联动**。全文检索新增表头/章节上下文命中角标且不强行污染正文高亮；线索白板新增 Markdown 表格卡片（支持展开、复制、调整尺寸与导出）、PDF 区域裁剪回跳，以及伴读 Agent 从原件直接提取图片、表格与链接写入白板。
+          - **长文覆盖与分节导读**。自动保留表格列名/单位上下文与法规完整例外条款，过滤参考文献噪声；无法提炼单一全篇主问题的多主题资料将展示全篇分布的分节导读。已有脉络保持不变，请重新生成以体验新效果。
           - **升级**。请先备份，沿用原来的安装格式（MSI 或 NSIS）。下载后对照 SHA256SUMS.txt 校验 Windows x64 安装包。
 
           ---
 
           ### English Highlights
 
-          - **Long documents**. When a response hits its output limit, KnowNexus retries smaller parts of the affected window and keeps completed work. It adds source excerpts for missed sections and separates the main outline from the full set of reading cards.
-          - **Card relationships**. For M-tier documents with standard models, KnowNexus links reading cards directly and checks direction, quotes from both endpoints and the subjects of comparisons. Links await review. Cards may remain unconnected when evidence is insufficient.
-          - **Main question**. KnowNexus checks assumptions against evidence across sections. If verification fails, it looks for specific topics in the source. Existing graphs remain unchanged. Regenerate a graph to see the improvements.
+          - **Structured parsing & PDF reading**. Upgraded PDF extraction to PDFium with multi-column reading order and multi-level table restoration across all 27 supported formats. Fixed PDF.js text-layer alignment, built-in page rotation, cross-page selection, and diagram-label filtering for accurate source jump-back.
+          - **Context-aware search & whiteboard assets**. Search hits now badge table/section context matches without forcing false body highlights. The whiteboard adds native Markdown table cards (expand, copy, resize, export), normalized PDF region jump-back, and Agent-driven extraction of source images, tables, and links.
+          - **Long-document coverage & section guides**. Automatically preserves table headers/units and complete statutory exceptions while filtering bibliography noise; multi-topic collections receive a document-spanning section reading guide. Existing graphs stay intact—regenerate to apply the new pipeline.
           - **Upgrading**. Back up first and keep the same installer format (MSI or NSIS). Check your Windows x64 download against SHA256SUMS.txt.
           '@
           $notes = $notes.Replace("__TAG__", $tag)

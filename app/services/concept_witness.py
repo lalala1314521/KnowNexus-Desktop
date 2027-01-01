@@ -26,7 +26,8 @@ CHECK = """独立核对概念关系。rows 每行 [证据序号,甲名称,乙名
 level=concept 表示仅能判断概念整体。只有原文明示两概念本身的关系时才可返回，并附 level=concept，quote 必须保留整句。仅涉及某项属性或条件的关系不得泛化。
 当所选事实带具体事项（主体 · 事项）时，须核实关系原句明确指向所选事项，quote 中保留能区分该事项的原词。
 只返回 JSON 对象，checks 为数组，可为空。通过项含 id（证据序号整数）、type（types 的英文键）、reverse（布尔值，
-甲→乙为 false，乙→甲为 true，无向为 false）、quote（关系原文中同时包含两个名称并表明关系的逐字连续原句，保留限制条件）。"""
+甲→乙为 false，乙→甲为 true，无向为 false）、quote（关系原文中同时包含两个名称并表明关系的逐字连续原句，保留限制条件）；
+若输入行含 {"level":"concept"}，通过项必须同时返回 "level":"concept"。"""
 
 
 def _phrase_flags(term):
@@ -56,8 +57,16 @@ def _owner_card(number, name, members):
 
     ref, = {c.node["card_ref"] for c in members}
     scopes = sorted({c.heading for c in members if c.heading})
+    hints = []
+    for member in members:
+        text = (member.node.get("note") or "").strip().splitlines()[0][:60]
+        if text and text not in hints:
+            hints.append(text)
+        if len(hints) == 2:
+            break
+    note = "概念整体（仅用于核对指代，不代表单项事实）" + (f"：{'；'.join(hints)}" if hints else "")
     node = {"id": ref, "card_ref": ref, "label": name,
-            "members": [c.node["id"] for c in members], "note": "概念整体，不代表任何单项事实"}
+            "members": [c.node["id"] for c in members], "note": note}
     return Card(number, node, (), " | ".join(scopes))
 
 
@@ -188,8 +197,10 @@ def _parse(rows, group, cards, types, *, check=False):
             quote = row.get("quote")
             if not isinstance(quote, str) or quote not in span["quote"]:
                 continue
-            if cards[a].node.get("members") and (row.get("level") != "concept" or quote != span["quote"]):
-                continue
+            if cards[a].node.get("members"):
+                stripped = re.sub(r"^(?:[-*+]\s+|\d+[.)、]\s+)", "", span["quote"]).strip()
+                if row.get("level") != "concept" or quote not in {span["quote"], stripped}:
+                    continue
             # A shortened proof must retain endpoint labels and, whenever an endpoint was
             # disambiguated by a facet focus on a multi-fact card, retain that focus token too.
             missing_anchor = False

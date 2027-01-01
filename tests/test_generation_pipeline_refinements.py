@@ -100,6 +100,56 @@ class MultiFactWitnessAndScopeTests(TestCase):
         edge["fact_pairs"] = [["kp-1", "kp-4"]]
         self.assertFalse(fact_cards.valid_projection(contract))
 
+    def test_bulleted_concept_witness_and_protect_expanded_overview_answers_pass(self):
+        source = (
+            "## Chapter 1 Components\n"
+            "Valve regulates intake.\n"
+            "Valve operates under load.\n"
+            "## Chapter 2 Drivers\n"
+            "Actuator drives torque.\n"
+            "## Chapter 3 Notes\n"
+            "- Valve depends on the Actuator directly."
+        )
+        rows = [
+            dict(subjects=["Valve"], text="Valve regulates intake.", cite_ids=[2]),
+            dict(subjects=["Valve"], text="Valve operates under load.", cite_ids=[3]),
+            dict(subjects=["Actuator"], text="Actuator drives torque.", cite_ids=[5]),
+        ]
+        points = reading.align(dict(key_points=rows), source, atomic=True, limit=5)
+        for p in points:
+            p["reading_pass"] = "initial"
+        nodes = reading.render(source, "Sys", "Q?", points, 3, question_origin="model")["knowledge_contract"]["nodes"]
+        with patch.object(fact_cards, "compare_mentions", return_value={"N1": ("N0", True)}):
+            _, facts = fact_cards.organize(nodes, MODEL)
+        vote = {"id": 1, "type": "depends", "reverse": True}
+        # Model strips leading "- " bullet while keeping full clause + level="concept".
+        check = {**vote, "quote": "Valve depends on the Actuator directly.", "level": "concept"}
+        verdict = {"id": 1, "verdict": "proven", "level": "concept", "basis": "原文直接说明依赖"}
+        with patch.object(links, "invoke_structured", side_effect=[
+            {"edges": []}, {"edges": [vote]}, {"checks": [check]}, {"verdicts": [verdict]},
+        ]):
+            res = links.generate(source, facts, MODEL)
+        self.assertEqual(len(res["relations"]), 1)
+
+        # Protect()-expanded statutory span should still resolve chosen answers in generate().
+        law_src = "## 第一章 总则\n第一条 经营者应当保存记录。\n但经批准的试点除外。\n## 第二章 监管\n第二条 监管机关可查验记录。"
+        chunks = [
+            {"text": "## 第一章 总则\n第一条 经营者应当保存记录。\n但经批准的试点除外。\n", "char_start": 0},
+            {"text": "## 第二章 监管\n第二条 监管机关可查验记录。", "char_start": law_src.index("## 第二章")},
+        ]
+        replies = iter([
+            {"key_points": [dict(subjects=["经营者"], text="经营者应当保存记录。", cite_ids=["S2"])]},
+            {"key_points": [dict(subjects=["监管机关"], text="监管机关可查验记录。", cite_ids=["S2"])]},
+            {"title": "记录监管", "outline_order": [1, 2], "answer_ids": [1, 2],
+             "core_answer": "经营者应当保存记录且受试点例外约束，监管机关可查验记录。",
+             "main_question": "经营者保存记录与监管机关查验如何衔接？"},
+        ])
+        with patch.object(questions, "verify_overview", return_value=True) as verifier:
+            out = reading.generate(law_src, chunks, "", model_budget(MODEL), lambda _: next(replies), llm=MODEL)
+        verifier.assert_called_once()
+        self.assertEqual(out["report"]["question_origin"], "model")
+        self.assertIn("但经批准的试点除外", verifier.call_args.args[1][0]["text"])
+
     def test_concept_only_evidence_survives_database_round_trip(self):
         import tempfile
         from pathlib import Path
@@ -232,6 +282,9 @@ class BilingualAndRelationAdmissionTests(TestCase):
         self.assertEqual(fact_cards.grounded_focus(points[0], points[0]["spans"]), "single mask")
         # Bilingual improvement ("outperforms" -> "高于") + preserved hedge ("may" -> "可能") stays model-authored.
         self.assertEqual(points[1]["origin"], "model")
+        # Preserved English->Chinese "if" condition stays model-authored; dropping it still triggers scope.
+        self.assertFalse(claim_risk("若冻结编码器，模型得分为 36.29。", "If the encoder is frozen, the model scores 36.29."))
+        self.assertTrue(claim_risk("模型得分为 36.29。", "If the encoder is frozen, the model scores 36.29."))
         # Dropping the hedge or asserting an unsupported guarantee must still trigger claim_risk.
         self.assertTrue(claim_risk("该模型必然会消除所有错误。", "The model may reduce errors."))
         self.assertTrue(claim_risk("该模型总是超越基线。", "The model may outperform baselines."))

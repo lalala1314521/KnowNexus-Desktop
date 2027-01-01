@@ -966,20 +966,35 @@ def generate(source, chunks, directives, budget, invoke, *, single=False, llm=No
     support = []
     if len(chunks) > 1:
         # The claim, its selected facts and the proposed question form one unit.
-        # Never let an unrelated fact elsewhere in the document rescue this answer.
-        present = {(s["start"], s["end"]) for p in protected for s in p["spans"]
-                   if not s.get("context_only")}
+        # Map pre-protect chosen facts onto surviving protected facts when protect() expanded spans.
+        def resolve_chosen(chosen):
+            resolved, seen_idx = [], set()
+            for item in chosen:
+                body = [s for s in item["spans"] if not s.get("context_only")]
+                if not body:
+                    return []
+                match = None
+                for idx, p in enumerate(protected):
+                    p_body = [s for s in p["spans"] if not s.get("context_only")]
+                    if all(any(ps["start"] <= s["start"] < s["end"] <= ps["end"] for ps in p_body) for s in body):
+                        match = (idx, p)
+                        break
+                if match is None or match[0] in seen_idx:
+                    return []
+                seen_idx.add(match[0])
+                resolved.append(match[1])
+            return resolved
 
         def accepted(candidate, proposal):
             answer = _clean(proposal.get("core_answer"))
             chosen = proposal.get("answers") or []
             if not candidate or not answer or not chosen:
                 return False
-            if any((s["start"], s["end"]) not in present for p in chosen for s in p["spans"]
-                   if not s.get("context_only")):
+            bound = resolve_chosen(chosen)
+            if not bound:
                 return False
             return question_grounding.verify_overview(
-                candidate, chosen, source, llm, support=support, core_answer=answer)
+                candidate, bound, source, llm, support=support, core_answer=answer)
 
         for candidate in dict.fromkeys((question, _clean(merged.get("alternative_question")))):
             if accepted(candidate, merged):

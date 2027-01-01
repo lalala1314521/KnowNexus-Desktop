@@ -238,8 +238,9 @@ def verify_overview(question, points, source, llm, *, support=None, core_answer=
     if strict:
         instruction += ("\n同时逐项核对 core_answer 能否回答问题且完整得到所选原文支撑。"
                         "检查方向、量纲、条件和适用范围，不能把无关结论并列。"
-                        "另返回布尔值 answer_supported。每个所选事实各选一处必要依据，"
-                        "term 必须也出现在核心回答中，missing 写出缺失的独立信息。")
+                        "每个所选事实各选一处必要依据，term 必须也出现在核心回答中，missing 写出缺失的独立信息。"
+                        '通过时必须返回完整 JSON：{"supported":true,"answer_supported":true,"goal":"题中逐字目标",'
+                        '"support":[{"id":引文编号整数,"term":"共享原词","missing":"撤去后无法回答的独立内容"}]}。')
     budget = model_budget(llm)
     while len(selected) >= 2:
         quotes = {}

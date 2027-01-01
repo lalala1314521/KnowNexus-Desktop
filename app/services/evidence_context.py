@@ -129,18 +129,25 @@ def claim_risk(claim: str, evidence: str) -> str:
             return "direction_or_strength"
     if re.search(r"才(?:能|可)|仅(?:在|限|允许)|只(?:在|能|允许)|前提|除非|有时|暂时|\b(?:only|unless|may|might|if|provided that|except)\b", evidence, re.I):
         if claim.rstrip("。.!?！？") not in evidence:
-            # Only simple possibility is interchangeable with a translated modal.
-            # Conditional/exception clauses require the original wording: a hedge
-            # cannot prove that its predicate, operand or direction was retained.
+            # Only simple possibility or explicitly preserved English->Chinese "if" conditions
+            # can survive translation without forcing raw verbatim fallback.
+            non_cjk_src = not re.search(r"[\u4e00-\u9fff]", evidence)
             simple_modal = (
-                not re.search(r"[\u4e00-\u9fff]", evidence)
+                non_cjk_src
                 and len(re.findall(r"\b(?:may|might)\b", evidence, re.I)) == 1
                 and not re.search(r"\b(?:only|unless|if|when|except|provided|until|without|subject to)\b",
                                   evidence, re.I)
                 and bool(re.search(r"可能|也许|或许", claim))
                 and not re.search(r"仅|只|前提|除非|除外|才(?:能|可)|一定|必然|总是", claim)
             )
-            if not simple_modal:
+            preserved_if = (
+                non_cjk_src
+                and bool(re.search(r"\bif\b", evidence, re.I))
+                and not re.search(r"\b(?:only|unless|except|provided that|may|might)\b", evidence, re.I)
+                and bool(re.search(r"如果|若|当.+时|在.+情况下|条件", claim))
+                and not re.search(r"一定|必然|总是", claim)
+            )
+            if not (simple_modal or preserved_if):
                 return "scope"
     return ""
 
