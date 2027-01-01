@@ -142,11 +142,12 @@ class OverviewTests(unittest.TestCase):
         chunks = [{"text": body[0], "char_start": 0}, {"text": body[1], "char_start": len(body[0])}]
         responses = iter([{"key_points": [point(text, [text[:2]], 1)]} for text in body] + [
             {"main_question": "水泵必然导致闸门失效吗？", "alternative_question": "水泵和闸门怎样控水？",
-             "answer_ids": [1, 2], "outline_order": [1, 2]}])
+             "answer_ids": [1, 2], "core_answer": "水泵控制进水，闸门控制出水。", "outline_order": [1, 2]}])
         model = llm()
         with patch("app.services.llm.invoke_structured", side_effect=[
-            {"supported": False}, {"supported": True,
-                                   "support": [{"id": 1, "term": "水泵"}, {"id": 2, "term": "闸门"}]},
+            {"supported": False}, {"supported": True, "goal": "控水", "answer_supported": True,
+                                   "support": [{"id": 1, "term": "水泵", "missing": "进水"},
+                                               {"id": 2, "term": "闸门", "missing": "出水"}]},
         ]) as verify:
             result = outline.generate("".join(body), chunks, "", links.model_budget(model),
                                       lambda _: next(responses), llm=model)

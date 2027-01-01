@@ -130,10 +130,10 @@ class ProofTests(TestCase):
         chunks = [dict(text=p, char_start=source.index(p)) for p in parts]
         rows = [dict(key_points=[facts.fact(p[0:2], p, 2)]) for p in source.splitlines()[1::2]]
         rows.append(dict(main_question="哪种办法能彻底消除污染？", alternative_question="集雨和过滤如何实现？",
-                         answer_ids=[1, 2], outline_order=[2, 1]))
+                         answer_ids=[1, 2], core_answer="集雨依靠屋面汇流，过滤通过砂层截留杂物。", outline_order=[2, 1]))
         replies = iter(rows)
-        evidence = [dict(term="集雨", id=1), dict(term="过滤", id=2)]
-        with patch.object(llm, "invoke_structured", side_effect=[{}, dict(supported=True, support=evidence)]):
+        evidence = [dict(term="集雨", id=1, missing="汇流"), dict(term="过滤", id=2, missing="截留杂物")]
+        with patch.object(llm, "invoke_structured", side_effect=[{}, dict(supported=True, answer_supported=True, goal="实现", support=evidence)]):
             result = sourced_outline.generate(source, chunks, "", card_relations.model_budget(facts.MODEL),
                                              lambda p: next(replies), llm=facts.MODEL)
         contract = result["knowledge_contract"]

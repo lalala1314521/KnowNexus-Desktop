@@ -306,10 +306,11 @@ class WindowTests(TestCase):
         def ask(prompt):
             self.assertIn("水泵控制进水", prompt)
             self.assertIn("闸门调节出水", prompt)
-            return {"main_question": "水泵和闸门怎样控制水位？"}
+            return {"answer_ids": [1, 2], "core_answer": "水泵控制进水，闸门调节出水。",
+                    "main_question": "水泵和闸门怎样控制水位？"}
         for rows, expected in ((points[:1], ""), (points, "水泵和闸门怎样控制水位？")):
             q = outline._focus_question(rows, rows, source, model_budget(MODEL), ask)
-            self.assertEqual(q, expected)
+            self.assertEqual(q.get("main_question", ""), expected)
 
     def test_single_chapter_outline_rebalances_without_inventing_an_answer(self):
         parts = ["## 上游\n水泵推动进水。", "## 下游\n" + "\n".join(f"闸门{i}负责出水。" for i in range(9))]

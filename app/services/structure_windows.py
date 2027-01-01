@@ -36,6 +36,7 @@ def _ranges(text):
 def _blocks(text, sections):
     lines = list(_ranges(text))
     headings = {s["char_start"] for s in sections}
+    last_table_end = 0
     i = 0
     while i < len(lines):
         a, b, s = lines[i]
@@ -53,7 +54,7 @@ def _blocks(text, sections):
                     break
         elif "|" in s and j < len(lines) and _GRID.match(lines[j][2]):
             kind = "table"
-            for prev in reversed(lines[max(0, i-7):i]):
+            for prev in reversed(lines[max(last_table_end, i-7):i]):
                 if prev[2] and not (_CAPTION.match(prev[2]) or _NOTE.match(prev[2])):
                     break
                 if prev[2]:
@@ -61,6 +62,8 @@ def _blocks(text, sections):
             related.append((a, b))
             j += 1
             while j < len(lines) and "|" in lines[j][2] and not _NOTE.match(lines[j][2]):
+                if j + 1 < len(lines) and _GRID.match(lines[j + 1][2]):
+                    break
                 j += 1
             while j < len(lines):
                 if _NOTE.match(lines[j][2]):
@@ -68,6 +71,7 @@ def _blocks(text, sections):
                 elif lines[j][2]:
                     break
                 j += 1
+            last_table_end = j
         elif a in headings:
             kind = "heading"
         elif _ARTICLE.match(s):
@@ -116,6 +120,69 @@ class Structure:
         self.ends = [b.end for b in self.blocks]
         self.breaks = [b.end for b in self.blocks if b.kind != "heading"]
         self.newlines = [m.end() for m in re.finditer("\n", text)]
+        self.titles_by_start = {s["char_start"]: s["title"] for s in self.sections}
+        self.table_metadata = {}
+        self.group_starts = []
+        for block in self.blocks:
+            if block.kind != "table":
+                continue
+            for a, b in block.related:
+                self.table_metadata[a] = b
+            # The grid separator and spanning group labels describe other rows.
+            for line in re.finditer(r"[^\n]+", text[block.start:block.end]):
+                start = block.start + line.start()
+                if start > block.start and re.fullmatch(r"\s*\|\s*[^|\s][^|\n]*(?:\|\s*){2,}", line[0]):
+                    self.group_starts.append(start)
+                elif not _GRID.match(line[0].strip()):
+                    continue
+                self.table_metadata[start] = block.start + line.end()
+
+    def _table_group(self, block, offset):
+        """Resolve the preceding row group in this table without rescanning the table."""
+        i = bisect_left(self.group_starts, offset) - 1
+        if i >= 0 and (a := self.group_starts[i]) > block.start:
+            return a, self.table_metadata[a]
+        return None
+
+    def table_metadata_only(self, start, end):
+        line = bisect_right(self.newlines, start)
+        a = self.newlines[line - 1] if line else 0
+        return start < end <= self.table_metadata.get(a, -1)
+
+    def heading_path(self, pos: int, max_chars: int = 120) -> str:
+        """Full hierarchical section path for a source offset, stripped of anchor links."""
+        section = bisect_right(self.starts, pos) - 1
+        if section < 0:
+            return ""
+        parts = []
+        for start in self.paths[section]:
+            title = re.sub(r"^\[#\]\([^)]*\)\s*", "", self.titles_by_start.get(start, "")).strip()
+            if title and (not parts or parts[-1] != title):
+                parts.append(title)
+        joined = " / ".join(parts)
+        return joined if len(joined) <= max_chars else joined[:max_chars - 1].rstrip() + "…"
+
+    def table_context(self, start: int, end: int) -> list[dict]:
+        """Return non-overlapping table header, caption, unit and spanning-row spans for a table row."""
+        i = bisect_right(self.ends, start)
+        if i >= len(self.blocks):
+            return []
+        block = self.blocks[i]
+        if block.kind != "table" or end > block.end:
+            return []
+        refs = set(block.related)
+        if group := self._table_group(block, start):
+            refs.add(group)
+        rows = []
+        for a, b in sorted(refs):
+            if a < end and b > start:
+                continue
+            value = self.text[a:b]
+            if value.strip():
+                rows.append(dict(start=a + len(value) - len(value.lstrip()),
+                                 end=a + len(value.rstrip()),
+                                 quote=value.strip()))
+        return rows
 
     def context_only(self, start, end):
         """A title or a table header identifies evidence but cannot stand in for it."""
@@ -123,8 +190,7 @@ class Structure:
         if i >= len(self.blocks):
             return False
         block = self.blocks[i]
-        return (block.kind == "heading" and end <= block.end) or (
-            block.kind == "table" and any(a == block.start and a <= start < end <= b for a, b in block.related))
+        return (block.kind == "heading" and end <= block.end) or self.table_metadata_only(start, end)
 
     def context(self, start, end):
         refs = set()
@@ -147,18 +213,8 @@ class Structure:
                         if re.match(r"^(?:async\s+)?(?:def|class|function|interface|struct)\s", self.text[a:b]):
                             refs.add((a, b))
                             break
-                elif block.kind == "table" and start > block.start:
-                    # A spanning row can scope a series (year, region, category).
-                    # Only carry it when all cells after the first are empty.
-                    idx = bisect_right(self.newlines, start)
-                    for n in range(idx - 1, -1, -1):
-                        a = self.newlines[n-1] if n else 0
-                        b = self.newlines[n]
-                        if a <= block.start:
-                            break
-                        if re.fullmatch(r"\s*\|\s*[^|\s][^|\n]*(?:\|\s*){2,}", self.text[a:b]):
-                            refs.add((a, b))
-                            break
+                elif block.kind == "table" and (group := self._table_group(block, start)):
+                    refs.add(group)
         rows = []
         for a, b in sorted(refs):
             if a < end and b > start:

@@ -220,9 +220,12 @@ class OverviewTests(unittest.TestCase):
         self.assertTrue(self.check(self.answers))
         responses = iter([
             {"title": "集雨", "key_points": [{"text": p["text"], "cite_ids": ["S1"]}]} for p in self.points
-        ] + [{"title": "集雨和过滤", "main_question": self.question, "outline_order": [1, 2]}])
+        ] + [{"title": "集雨和过滤", "main_question": self.question, "outline_order": [1, 2],
+              "answer_ids": [1, 2], "core_answer": "集雨依靠屋面汇流，过滤通过砂层截留杂物。"}])
         chunks = [{"text": p["text"], "char_start": p["spans"][0]["start"]} for p in self.points]
-        with patch("app.services.llm.invoke_structured", return_value={"supported": True, "support": self.answers}):
+        review = {"supported": True, "answer_supported": True, "goal": "实现",
+                  "support": [dict(item, missing=item["term"]) for item in self.answers]}
+        with patch("app.services.llm.invoke_structured", return_value=review):
             result = sourced_outline.generate(self.source, chunks, "", cards.model_budget(self.llm),
                                                lambda prompt: next(responses), llm=self.llm)
         self.assertEqual(result["knowledge_contract"]["main_question"], self.question)

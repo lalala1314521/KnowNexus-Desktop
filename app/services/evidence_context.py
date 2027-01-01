@@ -115,19 +115,33 @@ def claim_risk(claim: str, evidence: str) -> str:
         available = iter(cited)
         if not all(q in available for q in stated):
             return "quantity_or_unit"
-    negative = r"未能|不(?:能|会|可|予|再|适用|允许|受|得|支持|接受|保证|包括|包含|可用|是)|禁止|没有|并非|无法|严禁|尚未|无需|不得|\b(?:not|never|cannot|without|no)\b"
+    negative = (r"未能|不(?:能|会|可|予|再|适用|允许|受|得|支持|接受|保证|包括|包含|可用|是)|"
+                r"禁止|没有|并非|无法|严禁|尚未|无需|不得|"
+                r"\b(?:not|never|cannot|without|no|none|neither|nor|unable|fail(?:s|ed|ing)?|lack(?:s|ed|ing)?)\b|n['’]t\b")
     if bool(re.search(negative, claim, re.I)) != bool(re.search(negative, evidence, re.I)):
         return "polarity"
     for pattern in (
-        r"下降|减少|低于|缩短|下调|降低|少于|小于|\b(?:decreas\w*|lower|fell)\b",
-        r"上升|增加|高于|延长|上调|提高|超过|大于|\b(?:increas\w*|higher|rose)\b",
+        r"下降|减少|低于|缩短|下调|降低|少于|小于|更小|\b(?:decreas\w*|lower|fell|reduc\w*|drop\w*|worse|degrad\w*|declin\w*|smaller|shorter|fewer|less|below|underperform\w*|hurt\w*)\b",
+        r"上升|增加|高于|延长|上调|提高|超过|大于|更大|\b(?:increas\w*|higher|rose|improv\w*|gain\w*|outperform\w*|beat\w*|exceed\w*|better|boost\w*|surpass\w*|larger|longer|more|above|stronger)\b",
         r"必然|保证|确保|证明|导致|造成|引起|所有|全部|\b(?:guarantee\w*|always|caus\w*|prove\w*)\b",
     ):
         if re.search(pattern, claim, re.I) and not re.search(pattern, evidence, re.I):
             return "direction_or_strength"
-    if re.search(r"才(?:能|可)|仅(?:在|限|允许)|只(?:在|能|允许)|前提|除非|有时|暂时|\b(?:only|unless|may|might)\b", evidence, re.I):
+    if re.search(r"才(?:能|可)|仅(?:在|限|允许)|只(?:在|能|允许)|前提|除非|有时|暂时|\b(?:only|unless|may|might|if|provided that|except)\b", evidence, re.I):
         if claim.rstrip("。.!?！？") not in evidence:
-            return "scope"
+            # Only simple possibility is interchangeable with a translated modal.
+            # Conditional/exception clauses require the original wording: a hedge
+            # cannot prove that its predicate, operand or direction was retained.
+            simple_modal = (
+                not re.search(r"[\u4e00-\u9fff]", evidence)
+                and len(re.findall(r"\b(?:may|might)\b", evidence, re.I)) == 1
+                and not re.search(r"\b(?:only|unless|if|when|except|provided|until|without|subject to)\b",
+                                  evidence, re.I)
+                and bool(re.search(r"可能|也许|或许", claim))
+                and not re.search(r"仅|只|前提|除非|除外|才(?:能|可)|一定|必然|总是", claim)
+            )
+            if not simple_modal:
+                return "scope"
     return ""
 
 

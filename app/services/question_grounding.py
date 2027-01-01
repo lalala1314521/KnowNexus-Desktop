@@ -94,6 +94,8 @@ def outline_topics(question, points, source):
     named = {}
     for p in points:
         for s in p["spans"]:
+            if s.get("context_only"):
+                continue
             a, b = s["start"], s["end"]
             if not (0 <= a < b <= len(source) and source[a:b] == s["quote"]):
                 continue
@@ -143,10 +145,11 @@ def overview_sections(source, offsets):
 
 
 def _in_text(term, text):
-    return bool(re.search(mention_pattern(term), text))
+    from app.services.fact_cards import phrase_flags
+    return bool(re.search(mention_pattern(term), text, phrase_flags(term)))
 
 
-def verify_overview(question, points, source, llm, *, support=None):
+def verify_overview(question, points, source, llm, *, support=None, core_answer=None):
     """Verify a synthesis against numbered evidence across the document, before the topic fallback."""
     from difflib import SequenceMatcher
     import json
@@ -160,8 +163,14 @@ def verify_overview(question, points, source, llm, *, support=None):
         return False
     from app.services.structure_windows import Structure
     layout = Structure(source)
+    strict = core_answer is not None
+    if strict and (not isinstance(core_answer, str) or not 5 <= len(core_answer.strip()) <= 480
+                   or is_placeholder(core_answer) or core_answer.rstrip().endswith(("?", "？"))
+                   or not 2 <= len(points) <= 4):
+        return False
     evidence = {}
-    for point in points:
+    owners = {}
+    for index, point in enumerate(points):
         for span in point["spans"]:
             if span.get("context_only"):
                 continue
@@ -169,6 +178,7 @@ def verify_overview(question, points, source, llm, *, support=None):
             if (0 <= a < b <= len(source) and source[a:b] == span["quote"] and not layout.context_only(a, b)
                     and not re.fullmatch(r"(?:[-*+]\s*)?!?\[[^]]*\]\([^)]+\)", span["quote"].strip())):
                 evidence[a, b] = span["quote"]
+                owners.setdefault((a, b), set()).add(index)
     if len(evidence) < 2:
         return False
     # Include the selected main line, exact topical matches and evenly spread
@@ -179,6 +189,16 @@ def verify_overview(question, points, source, llm, *, support=None):
     if titles and len(set(group.values()) - {0}) < 2:
         return False
     sections = {k: group[k[0]] for k in ordered}
+    if strict:
+        from app.services.evidence_context import claim_risk
+        if claim_risk(core_answer, "\n".join(evidence.values())) == "quantity_or_unit":
+            return False
+        if len(set.union(*owners.values())) != len(points):
+            return False
+        # Each chosen fact must own a distinct source. A shared quote cannot
+        # stand in for two chapters, even if the two facts have different IDs.
+        if titles and len(set(group.values()) - {0}) < len(points):
+            return False
     topics = [p["label"] for p in points if p.get("label") and _in_text(p["label"], question)]
     topics.extend(r["text"] for p in points for r in p.get("subjects", []) if _in_text(r["text"], question))
     topics.extend(p["focus"]["text"] for p in points if p.get("focus") and _in_text(p["focus"]["text"], question))
@@ -201,13 +221,25 @@ def verify_overview(question, points, source, llm, *, support=None):
         if sections[k]:
             spread.setdefault(sections[k], k)
     selected = list(dict.fromkeys(main[:2] + list(spread.values())[:8] + main + matches[:12] + anchors[:8] + sample))
-    audit_goal = len(ordered) > 8 and len(spread) >= 2
+    audit_goal = strict or (len(ordered) > 8 and len(spread) >= 2)
+    if strict:
+        selected = ordered[:]
     instruction = OVERVIEW_CHECK
+    # A row may be unintelligible without the column headers or units. Only
+    # attach the context indexed for this exact row, never give it its own id.
+    contexts = {k: [s["quote"] for s in layout.table_context(*k)] for k in selected}
+    if any(contexts.values()):
+        instruction += "\n表格的 table_context 仅说明本行的列名、分组、单位和限制，不能代替数据行或另作事实引用。"
     if audit_goal:
         instruction += ("\n长文核对补充要求：分别遮掉各章。若仍可完整答题，或只是把多个无关目标拼接起来，判 false。"
                         "通过时额外返回 goal（题中逐字出现的一个具体目标、现象或评估指标），"
                         "并在每项 support 内用 missing 简述撤去该处证据后无法回答的内容。"
                         "选择 2 至 4 个不可互相替代的依据，外语术语保留原文，不能只摘连接词。")
+    if strict:
+        instruction += ("\n同时逐项核对 core_answer 能否回答问题且完整得到所选原文支撑。"
+                        "检查方向、量纲、条件和适用范围，不能把无关结论并列。"
+                        "另返回布尔值 answer_supported。每个所选事实各选一处必要依据，"
+                        "term 必须也出现在核心回答中，missing 写出缺失的独立信息。")
     budget = model_budget(llm)
     while len(selected) >= 2:
         quotes = {}
@@ -220,11 +252,16 @@ def verify_overview(question, points, source, llm, *, support=None):
             terms = sorted(t for t in set(terms) if 2 <= len(t) <= 32 and t.strip() == t
                            and _in_text(t, question) and _in_text(t, quote))
             quotes[i] = {"section": sections[k], "text": quote, "terms": terms}
+            if contexts[k]:
+                quotes[i]["table_context"] = contexts[k]
         prompt = instruction + json.dumps({"question": question, "quotes": quotes,
+            **({"core_answer": core_answer} if strict else {}),
             "sections": {i: titles[i] for i in sorted({sections[k] for k in selected}) if i in titles}},
             ensure_ascii=False)
         if budget.fits(prompt):
             break
+        if strict:
+            return False  # Trimming a required fact would change the claim being verified.
         selected.pop()
     else:
         return False
@@ -237,6 +274,9 @@ def verify_overview(question, points, source, llm, *, support=None):
     if not isinstance(result, dict) or result.get("supported") is not True:
         return False
     rows = result.get("support")
+    if strict and (result.get("answer_supported") is not True
+                   or not isinstance(rows, list) or len(rows) != len(points)):
+        return False
     if not isinstance(rows, list) or len(rows) < 2:
         return False
     if audit_goal:
@@ -246,16 +286,25 @@ def verify_overview(question, points, source, llm, *, support=None):
             return False
     answers = []
     distinct_ids, gaps = set(), set()
+    used_facts, used_sections = set(), set()
     for item in rows:
         if not isinstance(item, dict):
             return False
         topic, number = item.get("term"), item.get("id")
         if (type(number) is not int or number not in quotes or not isinstance(topic, str)
-                or not 2 <= len(topic.strip()) <= 32 or topic not in question
-                or topic not in quotes[number]["text"] or quotes[number]["text"] in question):
+                or not 2 <= len(topic.strip()) <= 32 or not _in_text(topic, question)
+                or not _in_text(topic, quotes[number]["text"]) or quotes[number]["text"] in question):
             return False
         if topic not in quotes[number]["terms"]:
             return False
+        if strict:
+            matches = owners[ordered[number - 1]]
+            section = quotes[number]["section"]
+            if (len(matches) != 1 or matches & used_facts or not _in_text(topic, core_answer)
+                    or (titles and (not section or section in used_sections))):
+                return False
+            used_facts.update(matches)
+            used_sections.add(section)
         if audit_goal:
             gap = item.get("missing")
             if (number in distinct_ids or not isinstance(gap, str) or not gap.strip()
@@ -289,7 +338,7 @@ def reading_guide(source, contract, support):
     seen = set()
     for a, b, term in support:
         p = refs.get((a, b))
-        if not p or (a, b) in seen or term not in source[a:b]:
+        if not p or (a, b) in seen or not _in_text(term, source[a:b]):
             continue
         answers.append(dict(fact_id=p["id"], start=a, end=b, term=term, section=titles.get(groups[a], "")))
         seen.add((a, b))
